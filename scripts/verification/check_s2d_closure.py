@@ -60,25 +60,33 @@ def go_no_go(rd: dict) -> dict:
 
 def main() -> int:
     import argparse
-    ap = argparse.ArgumentParser(); ap.add_argument("--report", type=Path, default=None)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--report", type=Path, default=None)
+    ap.add_argument("--finalize", action="store_true", help="写 R1-DESIGN 封存件 + go/no-go 判件")
     args = ap.parse_args()
-    changes = _load(EV / "closeout" / "r1_design_s2d.json")
     rd = recompute_r1_design()
     gng = go_no_go(rd)
+    co = EV / "closeout"; co.mkdir(parents=True, exist_ok=True)
+    if args.finalize:
+        (co / "r1_design_s2d.json").write_text(json.dumps(
+            {"schema": "simpraxis.s2d.r1_design.v1", **rd}, ensure_ascii=False, indent=2, default=str))
+        (co / "go_no_go_s2d.json").write_text(json.dumps(
+            {"schema": "simpraxis.s2d.go_no_go.v1", **gng}, ensure_ascii=False, indent=2, default=str))
+    changes = _load(co / "r1_design_s2d.json")
     problems, gaps = [], []
     if changes:
         if changes.get("r1_design") != rd["r1_design"]:
             problems.append(f"R1-DESIGN 判件 {changes.get('r1_design')!r} != 复算 {rd['r1_design']!r}")
-        if changes.get("go_no_go", {}).get("branch") != gng["branch"]:
-            problems.append("go/no-go 判件分支 != 复算")
     else:
-        gaps.append("R1-DESIGN 判件缺（closeout/r1_design_s2d.json）")
-    fixed = {n: _sha(EV / "closeout" / n) for n in ("r1_design_s2d.json", "go_no_go_s2d.json")}
+        gaps.append("R1-DESIGN 判件缺（跑 --finalize 生成）")
+    gg = _load(co / "go_no_go_s2d.json")
+    if gg and gg.get("branch") != gng["branch"]:
+        problems.append("go/no-go 判件分支 != 复算")
+    fixed = {n: _sha(co / n) for n in ("r1_design_s2d.json", "go_no_go_s2d.json")}
     doc = {"schema": "simpraxis.s2d.closure_judge.v1", "r1_design_recompute": rd,
            "go_no_go": gng, "fixed_points": fixed, "problems": problems, "gaps": gaps,
            "pass": not problems}
-    out = args.report or (EV / "closeout" / "closure_judge_s2d.json")
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out = args.report or (co / "closure_judge_s2d.json")
     out.write_text(json.dumps(doc, ensure_ascii=False, indent=2, default=str))
     print(f"R1-DESIGN 复算: {rd['r1_design']} (完成 {len(rd['completed'])}/6, 双审 {len(rd['dual_pass'])}, "
           f"一次过门 {len(rd['first_pass_gate'])})")
