@@ -351,10 +351,14 @@ class HeadlessSessionRunner:
                 event = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(event, dict):  # 防 transcript 含 JSON 标量事件
+                continue
             if event.get("type") == "system" and event.get("session_id"):
                 session_id = event.get("session_id") or session_id
                 model = event.get("model") or model
-            message = event.get("message") or {}
+            message = event.get("message")
+            if not isinstance(message, dict):  # 防 event["message"] 为字符串
+                message = {}
             got = message.get("usage") or event.get("usage")
             if isinstance(got, dict):
                 usage = {k: got.get(k) for k in

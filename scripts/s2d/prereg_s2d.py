@@ -61,7 +61,7 @@ def build_rules() -> dict:
                "orchestrator/hk/touchpoints.py",
                "scripts/s2d/open_tasks.py", "scripts/s2d/q_callbacks.py",
                "scripts/s2d/pool_open.py", "scripts/s2d/run_baseline.py", "scripts/s2d/review_s2d.py"]
-    return {"schema": "simpraxis.s2d.rules.v1", "version": 1, "lock_rev": 1,
+    return {"schema": "simpraxis.s2d.rules.v1", "version": 2, "lock_rev": 2,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "frozen_discipline": FROZEN_DISCIPLINE,
             "frozen_module_anchors": {m: _sha_file(REPO / m) for m in anchors},
@@ -72,7 +72,7 @@ def build_rules() -> dict:
 def build_campaign(*, rules_sha: str) -> dict:
     from pool_open import build_briefs_b, build_briefs_h
     b = build_briefs_b(); h = build_briefs_h()
-    return {"schema": "simpraxis.s2d.campaign.v1", "version": 1, "lock_rev": 1,
+    return {"schema": "simpraxis.s2d.campaign.v1", "version": 2, "lock_rev": 2,
             "rules_bundle_sha256": rules_sha,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "b_pool": {bid: {"public": br.public_document(), "true_world": br.true_world,
@@ -96,7 +96,7 @@ def main() -> int:
     campaign_sha = hashlib.sha256(cb).hexdigest()
     (rroot / "rules_bundle.json").write_bytes(rb)
     (croot / "campaign_bundle.json").write_bytes(cb)
-    lock = {"schema": "simpraxis.s2d.lock.v1", "lock_rev": 1,
+    lock = {"schema": "simpraxis.s2d.lock.v1", "lock_rev": 2,
             "rules_sha256": rules_sha, "campaign_sha256": campaign_sha,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     (rroot / "lock.json").write_text(json.dumps(lock, indent=2, sort_keys=True))
