@@ -31,15 +31,17 @@ _C_BRIEFS = {
     "B_c_mass_damp": ("mass", "ball_mass_kg", "0.45", "0.55", "damp", "solref_damping_ratio", "0.3", "0.8", "absent"),
     "B_c_mass_drop": ("mass", "ball_mass_kg", "0.45", "0.55", "drop", "drop_height_m", "0.3", "2.0", "absent"),
 }
-# D 域（steady_state_amplitude_rad；δ=0.01，H 集确认）——强轴对 + 弱（高阻尼压平）
-_D_BRIEFS = {
+# H 集 present（D 域确认，强轴对；D 的 NC nuisance=drive_amplitude 故轴不用 amp/phase）
+_H_PRESENT = {
     "H_d_freq_damping": ("freq", "drive_freq_hz", "0.5", "3.0", "damping", "joint_damping", "0.01", "0.5", "present"),
     "H_d_freq_spring":  ("freq", "drive_freq_hz", "0.5", "3.0", "spring", "spring_stiffness_nm_rad", "5.0", "20.0", "present"),
     "H_d_damping_spring": ("damping", "joint_damping", "0.01", "0.5", "spring", "spring_stiffness_nm_rad", "5.0", "20.0", "present"),
-    # 弱交互候选：低 spring 近刚性 + 宽阻尼（交互被压平；verify 实测判 present/absent）
-    "H_d_freq_amp":     ("freq", "drive_freq_hz", "0.5", "3.0", "amp", "drive_amplitude_nm", "0.9", "1.1", "absent"),
-    "H_d_damping_phase": ("damping", "joint_damping", "0.01", "0.5", "phase", "drive_phase_rad", "0.0", "0.1", "absent"),
-    "H_d_freq_phase":   ("freq", "drive_freq_hz", "0.5", "3.0", "phase", "drive_phase_rad", "0.0", "0.1", "absent"),
+}
+# H 集 absent（C 域 mass 退化·新参数格，与 B 集不同值）；mass 被消去→交互≈0→EQUIVALENT
+_H_ABSENT_C = {
+    "H_c_mass_v0":  ("mass", "ball_mass_kg", "0.47", "0.53", "v0", "v0_mps", "2.0", "4.0", "absent"),
+    "H_c_mass_damp": ("mass", "ball_mass_kg", "0.47", "0.53", "damp", "solref_damping_ratio", "0.4", "0.7", "absent"),
+    "H_c_mass_drop": ("mass", "ball_mass_kg", "0.47", "0.53", "drop", "drop_height_m", "0.5", "1.6", "absent"),
 }
 
 _PROTO_C = {"nuisance_param": "solref_time_s", "nuisance_support": ["0.015", "0.025"],
@@ -72,8 +74,11 @@ def build_briefs_b():
 
 
 def build_briefs_h():
-    return {bid: _brief(bid, spec, "D_forced_vibration", "steady_state_amplitude_rad", _PROTO_D)
-            for bid, spec in _D_BRIEFS.items()}
+    d = {bid: _brief(bid, spec, "D_forced_vibration", "steady_state_amplitude_rad", _PROTO_D)
+         for bid, spec in _H_PRESENT.items()}
+    d.update({bid: _brief(bid, spec, "C_collision_rebound", "rebound_height_m", _PROTO_C)
+              for bid, spec in _H_ABSENT_C.items()})
+    return d
 
 
 def build_all_briefs():
