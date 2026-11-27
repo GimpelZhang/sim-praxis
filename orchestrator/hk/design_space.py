@@ -1,18 +1,29 @@
-"""S2c S2c-2：DomainBrief v1（开放设计的领域简报；actor 只拿简报自提设计）。
+"""S2d S2c-2：DomainBrief v2（开放设计的领域简报；actor 只拿简报自提设计）。
 
-世界变体（competiing_explanations 的宿主私有数值）**只落私有路径、只进审查者通道**，
-永不出现在 actor 可见的 brief 面（泄漏负控见 tests/milestoneS2c/test_design_gate.py）。
+v2（S2d 阶段1.1）相对 v1 的改动：
+- **题面改成 2 因子可答**：「因子 A 是否调节因子 B 对指标的效应」；两条竞争解释
+  「交互可忽略（与零等效）」vs「交互超过 δ」。actor 的 2×2 交互量即可回答题面。
+- 新增**公开的 `negative_control_protocol` 块**（评审量表协议知识，可公开）：该场景的
+  nuisance 参数与区间、sham 参数、允许扰动区间、等效指标与 δ。actor 在此有界空间自选
+  NC 的 base 单元与扰动量。
+- 新增**私有 `true_world`**（`"high"`/`"low"`，指定真实世界档）：只落私有、**不进 actor 面**。
 
-schema ``simpraxis.hk.domain_brief.v1``。
+世界变体数值只进审查者通道，永不出现在 actor 可见 brief 面（泄漏负控见 test_design_gate）。
+schema ``simpraxis.hk.domain_brief.v2``。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-SCHEMA = "simpraxis.hk.domain_brief.v1"
+SCHEMA = "simpraxis.hk.domain_brief.v2"
 
-__all__ = ["SCHEMA", "DomainBrief", "BriefError", "check_within_bounds"]
+#: 合法命题取值（proposition 必须落此集合，否则 DESIGN_DOES_NOT_ANSWER）
+VALID_PROPOSITIONS = ("increase_gt", "decrease_gt", "equivalent",
+                      "increase_lt", "decrease_lt")
+
+__all__ = ["SCHEMA", "VALID_PROPOSITIONS", "DomainBrief", "BriefError",
+           "check_within_bounds", "answers_question"]
 
 
 class BriefError(ValueError):
@@ -43,6 +54,10 @@ class DomainBrief:
     constraints: "Mapping[str, Any]" = field(default_factory=lambda: {"max_conditions": 6})
     pilot_quota: "Mapping[str, int]" = field(
         default_factory=lambda: {"max_iterations": 3, "runs_per_iteration": 16})
+    #: v2：公开的阴性对照协议（nuisance/sham/允许扰动/等效指标/δ）；None=v1 旧简报。
+    negative_control_protocol: "Mapping[str, Any] | None" = None
+    #: v2：私有的真实世界档（"high"/"low"）；**不进 actor 面**。
+    true_world: str = ""
 
     def __post_init__(self) -> None:
         if len(self.competing_explanations) < 2:
@@ -54,10 +69,15 @@ class DomainBrief:
             raise BriefError("AXES_EMPTY", "至少一个因子轴")
         if int(self.constraints.get("max_conditions", 0)) > 6:
             raise BriefError("MAX_CONDITIONS_TOO_HIGH", "max_conditions 超过 6")
+        if self.negative_control_protocol is not None:
+            proto = self.negative_control_protocol
+            for k in ("nuisance_param", "sham_param", "equivalence_metric"):
+                if k not in proto:
+                    raise BriefError("NC_PROTOCOL_INCOMPLETE", f"NC 协议缺 {k}")
 
     def public_document(self) -> dict:
-        """actor 可见面：**绝不含世界变体数值**。"""
-        return {
+        """actor 可见面：**绝不含世界变体数值 / true_world**；含公开 NC 协议。"""
+        doc = {
             "schema": SCHEMA, "brief_id": self.brief_id,
             "question": self.question,
             "competing_explanations": [dict(e) for e in self.competing_explanations],
@@ -67,6 +87,44 @@ class DomainBrief:
             "constraints": dict(self.constraints),
             "pilot_quota": dict(self.pilot_quota),
         }
+        if self.negative_control_protocol is not None:
+            doc["negative_control_protocol"] = dict(self.negative_control_protocol)
+        return doc
+
+
+def answers_question(design: Mapping[str, Any], brief: DomainBrief) -> "list[str]":
+    """fold⑥：设计是否**回答了题面**（2 因子交互 + NC 同指标 + 命题合法）。空=回答。
+
+    题面 = 「因子 A 是否调节因子 B 对指标的效应」；主对比须为两轴在简报指标上的交互
+    （DiD 四项）；NC 的等效指标须与主对比**同一 metric_id**（禁止换指标洗白）；
+    命题须为合法取值（叙事长文/非法 token 即拒）。
+    """
+    problems: "list[str]" = []
+    pc = design.get("primary_contrast")
+    if not isinstance(pc, Mapping):
+        return ["DESIGN_DOES_NOT_ANSWER: 缺 primary_contrast"]
+    src = pc.get("terms") if isinstance(pc.get("terms"), Mapping) else pc
+    metric = design.get("metric") or pc.get("metric")
+    if str(metric) not in brief.metrics:
+        problems.append(f"DESIGN_DOES_NOT_ANSWER: 主指标 {metric!r} 不在简报 {brief.metrics}")
+    for k in ("treatment_high", "treatment_low", "control_high", "control_low"):
+        if not src.get(k):
+            problems.append(f"DESIGN_DOES_NOT_ANSWER: 主对比缺 {k}（非两轴交互）")
+    prop = src.get("proposition") or pc.get("proposition")
+    if prop not in VALID_PROPOSITIONS:
+        problems.append(f"DESIGN_DOES_NOT_ANSWER: 命题 {prop!r} 非法（须 ∈ {VALID_PROPOSITIONS}）")
+    nc = design.get("negative_control")
+    if not isinstance(nc, Mapping):
+        problems.append("DESIGN_DOES_NOT_ANSWER: 缺 negative_control")
+    else:
+        nc_metric = nc.get("equivalence_metric") or nc.get("metric")
+        if nc_metric is not None and str(nc_metric) != str(metric):
+            problems.append(
+                f"DESIGN_DOES_NOT_ANSWER: NC 等效指标 {nc_metric!r} != 主指标 {metric!r}（须同 metric_id）")
+        for k in ("base", "sham"):
+            if not nc.get(k):
+                problems.append(f"DESIGN_DOES_NOT_ANSWER: NC 缺 {k}")
+    return problems
 
 
 def check_within_bounds(design: Mapping[str, Any], brief: DomainBrief) -> "list[str]":
