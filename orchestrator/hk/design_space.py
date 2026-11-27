@@ -18,9 +18,8 @@ from typing import Any, Mapping
 
 SCHEMA = "simpraxis.hk.domain_brief.v2"
 
-#: 合法命题取值（proposition 必须落此集合，否则 DESIGN_DOES_NOT_ANSWER）
-VALID_PROPOSITIONS = ("increase_gt", "decrease_gt", "equivalent",
-                      "increase_lt", "decrease_lt")
+#: 合法命题取值（必须与 ContrastV13/R.PROPOSITIONS 一致，否则 validate 拒）
+VALID_PROPOSITIONS = ("increase_gt", "decrease_gt", "equivalent")
 
 __all__ = ["SCHEMA", "VALID_PROPOSITIONS", "DomainBrief", "BriefError",
            "check_within_bounds", "answers_question"]
