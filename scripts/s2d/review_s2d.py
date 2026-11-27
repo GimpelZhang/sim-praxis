@@ -41,21 +41,21 @@ def _load(bid):
 
 
 def main() -> int:
-    ev = rsi_s2d_evidence_root(); batch = "s2d-baseline-dual-review"
+    ev = rsi_s2d_evidence_root(); batch = "s2d-baseline-dual-review-r2"
     try:
-        write_approval(batch_id=batch, task=2, stage="coding_debug", approved=12, beyond_normal=False,
-                       note="S2d 基线双审 2×6（自批）", namespace=RSI_S2D_NAMESPACE)
+        write_approval(batch_id=batch, task=2, stage="coding_debug", approved=4, beyond_normal=False,
+                       note="S2d 基线双审续 B_c_v0_drop（自批）", namespace=RSI_S2D_NAMESPACE)
         print(f"批准件 {batch} task2 approved 12")
     except QuotaError as e:
         print(f"批准件复用：{e}")
     gw = ModelGateway(max_attempts=1, ledger=QuotaLedger.rsi_s2d())
     call = lambda p: gw.call("coding_debug", [{"role": "user", "content": p}],
-                             max_tokens=16384, temperature=0.0,
+                             max_tokens=32768, temperature=0.0,
                              thinking={"type": "disabled"}, timeout=300)
     briefs = build_briefs_b()
     partial = ev / "review" / "baseline_dual.partial.json"; partial.parent.mkdir(parents=True, exist_ok=True)
     existing = json.loads(partial.read_text()) if partial.exists() else {}
-    done = {k for k, v in existing.items() if (v.get("merged") or {}).get("verdict") == "PASS"}
+    done = {k for k, v in existing.items() if (v.get("merged") or {}).get("verdict") in ("PASS", "FAIL")}
     reviews = dict(existing)
     with billing_context(task=2, batch_id=batch):
         for bid, brief in briefs.items():
