@@ -132,6 +132,12 @@ AUTHORIZED_PUSH_HEADS = (
     # 处置同 ``5895fe0``…``6d26a95`` 先例：只登记**已推上去的**完整 sha，仍为
     # 精确集合、负例断言不变。**不登记本地未推送 HEAD**（b4e0f08）。
     "ad08ca5d406ae1bb48d0ccb115ba2e93d89b9df1",
+    # *锁内适配*（RSI-S2c 结案，2026-11-27）：用户逐字指示「将本地/远端的 main 以外分支
+    # 合入 main，合入后不保留原分支」——rsi-s2→s2b→s2c 线性 FF 合入 main 经安全推送窗口
+    # 上远端，``origin/main`` 前移至 ``a32b34d``（S2c 终树 HEAD = 本 merge 的 FF 头），原
+    # 分支本地+远端删。处置同 ``5895fe0``…``ad08ca5`` 先例：只登记**已推上去的**完整 sha，
+    # 仍为精确集合、负例断言不变。取值 ``git rev-parse origin/main`` 完整 40 hex，非构造。
+    "a32b34de48f3a68461faffa31dff59579d5a021b",
 )
 LEDGER_PHASES = ("phase1", "phase2", "phase25", "phase26", "phase27")
 ROLES = ("executor", "reviewer", "verifier")
