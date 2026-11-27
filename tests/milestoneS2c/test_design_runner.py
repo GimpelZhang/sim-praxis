@@ -86,9 +86,11 @@ def test_non_discriminative_rejected_and_private_carries_worlds():
     assert "variants" not in r["gate_reports"][0]["public"]
 
 
-def test_compile_error_when_nc_missing():
+def test_missing_nc_caught_by_gate_fold6():
+    # S2d v2：缺 NC 由 fold⑥(answers_question) 设计期即拒（DESIGN_DOES_NOT_ANSWER），
+    # 不再靠 compile NO_NC。修复循环需 1 提议 + 2 修复设计。
     d = _good_design(); d.pop("negative_control")
-    a = _SeqActor([d])
-    r = run_design(_BRIEF, a)  # 无回调：fold①-② 过，compile 缺 NC
+    a = _SeqActor([d, d, d])
+    r = run_design(_BRIEF, a)  # 无回调：fold⑥ 结构折先拦
     assert r.status == "DESIGN_NOT_READY"
-    assert r["compile_error"]["code"] == "NO_NC"
+    assert r["gate_reports"][0]["code"] == "DESIGN_DOES_NOT_ANSWER"

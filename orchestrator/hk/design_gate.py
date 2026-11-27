@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
-from .design_space import DomainBrief, check_within_bounds
+from .design_space import DomainBrief, answers_question, check_within_bounds
 
 SCHEMA = "simpraxis.hk.design_gate.v1"
 
@@ -68,6 +68,11 @@ def check_design(
     if not _max_conditions_shape(len(conds)):
         return GateReport(False, "DESIGN_SHAPE_INVALID",
                           f"{len(conds)} 条件×32 > 192", public={"n_conditions": len(conds)})
+    # ⑥（结构折）设计是否回答题面（v2）：主对比=两轴交互于简报指标、NC 同 metric、命题合法。
+    ans_problems = answers_question(design, brief)
+    if ans_problems:
+        return GateReport(False, "DESIGN_DOES_NOT_ANSWER", "; ".join(ans_problems),
+                          public={"problems": ans_problems})
     # ③ NC 三连
     if nc_check is not None:
         ok, detail = nc_check(design)
