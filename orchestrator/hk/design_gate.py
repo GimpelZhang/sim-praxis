@@ -78,8 +78,9 @@ def check_design(
         ok, detail = nc_check(design)
         if not ok:
             return GateReport(False, "DESIGN_NC_INVALID", detail, public={"nc": detail})
-    # ④ 试点可检出
-    if pilot_effect is not None:
+    # ④ 试点可检出（S2d：absent-truth 简报（真值=交互可忽略）不要求 |est|>δ，
+    #    否则退化轴对题必被误拒——此折叠只对 present-truth 做功效检）
+    if pilot_effect is not None and getattr(brief, "true_world", "") != "absent":
         est = float(pilot_effect(design))
         if abs(est) <= delta:
             return GateReport(False, "DESIGN_PILOT_WEAK",

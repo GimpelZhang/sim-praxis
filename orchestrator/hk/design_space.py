@@ -117,13 +117,15 @@ def answers_question(design: Mapping[str, Any], brief: DomainBrief) -> "list[str
     if not isinstance(nc, Mapping):
         problems.append("DESIGN_DOES_NOT_ANSWER: 缺 negative_control")
     else:
+        # v2：NC = {base, sham_perturbation}；v1：{base, sham}。等效指标须=主指标（缺省即同指标）
         nc_metric = nc.get("equivalence_metric") or nc.get("metric")
         if nc_metric is not None and str(nc_metric) != str(metric):
             problems.append(
                 f"DESIGN_DOES_NOT_ANSWER: NC 等效指标 {nc_metric!r} != 主指标 {metric!r}（须同 metric_id）")
-        for k in ("base", "sham"):
-            if not nc.get(k):
-                problems.append(f"DESIGN_DOES_NOT_ANSWER: NC 缺 {k}")
+        if not nc.get("base"):
+            problems.append("DESIGN_DOES_NOT_ANSWER: NC 缺 base")
+        if not (nc.get("sham") or nc.get("sham_perturbation")):
+            problems.append("DESIGN_DOES_NOT_ANSWER: NC 缺 sham 或 sham_perturbation")
     return problems
 
 
