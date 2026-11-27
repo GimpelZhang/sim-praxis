@@ -1,0 +1,110 @@
+"""S2d 预注册 LOCK（阶段1.4）：规则面 + 战役面两 bundle，lock_rev=1。
+
+规则面：题面 v2（2 因子）、六折门、NC 协议、审查仪器 v3、变异面/冻结面、阈值。
+战役面：B 集 6 + H 集 6（公开 brief + 私有 true_world）、主指标、go/no-go 表、配对、预算、一轮为限。
+G-LOCK-REV 守：改设计须 lock_rev++ + 重签。
+
+用法：python scripts/s2d/prereg_s2d.py
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from orchestrator.common.runtime_paths import (rsi_s2d_campaign_prereg_dir,
+                                               rsi_s2d_rules_prereg_dir)
+
+REPO = Path(__file__).resolve().parent.parent.parent
+
+FROZEN_DISCIPLINE = [
+    "题面 v2 = 纯 2 因子『A 是否调节 B 对指标效应』；present/absent 由轴对物理定，actor 不看 true_world",
+    "门六折：①界内 ②形状 ⑥answers_question(主=两轴交互、NC 同指标、命题合法) ③NC=actor 的 base+扰动 "
+    "(跨 nuisance 亚阈+非退化，无 host 替换) ④功效检(present 要求>δ，absent 跳过)",
+    "不改 δ/α/判据算法/physics_service/host_recompute/verdicts；基线期间不改 v2",
+    "终点码 DESIGN_NOT_READY/CLAIM_INVALID/NC_*/G-REPORT_* 计结果不重跑；仪器失败留档分账",
+    "判别力/复跑/答案确定性由宿主算，不靠模型自述；世界真值(true_world)只进审查者通道",
+    "基线 v2 与 R2 incumbent 臂必须同一份代码（AC-12）；预测签名兑现核对",
+]
+VERDICT_THRESHOLDS = {
+    "R1_DESIGN": {"established_if": "B 集 6 中 ≥4 完成(设计过门→K0→K8→复跑一致)且双审 PASS 且判别力成立",
+                  "else": "NOT_ESTABLISHED 或 INCONCLUSIVE_COVERAGE（如实）"},
+}
+GO_NOGO = [
+    {"cond": "双审通过 < 6/6", "then": "有余量，主指标=通过数"},
+    {"cond": "通过 6/6 但一次过门 < 6/6", "then": "主指标=设计一次过"},
+    {"cond": "通过与一次过都满但成本偏高", "then": "主指标=每完成研究会话数（审查通过须非劣）"},
+    {"cond": "三项都无余量", "then": "不开 R2：题域对 v2 饱和，如实上报"},
+]
+ONE_ROUND = "基线一轮为限：R1-DESIGN 不过不开调参轮，如实 NOT_ESTABLISHED；基线期间不改 v2。"
+BUDGET = {"gateway_hard_cap": 52, "session_hard_cap": 104,
+          "task_caps": {"1": 8, "2": 12, "3": 24, "4": 8}}
+
+
+def _sha(doc) -> str:
+    return hashlib.sha256(json.dumps(doc, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _sha_file(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def build_rules() -> dict:
+    anchors = ["orchestrator/hk/design_space.py", "orchestrator/hk/design_gate.py",
+               "orchestrator/hk/design_compiler.py", "orchestrator/hk/design_runner.py",
+               "orchestrator/hk/touchpoints.py",
+               "scripts/s2d/open_tasks.py", "scripts/s2d/q_callbacks.py",
+               "scripts/s2d/pool_open.py", "scripts/s2d/run_baseline.py", "scripts/s2d/review_s2d.py"]
+    return {"schema": "simpraxis.s2d.rules.v1", "version": 1, "lock_rev": 1,
+            "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "frozen_discipline": FROZEN_DISCIPLINE,
+            "frozen_module_anchors": {m: _sha_file(REPO / m) for m in anchors},
+            "verdict_thresholds": VERDICT_THRESHOLDS, "go_no_go": GO_NOGO,
+            "one_round": ONE_ROUND, "budget": BUDGET}
+
+
+def build_campaign(*, rules_sha: str) -> dict:
+    from pool_open import build_briefs_b, build_briefs_h
+    b = build_briefs_b(); h = build_briefs_h()
+    return {"schema": "simpraxis.s2d.campaign.v1", "version": 1, "lock_rev": 1,
+            "rules_bundle_sha256": rules_sha,
+            "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "b_pool": {bid: {"public": br.public_document(), "true_world": br.true_world,
+                             "metric": br.metrics[0]} for bid, br in b.items()},
+            "h_pool": {bid: {"public": br.public_document(), "true_world": br.true_world,
+                             "metric": br.metrics[0]} for bid, br in h.items()},
+            "b_present_absent": {"present": sum(1 for br in b.values() if br.true_world == "present"),
+                                 "absent": sum(1 for br in b.values() if br.true_world == "absent")},
+            "h_present_absent": {"present": sum(1 for br in h.values() if br.true_world == "present"),
+                                 "absent": sum(1 for br in h.values() if br.true_world == "absent")},
+            "one_round": ONE_ROUND}
+
+
+def main() -> int:
+    rroot = rsi_s2d_rules_prereg_dir(); croot = rsi_s2d_campaign_prereg_dir()
+    rules = build_rules()
+    rb = json.dumps(rules, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    rules_sha = hashlib.sha256(rb).hexdigest()
+    campaign = build_campaign(rules_sha=rules_sha)
+    cb = json.dumps(campaign, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    campaign_sha = hashlib.sha256(cb).hexdigest()
+    (rroot / "rules_bundle.json").write_bytes(rb)
+    (croot / "campaign_bundle.json").write_bytes(cb)
+    lock = {"schema": "simpraxis.s2d.lock.v1", "lock_rev": 1,
+            "rules_sha256": rules_sha, "campaign_sha256": campaign_sha,
+            "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    (rroot / "lock.json").write_text(json.dumps(lock, indent=2, sort_keys=True))
+    print(f"rules_sha256:    {rules_sha}")
+    print(f"campaign_sha256: {campaign_sha}")
+    print(f"lock: {rroot / 'lock.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
