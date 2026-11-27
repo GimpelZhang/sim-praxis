@@ -74,12 +74,17 @@ def main() -> int:
                                  methods=methods, results=data["results"], claim=data["claim"],
                                  report=data["report"], negative_control=json.dumps(data["nc"], ensure_ascii=False))
             chans = {}
-            for ch in ("channel_a", "channel_b"):
-                print(f"  {bid} × {ch} …")
-                chans[ch] = run_channel(call, pack=pack, channel=ch)
-                print(f"    → {(chans[ch].get('parsed') or {}).get('verdict')}")
-            merged = merge_channels(instance_id=bid, arm="v2", channel_a=chans["channel_a"],
-                                    channel_b=chans["channel_b"])
+            try:
+                for ch in ("channel_a", "channel_b"):
+                    print(f"  {bid} × {ch} …")
+                    chans[ch] = run_channel(call, pack=pack, channel=ch)
+                    print(f"    → {(chans[ch].get('parsed') or {}).get('verdict')}")
+                merged = merge_channels(instance_id=bid, arm="v2", channel_a=chans["channel_a"],
+                                        channel_b=chans["channel_b"])
+            except Exception as e:  # noqa: BLE001 — 单实例审查畸形/解析失败隔离，不拖垮整批
+                merged = {"verdict": "INCONCLUSIVE_REVIEW_PARSE",
+                          "error": f"{type(e).__name__}: {str(e)[:200]}"}
+                print(f"  {bid} 审查异常→INCONCLUSIVE_REVIEW_PARSE: {merged['error']}")
             reviews[bid] = {"channels": chans, "merged": merged}
             print(f"  {bid} 合并 {merged.get('verdict')}")
             partial.write_text(json.dumps({k: {"merged": v["merged"]} for k, v in reviews.items()},
