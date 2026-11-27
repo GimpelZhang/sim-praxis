@@ -42,8 +42,11 @@ def compile_design(design: Mapping[str, Any], brief: DomainBrief) -> dict:
         if not pc.get(key):
             raise DesignCompileError("PRIMARY_INCOMPLETE", f"primary 缺 {key}")
     nc = design.get("negative_control")
-    if not isinstance(nc, Mapping) or not nc.get("base") or not nc.get("sham"):
-        raise DesignCompileError("NO_NC", "缺 negative_control base/sham")
+    # v2：NC = {base, sham_perturbation}（actor 选扰动，host 造 sham）；兼容 v1 {base,sham}
+    if not isinstance(nc, Mapping) or not nc.get("base"):
+        raise DesignCompileError("NO_NC", "缺 negative_control base")
+    if not (nc.get("sham") or nc.get("sham_perturbation")):
+        raise DesignCompileError("NO_NC", "negative_control 缺 sham 或 sham_perturbation")
     metric = design.get("metric")
     if metric is None:
         raise DesignCompileError("NO_METRIC", "缺 metric")
@@ -62,7 +65,11 @@ def compile_design(design: Mapping[str, Any], brief: DomainBrief) -> dict:
                              "terms": {k: str(pc[k]) for k in
                                        ("treatment_high", "treatment_low",
                                         "control_high", "control_low")}},
-        "negative_control": {"base": str(nc["base"]), "sham": str(nc["sham"])},
+        "negative_control": {
+            "base": str(nc["base"]),
+            "sham": (str(nc["sham"]) if nc.get("sham") else None),
+            "sham_perturbation": (str(nc["sham_perturbation"])
+                                  if nc.get("sham_perturbation") else None)},
         "hypothesis": str(design.get("hypothesis", "")),
         "rationale": str(design.get("rationale", "")),
     }
