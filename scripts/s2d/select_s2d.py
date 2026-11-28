@@ -53,15 +53,27 @@ def _sessions_for_trial(bid: str, arm: str) -> int:
             used = None
         if isinstance(used, int) and used >= 0:
             return used
-    trial = rsi_s2d_evidence_root() / "confirm" / "trial" / f"{bid}-{arm}"
+    root = rsi_s2d_evidence_root() / "confirm" / "trial"
+    trial = root / f"{bid}-{arm}"
     if not trial.exists():
         return 0
     import datetime as _dt
-    # 起点 = 本 attempt 最早文件 mtime − 180s 宽限（会话先 start 后落文件）；
-    # 目录 ctime 会随子项写入更新，不能当创建时间用。
-    stamps = [f.stat().st_mtime for f in trial.rglob("*") if f.is_file()]
-    start_ts = (min(stamps) if stamps else trial.stat().st_ctime) - 180
-    created = _dt.datetime.fromtimestamp(start_ts, _dt.timezone.utc)
+    # 起点 = 该 label **最近一次归档 attempt 的时刻**（archived 目录 mtime）。
+    # 不用「最早文件 mtime−宽限」：首个会话若跑得久、期间不落文件，会被整段漏计，
+    # 从而把成本算低（评审 HIGH）。无归档 → 该 label 的全部会话都属本 attempt。
+    # 归档目录名里带权威时刻（attempt-YYYYMMDDTHHMMSSZ）；目录 mtime 是"最后写入"，
+    # 不能当归档时刻用（会把旧 attempt 的会话算进来）。
+    created: "_dt.datetime | None" = None
+    stamps = []
+    for d in root.glob(f"{bid}-{arm}.attempt-*"):
+        token = d.name.rsplit(".attempt-", 1)[-1]
+        try:
+            stamps.append(_dt.datetime.strptime(token, "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=_dt.timezone.utc))
+        except ValueError:
+            continue
+    if stamps:
+        created = max(stamps)
     p = rsi_s2d_sessions_dir() / "sessions.jsonl"
     if not p.exists():
         return 0
@@ -79,7 +91,7 @@ def _sessions_for_trial(bid: str, arm: str) -> int:
                 tzinfo=_dt.timezone.utc)
         except ValueError:
             continue
-        if when >= created.replace(microsecond=0):
+        if created is None or when >= created.replace(microsecond=0):
             n += 1
     return n
 
@@ -164,9 +176,14 @@ def select(*, review_path: str | None, rerun_dir: str | None) -> dict:
                  for b in H_IDS for arm in ("v2", "v3")] if rerun else None)
     noninf["rerun_zero_diffs"] = (all(v == 0 for v in rerun_ok) if rerun_ok else None)
 
-    if cost_win and all(v is not False for v in noninf.values()):
+    # None = 该项**未跑**（未提供审查件/复跑件）→ 不得当通过（评审 HIGH：
+    # 旧逻辑 all(v is not False) 会把 None 当 pass，导致无审查也能印 ESTABLISHED）。
+    required = ("engineering_done", "claim_not_degraded",
+                "first_pass_not_degraded", "review_pass", "rerun_zero_diffs")
+    if cost_win and all(noninf.get(k) is True for k in required):
         verdict = "R2_ESTABLISHED"
-    elif cost_win and noninf["review_pass"] is None:
+    elif cost_win and (noninf.get("review_pass") is None
+                       or noninf.get("rerun_zero_diffs") is None):
         verdict = "R2_STAT_PASS_PENDING_REVIEW"
     elif len(diffs) < len(H_IDS):
         verdict = "INCONCLUSIVE_COVERAGE"

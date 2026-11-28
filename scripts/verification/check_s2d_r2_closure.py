@@ -38,6 +38,25 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
+def _sessions_for(bid: str, arm: str) -> int:
+    """复用 select_s2d 的**本 attempt** 成本口径（不信任统计件自述）。"""
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "s2d" / "select_s2d.py"
+    spec = importlib.util.spec_from_file_location("s2d_select_for_judge", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod._sessions_for_trial(bid, arm)
+
+
+def _perm_p(diffs: "list[float]") -> float:
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "s2d" / "select_s2d.py"
+    spec = importlib.util.spec_from_file_location("s2d_select_for_judge2", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod._perm_p(diffs)
+
+
 def recompute() -> dict:
     stats = _load(EV / "confirm" / "statistics_s2d.json") or {}
     review = _load(EV / "confirm" / "review" / "confirm_dual.json") or {}
@@ -57,14 +76,41 @@ def recompute() -> dict:
     review_pass = sum(1 for k in done if verdicts.get(k) == "PASS")
     rerun_zero = all(rerun_i.get(f"{b}-{a}", {}).get("n_diffs") == 0
                      for b in H_IDS for a in ARMS)
-    cost_win = bool(stats.get("cost_win"))
-    noninf = stats.get("non_inferiority") or {}
+    # —— 成本主指标：**在机判内复算**（评审 MEDIUM：不得直读统计件的结论字段）
+    pairs, diffs = [], []
+    for bid in H_IDS:
+        s2 = _sessions_for(bid, "v2"); s3 = _sessions_for(bid, "v3")
+        complete = done.get(f"{bid}-v2") and done.get(f"{bid}-v3")
+        pairs.append({"brief_id": bid, "v2_sessions": s2, "v3_sessions": s3,
+                      "diff": (s3 - s2) if complete else None, "complete": bool(complete)})
+        if complete:
+            diffs.append(s3 - s2)
+    n_cheaper = sum(1 for d in diffs if d < 0)
+    p_val = _perm_p(diffs) if diffs else 1.0
+    cost_win = (len(diffs) == len(H_IDS) and n_cheaper == len(H_IDS) and p_val <= 0.05)
+    # —— 非劣：同样复算（claim / repairs / 审查 / 复跑）
+    claims, reps = [], []
+    for bid in H_IDS:
+        r2 = _load(EV / "confirm" / "trial" / f"{bid}-v2" / "study_report.json") or {}
+        r3 = _load(EV / "confirm" / "trial" / f"{bid}-v3" / "study_report.json") or {}
+        claims.append((r2.get("claim_verdict"), r3.get("claim_verdict")))
+        reps.append((r2.get("repairs"), r3.get("repairs")))
+    noninf = {
+        "engineering_done": all(done.values()),
+        "claim_not_degraded": all(
+            (c3 is None or c3 == c2) or (c2 != "SUPPORTED" and c3 == "SUPPORTED")
+            for c2, c3 in claims),
+        "first_pass_not_degraded": all(
+            (r3 is None) or (r2 is not None and int(r3) <= int(r2)) for r2, r3 in reps),
+        "review_pass": (review_pass == len(done)) if verdicts else None,
+        "rerun_zero_diffs": rerun_zero if rerun_i else None,
+    }
 
     # 预测签名兑现：cost_sessions 记 '-' 须 n_v3_cheaper==6；review_pass '+'/'0' 须不降
     sig_ok = True
     sig_notes = []
     if pred.get("cost_sessions") == "-":
-        if not (stats.get("n_v3_cheaper") == len(H_IDS) and cost_win):
+        if not (n_cheaper == len(H_IDS) and cost_win):
             sig_ok = False; sig_notes.append("cost_sessions='-' 未兑现（未 6/6 降本）")
     if pred.get("review_pass") in ("+", "0"):
         if review and review_pass < len(done):
@@ -78,9 +124,9 @@ def recompute() -> dict:
     # 主指标是否结构性饱和（成本轴零动态范围）：两臂每实例会话数都等于流水线下限
     floor = _load(EV / "r2" / "cost_floor.json") or {}
     n_floor = floor.get("structural_floor_sessions")
-    both_at_floor = bool(n_floor) and all(
-        (stats_pair.get("v2_sessions") == n_floor and stats_pair.get("v3_sessions") == n_floor)
-        for stats_pair in (stats.get("pairs") or []) if stats_pair.get("complete"))
+    both_at_floor = bool(n_floor) and bool(diffs) and all(
+        (pair["v2_sessions"] == n_floor and pair["v3_sessions"] == n_floor)
+        for pair in pairs if pair["complete"])
     token = _load(EV / "confirm" / "token_cost_r2.json") or {}
     established = all(cond.values())
     if established:
@@ -102,8 +148,8 @@ def recompute() -> dict:
         verdict, reason = "R2_NOT_ESTABLISHED", "主指标未达同向降本或非劣不成立"
     return {"schema": "simpraxis.s2d.r2_design.v1", "conditions": cond,
             "n_done": n_done, "review_pass": review_pass, "rerun_zero": rerun_zero,
-            "cost_win": cost_win, "p_value": stats.get("p_value"),
-            "n_v3_cheaper": stats.get("n_v3_cheaper"),
+            "cost_win": cost_win, "p_value": p_val, "n_v3_cheaper": n_cheaper,
+            "pairs": pairs, "non_inferiority": noninf,
             "prediction_signature": pred, "prediction_notes": sig_notes,
             "both_arms_at_floor": both_at_floor, "session_floor": n_floor,
             "exploratory_token_cost": {"status": token.get("status"),

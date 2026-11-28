@@ -25,7 +25,7 @@ from typing import Any, Mapping, Sequence
 
 __all__ = ["CANDIDATE_SCHEMA", "MUTATION_SURFACE", "MECHANISM_FILES",
            "FROZEN_SURFACE", "NETWORK_MODULES", "FORBIDDEN_CALLS",
-           "DESIGN_MUTATION_SURFACE", "DESIGN_MECHANISM_FILES",
+           "DESIGN_MUTATION_SURFACE", "DESIGN_MECHANISM_FILES", "DESIGN_TOUCHPOINT_KEYS",
            "DESIGN_PREDICTION_DIMENSIONS",
            "EvolutionError", "validate_candidate", "validate_design_candidate",
            "file_sha256"]
@@ -328,12 +328,54 @@ def _check_design_prediction(signature: Any) -> "dict[str, str]":
     return dict(sorted(normalized.items()))
 
 
+#: 设计类变异的**唯一**允许覆盖触点（两臂差异必须止于设计面）。
+DESIGN_TOUCHPOINT_KEYS = frozenset({"propose_design", "propose_design_repair"})
+
+
+def _design_touchpoint_keys(tree: ast.Module) -> "set[str] | None":
+    """从 AST 取 TOUCHPOINT_INSTRUCTIONS_V2 的字符串键；非字面量 → None。"""
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "TOUCHPOINT_INSTRUCTIONS_V2"
+                for t in node.targets):
+            if not isinstance(node.value, ast.Dict):
+                return None
+            keys: set[str] = set()
+            for k in node.value.keys:
+                if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
+                    return None
+                keys.add(k.value)
+            return keys
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                and node.target.id == "TOUCHPOINT_INSTRUCTIONS_V2":
+            if not isinstance(node.value, ast.Dict):
+                return None
+            keys = set()
+            for k in node.value.keys:
+                if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
+                    return None
+                keys.add(k.value)
+            return keys
+    return None
+
+
 def _check_design_touchpoints(source: str) -> None:
     tree = _ast_check("orchestrator/hk/touchpoints.py", source)
     names = _top_level_names(tree)
     if "TOUCHPOINT_INSTRUCTIONS_V2" not in names:
         raise EvolutionError("TEMPLATE_MISSING",
                              "候选 touchpoints.py 未提供 TOUCHPOINT_INSTRUCTIONS_V2")
+    keys = _design_touchpoint_keys(tree)
+    if keys is None:
+        raise EvolutionError("TEMPLATE_SHAPE",
+                             "TOUCHPOINT_INSTRUCTIONS_V2 必须是**字符串键字面量**字典"
+                             "（否则无法机检覆盖面）")
+    outside = sorted(keys - DESIGN_TOUCHPOINT_KEYS)
+    if outside:
+        # 覆盖非设计触点 = 两臂差异越出变异面（反混淆铁律）。评审 MEDIUM。
+        raise EvolutionError(
+            "MUTATION_OUT_OF_SURFACE",
+            f"设计类候选只能覆盖 {sorted(DESIGN_TOUCHPOINT_KEYS)}，收到 {outside}")
     for needle in ("propose_design", "proposition", "negative_control"):
         if needle not in source:
             raise EvolutionError(

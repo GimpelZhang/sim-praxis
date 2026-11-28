@@ -38,17 +38,25 @@ SESSION_CAP_CONFIRM = 170
 ARMS = ("v2", "v3")
 
 
-def _session_starts() -> int:
+def _session_starts(label: "str | None" = None) -> int:
     """会话账 session_start 行数（成本计量的**起点索引**）。
 
     成本必须按**本次 attempt** 计：同一 label 的历史 attempt（崩溃/仪器失败）不许混入，
     否则 v3 臂会被自身仪器失败"计费"（2026-11-28 rev7 事故的直接后果）。
+    给了 label 就只数该 label 的行（否则把并行/他实例会话算进来，评审 MEDIUM）。
     """
     p = rsi_s2d_sessions_dir() / "sessions.jsonl"
     if not p.exists():
         return 0
-    return sum(1 for line in p.read_text().splitlines()
-               if '"kind":"session_start"' in line)
+    needle = None if label is None else f'"task":"{label}"'
+    n = 0
+    for line in p.read_text().splitlines():
+        if '"kind":"session_start"' not in line:
+            continue
+        if needle is not None and needle not in line:
+            continue
+        n += 1
+    return n
 
 
 def _make_runner(ledger, harness, *, fake: bool):
@@ -83,7 +91,8 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
         trial.rename(dest)
         print(f"  归档上轮 {bid}-{arm} → {dest.name}")
     label = ensure_private_dir(trial, mode=0o700)
-    sess_start = _session_starts()  # 成本计量起点（本 attempt 专属）
+    label_key = f"{bid}-{arm}"
+    sess_start = _session_starts(label_key)  # 成本计量起点（本 label 专属）
     delta = float(R.metric_delta(brief.metrics[0]))
     svc = PhysicsService(observations_root=label / "cb_obs", evidence_root=label / "cb_ev")
     nc, pe = make_callbacks(svc, brief, n_block=2)
@@ -98,7 +107,7 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
     rec = {"schema": "simpraxis.s2d.confirm_trial.v1", "brief_id": bid,
            "arm": arm, "true_world": brief.true_world, "status": res.status,
            "repairs": res["repairs"], "gate_reports": res["gate_reports"],
-           "sessions_used": _session_starts() - sess_start}
+           "sessions_used": _session_starts(label_key) - sess_start}
     if res.status != "DESIGN_READY":
         rec["code"] = "DESIGN_NOT_READY"
         (label / "study_report.json").write_text(
@@ -124,7 +133,7 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
     outcome = driver.run_campaign({"goal": label}, {study: spec})
     stage = (outcome.get("stages") or {}).get(study, {})
     claim = stage.get("claim") or {}
-    rec["sessions_used"] = _session_starts() - sess_start
+    rec["sessions_used"] = _session_starts(label_key) - sess_start
     rec.update({"task_id": task.task_id, "outcome_status": outcome.get("status"),
                 "code": stage.get("code"), "detail": stage.get("detail"),
                 "claim_verdict": claim.get("verdict"), "claim": claim})

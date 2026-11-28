@@ -21,17 +21,20 @@ def test_sessions_used_from_report(tmp_path, monkeypatch):
     assert S._sessions_for_trial("X", "v3") == 3
 
 
-def test_old_attempts_excluded_by_time(tmp_path, monkeypatch):
+def test_old_attempts_excluded_via_archive_name(tmp_path, monkeypatch):
+    """起点 = 归档目录名里的时刻（权威），不是目录 mtime/最早文件 mtime。"""
     from datetime import datetime, timezone, timedelta
     monkeypatch.setattr(S, "rsi_s2d_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(S, "rsi_s2d_sessions_dir", lambda: tmp_path / "sessions")
-    trial = tmp_path / "confirm" / "trial" / "Y-v3"
+    root = tmp_path / "confirm" / "trial"
+    trial = root / "Y-v3"
     trial.mkdir(parents=True)
-    art = trial / "runs" / "C_N_run001" / "K1.json"
-    art.parent.mkdir(parents=True)
-    art.write_text("{}")
-
+    (trial / "runs" / "C_N_run001").mkdir(parents=True)
+    (trial / "runs" / "C_N_run001" / "K1.json").write_text("{}")
     now = datetime.now(timezone.utc)
+    archive = root / ("Y-v3.attempt-"
+                      + (now - timedelta(seconds=120)).strftime("%Y%m%dT%H%M%SZ"))
+    archive.mkdir()
     rows = [
         # 旧 attempt（1 小时前）——必须被排除
         {"kind": "session_start", "task": "Y-v3",
