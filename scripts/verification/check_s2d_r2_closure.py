@@ -88,9 +88,16 @@ def recompute() -> dict:
     elif n_done < 12:
         verdict, reason = "INCONCLUSIVE_COVERAGE", "两臂未全部 done"
     elif both_at_floor:
+        review_note = ""
+        if verdicts:
+            fails = sorted(k for k, v in verdicts.items() if v == "FAIL")
+            incon = sorted(k for k, v in verdicts.items()
+                           if v and v not in ("PASS", "FAIL"))
+            review_note = (f"；双审 PASS {review_pass}/{len(verdicts)}"
+                           f"（FAIL={fails or '无'}；未判={incon or '无'}）")
         verdict, reason = ("R2_NOT_ESTABLISHED",
                            f"主指标结构性饱和：两臂全部实例都在流水线下限 {n_floor} 会话，"
-                           "成本轴零动态范围（预注册 go/no-go「题域对 v2 饱和」一行）")
+                           "成本轴零动态范围（预注册 go/no-go「题域对 v2 饱和」一行）" + review_note)
     else:
         verdict, reason = "R2_NOT_ESTABLISHED", "主指标未达同向降本或非劣不成立"
     return {"schema": "simpraxis.s2d.r2_design.v1", "conditions": cond,
