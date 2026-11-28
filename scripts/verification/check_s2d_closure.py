@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 EV = Path("/mnt/artifacts/simpraxis/rsi_s2d/evidence")
 B_IDS = ("B_c_damp_v0", "B_c_damp_drop", "B_c_v0_drop",
-         "B_c_mass_v0", "B_c_mass_damp", "B_c_mass_drop")
+         "B_d_freq_damping", "B_d_freq_spring", "B_d_damping_spring")
 
 
 def _load(p: Path):
