@@ -105,10 +105,17 @@ def load_candidate(package_dir: Path, *, diff_sha256: str = "") -> CandidateHarn
                                      "候选 touchpoints.py 缺 TOUCHPOINT_INSTRUCTIONS_V2")
         # 候选模板覆盖 S1 默认；未覆盖的触点（write_analysis/diagnose_fail）
         # 回退到 S1 原文——两臂在**非变异触点**上的指令完全一致（防混淆）。
-        from orchestrator.hk.touchpoints import TOUCHPOINT_INSTRUCTIONS
+        from orchestrator.hk.touchpoints import (SUPPORTED_TOUCHPOINTS,
+                                                 TOUCHPOINT_INSTRUCTIONS)
 
+        unknown = sorted(str(k) for k in table if str(k) not in SUPPORTED_TOUCHPOINTS)
+        if unknown:
+            # 未知键会被静默忽略 → 候选"机制"其实未接线（S2d attempt-1 教训）。
+            raise CandidateLoadError(
+                "UNKNOWN_TOUCHPOINT_KEY",
+                f"候选模板键 {unknown} 不是真实触点（{list(SUPPORTED_TOUCHPOINTS)}）")
         instructions = {**TOUCHPOINT_INSTRUCTIONS,
-                         **{str(k): str(v) for k, v in table.items()}}
+                        **{str(k): str(v) for k, v in table.items()}}
 
     toolkit = root / "nc_toolkit.py"
     if toolkit.is_file():
