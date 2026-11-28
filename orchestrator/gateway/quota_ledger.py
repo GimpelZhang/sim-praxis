@@ -1234,8 +1234,8 @@ RSI_S2D_HARD_CAP = 56
 RSI_S2D_NORMAL_BUDGET = 56
 RSI_S2D_TASK_CAPS = types.MappingProxyType({
     1: 8,    # s2d_calib：正控审查校准 + 仪器
-    2: 16,   # s2d_baseline_review：基线双审 2 通道 × 6 包
-    3: 24,   # s2d_confirm_review：确认双审 2 通道 × 12 包
+    2: 28,   # s2d_baseline_review：基线双审 2 通道 × 6 包
+    3: 16,   # s2d_confirm_review：确认双审 2 通道 × 12 包
     4: 8,    # s2d_margin：余量
 })
 
