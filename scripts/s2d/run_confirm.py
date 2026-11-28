@@ -38,6 +38,19 @@ SESSION_CAP_CONFIRM = 170
 ARMS = ("v2", "v3")
 
 
+def _session_starts() -> int:
+    """会话账 session_start 行数（成本计量的**起点索引**）。
+
+    成本必须按**本次 attempt** 计：同一 label 的历史 attempt（崩溃/仪器失败）不许混入，
+    否则 v3 臂会被自身仪器失败"计费"（2026-11-28 rev7 事故的直接后果）。
+    """
+    p = rsi_s2d_sessions_dir() / "sessions.jsonl"
+    if not p.exists():
+        return 0
+    return sum(1 for line in p.read_text().splitlines()
+               if '"kind":"session_start"' in line)
+
+
 def _make_runner(ledger, harness, *, fake: bool):
     """按臂构造 runner：v2 臂用 S1 原文 + 无 toolkit；v3 臂注入候选变异面。"""
     if fake:
@@ -70,6 +83,7 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
         trial.rename(dest)
         print(f"  归档上轮 {bid}-{arm} → {dest.name}")
     label = ensure_private_dir(trial, mode=0o700)
+    sess_start = _session_starts()  # 成本计量起点（本 attempt 专属）
     delta = float(R.metric_delta(brief.metrics[0]))
     svc = PhysicsService(observations_root=label / "cb_obs", evidence_root=label / "cb_ev")
     nc, pe = make_callbacks(svc, brief, n_block=2)
@@ -83,7 +97,8 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
     res = run_design(brief, fe, nc_check=nc, pilot_effect=pe, delta=delta)
     rec = {"schema": "simpraxis.s2d.confirm_trial.v1", "brief_id": bid,
            "arm": arm, "true_world": brief.true_world, "status": res.status,
-           "repairs": res["repairs"], "gate_reports": res["gate_reports"]}
+           "repairs": res["repairs"], "gate_reports": res["gate_reports"],
+           "sessions_used": _session_starts() - sess_start}
     if res.status != "DESIGN_READY":
         rec["code"] = "DESIGN_NOT_READY"
         (label / "study_report.json").write_text(
@@ -109,6 +124,7 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
     outcome = driver.run_campaign({"goal": label}, {study: spec})
     stage = (outcome.get("stages") or {}).get(study, {})
     claim = stage.get("claim") or {}
+    rec["sessions_used"] = _session_starts() - sess_start
     rec.update({"task_id": task.task_id, "outcome_status": outcome.get("status"),
                 "code": stage.get("code"), "detail": stage.get("detail"),
                 "claim_verdict": claim.get("verdict"), "claim": claim})

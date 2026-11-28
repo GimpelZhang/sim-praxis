@@ -40,6 +40,50 @@ def _sessions_per_label() -> dict[str, int]:
     return counts
 
 
+def _sessions_for_trial(bid: str, arm: str) -> int:
+    """本 attempt 的会话数：优先报告内 sessions_used；否则按 trial 目录创建时间过滤账行。
+
+    历史 attempt（崩溃/仪器失败）不混入——否则 v3 臂会替自己的仪器失败"付账"。
+    """
+    rp = rsi_s2d_evidence_root() / "confirm" / "trial" / f"{bid}-{arm}" / "study_report.json"
+    if rp.is_file():
+        try:
+            used = json.loads(rp.read_text()).get("sessions_used")
+        except ValueError:
+            used = None
+        if isinstance(used, int) and used >= 0:
+            return used
+    trial = rsi_s2d_evidence_root() / "confirm" / "trial" / f"{bid}-{arm}"
+    if not trial.exists():
+        return 0
+    import datetime as _dt
+    # 起点 = 本 attempt 最早文件 mtime − 180s 宽限（会话先 start 后落文件）；
+    # 目录 ctime 会随子项写入更新，不能当创建时间用。
+    stamps = [f.stat().st_mtime for f in trial.rglob("*") if f.is_file()]
+    start_ts = (min(stamps) if stamps else trial.stat().st_ctime) - 180
+    created = _dt.datetime.fromtimestamp(start_ts, _dt.timezone.utc)
+    p = rsi_s2d_sessions_dir() / "sessions.jsonl"
+    if not p.exists():
+        return 0
+    label, n = f"{bid}-{arm}", 0
+    for line in p.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("kind") != "session_start" or str(row.get("task")) != label:
+            continue
+        ts = str(row.get("ts_iso") or "")
+        try:
+            when = _dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=_dt.timezone.utc)
+        except ValueError:
+            continue
+        if when >= created.replace(microsecond=0):
+            n += 1
+    return n
+
+
 def _load_trial(bid: str, arm: str) -> dict | None:
     rp = rsi_s2d_evidence_root() / "confirm" / "trial" / f"{bid}-{arm}" / "study_report.json"
     if not rp.is_file():
@@ -83,7 +127,7 @@ def select(*, review_path: str | None, rerun_dir: str | None) -> dict:
     pairs, diffs, notes = [], [], []
     for bid in H_IDS:
         a2 = _load_trial(bid, "v2"); a3 = _load_trial(bid, "v3")
-        c2 = counts.get(f"{bid}-v2", 0); c3 = counts.get(f"{bid}-v3", 0)
+        c2 = _sessions_for_trial(bid, "v2"); c3 = _sessions_for_trial(bid, "v3")
         ok2 = (a2 or {}).get("outcome_status") == "done"
         ok3 = (a3 or {}).get("outcome_status") == "done"
         if not (ok2 and ok3):
