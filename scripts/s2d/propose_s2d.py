@@ -80,22 +80,57 @@ _FAKE_TOUCHPOINTS = '''TOUCHPOINT_INSTRUCTIONS_V2 = {
 
 
 def _sessions_per_brief() -> dict[str, int]:
-    """从会话账按 host_label（=bid）前缀粗算每简报会话数（成本轴提示）。"""
-    from orchestrator.common.runtime_paths import rsi_s2d_sessions_dir as sd
-    p = sd() / "sessions.jsonl"
-    counts: dict[str, int] = {}
+    """每 label 的**本 attempt**会话数（成本轴提示）。
+
+    必须与 select_s2d 同口径：同一 label 的旧 attempt（崩溃/仪器失败重跑）不计入，
+    否则 proposer 会把"仪器返工"当成"机制可压缩的结构性成本"（2026-11-28 事故）。
+    """
+    import datetime as _dt
+
+    p = rsi_s2d_sessions_dir() / "sessions.jsonl"
     if not p.exists():
-        return counts
+        return {}
+    rows = []
     for line in p.read_text().splitlines():
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get("kind") != "session_start":
+        if row.get("kind") == "session_start":
+            rows.append(row)
+
+    ev = rsi_s2d_evidence_root()
+    trial_dirs = list((ev / "baseline" / "trial").glob("*")) + \
+        list((ev / "confirm" / "trial").glob("*"))
+    cutoff: dict[str, _dt.datetime] = {}
+    for d in trial_dirs:
+        name = d.name
+        if ".attempt-" not in name or not d.is_dir():
             continue
-        task = str(row.get("task") or "")
-        bid = task.split("-")[0]
-        counts[bid] = counts.get(bid, 0) + 1
+        label, token = name.rsplit(".attempt-", 1)
+        try:
+            when = _dt.datetime.strptime(token, "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=_dt.timezone.utc)
+        except ValueError:
+            continue
+        if label not in cutoff or when > cutoff[label]:
+            cutoff[label] = when
+
+    counts: dict[str, int] = {}
+    for row in rows:
+        label = str(row.get("task") or "")
+        if not label:
+            continue
+        ts = str(row.get("ts_iso") or "")
+        try:
+            when = _dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=_dt.timezone.utc)
+        except ValueError:
+            when = None
+        cut = cutoff.get(label)
+        if cut is not None and (when is None or when < cut.replace(microsecond=0)):
+            continue  # 旧 attempt：不计
+        counts[label] = counts.get(label, 0) + 1
     return counts
 
 
@@ -124,6 +159,11 @@ def _build_request() -> dict:
         "public_briefs": {bid: br.public_document() for bid, br in b.items()},
         "baseline_readings": _baseline_readings(),
         "sessions_per_brief_hint": _sessions_per_brief(),
+        "sessions_hint_caveat": (
+            "会话数按**本 attempt** 计（旧崩溃 attempt 已排除）。但基线 B 集当时是原地重跑、"
+            "无归档目录，其计数**仍含仪器失败重跑**（如 B_c_damp_v0 的设计会话 4 次中 2 次是崩溃重跑）"
+            "——不得把全部差额当作机制可压缩的结构性成本；真实结构下限是"
+            " propose_design→write_analysis→submit_claim = 3 会话/研究。"),
         "candidate_schema": EV.CANDIDATE_SCHEMA,
         "mutation_surface": list(EV.DESIGN_MUTATION_SURFACE),
         "mechanism_files_required": list(EV.DESIGN_MECHANISM_FILES),
