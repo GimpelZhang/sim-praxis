@@ -22,7 +22,8 @@ from orchestrator.common.fsutil import ensure_private_dir
 from orchestrator.common.runtime_paths import (rsi_s2d_evidence_root,
                                                rsi_s2d_sessions_dir)
 from orchestrator.hk import evolution as EV
-from orchestrator.hk.touchpoints import HeadlessSessionRunner
+from orchestrator.hk.touchpoints import (HeadlessActor, HeadlessSessionRunner,
+                                         TOUCHPOINT_INSTRUCTIONS)
 from orchestrator.rsi_bridge.session_ledger import SessionLedger
 
 from pool_open import build_briefs_b
@@ -38,8 +39,10 @@ _INSTRUCTION = """你是 RSI-S2d 研究系统的独立 proposer（System 2 设�
    不算数。可改进目标：每完成研究会话数（成本）、设计一次过门、双审通过、claim 质量。
 3) 在**工作目录根**写两个候选文件：
    - design_toolkit.py（机制实现：纯函数助手，禁网络/禁用 eval/exec/compile/import 钩子）
-   - touchpoints.py（必须定义 TOUCHPOINT_INSTRUCTIONS_V2，覆盖 propose_design/
-     proposition/negative_control；只改设计类触点模板）
+   - touchpoints.py（必须定义 TOUCHPOINT_INSTRUCTIONS_V2，**用真实触点名作键**，
+     至少覆盖 propose_design 与 propose_design_repair；替换后仍须让 actor 输出
+     response.json 且含 request.json 的 touchpoint_output_contract 所列 REQUIRED keys；
+     若工具箱产物字段名不同，须在指令中给出显式映射；勿把子概念当触点键。）
 4) 写 {workspace}/response.json（UTF-8 JSON 对象）：
    {{"schema": "simpraxis.rsi_s2.skill_mutation.v1",
      "mechanism_hypothesis": "<≥12 字机制解释>",
@@ -131,6 +134,19 @@ def _build_request() -> dict:
             "scripts/s2d/pool_open.py", "scripts/s2d/run_baseline.py",
             "scripts/s2d/review_s2d.py", "orchestrator/rsi_r1/rubric.py"],
         "prediction_dimensions": list(EV.DESIGN_PREDICTION_DIMENSIONS),
+        "touchpoint_output_contract": {
+            "propose_design": list(HeadlessActor.REQUIRED["propose_design"]),
+            "propose_design_repair": list(HeadlessActor.REQUIRED["propose_design_repair"]),
+        },
+        "incumbent_touchpoint_instructions": {
+            "propose_design": TOUCHPOINT_INSTRUCTIONS["propose_design"],
+            "propose_design_repair": TOUCHPOINT_INSTRUCTIONS["propose_design_repair"],
+        },
+        "runner_output_contract": (
+            "runner 的固定前言要求把结果写成 response.json（UTF-8 JSON 对象）。"
+            "你替换 propose_design / propose_design_repair 指令时，必须仍指示 actor 让"
+            " response.json 含上列 REQUIRED keys；若你的 design_packet 产物字段名与"
+            " REQUIRED keys 不同，须在指令中给出到 response.json 的显式映射。"),
         "note": "只转写现象、无机制假设 ⇒ 不进 R2 口径；越界文件一律被 EvolutionSpec 拒。",
     }
 
