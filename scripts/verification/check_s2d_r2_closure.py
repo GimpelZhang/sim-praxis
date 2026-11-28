@@ -73,6 +73,7 @@ def recompute() -> dict:
     cond = {"cost_win": cost_win, "all_done": n_done == 12,
             "review_pass_all": review_pass == (12 if verdicts else 0) and bool(verdicts),
             "rerun_zero": rerun_zero, "claim_not_degraded": bool(noninf.get("claim_not_degraded")),
+            "first_pass_not_degraded": bool(noninf.get("first_pass_not_degraded")),
             "prediction_faithful": sig_ok}
     established = all(cond.values())
     if established:

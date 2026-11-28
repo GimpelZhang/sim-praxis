@@ -96,7 +96,9 @@ def select(*, review_path: str | None, rerun_dir: str | None) -> dict:
         pairs.append({"brief_id": bid, "v2_sessions": c2, "v3_sessions": c3,
                       "diff": d, "complete": True,
                       "claim_v2": (a2 or {}).get("claim_verdict"),
-                      "claim_v3": (a3 or {}).get("claim_verdict")})
+                      "claim_v3": (a3 or {}).get("claim_verdict"),
+                      "repairs_v2": (a2 or {}).get("repairs"),
+                      "repairs_v3": (a3 or {}).get("repairs")})
     n_same = sum(1 for d in diffs if d < 0)  # v3 更省
     p = _perm_p(diffs) if diffs else 1.0
     cost_win = len(diffs) == len(H_IDS) and n_same == len(H_IDS) and p <= 0.05
@@ -107,6 +109,11 @@ def select(*, review_path: str | None, rerun_dir: str | None) -> dict:
     noninf["claim_not_degraded"] = all(
         (c3 is None or c3 == c2) or (c2 != "SUPPORTED" and c3 == "SUPPORTED")
         for c2, c3 in claims) if claims else False
+    # 设计一次过门（预测签名 design_first_pass=0：v3 修复次数不得多于 v2）
+    rep = [(p.get("repairs_v2"), p.get("repairs_v3")) for p in pairs if p["complete"]]
+    noninf["first_pass_not_degraded"] = all(
+        (r3 is None) or (r2 is not None and int(r3) <= int(r2))
+        for r2, r3 in rep) if rep else False
     noninf["review_pass"] = (all(review.get(f"{b}-v2") == "PASS" and review.get(f"{b}-v3") == "PASS"
                                  for b in H_IDS) if review else None)
     rerun_ok = ([rerun.get(f"{b}-{arm}", {}).get("n_diffs")
