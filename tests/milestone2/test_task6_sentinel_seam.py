@@ -685,8 +685,12 @@ def test_redline_gateway_kwargs_key_set_and_no_forbidden_identifiers():
     # router 内 completion 调用：命名 kwargs 只允许既有 7 个且含三必需键；
     # thinking 唯一通道是 **thinking_kw 单星展开（攢批92 钦点形态）。
     rtree = ast.parse(_ROUTER_PY.read_text(encoding="utf-8"))
+    # 2026-11-28（RSI-S2d rev9）：供应商对 /v1/messages 强制 x-opencode-session
+    # 路由头，缺失即 400 MissingSessionID。该头经 litellm 的 extra_headers 透传，
+    # 故命名 kwargs 白名单增补 extra_headers **一项**；其值必须是只含该路由头
+    # 的字典字面量（不含任何凭据），由下一段断言钉死。原红线条目一条未减。
     allowed = {"model", "api_base", "api_key", "messages",
-               "max_tokens", "temperature", "timeout"}
+               "max_tokens", "temperature", "timeout", "extra_headers"}
     for node in ast.walk(rtree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
                 and node.func.id == "completion":
@@ -698,6 +702,16 @@ def test_redline_gateway_kwargs_key_set_and_no_forbidden_identifiers():
             assert len(starred) == 1
             assert isinstance(starred[0].value, ast.Name)
             assert starred[0].value.id == "thinking_kw"
+            # rev9：extra_headers 只作路由头载体（键名 = 模块常量，值 = 无凭据 id）
+            for k in named:
+                if k.arg != "extra_headers":
+                    continue
+                assert isinstance(k.value, ast.Dict) and len(k.value.keys) == 1
+                key = k.value.keys[0]
+                assert isinstance(key, ast.Name) and key.id == "OPENCODE_SESSION_HEADER"
+                val = k.value.values[0]
+                assert isinstance(val, ast.Call) and isinstance(val.func, ast.Name) \
+                    and val.func.id == "_opencode_session_id"
     # 生产文件禁止标识符：Task6 V2 冻结两文件仍 AST 级零命中（thinking 只许
     # 存在于 D-8 注释/账外诊断）。
     for path in (_TASK6_PY, _PROMPTS_PY):
