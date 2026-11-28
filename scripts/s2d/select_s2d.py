@@ -109,7 +109,8 @@ def select(*, review_path: str | None, rerun_dir: str | None) -> dict:
         for c2, c3 in claims) if claims else False
     noninf["review_pass"] = (all(review.get(f"{b}-v2") == "PASS" and review.get(f"{b}-v3") == "PASS"
                                  for b in H_IDS) if review else None)
-    rerun_ok = ([rerun.get(f"{b}-a", {}).get("n_diffs") for b in H_IDS] if rerun else None)
+    rerun_ok = ([rerun.get(f"{b}-{arm}", {}).get("n_diffs")
+                 for b in H_IDS for arm in ("v2", "v3")] if rerun else None)
     noninf["rerun_zero_diffs"] = (all(v == 0 for v in rerun_ok) if rerun_ok else None)
 
     if cost_win and all(v is not False for v in noninf.values()):
