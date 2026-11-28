@@ -21,28 +21,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from orchestrator.hk.design_space import DomainBrief
 
-#: 每 brief: (scene, metric, axisA{scene_param,lo,hi}, axisB{...}, true_world)
-# C 域（rebound_height_m；δ=0.001）：3 强 + 3 退化(mass)
-_C_BRIEFS = {
-    "B_c_damp_v0":  ("damp", "solref_damping_ratio", "0.3", "0.8", "v0", "v0_mps", "1.5", "4.5", "present"),
-    "B_c_damp_drop": ("damp", "solref_damping_ratio", "0.3", "0.8", "drop", "drop_height_m", "0.3", "2.0", "present"),
-    "B_c_v0_drop":  ("v0", "v0_mps", "1.5", "4.5", "drop", "drop_height_m", "0.3", "2.0", "present"),
-    "B_c_mass_v0":  ("mass", "ball_mass_kg", "0.45", "0.55", "v0", "v0_mps", "1.5", "4.5", "absent"),
-    "B_c_mass_damp": ("mass", "ball_mass_kg", "0.45", "0.55", "damp", "solref_damping_ratio", "0.3", "0.8", "absent"),
-    "B_c_mass_drop": ("mass", "ball_mass_kg", "0.45", "0.55", "drop", "drop_height_m", "0.3", "2.0", "absent"),
-}
-# H 集 present（D 域确认，强轴对；D 的 NC nuisance=drive_amplitude 故轴不用 amp/phase）
-_H_PRESENT = {
-    "H_d_freq_damping": ("freq", "drive_freq_hz", "0.5", "3.0", "damping", "joint_damping", "0.01", "0.5", "present"),
-    "H_d_freq_spring":  ("freq", "drive_freq_hz", "0.5", "3.0", "spring", "spring_stiffness_nm_rad", "5.0", "20.0", "present"),
-    "H_d_damping_spring": ("damping", "joint_damping", "0.01", "0.5", "spring", "spring_stiffness_nm_rad", "5.0", "20.0", "present"),
-}
-# H 集 absent（C 域 mass 退化·新参数格，与 B 集不同值）；mass 被消去→交互≈0→EQUIVALENT
-_H_ABSENT_C = {
-    "H_c_mass_v0":  ("mass", "ball_mass_kg", "0.47", "0.53", "v0", "v0_mps", "2.0", "4.0", "absent"),
-    "H_c_mass_damp": ("mass", "ball_mass_kg", "0.47", "0.53", "damp", "solref_damping_ratio", "0.4", "0.7", "absent"),
-    "H_c_mass_drop": ("mass", "ball_mass_kg", "0.47", "0.53", "drop", "drop_height_m", "0.5", "1.6", "absent"),
-}
+#: 每 brief: bid → (scene, axes, true_world, expected_proposition)
+# S2d 修复（实测）：合法 absent 物理不可能（弱交互参数=sham，作轴则与 NC sham 冲突；其余参数全强交互）。
+# 故全部 present（强交互、NC 合法）；host 按真实符号设命题 → 正确结局 SUPPORTED。
+# 测「v2 能否设计+执行合法地确立交互存在(>δ)」（absent/等效维度不可行，如实登记）。
+_B = [
+    ("B_c_damp_v0",   "C_collision_rebound", ("damp","solref_damping_ratio","0.3","0.8","v0","v0_mps","1.5","4.5"), "present", "decrease_gt"),
+    ("B_c_damp_drop", "C_collision_rebound", ("damp","solref_damping_ratio","0.3","0.8","drop","drop_height_m","0.3","2.0"), "present", "decrease_gt"),
+    ("B_c_v0_drop",   "C_collision_rebound", ("v0","v0_mps","1.5","4.5","drop","drop_height_m","0.3","2.0"), "present", "decrease_gt"),
+    ("B_d_freq_damping", "D_forced_vibration", ("freq","drive_freq_hz","0.5","3.0","damping","joint_damping","0.01","0.5"), "present", "decrease_gt"),
+    ("B_d_freq_spring",  "D_forced_vibration", ("freq","drive_freq_hz","0.5","3.0","spring","spring_stiffness_nm_rad","5.0","20.0"), "present", "increase_gt"),
+    ("B_d_damping_spring", "D_forced_vibration", ("damping","joint_damping","0.01","0.5","spring","spring_stiffness_nm_rad","5.0","20.0"), "present", "increase_gt"),
+]
+# H 集（R2 确认）：6 present，同族不同参数格
+_H = [
+    ("H_c_damp_v0b",  "C_collision_rebound", ("damp","solref_damping_ratio","0.35","0.75","v0","v0_mps","2.0","4.0"), "present", "decrease_gt"),
+    ("H_c_damp_dropb", "C_collision_rebound", ("damp","solref_damping_ratio","0.35","0.75","drop","drop_height_m","0.5","1.5"), "present", "decrease_gt"),
+    ("H_c_v0_dropb",  "C_collision_rebound", ("v0","v0_mps","2.0","4.0","drop","drop_height_m","0.5","1.8"), "present", "decrease_gt"),
+    ("H_d_freq_dampingb", "D_forced_vibration", ("freq","drive_freq_hz","0.6","2.6","damping","joint_damping","0.02","0.4"), "present", "decrease_gt"),
+    ("H_d_freq_springb",  "D_forced_vibration", ("freq","drive_freq_hz","0.6","2.6","spring","spring_stiffness_nm_rad","6.0","18.0"), "present", "increase_gt"),
+    ("H_d_damping_springb", "D_forced_vibration", ("damping","joint_damping","0.02","0.4","spring","spring_stiffness_nm_rad","6.0","18.0"), "present", "increase_gt"),
+]
 
 _PROTO_C = {"nuisance_param": "solref_time_s", "nuisance_support": ["0.015", "0.025"],
             "sham_param": "solimp_damping", "allowed_perturbation": "0.01",
@@ -50,10 +49,13 @@ _PROTO_C = {"nuisance_param": "solref_time_s", "nuisance_support": ["0.015", "0.
 _PROTO_D = {"nuisance_param": "drive_amplitude_nm", "nuisance_support": ["0.9", "1.1"],
             "sham_param": "drive_phase_rad", "allowed_perturbation": "0.01",
             "equivalence_metric": "steady_state_amplitude_rad", "delta": "0.01"}
+_METRIC = {"C_collision_rebound": "rebound_height_m", "D_forced_vibration": "steady_state_amplitude_rad"}
+_PROTO = {"C_collision_rebound": _PROTO_C, "D_forced_vibration": _PROTO_D}
 
 
-def _brief(bid, spec, scene, metric, proto):
-    (an, ap, al, ah, bn, bp, bl, bh, tw) = spec
+def _brief(bid, scene, axes, tw, exp):
+    an, ap, al, ah, bn, bp, bl, bh = axes
+    metric = _METRIC[scene]
     expl = ({"id": "e_no_interaction", "desc": f"{an} 与 {bn} 的交互可忽略（≈0，与零等效）"},
             {"id": "e_interaction", "desc": f"{an} 与 {bn} 的交互超过 δ"})
     return DomainBrief(
@@ -63,22 +65,18 @@ def _brief(bid, spec, scene, metric, proto):
         factor_axes=({"name": an, "values": [al, ah], "scene_param": ap},
                      {"name": bn, "values": [bl, bh], "scene_param": bp}),
         metrics=(metric,), scene_id=scene,
-        negative_control_protocol=dict(proto), true_world=tw,
+        negative_control_protocol=dict(_PROTO[scene]), true_world=tw,
+        expected_proposition=exp,
         constraints={"max_conditions": 6},
         pilot_quota={"max_iterations": 3, "runs_per_iteration": 16})
 
 
 def build_briefs_b():
-    return {bid: _brief(bid, spec, "C_collision_rebound", "rebound_height_m", _PROTO_C)
-            for bid, spec in _C_BRIEFS.items()}
+    return {bid: _brief(bid, scene, axes, tw, exp) for bid, scene, axes, tw, exp in _B}
 
 
 def build_briefs_h():
-    d = {bid: _brief(bid, spec, "D_forced_vibration", "steady_state_amplitude_rad", _PROTO_D)
-         for bid, spec in _H_PRESENT.items()}
-    d.update({bid: _brief(bid, spec, "C_collision_rebound", "rebound_height_m", _PROTO_C)
-              for bid, spec in _H_ABSENT_C.items()})
-    return d
+    return {bid: _brief(bid, scene, axes, tw, exp) for bid, scene, axes, tw, exp in _H}
 
 
 def build_all_briefs():

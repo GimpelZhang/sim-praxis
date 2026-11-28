@@ -92,7 +92,9 @@ def build_open_task(compiled: Mapping[str, Any], brief, *,
     miss = [i for i in four if i not in by_id]
     if miss:
         raise OpenTaskError("PRIMARY_CELL_MISSING", str(miss))
-    prop = str(pc.get("proposition", ""))
+    # 命题：host 按真值设定（brief.expected_proposition）优先——present→真实方向(SUPPORTED)、
+    # absent→equivalent(EQUIVALENT)，符号无关映射真值；actor 命题仅作回退校验。
+    prop = str(getattr(brief, "expected_proposition", "") or pc.get("proposition", ""))
     if prop not in VALID_PROPOSITIONS:
         raise OpenTaskError("PROPOSITION_INVALID", f"{prop!r}（不回退）")
 

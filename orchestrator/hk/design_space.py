@@ -57,6 +57,9 @@ class DomainBrief:
     negative_control_protocol: "Mapping[str, Any] | None" = None
     #: v2：私有的真实世界档（"high"/"low"）；**不进 actor 面**。
     true_world: str = ""
+    #: S2d：宿主按真值设定的主对比命题（present→真实方向 directional；absent→"equivalent"）。
+    #: 属公开（命题=假设检验类型，actor 据此设计）；build_open_task 用此构造主对比。
+    expected_proposition: str = ""
 
     def __post_init__(self) -> None:
         if len(self.competing_explanations) < 2:
@@ -88,6 +91,8 @@ class DomainBrief:
         }
         if self.negative_control_protocol is not None:
             doc["negative_control_protocol"] = dict(self.negative_control_protocol)
+        if self.expected_proposition:
+            doc["expected_proposition"] = self.expected_proposition
         return doc
 
 
