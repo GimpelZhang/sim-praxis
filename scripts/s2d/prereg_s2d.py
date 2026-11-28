@@ -52,6 +52,15 @@ CAP_RAISE_REV6 = {
                "session_hard_cap": "104→170"},
     "note": "R2 主战役启动前透明提帽并重签 LOCK rev6；非战役中静默透帽。",
 }
+#: rev7：R2 战役中途的**仪器缺陷修复**（非科学变更，透明登记）。
+INSTRUMENT_FIX_REV7 = {
+    "date_utc": "2026-11-28",
+    "defect": "driver.ResearchDriver 只接受 harness v0/v1/v2 → v3 臂首个实例抛 ValueError",
+    "waste": "v3 首实例 H_c_damp_v0b-v3 在 run_design 之后崩溃；约 6 个会话消耗（如实占分母）",
+    "fix": "driver 接受 v3 标签且**与 v2 走同一分支**（G-REPORT 守卫 + nc_evidence 交叉校验），"
+           "两臂驱动行为逐字节一致；run_confirm 对非 done/无报告的半成品 trial 一律整目录归档后重跑",
+    "unchanged": "δ/α/判据算法/physics_service/host_recompute/verdicts/题面/两臂其余代码",
+}
 
 
 def _sha(doc) -> str:
@@ -69,18 +78,19 @@ def build_rules() -> dict:
                "orchestrator/hk/touchpoints.py",
                "scripts/s2d/open_tasks.py", "scripts/s2d/q_callbacks.py",
                "scripts/s2d/pool_open.py", "scripts/s2d/run_baseline.py", "scripts/s2d/review_s2d.py"]
-    return {"schema": "simpraxis.s2d.rules.v1", "version": 6, "lock_rev": 6,
+    return {"schema": "simpraxis.s2d.rules.v1", "version": 7, "lock_rev": 7,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "frozen_discipline": FROZEN_DISCIPLINE,
             "frozen_module_anchors": {m: _sha_file(REPO / m) for m in anchors},
             "verdict_thresholds": VERDICT_THRESHOLDS, "go_no_go": GO_NOGO,
-            "one_round": ONE_ROUND, "budget": BUDGET, "cap_raise_rev6": CAP_RAISE_REV6}
+            "one_round": ONE_ROUND, "budget": BUDGET, "cap_raise_rev6": CAP_RAISE_REV6,
+            "instrument_fix_rev7": INSTRUMENT_FIX_REV7}
 
 
 def build_campaign(*, rules_sha: str) -> dict:
     from pool_open import build_briefs_b, build_briefs_h
     b = build_briefs_b(); h = build_briefs_h()
-    return {"schema": "simpraxis.s2d.campaign.v1", "version": 6, "lock_rev": 6,
+    return {"schema": "simpraxis.s2d.campaign.v1", "version": 7, "lock_rev": 7,
             "rules_bundle_sha256": rules_sha,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "b_pool": {bid: {"public": br.public_document(), "true_world": br.true_world,
@@ -104,7 +114,7 @@ def main() -> int:
     campaign_sha = hashlib.sha256(cb).hexdigest()
     (rroot / "rules_bundle.json").write_bytes(rb)
     (croot / "campaign_bundle.json").write_bytes(cb)
-    lock = {"schema": "simpraxis.s2d.lock.v1", "lock_rev": 6,
+    lock = {"schema": "simpraxis.s2d.lock.v1", "lock_rev": 7,
             "rules_sha256": rules_sha, "campaign_sha256": campaign_sha,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     (rroot / "lock.json").write_text(json.dumps(lock, indent=2, sort_keys=True))

@@ -85,8 +85,10 @@ class ResearchDriver:
                  assignment_salt: str | None = None,
                  harness: str = "v0",
                  nc_sensitivity: "Mapping[str, Any] | None" = None):
-        if harness not in ("v0", "v1", "v2"):
-            raise ValueError(f"harness 必须是 v0/v1/v2，收到 {harness!r}")
+        # S2d R2：v3 臂 = v2 语义 + 候选变异面（仅模板/工具差异），故此标签在
+        # 驱动层与 v2 同义；两臂驱动行为必须逐字节一致（反混淆铁律）。
+        if harness not in ("v0", "v1", "v2", "v3"):
+            raise ValueError(f"harness 必须是 v0/v1/v2/v3，收到 {harness!r}")
         self.harness = harness
         self.nc_sensitivity = (dict(nc_sensitivity)
                                if isinstance(nc_sensitivity, Mapping) else None)
@@ -226,7 +228,7 @@ class ResearchDriver:
                 claim = self.skills["K8"].execute(
                     self._touchpoint_value(value, ctx), ctx)
                 claim = dict(claim)
-                if self.harness in ("v1", "v2"):
+                if self.harness in ("v1", "v2", "v3"):
                     # S2 变异面 / S2b 维护侧：G-REPORT 守卫 + **一次**修复触点。
                     # v2 额外启用 NC 交叉校验（F2：nc_evidence 与报告段对账）。
                     from orchestrator.hk import report_contract as RC
@@ -237,7 +239,7 @@ class ResearchDriver:
                     try:
                         enforce(["G-REPORT"], GuardCtx(
                             stage=stage_id, report_doc=claim.get("report"),
-                            nc_evidence=_nc_ev if self.harness == "v2" else None))
+                            nc_evidence=_nc_ev if self.harness in ("v2", "v3") else None))
                     except GuardViolation as exc:
                         self._record(run_dir, "K8_report_violation.json",
                                      {"code": exc.code, "detail": exc.detail,
@@ -254,7 +256,7 @@ class ResearchDriver:
                             "claim"))
                         enforce(["G-REPORT"], GuardCtx(
                             stage=stage_id, report_doc=claim.get("report"),
-                            nc_evidence=_nc_ev if self.harness == "v2" else None))
+                            nc_evidence=_nc_ev if self.harness in ("v2", "v3") else None))
                 if self.human_cofix.get(stage_id):
                     claim["human_cofix"] = True
                     claim["conclusion_grade"] = "human_machine_joint_improvement"
