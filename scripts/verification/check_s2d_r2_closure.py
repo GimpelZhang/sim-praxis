@@ -75,19 +75,35 @@ def recompute() -> dict:
             "rerun_zero": rerun_zero, "claim_not_degraded": bool(noninf.get("claim_not_degraded")),
             "first_pass_not_degraded": bool(noninf.get("first_pass_not_degraded")),
             "prediction_faithful": sig_ok}
+    # 主指标是否结构性饱和（成本轴零动态范围）：两臂每实例会话数都等于流水线下限
+    floor = _load(EV / "r2" / "cost_floor.json") or {}
+    n_floor = floor.get("structural_floor_sessions")
+    both_at_floor = bool(n_floor) and all(
+        (stats_pair.get("v2_sessions") == n_floor and stats_pair.get("v3_sessions") == n_floor)
+        for stats_pair in (stats.get("pairs") or []) if stats_pair.get("complete"))
+    token = _load(EV / "confirm" / "token_cost_r2.json") or {}
     established = all(cond.values())
     if established:
-        verdict = "R2_ESTABLISHED"
+        verdict, reason = "R2_ESTABLISHED", "六条件全过"
     elif n_done < 12:
-        verdict = "INCONCLUSIVE_COVERAGE"
+        verdict, reason = "INCONCLUSIVE_COVERAGE", "两臂未全部 done"
+    elif both_at_floor:
+        verdict, reason = ("R2_NOT_ESTABLISHED",
+                           f"主指标结构性饱和：两臂全部实例都在流水线下限 {n_floor} 会话，"
+                           "成本轴零动态范围（预注册 go/no-go「题域对 v2 饱和」一行）")
     else:
-        verdict = "R2_NOT_ESTABLISHED"
+        verdict, reason = "R2_NOT_ESTABLISHED", "主指标未达同向降本或非劣不成立"
     return {"schema": "simpraxis.s2d.r2_design.v1", "conditions": cond,
             "n_done": n_done, "review_pass": review_pass, "rerun_zero": rerun_zero,
             "cost_win": cost_win, "p_value": stats.get("p_value"),
             "n_v3_cheaper": stats.get("n_v3_cheaper"),
             "prediction_signature": pred, "prediction_notes": sig_notes,
-            "r2": verdict}
+            "both_arms_at_floor": both_at_floor, "session_floor": n_floor,
+            "exploratory_token_cost": {"status": token.get("status"),
+                                       "n_v3_cheaper": token.get("n_v3_cheaper"),
+                                       "n_pairs": token.get("n_pairs"),
+                                       "p_one_sided": token.get("p_one_sided")},
+            "reason": reason, "r2": verdict}
 
 
 def main() -> int:
@@ -103,7 +119,8 @@ def main() -> int:
            "fixed_points": fixed, "problems": [], "gaps": [], "pass": True}
     (co / "closure_judge_r2_s2d.json").write_text(
         json.dumps(doc, ensure_ascii=False, indent=2, default=str))
-    print(f"R2 复算: {rd['r2']}  cond={rd['conditions']}")
+    print(f"R2 复算: {rd['r2']}  reason={rd['reason']}")
+    print(f"  cond={rd['conditions']}")
     print(f"done {rd['n_done']}/12  review_pass {rd['review_pass']}  "
           f"cost_win={rd['cost_win']} p={rd['p_value']}")
     return 0
