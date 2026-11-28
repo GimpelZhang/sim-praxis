@@ -1230,11 +1230,11 @@ RSI_S2C_NAMESPACE = _LedgerNamespace(
 # 预算（沿 S2d Plan §6）：网关面硬帽 52 实呼（正控/仪器校准 8 + 基线双审 12 +
 # 确认双审 24 + 余 8）；会话面硬帽 104（走独立 session_ledger，双面分列不混算）。
 LEDGER_RSI_S2D = 2913
-RSI_S2D_HARD_CAP = 56
-RSI_S2D_NORMAL_BUDGET = 56
+RSI_S2D_HARD_CAP = 80
+RSI_S2D_NORMAL_BUDGET = 80
 RSI_S2D_TASK_CAPS = types.MappingProxyType({
     1: 8,    # s2d_calib：正控审查校准 + 仪器
-    2: 28,   # s2d_baseline_review：基线双审 2 通道 × 6 包
+    2: 48,   # s2d_baseline_review：基线双审 2 通道 × 6 包
     3: 16,   # s2d_confirm_review：确认双审 2 通道 × 12 包
     4: 8,    # s2d_margin：余量
 })

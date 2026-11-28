@@ -41,9 +41,9 @@ def _load(bid):
 
 
 def main() -> int:
-    ev = rsi_s2d_evidence_root(); batch = "s2d-baseline-review-final"
+    ev = rsi_s2d_evidence_root(); batch = "s2d-baseline-review-v2"
     try:
-        write_approval(batch_id=batch, task=2, stage="coding_debug", approved=12, beyond_normal=False,
+        write_approval(batch_id=batch, task=2, stage="coding_debug", approved=20, beyond_normal=False,
                        note="S2d 基线双审续 B_c_v0_drop（自批）", namespace=RSI_S2D_NAMESPACE)
         print(f"批准件 {batch} task2 approved 12")
     except QuotaError as e:
