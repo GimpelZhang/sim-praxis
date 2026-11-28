@@ -287,6 +287,13 @@ class HeadlessSessionRunner:
             atomic_write_text(ws / "nc_toolkit.py",
                               self.toolkit_path.read_text(encoding="utf-8"),
                               mode=0o600)
+        if touchpoint in ("propose_design", "propose_design_repair") \
+                and self.toolkit_path is not None:
+            # S2d R2 设计类变异面：候选的 design_toolkit.py 随设计工作区进入沙箱；
+            # 只读副本（0600），宿主不写候选内容。v2 臂 toolkit_path=None → 无此文件。
+            atomic_write_text(ws / "design_toolkit.py",
+                              self.toolkit_path.read_text(encoding="utf-8"),
+                              mode=0o600)
         command = self._command(ws, home, touchpoint)
         transcript = ws / "transcript.jsonl"
         session_key = f"tp-{touchpoint}-{uuid.uuid4().hex[:12]}"

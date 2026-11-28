@@ -11,7 +11,7 @@ from orchestrator.common import runtime_paths as rp
 
 def test_ledger_phase_and_caps():
     assert LEDGER_RSI_S2D == 2913
-    assert RSI_S2D_HARD_CAP == 80
+    assert RSI_S2D_HARD_CAP == 96  # rev6 提帽（用户 2026-11-28 授权开 R2）
     assert RSI_S2D_NAMESPACE.phase == LEDGER_RSI_S2D
 
 

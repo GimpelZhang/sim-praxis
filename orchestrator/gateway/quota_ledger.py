@@ -1227,15 +1227,19 @@ RSI_S2C_NAMESPACE = _LedgerNamespace(
 
 
 # RSI-S2d（2026-11-27）：题面适定化 + v2 基线 + R2；命名空间 2913。
-# 预算（沿 S2d Plan §6）：网关面硬帽 52 实呼（正控/仪器校准 8 + 基线双审 12 +
-# 确认双审 24 + 余 8）；会话面硬帽 104（走独立 session_ledger，双面分列不混算）。
+# 预算（沿 S2d Plan §6）：网关面硬帽 96（正控/仪器校准 8 + 基线双审 48 +
+# 确认双审 28 + 余 8）；会话面硬帽 170（走独立 session_ledger，双面分列不混算）。
+# **2026-11-28 LOCK rev6 提帽（用户逐字授权「我要开R2，授权你提帽」）**：
+# 网关硬帽 80→96、task3 16→28（确认双审 2×12 需 24 + 余 4）；会话帽 104→170
+# （基线+修复轮已耗 43 会话，确认 12 实例两臂约需 72，проposer ~3，留失败余量）。
+# 提帽在 R2 主战役**启动之前**完成并重签 LOCK（非战役中静默透帽）。
 LEDGER_RSI_S2D = 2913
-RSI_S2D_HARD_CAP = 80
-RSI_S2D_NORMAL_BUDGET = 80
+RSI_S2D_HARD_CAP = 96
+RSI_S2D_NORMAL_BUDGET = 96
 RSI_S2D_TASK_CAPS = types.MappingProxyType({
     1: 8,    # s2d_calib：正控审查校准 + 仪器
     2: 48,   # s2d_baseline_review：基线双审 2 通道 × 6 包
-    3: 16,   # s2d_confirm_review：确认双审 2 通道 × 12 包
+    3: 28,   # s2d_confirm_review：确认双审 2 通道 × 12 包 + 余 4
     4: 8,    # s2d_margin：余量
 })
 

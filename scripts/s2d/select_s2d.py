@@ -1,0 +1,152 @@
+"""S2d 阶段4：R2 配对统计（select_s2d）——成本主指标 paired-permutation + 非劣。
+
+配对单位 = H 简报（6 对：每简报 v2 vs v3）。
+主指标 = 每完成研究会话数（sessions/study，取会话账 start 行 task=bid-arm）。
+- 6 对全部同向（v3 < v2）⇒ 单侧 paired-permutation p = 1/2^6 = 0.015625（≤0.05）。
+- 不足 6 对同向 ⇒ 只报 INCONCLUSIVE。
+非劣：两臂 done、claim 不退化、双审 PASS（若给审查件）、复跑 n_diffs=0（若给复跑件）。
+
+用法：python scripts/s2d/select_s2d.py [--review PATH] [--rerun-dir DIR]
+"""
+from __future__ import annotations
+
+import json
+import sys
+from itertools import product
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+
+from orchestrator.common.runtime_paths import rsi_s2d_evidence_root, rsi_s2d_sessions_dir
+
+H_IDS = ("H_c_damp_v0b", "H_c_damp_dropb", "H_c_v0_dropb",
+         "H_d_freq_dampingb", "H_d_freq_springb", "H_d_damping_springb")
+
+
+def _sessions_per_label() -> dict[str, int]:
+    p = rsi_s2d_sessions_dir() / "sessions.jsonl"
+    counts: dict[str, int] = {}
+    if not p.exists():
+        return counts
+    for line in p.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("kind") != "session_start":
+            continue
+        task = str(row.get("task") or "")
+        counts[task] = counts.get(task, 0) + 1
+    return counts
+
+
+def _load_trial(bid: str, arm: str) -> dict | None:
+    rp = rsi_s2d_evidence_root() / "confirm" / "trial" / f"{bid}-{arm}" / "study_report.json"
+    if not rp.is_file():
+        return None
+    try:
+        return json.loads(rp.read_text())
+    except ValueError:
+        return None
+
+
+def _perm_p(diffs: list[float]) -> float:
+    """单侧配对符号置换：原值均值 ≤ 观测均值（越小越好）的概率。"""
+    n = len(diffs)
+    if n == 0:
+        return 1.0
+    obs = sum(diffs) / n
+    worse = 0
+    total = 0
+    for signs in product((1, -1), repeat=n):
+        total += 1
+        mean = sum(s * d for s, d in zip(signs, diffs)) / n
+        if mean <= obs + 1e-12:
+            worse += 1
+    return worse / total
+
+
+def select(*, review_path: str | None, rerun_dir: str | None) -> dict:
+    counts = _sessions_per_label()
+    review = {}
+    if review_path and Path(review_path).is_file():
+        review = json.loads(Path(review_path).read_text()).get("verdicts", {})
+    rerun = {}
+    if rerun_dir and Path(rerun_dir).is_dir():
+        for p in Path(rerun_dir).glob("*.json"):
+            try:
+                d = json.loads(p.read_text())
+            except ValueError:
+                continue
+            rerun[p.stem] = d
+
+    pairs, diffs, notes = [], [], []
+    for bid in H_IDS:
+        a2 = _load_trial(bid, "v2"); a3 = _load_trial(bid, "v3")
+        c2 = counts.get(f"{bid}-v2", 0); c3 = counts.get(f"{bid}-v3", 0)
+        ok2 = (a2 or {}).get("outcome_status") == "done"
+        ok3 = (a3 or {}).get("outcome_status") == "done"
+        if not (ok2 and ok3):
+            notes.append(f"{bid}: 两臂未都 done（v2={ok2},v3={ok3}）→ 该对不进主统计")
+            pairs.append({"brief_id": bid, "v2_sessions": c2, "v3_sessions": c3,
+                          "complete": False})
+            continue
+        d = c3 - c2
+        diffs.append(d)
+        pairs.append({"brief_id": bid, "v2_sessions": c2, "v3_sessions": c3,
+                      "diff": d, "complete": True,
+                      "claim_v2": (a2 or {}).get("claim_verdict"),
+                      "claim_v3": (a3 or {}).get("claim_verdict")})
+    n_same = sum(1 for d in diffs if d < 0)  # v3 更省
+    p = _perm_p(diffs) if diffs else 1.0
+    cost_win = len(diffs) == len(H_IDS) and n_same == len(H_IDS) and p <= 0.05
+
+    # 非劣
+    noninf = {"engineering_done": all(p["complete"] for p in pairs)}
+    claims = [(p.get("claim_v2"), p.get("claim_v3")) for p in pairs if p["complete"]]
+    noninf["claim_not_degraded"] = all(
+        (c3 is None or c3 == c2) or (c2 != "SUPPORTED" and c3 == "SUPPORTED")
+        for c2, c3 in claims) if claims else False
+    noninf["review_pass"] = (all(review.get(f"{b}-v2") == "PASS" and review.get(f"{b}-v3") == "PASS"
+                                 for b in H_IDS) if review else None)
+    rerun_ok = ([rerun.get(f"{b}-a", {}).get("n_diffs") for b in H_IDS] if rerun else None)
+    noninf["rerun_zero_diffs"] = (all(v == 0 for v in rerun_ok) if rerun_ok else None)
+
+    if cost_win and all(v is not False for v in noninf.values()):
+        verdict = "R2_ESTABLISHED"
+    elif cost_win and noninf["review_pass"] is None:
+        verdict = "R2_STAT_PASS_PENDING_REVIEW"
+    elif len(diffs) < len(H_IDS):
+        verdict = "INCONCLUSIVE_COVERAGE"
+    else:
+        verdict = "R2_NOT_ESTABLISHED"
+    return {"schema": "simpraxis.s2d.select.v1", "pairs": pairs,
+            "n_pairs": len(diffs), "n_v3_cheaper": n_same, "p_value": p,
+            "main_metric": "sessions_per_completed_study",
+            "cost_win": cost_win, "non_inferiority": noninf, "notes": notes,
+            "verdict": verdict}
+
+
+def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--review", default=None)
+    ap.add_argument("--rerun-dir", default=None)
+    ap.add_argument("--finalize", action="store_true")
+    args = ap.parse_args()
+    out = select(review_path=args.review, rerun_dir=args.rerun_dir)
+    co = rsi_s2d_evidence_root() / "confirm"; co.mkdir(parents=True, exist_ok=True)
+    (co / "statistics_s2d.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=2, default=str))
+    print(f"pairs {out['n_pairs']}/6  v3 更省 {out['n_v3_cheaper']}  p={out['p_value']:.4f}  "
+          f"verdict={out['verdict']}")
+    for p in out["pairs"]:
+        if p.get("complete"):
+            print(f"  {p['brief_id']}: v2={p['v2_sessions']} v3={p['v3_sessions']} "
+                  f"diff={p['diff']} claim {p['claim_v2']}→{p['claim_v3']}")
+    print(f"非劣 {out['non_inferiority']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -114,9 +114,14 @@ def load_candidate(package_dir: Path, *, diff_sha256: str = "") -> CandidateHarn
     if toolkit.is_file():
         toolkit_path = toolkit
 
-    if guard_name is None:
+    # S2d R2：设计类候选用 design_toolkit.py 作机制实现（propose_design 工作区注入）。
+    design_toolkit = root / "design_toolkit.py"
+    if design_toolkit.is_file():
+        toolkit_path = design_toolkit
+
+    if guard_name is None and toolkit_path is None:
         raise CandidateLoadError("CANDIDATE_IMPORT",
-                                 "候选包缺机制实现（guards.py 的 G-REPORT）")
+                                 "候选包缺机制实现（guards.py 的 G-REPORT 或 design_toolkit.py）")
     return CandidateHarness(package_dir=root, guard_name=guard_name,
                             instructions=instructions, toolkit_path=toolkit_path,
                             diff_sha256=diff_sha256)
