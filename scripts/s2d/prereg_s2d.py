@@ -42,8 +42,8 @@ GO_NOGO = [
     {"cond": "三项都无余量", "then": "不开 R2：题域对 v2 饱和，如实上报"},
 ]
 ONE_ROUND = "基线一轮为限：R1-DESIGN 不过不开调参轮，如实 NOT_ESTABLISHED；基线期间不改 v2。"
-BUDGET = {"gateway_hard_cap": 96, "session_hard_cap": 170,
-          "task_caps": {"1": 8, "2": 48, "3": 28, "4": 8}}
+BUDGET = {"gateway_hard_cap": 112, "session_hard_cap": 170,
+          "task_caps": {"1": 8, "2": 48, "3": 40, "4": 8}}
 CAP_RAISE_REV6 = {
     "authorized_by": "Junchuan Zhang <zjunchuan@gmail.com>",
     "authorized_quote": "我要开R2，授权你提帽",
@@ -53,6 +53,22 @@ CAP_RAISE_REV6 = {
     "note": "R2 主战役启动前透明提帽并重签 LOCK rev6；非战役中静默透帽。",
 }
 #: rev7：R2 战役中途的**仪器缺陷修复**（非科学变更，透明登记）。
+#: rev8：探索性 token 成本指标（预声明，不改主判词）。
+ANALYSIS_REV8 = {
+    "date_utc": "2026-11-28",
+    "finding": "预注册主指标（会话数）在 H 确认集上为零动态范围（两臂均 3＝流水线下限）",
+    "added": "每完成研究会话面 token 成本（billable=input+output），paired-permutation",
+    "status": "EXPLORATORY_REV8：只作探索性报告，不允许据此宣布 R2 成立",
+}
+#: rev9：供应商新增必填路由头 x-opencode-session（400 MissingSessionID）→ 网关仪器修复。
+INSTRUMENT_FIX_REV9 = {
+    "date_utc": "2026-11-28",
+    "defect": "供应商 400 MissingSessionID：请求缺 x-opencode-session，双审 12 呼全失败",
+    "waste": "task3 12 呼 ok=false（占分母，不补考）",
+    "fix": "router 在 litellm completion 与直 POST 两处带 x-opencode-session（不含凭据、"
+           "每呼新 id、不落盘不入日志）；task3 帽 28→40、硬帽 96→112 供重试；重试用新批 s2d-confirm-review-b",
+    "unchanged": "δ/判据/题面/两臂代码/统计口径均未动",
+}
 INSTRUMENT_FIX_REV7 = {
     "date_utc": "2026-11-28",
     "defect": "driver.ResearchDriver 只接受 harness v0/v1/v2 → v3 臂首个实例抛 ValueError",
@@ -78,19 +94,21 @@ def build_rules() -> dict:
                "orchestrator/hk/touchpoints.py",
                "scripts/s2d/open_tasks.py", "scripts/s2d/q_callbacks.py",
                "scripts/s2d/pool_open.py", "scripts/s2d/run_baseline.py", "scripts/s2d/review_s2d.py"]
-    return {"schema": "simpraxis.s2d.rules.v1", "version": 7, "lock_rev": 7,
+    return {"schema": "simpraxis.s2d.rules.v1", "version": 9, "lock_rev": 9,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "frozen_discipline": FROZEN_DISCIPLINE,
             "frozen_module_anchors": {m: _sha_file(REPO / m) for m in anchors},
             "verdict_thresholds": VERDICT_THRESHOLDS, "go_no_go": GO_NOGO,
             "one_round": ONE_ROUND, "budget": BUDGET, "cap_raise_rev6": CAP_RAISE_REV6,
-            "instrument_fix_rev7": INSTRUMENT_FIX_REV7}
+            "instrument_fix_rev7": INSTRUMENT_FIX_REV7,
+            "analysis_rev8": ANALYSIS_REV8,
+            "instrument_fix_rev9": INSTRUMENT_FIX_REV9}
 
 
 def build_campaign(*, rules_sha: str) -> dict:
     from pool_open import build_briefs_b, build_briefs_h
     b = build_briefs_b(); h = build_briefs_h()
-    return {"schema": "simpraxis.s2d.campaign.v1", "version": 7, "lock_rev": 7,
+    return {"schema": "simpraxis.s2d.campaign.v1", "version": 9, "lock_rev": 9,
             "rules_bundle_sha256": rules_sha,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "b_pool": {bid: {"public": br.public_document(), "true_world": br.true_world,
@@ -114,7 +132,7 @@ def main() -> int:
     campaign_sha = hashlib.sha256(cb).hexdigest()
     (rroot / "rules_bundle.json").write_bytes(rb)
     (croot / "campaign_bundle.json").write_bytes(cb)
-    lock = {"schema": "simpraxis.s2d.lock.v1", "lock_rev": 7,
+    lock = {"schema": "simpraxis.s2d.lock.v1", "lock_rev": 9,
             "rules_sha256": rules_sha, "campaign_sha256": campaign_sha,
             "frozen_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     (rroot / "lock.json").write_text(json.dumps(lock, indent=2, sort_keys=True))

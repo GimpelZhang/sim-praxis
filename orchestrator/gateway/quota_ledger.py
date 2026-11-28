@@ -1234,12 +1234,12 @@ RSI_S2C_NAMESPACE = _LedgerNamespace(
 # （基线+修复轮已耗 43 会话，确认 12 实例两臂约需 72，проposer ~3，留失败余量）。
 # 提帽在 R2 主战役**启动之前**完成并重签 LOCK（非战役中静默透帽）。
 LEDGER_RSI_S2D = 2913
-RSI_S2D_HARD_CAP = 96
-RSI_S2D_NORMAL_BUDGET = 96
+RSI_S2D_HARD_CAP = 112
+RSI_S2D_NORMAL_BUDGET = 112
 RSI_S2D_TASK_CAPS = types.MappingProxyType({
     1: 8,    # s2d_calib：正控审查校准 + 仪器
     2: 48,   # s2d_baseline_review：基线双审 2 通道 × 6 包
-    3: 28,   # s2d_confirm_review：确认双审 2 通道 × 12 包 + 余 4
+    3: 40,   # s2d_confirm_review：确认双审 2×12 需 24；rev9 另留 12 供供应商 400 重试
     4: 8,    # s2d_margin：余量
 })
 

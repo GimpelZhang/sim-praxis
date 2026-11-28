@@ -67,6 +67,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 import zlib
 from pathlib import Path
 from typing import Any, Callable
@@ -164,6 +165,14 @@ DIAG_THINKING_STAGES = ("macro_ideation", "coding_debug")
 DIAG_THINKING_SCHEMA = "simpraxis.diag_thinking.v1"
 DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/coding"
 ANTHROPIC_VERSION = "2023-06-01"
+#: 供应商（tokenhub/opencode 兼容路由）2026-11-28 起要求 `x-opencode-session`：
+#: 缺失即 400 MissingSessionID「cannot be routed efficiently」。此头**不含凭据**，
+#: 只做请求级路由粘滞；每次调用一个新 id（不落盘、不入日志）。
+OPENCODE_SESSION_HEADER = "x-opencode-session"
+
+
+def _opencode_session_id() -> str:
+    return f"simpraxis-{uuid.uuid4().hex[:16]}"
 PAUSE_FILENAME = "quota_pause.json"
 VALIDATE_DIRNAME = "model_validate"
 MIN_IMAGE_EDGE = 14  # Ark 实测：8px 报 InvalidParameter，14px 通过（2026-10-12）
@@ -1035,6 +1044,9 @@ class ModelGateway:
                         max_tokens=max_tokens,
                         temperature=temperature,
                         timeout=timeout,
+                        # 供应商路由粘滞头（2026-11-28 起必需，见常量注释）；
+                        # 经 litellm 的 extra_headers 透传到 /v1/messages。
+                        extra_headers={OPENCODE_SESSION_HEADER: _opencode_session_id()},
                         **thinking_kw,
                     )
                 content = _litellm_text(resp)
@@ -1233,6 +1245,7 @@ class ModelGateway:
                 "Authorization": f"Bearer {token}",
                 "anthropic-version": ANTHROPIC_VERSION,
                 "content-type": "application/json",
+                OPENCODE_SESSION_HEADER: _opencode_session_id(),
             }
             return post(url, headers=headers, json=payload, timeout=timeout)
 
@@ -1365,6 +1378,7 @@ class ModelGateway:
             "Authorization": f"Bearer {token}",
             "anthropic-version": ANTHROPIC_VERSION,
             "content-type": "application/json",
+            OPENCODE_SESSION_HEADER: _opencode_session_id(),
         }
         post = self._raw_transport or requests.post
         # CR-13：一次性直 POST 同样加硬墙钟，避免滴流 bytes 把诊断探针挂死。

@@ -43,7 +43,11 @@ def _load(bid: str, arm: str):
 
 
 def main() -> int:
-    ev = rsi_s2d_evidence_root(); batch = "s2d-confirm-review"
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--batch", default="s2d-confirm-review")
+    args = ap.parse_args()
+    ev = rsi_s2d_evidence_root(); batch = args.batch
     try:
         write_approval(batch_id=batch, task=3, stage="coding_debug", approved=24,
                        beyond_normal=False,
