@@ -50,7 +50,23 @@ def _make_runner(ledger, harness, *, fake: bool):
 
 
 def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
-    label = ensure_private_dir(root / "trial" / f"{bid}-{arm}", mode=0o700)
+    trial = root / "trial" / f"{bid}-{arm}"
+    report = trial / "study_report.json"
+    if report.is_file():
+        try:
+            existing = json.loads(report.read_text())
+        except ValueError:
+            existing = {}
+        if existing.get("outcome_status") == "done":
+            print(f"  skip 已完成 {bid}-{arm}")
+            return existing
+        # 非 done（崩溃/仪器失败）：整目录改名留档（RAW_EXISTS 纪律），全新根重跑
+        from orchestrator.common.clock import utc_now_iso_z
+        stamp = utc_now_iso_z().replace(":", "").replace("-", "")
+        if trial.exists():
+            trial.rename(root / "trial" / f"{bid}-{arm}.attempt-{stamp}")
+            print(f"  归档上轮 {bid}-{arm} → .attempt-{stamp}")
+    label = ensure_private_dir(trial, mode=0o700)
     delta = float(R.metric_delta(brief.metrics[0]))
     svc = PhysicsService(observations_root=label / "cb_obs", evidence_root=label / "cb_ev")
     nc, pe = make_callbacks(svc, brief, n_block=2)
