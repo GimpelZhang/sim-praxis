@@ -48,12 +48,24 @@ def _run_cells(svc, design, brief, n_block, tag):
     return vals
 
 
-def _did(design, vals):
-    pc = design["primary_contrast"]
-    src = pc["terms"] if isinstance(pc.get("terms"), Mapping) else pc
+def _did(design, vals, brief):
+    """按因子值定位 2×2 四单元（不依赖 actor 条件 id 约定），固定顺序求 DiD：
+    +（ax0hi,ax1hi）−（ax0hi,ax1lo）−（ax0lo,ax1hi）+（ax0lo,ax1lo）。符号与 verify 一致。"""
+    ax = brief.factor_axes
+    a0n, a1n = ax[0]["name"], ax[1]["name"]
+    a0lo, a0hi = ax[0]["values"][0], ax[0]["values"][1]
+    a1lo, a1hi = ax[1]["values"][0], ax[1]["values"][1]
+
+    def find(v0, v1):
+        for c in design["conditions"]:
+            f = c.get("factors", {})
+            if str(f.get(a0n)) == v0 and str(f.get(a1n)) == v1:
+                return str(c["id"])
+        raise KeyError(f"缺单元 factors {a0n}={v0},{a1n}={v1}")
+
+    HH, HL, LH, LL = find(a0hi, a1hi), find(a0hi, a1lo), find(a0lo, a1hi), find(a0lo, a1lo)
     m = lambda c: sum(vals[c]) / len(vals[c])
-    return ((m(src["treatment_high"]) - m(src["treatment_low"]))
-            - (m(src["control_high"]) - m(src["control_low"])))
+    return (m(HH) - m(HL)) - (m(LH) - m(LL))
 
 
 def make_callbacks(svc, brief, *, n_block=2):
@@ -73,7 +85,7 @@ def make_callbacks(svc, brief, *, n_block=2):
 
     def pilot_effect(design):
         vals = _run_cells(svc, design, brief, n_block, _tick("pilot"))
-        return abs(_did(design, vals))
+        return abs(_did(design, vals, brief))
 
     def nc_check(design):
         ids = {str(c["id"]) for c in design["conditions"]}

@@ -85,13 +85,23 @@ def build_open_task(compiled: Mapping[str, Any], brief, *,
     if not isinstance(cells, list) or not cells:
         raise OpenTaskError("NO_CONDITIONS", "")
     pc = compiled["primary_contrast"]
-    src = pc["terms"] if isinstance(pc.get("terms"), Mapping) else pc
-    four = [str(src[k]) for k in ("treatment_high", "treatment_low",
-                                  "control_high", "control_low")]
+    # 主对比按**因子值**定位 2×2 四单元（宿主固定符号约定，不取 actor 任意 term 指派）→
+    # 与 pool_open.verify 同号：HH−HL−LH+LL。修 freq_damping 等真跑符号翻转。
+    ax = brief.factor_axes
+    a0n, a1n = ax[0]["name"], ax[1]["name"]
+    a0lo, a0hi = ax[0]["values"][0], ax[0]["values"][1]
+    a1lo, a1hi = ax[1]["values"][0], ax[1]["values"][1]
+
+    def _find(v0, v1):
+        for c in cells:
+            f = c.get("factors", {})
+            if str(f.get(a0n)) == v0 and str(f.get(a1n)) == v1:
+                return str(c["id"])
+        raise OpenTaskError("CELL_MISSING", f"缺单元 {a0n}={v0},{a1n}={v1}")
+
+    HH, HL, LH, LL = _find(a0hi, a1hi), _find(a0hi, a1lo), _find(a0lo, a1hi), _find(a0lo, a1lo)
+    four = [HH, HL, LH, LL]
     by_id = {str(c["id"]): c for c in cells}
-    miss = [i for i in four if i not in by_id]
-    if miss:
-        raise OpenTaskError("PRIMARY_CELL_MISSING", str(miss))
     # 命题：host 按真值设定（brief.expected_proposition）优先——present→真实方向(SUPPORTED)、
     # absent→equivalent(EQUIVALENT)，符号无关映射真值；actor 命题仅作回退校验。
     prop = str(getattr(brief, "expected_proposition", "") or pc.get("proposition", ""))
@@ -117,10 +127,8 @@ def build_open_task(compiled: Mapping[str, Any], brief, *,
     primary = X.ContrastV13(
         id=str(pc["id"]), kind=X.KIND_DID, metric=metric, proposition=prop,
         delta=R.metric_delta(metric),
-        terms=X.did_terms(treatment_high=str(src["treatment_high"]),
-                          treatment_low=str(src["treatment_low"]),
-                          control_high=str(src["control_high"]),
-                          control_low=str(src["control_low"])),
+        terms=X.did_terms(treatment_high=HH, treatment_low=HL,
+                          control_high=LH, control_low=LL),
     ).validate()
 
     # NC 槽：等效指标 = 主指标（同 metric_id），base=actor单元，sham=actor_sham
