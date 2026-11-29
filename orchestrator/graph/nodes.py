@@ -183,7 +183,20 @@ def node_classify(state: SimPraxisState, deps: GraphDeps) -> dict:
 
 def node_direction(state: SimPraxisState, deps: GraphDeps) -> dict:
     result = deps.require("direction", state)
+    # L2-12：--no-gate 本地旁路产物带 gate_bypassed_locally=true 红印，只许
+    # 作本地调试证据。机器强制：图内任何下游（evaluate/Gate2/persist）都以
+    # 本节点为最早共同入口，红印提案在此 fail-closed，红印不再只是口头约定。
+    if result.get("gate_bypassed_locally") is True:
+        raise GraphStateError(
+            "direction 接缝返回 gate_bypassed_locally=true 的提案：本地 --no-gate "
+            "旁路产物不得进入 Gate1/Gate2/persist 链路，仅限本地调试证据")
     proposals = result.get("proposals")
+    if isinstance(proposals, list) and any(
+            isinstance(p, dict) and p.get("gate_bypassed_locally") is True
+            for p in proposals):
+        raise GraphStateError(
+            "direction 接缝返回带 gate_bypassed_locally=true 红印的提案项："
+            "本地 --no-gate 旁路产物不得进入 Gate1/Gate2/persist 链路")
     if not isinstance(proposals, list) or not proposals:
         raise GraphStateError("direction 接缝未返回非空 proposals")
     question = result.get("question") or state.get("question") or ""
@@ -602,6 +615,12 @@ def node_human_failure(state: SimPraxisState, deps: GraphDeps) -> dict:
 
 
 def node_done(state: SimPraxisState, deps: GraphDeps) -> dict:
+    d = _run_dir(state, deps)
+    out = d / DONE_JSON
+    # L2-09：与 write_graph_failure 同构——kill-9 重放不得刷新结案时间戳，
+    # 首写才取当前事件时钟，重放沿用既有 DONE.json 的 ts_iso。
+    prev = _read_json_if_present(out)
+    prev_ts = prev.get("ts_iso") if prev else None
     payload = {
         "status": "done",
         "thread_id": state.get("thread_id"),
@@ -609,10 +628,8 @@ def node_done(state: SimPraxisState, deps: GraphDeps) -> dict:
         "gate1_rejects": state.get("gate1_rejects", 0),
         "gate2_rejects": state.get("gate2_rejects", 0),
         "n_agent_runs": len(state.get("agent_runs", [])),
-        "ts_iso": _ev("x")["ts"],
+        "ts_iso": prev_ts or _ev("x")["ts"],
     }
-    d = _run_dir(state, deps)
-    out = d / DONE_JSON
     # LOW-2/S-6：fsutil 原子 0600 写。
     atomic_write_text(out, json.dumps(payload, ensure_ascii=False, indent=2))
     return {"events": [_ev("done", done_json=str(out))]}

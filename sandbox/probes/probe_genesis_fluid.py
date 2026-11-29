@@ -42,6 +42,7 @@ Phase 0/1 只实跑过 Genesis 刚体接触；粒子流体（不可压粒子/位
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import math
@@ -561,6 +562,35 @@ def _entity_positions(entity: Any) -> tuple[np.ndarray, str]:
     return arr, name
 
 
+def frame_position_digest(positions: np.ndarray, frame: int,
+                          finite: bool) -> dict:
+    """单帧粒子坐标摘要——见证件里的真实证据（只用探针已读到的内存坐标）。
+
+    不重算物理、不补造数值：n_particles/min/max/mean 全部由本帧实际位置直接
+    归约得到；坐标非有限或形状异常时向量字段如实记 null（NaN/Inf 不写进
+    JSON 数值），finite 用调用方已算好的 ``all_coords_finite`` 结果，避免
+    两套判定分叉。
+    """
+    arr = np.asarray(positions, dtype=np.float64)
+    digest: dict[str, Any] = {"frame": int(frame), "finite": bool(finite)}
+    if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] > 0:
+        digest["n_particles"] = int(arr.shape[0])
+        if finite:
+            digest["min_xyz"] = [round(float(v), 6) for v in arr.min(axis=0)]
+            digest["max_xyz"] = [round(float(v), 6) for v in arr.max(axis=0)]
+            digest["mean_xyz"] = [round(float(v), 6) for v in arr.mean(axis=0)]
+        else:
+            digest["min_xyz"] = None
+            digest["max_xyz"] = None
+            digest["mean_xyz"] = None
+    else:
+        digest["n_particles"] = int(arr.shape[0]) if arr.ndim >= 1 else 0
+        digest["min_xyz"] = None
+        digest["max_xyz"] = None
+        digest["mean_xyz"] = None
+    return digest
+
+
 def _build_solver_options(gs: Any, ns_name: str,
                          particle_size: float) -> Any | None:
     """按命名空间反射名拼 solver options 类（<名>Options），不存在则 None。
@@ -657,6 +687,8 @@ def _attempt_worker(payload: dict) -> dict:
     vram_peak_gb = 0.0
     finite_coords = True
     completed_steps = 0
+    # 逐帧坐标摘要（真实证据，随见证件落盘；不参与 passed 机判）。
+    frame_trace: list[dict] = []
     for _frame in range(steps):
         for _sub in range(substeps):
             scene.step()
@@ -676,9 +708,13 @@ def _attempt_worker(payload: dict) -> dict:
                     "vram_peak_gb": round(vram_peak_gb, 6),
                     "baseline_mib": round(baseline_mib, 3),
                     "failure_verbatim": verdict.reason,
+                    "frame_trace": frame_trace,
                 }
         pos, _used_accessor = _entity_positions(liquid)
-        if not all_coords_finite(pos):
+        finite_frame = all_coords_finite(pos)
+        frame_trace.append(
+            frame_position_digest(pos, completed_steps, finite_frame))
+        if not finite_frame:
             finite_coords = False
         completed_steps += 1
 
@@ -694,6 +730,7 @@ def _attempt_worker(payload: dict) -> dict:
         "vram_peak_gb": round(vram_peak_gb, 6),
         "baseline_mib": round(baseline_mib, 3),
         "failure_verbatim": None if finite_coords else "粒子坐标出现 NaN/Inf",
+        "frame_trace": frame_trace,
     }
 
 
@@ -830,6 +867,47 @@ def _write_report(path: str, report: dict) -> None:
     os.chmod(out, 0o600)
 
 
+def _write_probe_artifacts(out_path: str, evidence: dict) -> dict[str, str]:
+    """把真实探针证据落为报告旁的见证件，返回 {相对报告目录路径: sha256}。
+
+    消费方（task8_fluid.verify_probe_artifacts）按报告目录解析相对路径，故
+    见证件写在同一目录的 ``<out 去后缀>-assets/probe_trace.json``；哈希在
+    落盘之后由实际字节现算，绝不先算后写（保证登记哈希 == 磁盘内容）。
+    """
+    out = Path(out_path)
+    assets = out.parent / f"{out.stem}-assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    trace_path = assets / "probe_trace.json"
+    trace_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
+    os.chmod(trace_path, 0o600)
+    digest = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+    return {trace_path.relative_to(out.parent).as_posix(): digest}
+
+
+def _write_report_with_evidence(path: str, report: dict, *,
+                                attempts: list[dict],
+                                frame_traces: list[dict],
+                                failure: str | None = None) -> None:
+    """落见证件 → 给报告加 probe_artifacts 来源绑定 → 写报告（三结局共用）。
+
+    报告自身不列入绑定；attempts/frame_traces 均为探针内存里已算出的真实
+    结果（失败路径只有 rc/原文，无坐标则不写坐标字段）。
+    """
+    evidence: dict[str, Any] = {
+        "schema": "simpraxis.task8.stage0_fluid.evidence.v1",
+        "ts_utc": report.get("ts_utc"),
+        "outcome": report.get("outcome"),
+        "ok": report.get("ok"),
+        "attempts": attempts,
+        "frame_traces": frame_traces,
+    }
+    if failure is not None:
+        evidence["failure_verbatim"] = failure
+    report["probe_artifacts"] = _write_probe_artifacts(path, evidence)
+    _write_report(path, report)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     budget = validate_stage0_budget(args.n)
@@ -839,17 +917,23 @@ def main(argv: list[str] | None = None) -> int:
                 "genesis": None, "torch": None}
     gpu = {"name": "unknown", "baseline_mib": 0.0, "peak_mib": 0.0}
     reflected: dict = {"top": [], "nested": {}}
+    # 逐帧坐标摘要收集（父进程侧）：每个 attempt 的 worker 回传 frame_trace
+    # 在归一化前取出，随见证件落盘；attempt 行 schema 保持原样不变。
+    frame_traces: list[dict] = []
 
     # 1) 反射子进程：真 CUDA init + dir() 名单
     reflect_res = _spawn_call(_reflect_worker, {})
     if reflect_res.get("_worker_error") or "candidates" not in reflect_res:
+        failure = ("反射/init 阶段即失败："
+                   + str(reflect_res.get("traceback", reflect_res))[:3500])
         report = assemble_report(
             ok=False, outcome=OUTCOME_BOTH_FAIL, reflected=reflected,
             attempts=[], gpu=gpu, versions=versions,
             wall_s=time.time() - t0,
-            note="反射/init 阶段即失败："
-                 + str(reflect_res.get("traceback", reflect_res))[:3500])
-        _write_report(args.out, report)
+            note=failure)
+        _write_report_with_evidence(
+            args.out, report, attempts=[], frame_traces=frame_traces,
+            failure=failure)
         print("GENESIS_FLUID_PROBE_BOTH_FAIL",
               json.dumps({"outcome": OUTCOME_BOTH_FAIL}, ensure_ascii=False))
         return RC_BOTH_FAIL
@@ -882,6 +966,13 @@ def main(argv: list[str] | None = None) -> int:
                 "particle_size": args.particle_size,
                 "box_size": box_size,
             })
+            # worker 回传的逐帧坐标摘要在归一化前取出（attempt 行 schema 不变）。
+            trace = result.pop("frame_trace", None) \
+                if isinstance(result, dict) else None
+            if trace:
+                frame_traces.append({"api_path": wire["api_path"],
+                                     "reductions": reductions_used,
+                                     "frames": trace})
             row = _error_attempt(
                 wire["api_path"], steps=STAGE0_STEPS,
                 reductions=reductions_used, result=result) \
@@ -920,21 +1011,24 @@ def main(argv: list[str] | None = None) -> int:
         report = assemble_report(
             ok=True, outcome=outcome, reflected=reflected, attempts=attempts,
             gpu=gpu, versions=versions, wall_s=time.time() - t0)
-        _write_report(args.out, report)
+        _write_report_with_evidence(
+            args.out, report, attempts=attempts, frame_traces=frame_traces)
         print("GENESIS_FLUID_PROBE_OK",
               json.dumps({"outcome": outcome,
                           "api_used": attempts[-1]["api_used"]},
                          ensure_ascii=False))
         return RC_OK
 
+    note = ("全部反射候选均未通过；fail-closed，不进 Stage1"
+            + "（含看门狗终态）" if terminal_vram_abort else
+            "全部反射候选均未通过；fail-closed，不进 Stage1")
     report = assemble_report(
         ok=False, outcome=OUTCOME_BOTH_FAIL, reflected=reflected,
         attempts=attempts, gpu=gpu, versions=versions,
-        wall_s=time.time() - t0,
-        note=("全部反射候选均未通过；fail-closed，不进 Stage1"
-              + "（含看门狗终态）" if terminal_vram_abort else
-              "全部反射候选均未通过；fail-closed，不进 Stage1"))
-    _write_report(args.out, report)
+        wall_s=time.time() - t0, note=note)
+    _write_report_with_evidence(
+        args.out, report, attempts=attempts, frame_traces=frame_traces,
+        failure=note)
     print("GENESIS_FLUID_PROBE_BOTH_FAIL",
           json.dumps({"outcome": OUTCOME_BOTH_FAIL,
                       "terminal_vram_abort": terminal_vram_abort},

@@ -369,8 +369,54 @@ def validate_stage0_report(data: Any) -> dict:
     return data
 
 
+_PROBE_ARTIFACT_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def verify_probe_artifacts(report: dict, base_dir: "str | Path") -> None:
+    """L2-06 来源绑定：Stage0 报告必须带可复算的 probe_artifacts{path: sha256}。
+
+    结构校验只证明报告长得对（手写 JSON 同样能过）；来源绑定把「能力证实」
+    钉到真实探针产物上：字段缺失/空即 fail-closed；所列文件在场的逐个复算
+    sha256（篡改即拒）；无一产物在场同样拒绝（无法复算 = 无来源可回链）。
+    键必须是**解析后落在报告目录之下**的相对路径：绝对路径、含 `..`、或经
+    软链逃逸到目录之外一律拒绝（否则任意在场文件都能平凡满足来源绑定）。
+    """
+    arts = report.get("probe_artifacts")
+    _require(isinstance(arts, dict) and bool(arts),
+             "缺 probe_artifacts 来源绑定（path->sha256）：结构合格不等于真跑过，"
+             "禁止作为 Gate1 能力证实事实")
+    base = Path(base_dir)
+    checked = 0
+    for rel, want in arts.items():
+        _require(isinstance(rel, str) and bool(rel.strip()),
+                 "probe_artifacts 的键必须是非空路径字符串")
+        _require(isinstance(want, str)
+                 and _PROBE_ARTIFACT_SHA_RE.fullmatch(want.strip().lower()) is not None,
+                 f"probe_artifacts[{rel!r}] 的哈希必须是 64 位小写 hex")
+        p = Path(rel)
+        # 来源绑定必须可平凡校验：拒绝绝对路径与含 `..` 的键，且解析后必须
+        # 落在报告目录之下（同 task7_libero 的实现，防任意在场文件顶替）。
+        _require(not p.is_absolute() and ".." not in p.parts,
+                 f"probe_artifacts[{rel!r}] 必须是报告目录之下的相对路径"
+                 "（禁绝对路径与 `..`）")
+        p = base / p
+        try:
+            p.resolve().relative_to(base.resolve())
+        except ValueError:
+            _require(False, f"probe_artifacts[{rel!r}] 解析后落在报告目录之外")
+        if not p.is_file():
+            continue  # 不在场（可选件）无法复算，见下 checked 断言
+        got = hashlib.sha256(p.read_bytes()).hexdigest()
+        _require(got == want.strip().lower(),
+                 f"probe_artifacts[{rel!r}] 哈希不符：登记 {want}，实算 {got}")
+        checked += 1
+    _require(checked > 0,
+             "probe_artifacts 所列产物无一在场，来源绑定不可复算："
+             "禁止把不可回链的报告当作能力证实")
+
+
 def load_stage0_report(path: "str | Path") -> dict:
-    """从 run 目录读 Stage0 报告并校验；缺件/坏 JSON fail-closed。"""
+    """从 run 目录读 Stage0 报告并校验；缺件/坏 JSON/无来源绑定 fail-closed。"""
     p = Path(path)
     _require(p.is_file(), f"Stage0 报告缺失：{p}")
     try:
@@ -378,7 +424,10 @@ def load_stage0_report(path: "str | Path") -> dict:
     except (OSError, ValueError) as exc:
         raise GraphStateError(
             f"Task8 Stage0 报告不可读/非法 JSON：{p}: {exc}") from exc
-    return validate_stage0_report(data)
+    report = validate_stage0_report(data)
+    # L2-06：结构校验之后必须复算来源绑定（手写 JSON 过了结构也不得放行）。
+    verify_probe_artifacts(report, p.parent)
+    return report
 
 
 def _runs_root() -> Path:

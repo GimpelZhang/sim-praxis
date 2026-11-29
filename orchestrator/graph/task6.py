@@ -655,6 +655,15 @@ def _opinion_payload(feishu, thread_id: str, gate: int,
         raise GraphStateError(
             f"Task6 Gate{gate} 意见 source={source!r} 不在生产词表"
             f"{list(_OPINION_SOURCES)}")
+    if source == "cli":
+        # L2-02：cli 是非 TTY break-glass 旁路，只有带真实操作者身份才能作为
+        # 真人 Gate 意见进入演化志。operator_open_id 为 NULL/空 ⇒ 该批准与
+        # 自动化自批不可区分，fail-loud（卡片/p2p 两通道行为不变）。
+        operator = row.get("operator_open_id")
+        if not (isinstance(operator, str) and operator.strip()):
+            raise GraphStateError(
+                f"Task6 Gate{gate} 的 cli 批准缺 operator_open_id：非 TTY 旁路"
+                "必须落真实操作者身份，无身份批准不得作为真人 Gate 意见")
     ts_iso = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ")
     return {"schema": GATE_OPINION_SCHEMA, "gate": f"gate{gate}",

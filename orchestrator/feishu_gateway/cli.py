@@ -1,8 +1,10 @@
 """飞书审批网关命令行入口（详细计划 §2 Task 1，L405/L426）。
 
 子命令：
-  decide      仅在 --cli 时可用：stdin 输入 y/n + 意见，mark_decided(source="cli")，
+  decide      仅在 --cli 时可用：TTY 交互输入 y/n + 意见，mark_decided(source="cli")，
               不触网、不需要飞书凭据（直接写 pending_gates.db，供重启/断网人工裁决）；
+              非 TTY stdin（管道/重定向/自动化）一律拒绝，除非显式 --allow-non-tty，
+              且该模式下必须给 --operator（缺省读 SIMPRAXIS_OPERATOR_OPEN_ID）留痕；
   send-probe  向 owner 发一张标注「探针」的 Gate1 卡片（需 FEISHU_* 环境变量）；
   await       阻塞等待某 thread/gate 的决策并打印 JSON（需 FEISHU_*，启动 WS）。
 
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from .client import FeishuAPIError, gateway_from_env
@@ -55,7 +58,30 @@ def _ask_decision(gate: int, choice_default: int) -> dict:
         print(empty_hint)
 
 
+_OPERATOR_ENV = "SIMPRAXIS_OPERATOR_OPEN_ID"
+
+
+def _resolve_operator(args: argparse.Namespace) -> "str | None":
+    """--operator 优先，缺省回退环境变量；空白串视为未提供。"""
+    raw = getattr(args, "operator", None) or os.environ.get(_OPERATOR_ENV) or ""
+    return raw.strip() or None
+
+
 def _cmd_decide(args: argparse.Namespace) -> int:
+    # L2-02（No Fake Approval）：stdin 旁路不得被管道/自动化自批。真人 TTY
+    # 交互是唯一默认允许的形态；非 TTY 必须显式 --allow-non-tty（break-glass），
+    # 且该形态必须落 operator_open_id，供 _opinion_payload 复核真人身份。
+    if not sys.stdin.isatty() and not getattr(args, "allow_non_tty", False):
+        print("ERROR: decide 检测到非 TTY stdin（管道/重定向/自动化）：stdin 旁路"
+              "禁止被自动化自批 approve。请改用飞书卡片通道；确需 break-glass "
+              "请显式 --allow-non-tty 并 --operator <open_id>。", file=sys.stderr)
+        return 2
+    operator = _resolve_operator(args)
+    if getattr(args, "allow_non_tty", False) and not operator:
+        print("ERROR: --allow-non-tty 必须同时提供 --operator（或环境变量 "
+              f"{_OPERATOR_ENV}），否则无法区分真人 break-glass 与自动化自批。",
+              file=sys.stderr)
+        return 2
     store = PendingStore(args.db)
     row = store.get_pending(args.thread, args.gate)
     if row is None:
@@ -68,13 +94,15 @@ def _cmd_decide(args: argparse.Namespace) -> int:
     ok = store.mark_decided(
         args.thread, args.gate,
         decision=d["decision"], source="cli",
-        choice=d["choice"], human_notes=d["human_notes"])
+        choice=d["choice"], human_notes=d["human_notes"],
+        operator_open_id=operator)
     if not ok:
         print("落库失败（并发：可能已被卡片/其他 CLI 先决策）", file=sys.stderr)
         return 2
     result = store.get_pending(args.thread, args.gate)
     print(json.dumps({k: result[k] for k in
-                      ("status", "decision", "choice", "human_notes", "source")},
+                      ("status", "decision", "choice", "human_notes", "source",
+                       "operator_open_id")},
                      ensure_ascii=False, indent=2))
     store.close()
     return 0
@@ -145,6 +173,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--gate", type=int, required=True, choices=(1, 2))
     d.add_argument("--choice", type=int, default=0,
                    help="Gate1 批准时的方案索引（0 起，默认 0）")
+    d.add_argument("--allow-non-tty", action="store_true", dest="allow_non_tty",
+                   help="break-glass：允许非 TTY stdin（必须同时 --operator）")
+    d.add_argument("--operator", default=None,
+                   help=f"操作者 open_id（缺省读 ${_OPERATOR_ENV}）")
     d.set_defaults(func=_cmd_decide, cli_only=True)
 
     s = sub.add_parser("send-probe", help="发一张探针 Gate1 卡片给 owner")

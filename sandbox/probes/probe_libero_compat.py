@@ -65,6 +65,7 @@ D-4 明文允许隔离 venv 内使用其要求版本；能否跑通以 import �
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -1219,6 +1220,56 @@ def _bootstrap_isolated_venv(venv_path: str, base_python: str,
     }
 
 
+def bind_probe_artifacts(report: dict, out_path: "str | Path",
+                         work_dir: "str | Path") -> dict[str, str]:
+    """把探针真实写出的日志/配置件绑进报告 ``probe_artifacts``。
+
+    键一律为**相对报告目录**的路径，且只登记解析后落在报告目录之下的件；
+    不在报告目录下的日志（容器绝对路径等）**不登记**——绝对路径键会被消费方
+    平凡满足（任意在场文件都可冒充来源），已收紧拒绝。值为落盘后由实际字节
+    现算的小写 sha256；只列实际在场文件（可选件缺席不登记）；报告自身不列入。
+    """
+    base = Path(out_path).parent
+    base_resolved = base.resolve()
+    work = Path(work_dir)
+    candidates: list[Path] = []
+    for step in report.get("install_steps") or []:
+        log_path = step.get("log_path") if isinstance(step, dict) else None
+        if isinstance(log_path, str) and log_path:
+            candidates.append(Path(log_path))
+    logs_dir = work / "logs"
+    if logs_dir.is_dir():
+        candidates.extend(sorted(logs_dir.glob("*.log"), key=str))
+    candidates.append(work / "constraints.txt")
+    candidates.append(work / "libero_config" / "config.yaml")
+    binds: dict[str, str] = {}
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            key = p.resolve().relative_to(base_resolved).as_posix()
+        except ValueError:
+            # 不在报告目录之下：不登记（绝对键可被平凡满足，禁止）。
+            continue
+        binds[key] = hashlib.sha256(p.read_bytes()).hexdigest()
+    report["probe_artifacts"] = binds
+    return binds
+
+
+def finalize_probe_report(out_path: Path, report: dict, work_dir: Path) -> dict:
+    """绑定来源 → 自校验 → 0600 原子落盘（execute_probe 尾部单点）。
+
+    自校验失败的探针 bug 仍按原语义响错（宁可不落件也不吐非法件）。
+    """
+    bind_probe_artifacts(report, out_path, work_dir)
+    errs = validate_report(report)
+    if errs:  # 探针自身 bug：宁可响点也不吐非法件
+        raise RuntimeError("生成的 Stage0 报告自校验失败：" + "; ".join(errs[:5]))
+    _atomic_write_0600(
+        out_path, json.dumps(report, ensure_ascii=False, indent=2))
+    return report
+
+
 def execute_probe(out_path: Path, tour_dir: str, venv_path: str,
                   index_url: str, base_python: str,
                   work_dir: Path) -> dict:
@@ -1450,12 +1501,7 @@ def execute_probe(out_path: Path, tour_dir: str, venv_path: str,
         "degradation": DEGRADATION if outcome != "compatible" else None,
         "ts_utc": _utc_now(),
     }
-    errs = validate_report(report)
-    if errs:  # 探针自身 bug：宁可响点也不吐非法件
-        raise RuntimeError("生成的 Stage0 报告自校验失败：" + "; ".join(errs[:5]))
-    _atomic_write_0600(
-        out_path, json.dumps(report, ensure_ascii=False, indent=2))
-    return report
+    return finalize_probe_report(out_path, report, work_dir)
 
 
 def main() -> int:
