@@ -235,9 +235,10 @@ class EngineeringExecutor:
                 frozen_inputs=["track1:3"])
         except assemble_pack.PackError as exc:
             return {"ok": False, "code": exc.code, "detail": exc.detail}
-        dest = self.workroot / "pack_staged"
-        if dest.exists():
-            shutil.rmtree(dest)          # 自有 workroot 下的字面路径（删除守卫）
+        dest = self.workroot / "pack_staged" / "track1_tools" / "03_gazebo"
+        if dest.parent.parent.exists():
+            shutil.rmtree(self.workroot / "pack_staged")   # 自有 workroot 字面路径
+        dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(staged, dest)
         shutil.rmtree(staged.parent.parent, ignore_errors=True)
         return {"ok": True, "staged": str(dest), "files": len(doc["files"]),
