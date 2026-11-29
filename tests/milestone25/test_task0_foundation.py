@@ -517,19 +517,24 @@ def test_phase27_blocked_occupies_batch_not_calls(p281_ledger):
         "batch_approved": 2}
     led.record(STAGE, task=1, batch_id=BATCH, ok=True, model="m",
                thread_id="t")
-    led.record(STAGE, task=1, batch_id=BATCH, ok=True, model="m",
-               thread_id="t")
-    # 第 3 次：2 blocked + 2 calls 将占满批次 2（blocked 占批次的核心断言；
-    # 本批先撞批次门，task1=60 任务门不参与）。
+    # L1-03（评审 2026-11-28）：record 在锁内复检三帽。批次占用语义下
+    # 「1 blocked + 1 call」已占满 approved=2，第 2 次 record 不再静默放行
+    # （旧实现只在下次 preflight 才拦，并发窗口可越帽）——record 自身即拒，
+    # 并以 null-seq blocked 行留痕。
+    with pytest.raises(GatewayPausedError):
+        led.record(STAGE, task=1, batch_id=BATCH, ok=True, model="m",
+                   thread_id="t")
+    # blocked 占批次的核心断言：被拒的 record 不占实呼、只占 blocked；
+    # 此时 preflight 同样拒绝（批次已满）。
     with pytest.raises(GatewayPausedError):
         led.preflight(STAGE, task=1, batch_id=BATCH)
     rows = _rows(p281_ledger["ledger"])
     ql.validate_ledger_rows(rows)
     summary = ql.ledger_summary(rows)
-    assert summary["call_rows"] == 2
-    assert summary["blocked_rows"] == 2
+    assert summary["call_rows"] == 1
+    assert summary["blocked_rows"] == 3   # 首次 preflight + 被拒 record + 事后 preflight
     assert summary["total_rows"] == 4
-    assert summary["batches"][BATCH] == {"calls": 2, "blocked": 2, "rows": 4}
+    assert summary["batches"][BATCH] == {"calls": 1, "blocked": 3, "rows": 4}
     # 暂停态写在 phase281 私有目录，全局 gateway_state 零写入。
     assert p281_ledger["pause_r0"].exists()
     assert not p281_ledger["global_pause"].exists()
