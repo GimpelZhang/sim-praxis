@@ -157,6 +157,11 @@ def judge(*, finalize: bool) -> dict:
         session_rows = [json.loads(line) for line in sp.read_text(encoding="utf-8").splitlines()
                         if line.strip()]
     sess = _sessions(session_rows)
+    started_ids = {r.get("session_id") for r in session_rows if r.get("kind") == "session_start"}
+    ended_ids = {r.get("session_id") for r in session_rows if r.get("kind") == "session_end"}
+    unclosed = sorted(started_ids - ended_ids)
+    if unclosed:
+        gaps.append(f"SESSION_UNCLOSED:{len(unclosed)}（有 start 无 end，用量未测）")
     if (rules or {}).get("session_hard_cap") and sess["sessions"] > rules["session_hard_cap"]:
         problems.append("SESSION_CAP_EXCEEDED")
     calls = QL.QuotaLedger.rsi_track()._call_rows()  # noqa: SLF001
