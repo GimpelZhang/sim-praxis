@@ -87,6 +87,9 @@ class QuestionExecutor(EngineeringExecutor):
         resp = json.loads(resp_path.read_text(encoding="utf-8")) if resp_path.is_file() else {}
         claims = []
         for row in hypothesis.get("claims", []):
+            # 只有宿主审计通过的主张才进验收面；被剔除/不可登记的主张如实归边界
+            if not row.get("research_ok") or row.get("verdict_source") != "host":
+                continue
             claims.append({"id": row["id"], "verdict": row["verdict"],
                            "verdict_source": row["verdict_source"],
                            "evidence": row["evidence"]})

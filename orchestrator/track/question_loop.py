@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol
 
+from orchestrator.track import acceptance as A
 from orchestrator.track.acceptance import Verdict, accept_question
 from orchestrator.track.engineering_loop import (STATE_BLOCKED, STATE_DONE,
                                                  STATE_FAILED, TrackTask)
@@ -173,6 +174,13 @@ class QuestionLoop:
                 break
             if res.first_failure is None:
                 res.first_failure = verdict.reasons[0] if verdict.reasons else "ACCEPT_REJECT"
+            # 宿主侧拒因（主张未审计/自报/无实证）actor 改写报告也修不了 →
+            # 不再烧会话重写答案（仪器/证据面问题，如实结案）。
+            host_side = {A.Q_SELF_REPORTED, A.Q_CLAIM_UNAUDITED, A.Q_NO_EMPIRICAL_CLAIM}
+            if set(verdict.reasons) <= host_side:
+                res.state = STATE_FAILED
+                res.acceptance = verdict.to_dict()
+                return res
             if attempt > self.max_repairs:
                 res.state = STATE_FAILED
                 res.acceptance = verdict.to_dict()

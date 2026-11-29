@@ -28,6 +28,7 @@ TOUCHPOINT_INSTRUCTIONS_TRACK = {
         "要求：① 在任务容器里跑；至少记录能证明真实步进的原始日志（step/iteration 计数、\n"
         "仿真时间或物理状态序列）；② 功能指标写入 `artifacts/official_sample/report.json`：\n"
         "{\"entry\": \"<脚本>\", \"exit_code\": 0, \"steps\": <int>, \"metrics\": {<name>: <number>},\n"
+        "（Gazebo 题：metrics 必须含 box_z_final、box_x_final、sim_time_s 三个键，单位 m/s）\n"
         " \"raw_logs\": [{\"path\": \"<相对路径>\", \"sha256\": \"<64 hex>\"}]}；\n"
         "③ 原始日志必须真实落盘（宿主会复算 sha 并核对 steps 与日志一致）；伪造/只有编译通过\n"
         "一律会被拒。④ 失败时把 stderr 落盘并在 response.json 写 ok=false 与首失败点。"),
