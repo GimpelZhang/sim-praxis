@@ -416,3 +416,40 @@ problems=0 gaps=2）。**推送状态（2026-11-18 用户指示）**：S0 的 14
 - 评审三签：executor / reviewer×3 轮（13 项→2 HIGH 回归→APPROVE_WITH_COMMENTS）/
   verifier（AC-01..18 现取数）；残尾：AST `mj_step` 可绕过、无逐点 host 仿真、
   headless 记账面缺口——三条转 S1。
+
+## Track 任务域（RSI-S2e，2026-11-29 立项；R2 换域轮）
+
+计划 `~/文档/RSI_S2e_Plan_detailed.md` v1.1（用户 2026-11-29 四项裁决：完成口径采用 /
+IsaacLab-Arena 后续要做 / 流体另立新预注册 / 授权新增 `abs_gt(δ)` 命题面），执行台账
+`~/文档/RSI_S2e_Plan_Complete.md`（与计划冲突以 Complete 为准）。分支 `rsi-track`，
+账套 **2914（`QuotaLedger.rsi_track()`）**：网关面帽 40、会话面帽 150（阶段 1 实测定稿进 LOCK）。
+本轮**不作 R2 主张**：先准入任务域、再首批实跑、只出读数。
+
+### 记分牌（2026-11-29 实测；更正 2026-11-25 的「无交付件」错误对账）
+
+`inputs/tracks/track_{1,2}_samples.txt` 共 12 项（T1 六 + T2 六）：
+**5 个条目有方案包（KB `solutions/` 共 6 个包）、7 个条目未做**。
+有包——T1-1 ManiSkill `track1_tools/01_maniskill_pushcube`；T1-2 MuJoCo
+`track1_tools/02_mujoco_contact_push`；T1-4 LIBERO `track1_tools/03_libero` +
+`04_libero_vla`（两个包）；T2-1 冰面 DR `track2_questions/01_ice_floor_humanoid_dr`；
+T2-2 LiDAR 雨雪雾 `track2_questions/02_lidar_weather`。
+未做——**T1-3 Gazebo、T1-5 RoboCasa、T1-6 IsaacLab-Arena、T2-3 软体、T2-4 千台孪生、
+T2-5 流体、T2-6 触觉**。
+计划 §1.1 正文「6 项有包、6 项未做」为算术笔误（与同节表格及 §7「5 个列表条目」矛盾），
+以表格为准（台账 D-01）。
+
+### 「完成」口径（用户 2026-11-29 批准）
+
+- **Track 1 一项完成** = 复现包过验收：环境指纹、可复现安装脚本、官方入门样例在干净容器里
+  达 A4（真实步进）/A5（功能指标）、隐藏变体不退化、宿主独立复跑一致、README；落
+  `solutions/track1_tools/NN_<slug>/`。
+- **Track 2 一项完成** = 答案报告过验收：题面每子问有回答；关键主张至少一个最小仿真实证
+  （研究闭环 + 独立复跑）；做不到的如实写边界；脚本落 `track2_questions/NN_<slug>/`，
+  知识文档入 `knowledge/` 须用户签收并登记 kb_pins。
+- 已有包 5 条目按**部分完成**进「补齐」队列，不推倒重做。
+
+### 边界
+
+Track 2 的流体（T2-5）**不继承** Task8 的 85% 目标/8 轮帽/旧证据——新实验须新预注册；
+Q1 冰面 DR 与 Task8 负结果保持只读。IsaacLab-Arena 本轮只探针登记前置条件，不下载安装。
+冻结面改动仅限用户授权的 `abs_gt(δ)` 命题面；δ/α/CI/旧判件不改。
