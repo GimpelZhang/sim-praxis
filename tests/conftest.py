@@ -85,11 +85,23 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    """container / milestone_closeout 裸跑 deselect（非 skip）：保持 CLAUDE.md 收尾命令仍只有两排除项。"""
+    """container / milestone_closeout / kb_integration 裸跑 deselect（非 skip）。
+
+    保持 CLAUDE.md 收尾命令仍只有两排除项（``-k "not test_04" -m "not paid"``）：
+    那些只能靠额外 ``-m "not kb_integration"`` 才不跑的用例，若只在体内
+    ``require_kb_integration()`` 自 skip，会先被**真实收集**——一旦漏写守卫
+    （评审 L5-01：5 个用例标记了 kb_integration 却不自 skip），裸跑就会
+    ``docker image inspect``、读活数据层、跑 ``check_solutions.py``，无数据的
+    机器上变假失败。这里与 container 同构，在收集期一次性 deselect，需显式
+    ``SIMPRAXIS_KB_INTEGRATION=1`` 才收集（体内 require_kb_integration 仍在场，
+    负责「活 KB/数据层缺失」的二次 skip）。
+    """
     gates = {
         "container": os.environ.get("SIMPRAXIS_CONTAINER") == "1",
         "milestone_closeout":
             os.environ.get("SIMPRAXIS_MILESTONE_CLOSEOUT") == "1",
+        "kb_integration":
+            os.environ.get("SIMPRAXIS_KB_INTEGRATION") == "1",
     }
     gated = {name for name, enabled in gates.items() if not enabled}
     if not gated:

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.agentic.wiring import parse_grant_strings
+from orchestrator.agentic.wiring import AgenticWiringError, parse_grant_strings
 from orchestrator.common.secrets import scan_text
 from scripts.phase25.walls import freeze_common as fc
 from scripts.phase25.walls import run_wall, spike_backend, verdict as V
@@ -303,13 +303,16 @@ def test_grant_fences_verbatim_in_both_gates():
 
 
 def test_grant_parsing_rejects_smuggles():
-    with pytest.raises(Exception):
+    # 逐条钉具体异常类型与文案（评审 L5-03）：裸 Exception 会把 IndexError/
+    # KeyError 也算「拒绝成功」，故改用 wiring 实际抛的 AgenticWiringError(=ValueError)
+    # 并 match 各拒绝分支的固定子串。
+    with pytest.raises(AgenticWiringError, match="argv 段不得为空"):
         parse_grant_strings(("run:",))       # 空 argv
-    with pytest.raises(Exception):
+    with pytest.raises(AgenticWiringError, match="argv 段不得为空"):
         parse_grant_strings(("run::rm",))    # 空 argv 段
-    with pytest.raises(Exception):
+    with pytest.raises(AgenticWiringError, match="非空字符串"):
         parse_grant_strings(("",))           # 空授予串
-    with pytest.raises(Exception):
+    with pytest.raises(AgenticWiringError, match="workdir 相对前缀"):
         parse_grant_strings(("write:../etc",))
     # 未知名（run_probe/recall/网络）一律不解析进表。
     gt = parse_grant_strings(FROZEN_GRANTS)

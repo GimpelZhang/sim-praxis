@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import stat
 from pathlib import Path
@@ -73,8 +74,13 @@ def _both_fail_s0() -> dict:
 def _write_s0(tmp_path: Path, doc: dict | None = None) -> Path:
     p = tmp_path / "stage0" / t8f.STAGE0_REPORT_NAME
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(doc or _good_s0(), ensure_ascii=False),
-                 encoding="utf-8")
+    # L2-06：报告须带来源绑定，且产物真实在场（相对路径按报告目录解析）。
+    art = p.parent / "probe.log"
+    art.write_text("stage0 fluid probe artifact\n", encoding="utf-8")
+    report = dict(doc or _good_s0())
+    report["probe_artifacts"] = {
+        art.name: hashlib.sha256(art.read_bytes()).hexdigest()}
+    p.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     return p
 
 

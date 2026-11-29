@@ -28,6 +28,9 @@ def _driver(tmp_path: Path, *, gate1=None, gate2=None, actor=None, runner=None,
         analyzer=fake_analyzer,
         confirmer=fake_confirmer,
         max_rejects_per_stage=max_rejects,
+        # S0 假 actor 的 claim 不含 host 可比 contrasts；G-CLAIM 默认开（L2-07），
+        # 此处显式关以保留 S0 骨架剧本语义。
+        claim_guard=False,
     )
     driver.actor_log = actor_log
     driver.batch_calls = batch_calls

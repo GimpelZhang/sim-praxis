@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
 import json
@@ -426,8 +427,12 @@ def test_whitepaper_artifact(tmp_path):
         with pytest.raises(GraphStateError):
             seam.validate_stage0_report(bad)
     load_p = tmp_path / "stage0_fluid_report.json"
-    load_p.write_text(json.dumps(_good_report(outcome="pbd_ok")),
-                      encoding="utf-8")
+    art = tmp_path / "fluid_probe.log"
+    art.write_text("stage0 fluid probe artifact\n", encoding="utf-8")
+    load_doc = _good_report(outcome="pbd_ok")
+    load_doc["probe_artifacts"] = {
+        art.name: hashlib.sha256(art.read_bytes()).hexdigest()}
+    load_p.write_text(json.dumps(load_doc), encoding="utf-8")
     assert seam.load_stage0_report(load_p)["outcome"] == "pbd_ok"
     with pytest.raises(GraphStateError):
         seam.load_stage0_report(tmp_path / "missing.json")

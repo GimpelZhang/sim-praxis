@@ -12,6 +12,7 @@ tour 执行，硬规则 10）；fake tour 目录只用 tmp_path 占位。
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -604,9 +605,13 @@ def test_stage0_report_schema(tmp_path, monkeypatch):
     with pytest.raises(probe.Stage0ReportError):
         probe.load_report(bad_path)
 
-    # 合法件经图接缝装载：schema/常量透传
+    # 合法件经图接缝装载：schema/常量透传（L2-06：须带来源绑定且产物在场）
     good_path = tmp_path / "stage0_compat_report.json"
-    good_path.write_text(json.dumps(report, ensure_ascii=False),
+    art = tmp_path / "compat_probe.log"
+    art.write_text("stage0 libero compat probe artifact\n", encoding="utf-8")
+    bound = dict(report, probe_artifacts={
+        art.name: hashlib.sha256(art.read_bytes()).hexdigest()})
+    good_path.write_text(json.dumps(bound, ensure_ascii=False),
                          encoding="utf-8")
     loaded = t7.load_stage0_report(good_path)
     assert loaded["schema"] == t7.STAGE0_SCHEMA

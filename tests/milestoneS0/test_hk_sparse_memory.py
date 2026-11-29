@@ -59,9 +59,10 @@ def test_archive_default_root_is_closed_data_layer(tmp_path, monkeypatch):
 
 
 def test_save_and_load_roundtrip_and_tamper_detection(tmp_path):
-    memory = SparseMemory()
+    # L2-10：save() 只允许落 Run 目录/闭源层——实例以 run_dir 构造，落其下。
+    memory = SparseMemory(run_dir=tmp_path / "run")
     memory.put("defects", {"d1": "non-manifold"})
-    path = memory.save(tmp_path / "sparse_state.json")
+    path = memory.save(tmp_path / "run" / "sparse_state.json")
     again = SparseMemory.load(path)
     assert again.get("defects") == {"d1": "non-manifold"}
     document = json.loads(path.read_text(encoding="utf-8"))

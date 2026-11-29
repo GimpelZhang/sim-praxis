@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import stat
@@ -105,11 +106,20 @@ def _ok_report(**overrides) -> dict:
     return report
 
 
+def _bind_probe_artifact(p: Path, report: dict) -> dict:
+    """L2-06：报告须带来源绑定，且产物真实在场（相对路径按报告目录解析）。"""
+    art = p.parent / "compat_probe.log"
+    art.write_text("stage0 libero compat probe artifact\n", encoding="utf-8")
+    report["probe_artifacts"] = {
+        art.name: hashlib.sha256(art.read_bytes()).hexdigest()}
+    return report
+
+
 def _write_stage0(tmp_path: Path, **overrides) -> Path:
     p = tmp_path / "stage0" / "stage0_compat_report.json"
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(_ok_report(**overrides), ensure_ascii=False),
-                 encoding="utf-8")
+    report = _bind_probe_artifact(p, _ok_report(**overrides))
+    p.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     return p
 
 
@@ -135,8 +145,8 @@ def _degraded_report() -> dict:
 def _write_stage0_degraded(tmp_path: Path) -> Path:
     p = tmp_path / "stage0" / "stage0_compat_report.json"
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(_degraded_report(), ensure_ascii=False),
-                 encoding="utf-8")
+    report = _bind_probe_artifact(p, _degraded_report())
+    p.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     return p
 
 

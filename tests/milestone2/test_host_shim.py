@@ -1279,6 +1279,51 @@ def test_regex_quartet_identical_to_g3_probe():
         assert getattr(task6_mod, name).flags == getattr(mod, name).flags, name
 
 
+# ---------------------------------------------------------------------------
+# L5-05（评审 2026-11-28）：上面 5 个 @_SKIP_NO_G3 / @_SKIP_NO_REHANG /
+# @_SKIP_NO_FROZEN_SPEC 用例依赖 git-ignored 操作件（/tmp 探针、rehang 脚本、
+# .omc handoff），fresh clone / CI 恒 skip，有效覆盖为零。下面这条用**合成夹具**
+# 在 CI 里复跑它们所依赖的正则/计数契约——不碰任何操作件，fresh clone 也有真实
+# 断言（探针在场时仍由上面两条做逐字比对）。
+# ---------------------------------------------------------------------------
+
+def test_g3_regex_contract_synthetic_ci_path():
+    """CI 路径（无 /tmp 探针也可跑）：复跑 G3 探针所依赖的四正则计数契约。
+
+    对 ``test_g3_postflight_offset_stop`` 的核心断言（torch=9 / idle=2、
+    A+B==0 → exit 3、末锚后 >8192B → STOP）用合成 stderr 给出等价判定。
+    """
+    from orchestrator.graph import task6 as task6_mod
+
+    # 仓内单一源（task6 模块）必须导出四正则（探针缺席时的替代锚）。
+    for name in ("BANNER_RE", "ATEXIT_RE", "ATEXIT_IDLE_RE", "FFMPEG_LINE_RE"):
+        assert hasattr(task6_mod, name), name
+    # 本文件四正则与 task6 模块逐字同一对（CI 里替代「与探针同一对」的比对）。
+    for name in ("BANNER_RE", "ATEXIT_RE", "ATEXIT_IDLE_RE", "FFMPEG_LINE_RE"):
+        assert globals()[name].pattern == getattr(task6_mod, name).pattern, name
+
+    # 契约计数：合成 9 banner / 9 torch / 2 idle。
+    tail = _rc0_tail()
+    assert len(task6_mod.BANNER_RE.findall(tail)) == 9
+    assert len(task6_mod.ATEXIT_RE.findall(tail)) == 9
+    assert len(task6_mod.ATEXIT_IDLE_RE.findall(tail)) == 2
+
+    # 零迁移（A+B==0）可由 ATEXIT_RE 的捕获组直接读出——探针 exit 3 的输入面。
+    zero = _rc0_tail(counters=(0, 0, 0))
+    groups = task6_mod.ATEXIT_RE.findall(zero)
+    assert len(groups) == 9
+    assert all(int(g[0]) + int(g[1]) == 0 for g in groups)
+
+    # offset-STOP 输入：末 torch 锚后 3100 CJK（9300B）> 8192B 字节闸 → STOP。
+    far = _rc0_tail(suffix="中" * 3100)
+    m_far = list(task6_mod.ATEXIT_RE.finditer(far))[-1]
+    assert len(far[m_far.start():].encode("utf-8")) > 8192
+    # 正常尾：末锚到结尾 < 8192B，不触发 STOP。
+    ok = _rc0_tail()
+    m_ok = list(task6_mod.ATEXIT_RE.finditer(ok))[-1]
+    assert len(ok[m_ok.start():].encode("utf-8")) < 8192
+
+
 # ===========================================================================
 # g1/g2 卫生：源码禁 genesis + GS_ENABLE_ZEROCOPY 等值透传
 # ===========================================================================

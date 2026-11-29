@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from orchestrator.common.runtime_paths import PhaseRootAliasedError
 from orchestrator.gateway.quota_ledger import (LEDGER_RSI_S0, RSI_S0_HARD_CAP,
                                                RSI_S0_NAMESPACE, QuotaError,
                                                QuotaLedger, write_approval)
@@ -54,6 +55,6 @@ def test_root_isolation_refuses_shared_root(tmp_path, monkeypatch):
     shared = tmp_path / "phase2_shared"
     monkeypatch.setenv("SIMPRAXIS_RSI_S0_ROOT", str(shared))
     monkeypatch.setenv("SIMPRAXIS_PHASE2_ROOT", str(shared))
-    with pytest.raises(Exception) as excinfo:
+    with pytest.raises(PhaseRootAliasedError, match="互异") as excinfo:
         QuotaLedger.rsi_s0()
     assert "互异" in str(excinfo.value) or "isolat" in str(excinfo.value).lower()

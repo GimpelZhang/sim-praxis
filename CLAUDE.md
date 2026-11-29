@@ -74,7 +74,9 @@ source scripts/00_env.sh                       # 凭据/路径注入，值不回
    ledger 记账、失败/发网前失败也占 seq、批次批准件落 `quota/approvals/`、完成时如实汇报
    用量等纪律不变。单测一律 monkeypatch 禁止真实联网，付费测试带 paid marker +
    `SIMPRAXIS_ALLOW_PAID=1` 首行守卫（test_04 已加双守卫，裸跑自动 skip 零触网；
-   收尾仍按纪律带两排除项），收尾跑 `pytest tests -q -k "not test_04" -m "not paid"`。读 ledger 先看 `ts_iso` 时区后缀
+   收尾仍按纪律带两排除项），收尾跑 `pytest tests -q -k "not test_04" -m "not paid and not kb_integration"`
+   （与「常用命令」段同一条；仅 `-m "not paid"` 会把标了 kb_integration 的用例拉去触活 docker/活数据层，
+   2026-11-29 评审 L5-01 已把 conftest 收集期闸补上，命令本身也统一）。读 ledger 先看 `ts_iso` 时区后缀
    （历史行 +0000/+0800 混写）。模型 ID 变更仍按规则 1 必须请示，本授权不含模型变更。
 3. **KB 三层分离纪律（Task0b 起；KB 仓公开、Apache-2.0）**：
    - **引擎层**（本仓）：不含解题脚本；只有 `orchestrator/solutions/` 解析器、

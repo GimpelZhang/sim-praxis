@@ -1,8 +1,8 @@
 """S2d 阶段1.1/1.2：DomainBrief v2（题面2因子 + 公开NC协议）与 fold⑥ answers_question 负控。"""
 import pytest
 
-from orchestrator.hk.design_space import (DomainBrief, answers_question,
-                                          VALID_PROPOSITIONS)
+from orchestrator.hk.design_space import (BriefError, DomainBrief,
+                                          answers_question, VALID_PROPOSITIONS)
 
 
 def _v2_brief():
@@ -75,7 +75,9 @@ def test_answers_question_missing_cell_rejected():
 
 
 def test_nc_protocol_incomplete_rejected():
-    with pytest.raises(Exception):
+    # 评审 L5-03：裸 Exception 会吞掉 IndexError/KeyError；钉死实际抛的
+    # BriefError 与 NC_PROTOCOL_INCOMPLETE code。
+    with pytest.raises(BriefError, match="NC_PROTOCOL_INCOMPLETE"):
         DomainBrief(brief_id="bad", question="q",
                     competing_explanations=({"id": "a", "desc": "x"}, {"id": "b", "desc": "y"}),
                     factor_axes=({"name": "f", "values": ["1", "2"], "scene_param": "p"},),

@@ -50,7 +50,10 @@ def _feed(monkeypatch, answers, *, eof_after=False):
 
 
 def _argv(db, *extra):
-    return ["--cli", "--db", str(db), "decide", "--thread", "t-cli", *extra]
+    # L2-02：pytest 的 stdin 非 TTY，break-glass 路径必须显式 --allow-non-tty
+    # 并落 operator 身份；旁路可用的前提由此逐条复验。
+    return ["--cli", "--db", str(db), "decide", "--thread", "t-cli",
+            "--allow-non-tty", "--operator", "ou_break_glass_test", *extra]
 
 
 # ---------- 1. 批准：空意见重问，原文落库（Gate1/Gate2 对称） ----------

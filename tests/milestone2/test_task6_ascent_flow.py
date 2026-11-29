@@ -376,7 +376,7 @@ def test_gate2_diff_card_wired_task6(tmp_path, monkeypatch):
         _wait_pending_card(gw, T6_THREAD, gate=gate)
         gw.store.mark_decided(
             T6_THREAD, gate, decision="approve", source="cli",
-            human_notes=notes)
+            human_notes=notes, operator_open_id="ou_break_glass_test")
         gw._set_event(T6_THREAD, gate)
         t.join(5)
         assert not t.is_alive(), f"Gate{gate} 接缝线程未退出"

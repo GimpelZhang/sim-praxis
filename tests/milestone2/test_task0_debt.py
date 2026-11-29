@@ -52,6 +52,13 @@ from tests.milestone1.test_agent_runner import (
 
 REPO = Path(__file__).resolve().parents[2]
 
+#: 冻结输入扩编的不可变父提交（评审 L5-04）。原先比 ``HEAD:{rel}``，一旦
+#: 扩展内容被提交进 HEAD，``new.startswith(old)`` 就退化为「自己是不是自己的
+#: 前缀」而恒真、失去约束力。此处钉死 task0 扩编提交（4a14fd9）的**父提交**
+#: 2d0fe6d（task1 输入固化、扩编前的原始 6 条），它永远指向旧版字节，
+#: 让「前 2 条未被改写」这一断言在提交后仍可判真假。
+BASELINE_PARENT_SHA = "2d0fe6dfbbfb3be0ee82fd3b0b293779a36df364"
+
 # ---------- 共享网关夹具（合成传输，0 触网） ----------
 
 DEFAULT_IDS = {
@@ -548,14 +555,19 @@ def test_freeze_inputs_extended():
     for e in t2:
         assert len(e["question"]) >= 20
 
-    # 前 2 条与 git HEAD 版本字节一致：旧文件去掉行尾空白行后必须是新文件的前缀
+    # 前 2 条与扩编前父提交字节一致：旧文件去掉行尾空白行后必须是新文件的前缀。
+    # 基线钉死不可变父提交 sha（非活 HEAD），断言才不会随提交自指恒真（L5-04）。
     for rel in ("inputs/tracks/track_1_samples.txt",
                 "inputs/tracks/track_2_samples.txt"):
-        old = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=REPO,
-                             capture_output=True, check=True).stdout.rstrip(b"\n")
+        old = subprocess.run(
+            ["git", "show", f"{BASELINE_PARENT_SHA}:{rel}"], cwd=REPO,
+            capture_output=True, check=True).stdout.rstrip(b"\n")
         new = (REPO / rel).read_bytes()
-        assert old, f"HEAD:{rel} 为空，前缀比较无意义"
-        assert new.startswith(old), f"{rel} 前 2 条与 HEAD 版本出现字节差异"
+        assert old, f"{BASELINE_PARENT_SHA}:{rel} 为空，前缀比较无意义"
+        assert len(old) < len(new), (
+            f"{rel} 未扩编（基线应与新文件后缀有实质差异，否则前缀断言空洞）")
+        assert new.startswith(old), (
+            f"{rel} 前 2 条与基线 {BASELINE_PARENT_SHA} 版本出现字节差异")
     # 首行标题保留
     assert (REPO / "inputs/tracks/track_1_samples.txt").read_text().splitlines()[0] \
         == "Track 1: tools"
@@ -1324,10 +1336,15 @@ def test_task6_cap_98_to_106_and_hard_cap_122_to_128_phase2():
     # PYGLFW_LIBRARY 直指包内 x11 libglfw.so 短路探针（断言 9+2 一字不动），
     # 冻结哈希平移到该终态实测 sha256（c112a745… → ba2fb372…），
     # prompts/证据包脚本两值一字不动；断言形状保持逐字节 sha256 硬钉。
+    # 2026-11-28 评审 L2-02（锁内适配，No Fake Approval）：_opinion_payload
+    # 对 source="cli" 且 operator_open_id 为空的意见 fail-loud（卡片/p2p
+    # 两通道不变）。该安全修复落在 task6.py 冻结件内，哈希随合法改动平移到
+    # 新终态实测 sha256（ba2fb372… → 392d44af…），prompts/证据包脚本两值
+    # 一字不动；断言形状保持逐字节 sha256 硬钉（最强形式，非放水）。
     repo_root = Path(__file__).resolve().parents[2]
     frozen = {
         "orchestrator/graph/task6.py":
-            "ba2fb3728c2d1001d0e516eb4713140ed25ec4beea0e2d97f8d58a677703dda7",
+            "392d44af6720b8a6346a6eb0faacf71f16ef98daf1cafa5511a41c38ec9a9889",
         "orchestrator/graph/task6_v2_prompts.py":
             "e8055fe3ed72ee6049e396e376b298fd36a783b12c82317e511ad72fb72f38d0",
         "scripts/milestone1/build_evidence_pack.py":

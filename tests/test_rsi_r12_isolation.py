@@ -60,12 +60,12 @@ def test_isolation_rejects_nesting_into_old_roots(r12_root, monkeypatch):
     # 把 R1.2 家族根放进 R1 家族根 → 任何写路径前即拒。
     monkeypatch.setenv("SIMPRAXIS_RSI_R12_ROOT", str(RP.rsi_r1_root()))
     monkeypatch.setenv("SIMPRAXIS_RSI_R12_CAMPAIGN", "cam1")
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(RP.PhaseRootAliasedError) as exc:
         RP.assert_rsi_r12_roots_isolated()
     assert "R1.2" in str(exc.value)
     # R1.2 家族根与 R1 家族根相同 → 同样拒
     monkeypatch.setenv("SIMPRAXIS_RSI_R12_ROOT", str(RP.rsi_r1_root()))
-    with pytest.raises(Exception):
+    with pytest.raises(RP.PhaseRootAliasedError, match="互异且互不嵌套"):
         RP.assert_rsi_r12_roots_isolated()
 
 
@@ -107,6 +107,6 @@ def test_symlinked_campaign_into_old_root_rejected(r12_root, tmp_path, monkeypat
     link.symlink_to(old, target_is_directory=True)
     monkeypatch.setenv("SIMPRAXIS_RSI_R12_ROOT", str(r12_root))
     monkeypatch.setenv("SIMPRAXIS_RSI_R12_CAMPAIGN", "evil")
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(RP.PhaseRootAliasedError) as exc:
         RP.assert_rsi_r12_roots_isolated()
     assert "R1.2" in str(exc.value)

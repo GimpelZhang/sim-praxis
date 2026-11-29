@@ -37,7 +37,8 @@ class _SeqActor:
 def test_valid_first_try_ready():
     a = _SeqActor([_good_design()])
     r = run_design(_BRIEF, a, pilot_effect=lambda d: 0.5,
-                   discriminability=lambda d: {"min_pair_diff": 0.01, "variants": ["w"]})
+                   discriminability=lambda d: {"min_pair_diff": 0.01, "variants": ["w"]},
+                   allow_missing_nc=True)
     assert r.status == "DESIGN_READY"
     assert r["repairs"] == 0
     assert r["spec"]["plan_sha256"]
@@ -50,7 +51,8 @@ def test_invalid_then_repair_ready():
     bad = _good_design(); bad["conditions"][0]["factors"]["x"] = "OUT"  # 界外
     a = _SeqActor([bad, _good_design()])
     r = run_design(_BRIEF, a, pilot_effect=lambda d: 0.5,
-                   discriminability=lambda d: {"min_pair_diff": 0.01})
+                   discriminability=lambda d: {"min_pair_diff": 0.01},
+                   allow_missing_nc=True)
     assert r.status == "DESIGN_READY"
     assert r["repairs"] == 1
     assert r["gate_reports"][0]["code"] == "DESIGN_OUT_OF_SPACE"
@@ -62,7 +64,8 @@ def test_always_invalid_not_ready_one_round_limit():
     bad = _good_design(); bad["conditions"][0]["factors"]["x"] = "OUT"
     a = _SeqActor([bad, bad, bad])  # 1 提议 + 2 修复
     r = run_design(_BRIEF, a, pilot_effect=lambda d: 0.5,
-                   discriminability=lambda d: {"min_pair_diff": 0.01}, max_repair=2)
+                   discriminability=lambda d: {"min_pair_diff": 0.01}, max_repair=2,
+                   allow_missing_nc=True)
     assert r.status == "DESIGN_NOT_READY"
     assert r["repairs"] == 2
     assert len(r["gate_reports"]) == 3
@@ -70,7 +73,8 @@ def test_always_invalid_not_ready_one_round_limit():
 
 def test_pilot_weak_rejected():
     a = _SeqActor([_good_design(), _good_design(), _good_design()])
-    r = run_design(_BRIEF, a, pilot_effect=lambda d: 0.0001, delta=0.001)
+    r = run_design(_BRIEF, a, pilot_effect=lambda d: 0.0001, delta=0.001,
+                   allow_missing_nc=True)
     assert r.status == "DESIGN_NOT_READY"
     assert r["gate_reports"][0]["code"] == "DESIGN_PILOT_WEAK"
 
@@ -78,7 +82,8 @@ def test_pilot_weak_rejected():
 def test_non_discriminative_rejected_and_private_carries_worlds():
     a = _SeqActor([_good_design(), _good_design(), _good_design()])
     r = run_design(_BRIEF, a, pilot_effect=lambda d: 0.5,
-                   discriminability=lambda d: {"min_pair_diff": 0.0, "variants": ["v_weak", "v_strong"]})
+                   discriminability=lambda d: {"min_pair_diff": 0.0, "variants": ["v_weak", "v_strong"]},
+                   allow_missing_nc=True)
     assert r.status == "DESIGN_NOT_READY"
     assert r["gate_reports"][0]["code"] == "DESIGN_NON_DISCRIMINATIVE"
     # 世界变体只进 private（审查者通道），public 不得含 variants 数值

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.rsi_r1 import calibration as CAL
+from orchestrator.rsi_r1 import experiments as E
 from orchestrator.rsi_r1 import metrics as M
 from orchestrator.rsi_r1 import rubric as R
 from orchestrator.rsi_r1 import scenes as S
@@ -105,11 +106,10 @@ def test_calibration_book_counts_a_settle_steps(tmp_path):
     spec_a = next(s for s in CAL.specs_for_matrix(CAL.calibration_matrix())
                   if s.study_id == "A")
     cap = spec_a.nsteps + CAL.P.A_SETTLE_STEPS - 1
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(E.ExperimentError, match="RESOURCE_EXCEEDED") as exc:
         CAL.CalibrationBook(max_runs=10, max_steps=cap).reserve(spec_a)
     assert "RESOURCE_EXCEEDED" in str(exc.value)
     # 同帽下普通 ResourceBook 会放行——差异正是整定步
-    from orchestrator.rsi_r1 import experiments as E
     E.ResourceBook(max_runs=10, max_steps=cap).reserve(spec_a)
     book = CAL.CalibrationBook(max_runs=10, max_steps=10_000_000)
     book.reserve(spec_a)
