@@ -149,12 +149,13 @@ class EngineeringExecutor:
             if not str(p).startswith(str(base)) or not p.is_file():
                 continue
             if _sha(p) == item.get("sha256"):
-                logs.append({"path": item["path"], "sha256": item["sha256"]})
+                logs.append({"path": item["path"], "sha256": item["sha256"],
+                             "_abs": str(p)})
         report["raw_logs"] = logs
         steps = int(report.get("steps") or 0)
         blob = ""
         for item in logs:
-            blob += (art / item["path"]).read_text(encoding="utf-8", errors="ignore")
+            blob += Path(item["_abs"]).read_text(encoding="utf-8", errors="ignore")
         # 真实步进外观：日志里出现 ≥0.9×steps 的迭代/步数，或 sim_time
         seen = any(tok.isdigit() and steps and int(tok) >= 0.9 * steps
                    for tok in blob.replace(",", " ").split())
