@@ -549,7 +549,10 @@ def rehearse_gates(report_dir: Path) -> dict:
             gate1_hook=lambda card: GateDecision(approved=True),
             gate2_hook=gate2, actor=fake_actor([]),
             evidence_root=evidence, batch_runner=fake_batch_runner,
-            analyzer=fake_analyzer, confirmer=fake_confirmer)
+            analyzer=fake_analyzer, confirmer=fake_confirmer,
+            # 排练门硬编码 approved=True，非真人——显式标 autonomous 红印。
+            gate_source="autonomous",
+            claim_guard=False)  # 假 actor claim 无 host 可比 contrasts（L2-07 默认开）
 
     # ① approve 一次通过
     scripts["approve"] = driver(lambda card, sid: GateDecision(approved=True))\
@@ -578,7 +581,8 @@ def rehearse_gates(report_dir: Path) -> dict:
                        gate2_hook=lambda card, sid: GateDecision(True),
                        actor=fake_actor([]), evidence_root=evidence,
                        batch_runner=batch, analyzer=fake_analyzer,
-                       confirmer=fake_confirmer)
+                       confirmer=fake_confirmer, gate_source="autonomous",
+                       claim_guard=False)
     scripts["gate1_no_fake_approval"] = {"outcome": d.run_campaign({"goal": "x"},
                                                                    {"s1": spec()}),
                                          "batch_calls": calls["batch"]}

@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from orchestrator.common.fsutil import atomic_write_text
 from orchestrator.hk.design_runner import run_design
 from orchestrator.rsi_bridge.physics_service import PhysicsService
 
@@ -61,7 +62,10 @@ def run_controls() -> dict:
         nc, pe = make_callbacks(svc, brief, n_block=2)
         # 正控
         d = _designs_for(brief)
-        r = run_design(brief, lambda n, c, v, dd=d: dd, nc_check=nc, pilot_effect=pe, delta=delta)
+        # S2d 无 regime 世界可比：判别力折由调用方显式 opt-out（结果件记
+        # discriminability=skipped_by_caller），不再静默跳过（L2-05）。
+        r = run_design(brief, lambda n, c, v, dd=d: dd, nc_check=nc, pilot_effect=pe,
+                       delta=delta, allow_missing_discriminability=True)
         report["positive"][bid] = {"status": r.status, "tw": brief.true_world,
                                    "gates": [g["code"] for g in r["gate_reports"]]}
         # 负控：退化 NC + 缺 NC，须被拒（非 DESIGN_READY）
@@ -93,8 +97,12 @@ def main() -> int:
         print(f"  {bid}: 退化NC拒={v['degenerate_nc_rejected']}({v['degenerate_code']}) "
               f"缺NC拒={v['missing_nc_rejected']}({v['missing_code']})")
     all_ok = pos_ok == n and neg_ok == n
-    Path("/mnt/artifacts/simpraxis/s2d_positive_controls.json").write_text(
-        json.dumps(rep, ensure_ascii=False, indent=2, default=str))
+    # L4-09：证据件落 /mnt 也走原子写 + 0600（同 lane 其他证据件口径）。
+    out = Path("/mnt/artifacts/simpraxis/s2d_positive_controls.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        out, json.dumps(rep, ensure_ascii=False, indent=2, default=str) + "\n",
+        mode=0o600)
     print(f"正控+负控全过：{all_ok}（不进付费除非 True）")
     return 0 if all_ok else 2
 

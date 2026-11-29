@@ -66,10 +66,14 @@ class BudgetTracker:
     verify_repair_tail_rounds: int = 0
     tail_granted: bool = False
     born_at_round: Optional[int] = None
+    # L2-08 返工：最近一次实呼的真实输入 token（发前钳 max_tokens 的输入估计；
+    # 0 = 尚未实呼）。在 add_usage 里随每次实呼更新。
+    last_input_tokens: int = 0
 
     def __post_init__(self) -> None:
         for name in ("step_cap", "token_cap", "round_cap",
-                     "verify_repair_tail_rounds", "tool_step_cap"):
+                     "verify_repair_tail_rounds", "tool_step_cap",
+                     "last_input_tokens"):
             value = getattr(self, name)
             if type(value) is not int or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} 必须是非负整数")
@@ -151,16 +155,53 @@ class BudgetTracker:
             raise CapExceeded(kind, f"coding 轮帽耗尽：{self.rounds_used}/{cap}")
         self.rounds_used += 1
 
-    def add_usage(self, input_tokens: int, output_tokens: int) -> None:
+    def projected_tokens(self, input_tokens: int, output_tokens: int) -> int:
+        """本次用量计入后的累计 token 投影（发前判帽 / 审查可读）。
+
+        L2-08：把投影值显式暴露，发前可用它判断是否会越帽。
+        """
         if type(input_tokens) is not int or type(output_tokens) is not int:
             # None 由调用方先过滤；布尔同理拒绝（与 callcache 同严口径）。
             raise ValueError("usage token 必须是 int")
         if input_tokens < 0 or output_tokens < 0:
             raise ValueError("usage token 不允许负数")
-        if self.token_cap:
-            projected = self.tokens_used + input_tokens + output_tokens
-            if projected > self.token_cap:
-                raise CapExceeded(
-                    KIND_TOKEN_CAP,
-                    f"token 帽将被突破：{projected}/{self.token_cap}")
-        self.tokens_used += input_tokens + output_tokens
+        return self.tokens_used + input_tokens + output_tokens
+
+    def remaining_tokens(self) -> int:
+        """帽内剩余 token；无帽返回 -1（不限）。"""
+        if not self.token_cap:
+            return -1
+        return max(0, self.token_cap - self.tokens_used)
+
+    def clamp_max_tokens(self, requested_max_tokens: int,
+                         input_tokens: int = 0) -> int:
+        """发前把 ``max_tokens`` 钳到帽内剩余（L2-08：抑制无界越界）。
+
+        无 ``token_cap`` 时原样返回；有帽时返回
+        ``min(requested, cap - used - input)``（至少 1）。已无余量仍返回 1，
+        由 :meth:`add_usage` 的 post-hoc 判据收口——不静默放宽帽。
+        """
+        if type(requested_max_tokens) is not int or requested_max_tokens < 1:
+            raise ValueError("requested_max_tokens 必须是正整数")
+        if not self.token_cap:
+            return requested_max_tokens
+        headroom = self.token_cap - self.tokens_used - max(0, int(input_tokens))
+        if headroom <= 0:
+            return 1
+        return min(requested_max_tokens, max(1, headroom))
+
+    def add_usage(self, input_tokens: int, output_tokens: int) -> None:
+        """**post-hoc** 记账：调用返回后按真实 usage 累加并判帽。
+
+        L2-08：本方法是**事后**检查——越界的那次调用已经发生，这里只能拦后续
+        调用。发前若需硬封顶，调用方应先用 :meth:`clamp_max_tokens` 把
+        ``max_tokens`` 钳到剩余帽内，使投影 ``<= token_cap`` 尽可能成立。
+        到帽不做部分记账（终局 run 不允许半截计数）。
+        """
+        projected = self.projected_tokens(input_tokens, output_tokens)
+        self.last_input_tokens = input_tokens
+        if self.token_cap and projected > self.token_cap:
+            raise CapExceeded(
+                KIND_TOKEN_CAP,
+                f"token 帽将被突破：{projected}/{self.token_cap}")
+        self.tokens_used = projected

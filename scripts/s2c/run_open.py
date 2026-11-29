@@ -157,6 +157,7 @@ def run_brief(bid: str, brief, *, fake: bool, ledger, campaign_root) -> dict:
         batch_runner=default_batch_runner, analyzer=default_analyzer,
         confirmer=default_confirmer, claim_guard=True,
         harness=("v0" if fake else "v2"), touchpoint_budget=3, diagnose_budget=2,
+        gate_source="autonomous",
         nc_sensitivity={"detected": True, "evidence": "G-DESIGN 判别力+NC 回调已过"})
     outcome = driver.run_campaign({"goal": bid}, {study: spec})
     stage = (outcome.get("stages") or {}).get(study, {})

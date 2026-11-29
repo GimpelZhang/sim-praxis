@@ -103,7 +103,8 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
         base = HeadlessActor(runner, evidence_root=label, host_label=f"{bid}-{arm}")
         fe = _frontend_actor(base, label, brief)
     from orchestrator.hk.design_runner import run_design
-    res = run_design(brief, fe, nc_check=nc, pilot_effect=pe, delta=delta)
+    res = run_design(brief, fe, nc_check=nc, pilot_effect=pe, delta=delta,
+                     allow_missing_discriminability=True)
     rec = {"schema": "simpraxis.s2d.confirm_trial.v1", "brief_id": bid,
            "arm": arm, "true_world": brief.true_world, "status": res.status,
            "repairs": res["repairs"], "gate_reports": res["gate_reports"],
@@ -129,6 +130,7 @@ def run_one(bid, brief, *, arm, harness, ledger, root, fake: bool) -> dict:
         evidence_root=label, batch_runner=default_batch_runner,
         analyzer=default_analyzer, confirmer=default_confirmer, claim_guard=True,
         harness=("v0" if fake else arm), touchpoint_budget=3, diagnose_budget=2,
+        gate_source="autonomous",
         nc_sensitivity={"detected": True, "evidence": "G-DESIGN 六折已过"})
     outcome = driver.run_campaign({"goal": label}, {study: spec})
     stage = (outcome.get("stages") or {}).get(study, {})

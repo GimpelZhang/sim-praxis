@@ -51,6 +51,7 @@ def run_pool() -> int:
             actor=actor, evidence_root=label_dir,
             batch_runner=default_batch_runner, analyzer=default_analyzer,
             confirmer=default_confirmer, claim_guard=True, harness="v2",
+            gate_source="autonomous",
             touchpoint_budget=3, diagnose_budget=2, nc_sensitivity=nc_sensitivity)
         # spec 由 task 构建（沿用 S2b 的 study 字段）
         study = {"C_collision_rebound": "C_N", "D_forced_vibration": "D_N",

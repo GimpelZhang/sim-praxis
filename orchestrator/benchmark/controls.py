@@ -243,7 +243,12 @@ def run_controls(*, out_root: "str | Path | None" = None,
         "generated_at": _now(),
         "count": len(golden_rows),
         "rows": golden_rows,
-        "all_passed": all(row["passed"] for row in golden_rows),
+        # 评审 L4-05：空集上 ``all([])`` 恒真 = 「未执行即通过」。与 mutation
+        # 同口径改为三态（True/False/None）+ ``partial_skip`` 标记；下游 ``bool()``
+        # 一律把 None 当未通过。
+        "all_passed": (all(row["passed"] for row in golden_rows)
+                       if golden_rows else None),
+        "partial_skip": "golden" if not golden_rows else None,
     }
     report.negatives = {
         "schema": SCHEMA_NEGATIVE,
@@ -251,7 +256,9 @@ def run_controls(*, out_root: "str | Path | None" = None,
         "count": len(negative_rows),
         "rejected": sum(1 for row in negative_rows if row["rejected"]),
         "rows": negative_rows,
-        "all_passed": all(row["rejected"] for row in negative_rows),
+        "all_passed": (all(row["rejected"] for row in negative_rows)
+                       if negative_rows else None),
+        "partial_skip": "negatives" if not negative_rows else None,
     }
     report.mutations = {
         "schema": SCHEMA_MUTATION,

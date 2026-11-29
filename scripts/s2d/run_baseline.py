@@ -98,7 +98,8 @@ def run_brief(bid, brief, *, fake, ledger, root) -> dict:
         base = HeadlessActor(runner, evidence_root=label, host_label=bid)
         fe = _frontend_actor(base, label, brief)
     from orchestrator.hk.design_runner import run_design
-    res = run_design(brief, fe, nc_check=nc, pilot_effect=pe, delta=delta)
+    res = run_design(brief, fe, nc_check=nc, pilot_effect=pe, delta=delta,
+                     allow_missing_discriminability=True)
     rec = {"brief_id": bid, "true_world": brief.true_world, "status": res.status,
            "repairs": res["repairs"], "gate_reports": res["gate_reports"]}
     if res.status != "DESIGN_READY":
@@ -118,6 +119,7 @@ def run_brief(bid, brief, *, fake, ledger, root) -> dict:
         actor=_loop_actor(base), evidence_root=label, batch_runner=default_batch_runner,
         analyzer=default_analyzer, confirmer=default_confirmer, claim_guard=True,
         harness=("v0" if fake else "v2"), touchpoint_budget=3, diagnose_budget=2,
+        gate_source="autonomous",
         nc_sensitivity={"detected": True, "evidence": "G-DESIGN 六折已过"})
     outcome = driver.run_campaign({"goal": bid}, {study: spec})
     stage = (outcome.get("stages") or {}).get(study, {})

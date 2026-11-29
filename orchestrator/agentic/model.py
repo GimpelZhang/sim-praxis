@@ -287,6 +287,21 @@ def build_gateway_model(gateway: Any, *, stage: str = STAGE,
     calls: list[dict[str, Any]] = []
     counters = {"cache_hits": 0, "supplier_errors": 0, "empty_responses": 0}
 
+    def effective_max_tokens() -> int:
+        """L2-08 发前封顶：有 token_cap 时把 max_tokens 钳到帽内剩余。
+
+        无 ``token_cap``（默认）时原样返回，行为逐字不变；有帽时钳值随本轮的
+        ``tokens_used`` 变化，指纹与实呼必须用同一个值，避免"参数不同却撞
+        同一缓存键"。已无余量时 clamp 返回 1，仍由 ``add_usage`` 的 post-hoc
+        判据收口（不静默放宽帽）。
+        """
+        if budget is None or not getattr(budget, "token_cap", 0):
+            return max_tokens
+        # L2-08 返工：输入侧也要计入——用最近一次实呼的真实输入 token 作估计，
+        # 否则只封顶输出、投影仍可能越帽。
+        return budget.clamp_max_tokens(
+            max_tokens, input_tokens=getattr(budget, "last_input_tokens", 0))
+
     def fingerprint(*, scratchpad_text: str = "", prompt_extra: str = ""
                     ) -> tuple[str, str]:
         if cache_version == CACHE_VERSION_LEGACY and (scratchpad_text
@@ -301,7 +316,7 @@ def build_gateway_model(gateway: Any, *, stage: str = STAGE,
             stage=stage, model=model_id,
             system_prompt=system_prompt, task=task_text,
             round_idx=round_no, prefix_hex=prefix,
-            max_tokens=max_tokens, temperature=temperature,
+            max_tokens=effective_max_tokens(), temperature=temperature,
             thinking=thinking, version=cache_version,
             scratchpad_sha256=(sha256_text(scratchpad_text) if is_v3 else ""),
             scratchpad_chars=(len(scratchpad_text) if is_v3 else 0),
@@ -325,7 +340,7 @@ def build_gateway_model(gateway: Any, *, stage: str = STAGE,
         try:
             text, usage = gateway.call(
                 stage, payload,
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens(),
                 temperature=temperature,
                 timeout=timeout_s,
                 thinking=thinking)

@@ -29,7 +29,7 @@ from . import skills as skills_mod  # 相对导入写成包内引用：milestone
 
 __all__ = ["GateDecision", "DriverResult", "ResearchDriver",
            "TouchpointBudgetExceeded", "GATE2_MAX_REJECTS_PER_STAGE",
-           "GATE1_MAX_REJECTS", "DIAGNOSE_BUDGET"]
+           "GATE1_MAX_REJECTS", "DIAGNOSE_BUDGET", "public_view"]
 
 GATE2_MAX_REJECTS_PER_STAGE = 2
 GATE1_MAX_REJECTS = 2
@@ -45,6 +45,24 @@ def _require_mapping_dict(value: Any, what: str) -> Mapping[str, Any]:
 
 class TouchpointBudgetExceeded(RuntimeError):
     """System 2 触点超过每研究 4 次预算（设计族 §1 触点预算）。"""
+
+
+#: L2-11：触点 ``_ctx`` 白名单投影——只有显式登记的公开键才进 actor 可见面，
+#: 新增私有键默认被剔除（旧黑名单实现会让新私有键静默外泄）。
+_PUBLIC_CTX_KEYS = (
+    "stage_id", "run_idx", "run_dir", "evidence_root", "observations_root",
+    "fresh_root", "batch_id", "registered_plan_sha256", "diagnose",
+)
+
+
+def public_view(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    """把 driver 内部 ctx 投影为 actor 可见的公开面（白名单制）。
+
+    审计教训（L2-11）：黑名单剔除私有键时，任何新增私有键默认外泄；白名单后
+    未登记键一律不进触点。``assignment_salt / registered_spec / nc_sensitivity /
+    driver`` 等私有面不在白名单，恒不外发。
+    """
+    return {key: ctx[key] for key in _PUBLIC_CTX_KEYS if key in ctx}
 
 
 @dataclass
@@ -64,6 +82,10 @@ class DriverResult:
     claim: Mapping[str, Any] | None = None
     rejects: dict[str, int] = field(default_factory=dict)
     detail: str = ""
+    # L2-03：门来源红印。gate_source=="autonomous" 时 gate_bypassed=True，
+    # 明示本次通过未经真人 Gate 背书（campaign 脚本显式声明）。
+    gate_bypassed: bool = False
+    gate_source: str = "human"
 
 
 class ResearchDriver:
@@ -80,15 +102,24 @@ class ResearchDriver:
                  budget_remaining: int = 10_000,
                  touchpoint_budget: int = TOUCHPOINT_BUDGET,
                  max_rejects_per_stage: int = GATE2_MAX_REJECTS_PER_STAGE,
-                 claim_guard: bool = False,
+                 claim_guard: bool = True,
                  diagnose_budget: int = DIAGNOSE_BUDGET,
                  assignment_salt: str | None = None,
                  harness: str = "v0",
-                 nc_sensitivity: "Mapping[str, Any] | None" = None):
+                 nc_sensitivity: "Mapping[str, Any] | None" = None,
+                 gate_source: str = "human",
+                 require_human_gate: bool = False):
         # S2d R2：v3 臂 = v2 语义 + 候选变异面（仅模板/工具差异），故此标签在
         # 驱动层与 v2 同义；两臂驱动行为必须逐字节一致（反混淆铁律）。
         if harness not in ("v0", "v1", "v2", "v3"):
             raise ValueError(f"harness 必须是 v0/v1/v2/v3，收到 {harness!r}")
+        # L2-03：门来源必须显式二分。autonomous = 机器/回放门（无真人逐条背书），
+        # human = 真人门（飞书卡等）。require_human_gate 时非 human 来源的
+        # "无 ref 批准"一律拒（见 run_stage / run_campaign）。
+        if gate_source not in ("human", "autonomous"):
+            raise ValueError(f"gate_source 必须是 human/autonomous，收到 {gate_source!r}")
+        self.gate_source = gate_source
+        self.require_human_gate = bool(require_human_gate)
         self.harness = harness
         self.nc_sensitivity = (dict(nc_sensitivity)
                                if isinstance(nc_sensitivity, Mapping) else None)
@@ -101,8 +132,12 @@ class ResearchDriver:
         self.rejects: dict[str, int] = {}
         self.touchpoints_used = 0
         self.diagnose_used = 0
-        # S1 生产链开启 G-CLAIM（自报 vs host 复算逐字段）；S0 骨架的假 actor 由
-        # 里程碑测试显式关着——S1 的 AC-17 负控覆盖「不符即 CLAIM_INVALID」。
+        # L2-01 返工：G-SEND-ONCE 的发送槽集合（带 run 维度）与 G-FREEZE 的
+        # K6 冻结点（K6 输出的 analysis_sha256）。
+        self._sent_slots: set[str] = set()
+        self._frozen_analysis_sha: str | None = None
+        # 默认开启 G-CLAIM（自报 vs host 复算逐字段，L2-07）：新调用方遗漏即会
+        # 失去复核，故默认必须开；S0 骨架的假 actor 在测试里显式传 False。
         self.claim_guard = bool(claim_guard)
         self.diagnose_budget = int(diagnose_budget)
         # 评审 MEDIUM：block 分配的 host 私有 salt（run_study 以 os.urandom 生成并落
@@ -113,11 +148,37 @@ class ResearchDriver:
         self._direction_reviser = direction_reviser
         self._raw_actor = actor
         self._counted_actor = self._actor(actor)
+        # L2-04：付费/物理动作后按真实动作递减预算（否则 G-BUDGET 恒真）。
+        self._counted_batch = self._budget_wrapped(batch_runner)
+        self._counted_confirmer = self._budget_wrapped(confirmer)
         self.skills = skills_mod.build_skills(actor=self._counted_actor,
-                                              batch_runner=batch_runner,
-                                              analyzer=analyzer, confirmer=confirmer)
+                                              batch_runner=self._counted_batch,
+                                              analyzer=analyzer,
+                                              confirmer=self._counted_confirmer)
 
     # —— System 2 触点（计数 + 预算）——
+    def _spend(self, cost: int = 1) -> None:
+        """扣减本研究的剩余动作预算（unit=1 个付费/物理逻辑动作）。
+
+        L2-04：旧实现 ``budget_remaining`` 从不递减，G-BUDGET 因默认 10000 恒真；
+        每次 actor（付费）/ batch_runner / confirmer（物理）动作后调用本方法，
+        使其能真实触达 ``required_actions`` 下界（真实共享帽仍在 quota_ledger）。
+        """
+        step = cost if type(cost) is int and not isinstance(cost, bool) and cost > 0 else 1
+        self.budget_remaining = max(0, self.budget_remaining - step)
+
+    def _budget_wrapped(self, fn):
+        """包装物理动作入口：调用后扣减预算，其余签名透传。"""
+        if fn is None:
+            return None
+
+        def counted(*args, **kwargs):
+            result = fn(*args, **kwargs)
+            self._spend(1)
+            return result
+
+        return counted
+
     def _actor(self, actor):
         if actor is None:
             return None
@@ -128,12 +189,16 @@ class ResearchDriver:
                     raise TouchpointBudgetExceeded(
                         f"诊断触点预算 {self.diagnose_budget} 已用尽（试图 {name}）")
                 self.diagnose_used += 1
-                return actor(name, contract, value)
+                result = actor(name, contract, value)
+                self._spend(1)
+                return result
             if self.touchpoints_used >= self.touchpoint_budget:
                 raise TouchpointBudgetExceeded(
                     f"触点预算 {self.touchpoint_budget} 已用尽（试图 {name}）")
             self.touchpoints_used += 1
-            return actor(name, contract, value)
+            result = actor(name, contract, value)
+            self._spend(1)
+            return result
 
         return counted
 
@@ -155,12 +220,9 @@ class ResearchDriver:
         """
         if not isinstance(value, Mapping):
             return value
-        # 私有面不外泄：driver 对象、block 分配 salt、登记 spec 与 host 校准件
-        # 不进入 actor 可见的 _ctx。
-        safe = {k: v for k, v in ctx.items()
-                if k not in ("driver", "assignment_salt", "registered_spec",
-                             "nc_sensitivity")}
-        return dict(value, _ctx=safe)
+        # 私有面不外泄：白名单投影只放公开键（driver 对象、block 分配 salt、
+        # 登记 spec 与 host 校准件等私有键不进 actor 可见的 _ctx）。
+        return dict(value, _ctx=public_view(ctx))
 
     def _record(self, run_dir: Path, name: str, payload: Any) -> str:
         path = run_dir / name
@@ -168,15 +230,117 @@ class ResearchDriver:
         atomic_write_text(path, text, mode=0o600)
         return path.name
 
+    # —— 守卫对账（L2-01）：声明即执行 / 未物化即记 deferred ——
+    #: 已在显式调用点 enforce 的 (技能键, 守卫) 对；通用循环不再重复执行。
+    _EXPLICIT_GUARD_PAIRS = frozenset({("K0", "G-PREREG"), ("K3", "G-BUDGET")})
+    #: 通用循环可在该技能点用**已物化**的 ctx 字段 enforce 的守卫。
+    _MATERIALIZED_GUARDS = {
+        "K1": frozenset({"G-PREREG"}),
+        "K2": frozenset({"G-BUDGET"}),
+    }
+    #: 现状：G-SEND-ONCE（K3/K7）与 G-FREEZE（K6/K7）已物化并执行期 enforce；
+    #: G-BYTES（K4）与 G-NOPROG（K5）仍 deferred——driver 运行面确实不持有
+    #: request_bytes/registered_request_sha256（K4）与 round_no_new_info（K5），
+    #: 强行造值只会误伤。故「已物化 2 / 未物化 2」，未物化者带原因记账。
+    _DEFERRED_GUARD_REASONS = {
+        "G-BYTES": "driver 运行面不持有登记请求字节/私有哨兵（request_bytes / "
+                   "registered_request_sha256 未物化）：字节审计由 K4 触点侧的登记面承担",
+        "G-NOPROG": "driver 运行面不维护逐轮无进展计数（round_no_new_info 未物化）："
+                    "K4↔K5 环在单次 K 链内只跑一轮，无逐轮计数可判",
+    }
+
+    @staticmethod
+    def _declared_guards(skill) -> list[str]:
+        meta = skill.descriptor.metadata or {}
+        return list(meta.get("guards") or [])
+
+    @staticmethod
+    def _send_slot(stage_id: str, run_idx: int, key: str) -> str:
+        """一次性发送槽：带 run 维度，打回重跑（新 run_idx）不误伤。"""
+        return f"{stage_id}:{run_idx}:{key}"
+
+    def _freeze_ctx(self, key: str, stage_id: str, value: Any) -> GuardCtx:
+        """构造 G-FREEZE 的 ctx：K7 输入的分析程序标识须与 K6 冻结点一致。"""
+        if key != "K7" or self._frozen_analysis_sha is None:
+            return GuardCtx(stage=stage_id, frozen=False)
+        current = value.get("analysis_sha256") \
+            if isinstance(value, Mapping) else None
+        mutation = None
+        if current != self._frozen_analysis_sha:
+            mutation = "analysis program changed"
+        return GuardCtx(stage=stage_id, frozen=True, mutation=mutation)
+
+    def _build_guard_ctx(self, guard: str, stage_id: str,
+                         registered_sha: str | None) -> GuardCtx:
+        if guard == "G-PREREG":
+            return GuardCtx(stage=stage_id, registered_spec_sha=registered_sha)
+        if guard == "G-BUDGET":
+            return GuardCtx(stage=stage_id, remaining_budget=self.budget_remaining,
+                            required_actions=1)
+        # 只有 _MATERIALIZED_GUARDS 里的守卫会走到这里；其余一律 deferred。
+        raise GuardViolation("enforce", "UNKNOWN_GUARD",
+                             f"守卫 {guard!r} 无物化构造路径")
+
+    def _process_declared_guards(self, key: str, stage_id: str,
+                                 registered_sha: str | None, *,
+                                 run_idx: int = 0, value: Any = None) -> list[dict]:
+        """对某技能声明的守卫逐个对账并返回 ledger 行。
+
+        * 显式调用点已 enforce 的 (key, guard) 由调用点单独记账，这里跳过；
+        * ctx 已物化的守卫 → enforce（违规即抛，由 run_stage 的异常面收口）：
+          G-PREREG(K1)/G-BUDGET(K2)/G-SEND-ONCE(K3/K7)/G-FREEZE(K6/K7)；
+        * 其余 → ``status="deferred"`` 且 ``reason`` 非空（审计可读，不静默）。
+        """
+        rows: list[dict] = []
+        for guard in self._declared_guards(self.skills[key]):
+            if (key, guard) in self._EXPLICIT_GUARD_PAIRS:
+                continue
+            if key == "K8" and guard == "G-CLAIM":
+                # G-CLAIM 由下方 claim_guard 块 enforce（开启时）；关闭时留 deferred 行。
+                if self.claim_guard:
+                    rows.append({"guard": guard, "stage": stage_id, "skill": key,
+                                 "status": "enforced"})
+                else:
+                    rows.append({"guard": guard, "stage": stage_id, "skill": key,
+                                 "status": "deferred",
+                                 "reason": "claim_guard=False：调用方显式关闭自报 vs host 复核"})
+                continue
+            if guard == "G-SEND-ONCE" and key in ("K3", "K7"):
+                slot = self._send_slot(stage_id, run_idx, key)
+                enforce(["G-SEND-ONCE"], GuardCtx(
+                    stage=stage_id, slot=slot, sent_slots=set(self._sent_slots)))
+                rows.append({"guard": guard, "stage": stage_id, "skill": key,
+                             "status": "enforced"})
+                continue
+            if guard == "G-FREEZE" and key in ("K6", "K7"):
+                enforce(["G-FREEZE"], self._freeze_ctx(key, stage_id, value))
+                rows.append({"guard": guard, "stage": stage_id, "skill": key,
+                             "status": "enforced"})
+                continue
+            if guard in self._MATERIALIZED_GUARDS.get(key, frozenset()):
+                enforce([guard], self._build_guard_ctx(guard, stage_id, registered_sha))
+                rows.append({"guard": guard, "stage": stage_id, "skill": key,
+                             "status": "enforced"})
+            else:
+                reason = self._DEFERRED_GUARD_REASONS.get(guard) \
+                    or f"{guard} 所需 GuardCtx 字段在本运行面未物化"
+                rows.append({"guard": guard, "stage": stage_id, "skill": key,
+                             "status": "deferred", "reason": reason})
+        return rows
+
     # —— 阶段执行 ——
     def run_stage(self, stage_id: str, spec: Mapping[str, Any],
                   notes: str = "") -> DriverResult:
         registered = self.skills["K0"].execute(dict(spec))
+        registered_sha = registered.get("sha256")
         try:
             enforce(["G-PREREG"], GuardCtx(stage=stage_id,
-                                           registered_spec_sha=registered.get("sha256")))
+                                           registered_spec_sha=registered_sha))
         except GuardViolation as exc:
             return DriverResult("human_failure", exc.code, 0, detail=str(exc))
+        # K0 的 G-PREREG 已在上方显式 enforce；记入 stage 级 ledger。
+        stage_rows = [{"guard": "G-PREREG", "stage": stage_id, "skill": "K0",
+                       "status": "enforced"}]
 
         run_idx = 0
         diagnose_doc = None
@@ -184,6 +348,7 @@ class ResearchDriver:
             run_idx += 1
             self.touchpoints_used = 0  # 触点预算按 run 计（打回重跑＝新 run_idx 的研究尝试）
             run_dir = self._run_dir(stage_id, run_idx)
+            run_rows = list(stage_rows)
             self._record(run_dir, "stage_input.json",
                          {"spec": registered, "notes": notes, "run_idx": run_idx})
             value: Any = dict(registered)
@@ -219,9 +384,22 @@ class ResearchDriver:
                             return DriverResult("human_failure", exc.code, run_idx,
                                                 rejects=dict(self.rejects),
                                                 detail=str(exc))
+                        run_rows.append({"guard": "G-BUDGET", "stage": stage_id,
+                                         "skill": "K3", "status": "enforced"})
+                    # L2-01：技能声明的守卫逐个对账（未物化的记 deferred，不静默）。
+                    run_rows.extend(self._process_declared_guards(
+                        key, stage_id, registered_sha, run_idx=run_idx, value=value))
+                    self._record(run_dir, "guard_ledger.json", {"rows": run_rows})
                     skill_input = (self._touchpoint_value(value, ctx)
                                    if key in ("K1", "K4", "K8") else value)
                     value = self.skills[key].execute(skill_input, ctx)
+                    # 执行成功后落发送槽 / 冻结点（失败则不落，保证语义精确）。
+                    if key in ("K3", "K7"):
+                        self._sent_slots.add(self._send_slot(stage_id, run_idx, key))
+                    if key == "K6":
+                        self._frozen_analysis_sha = (
+                            value.get("analysis_sha256")
+                            if isinstance(value, Mapping) else None)
                     if key == "K7":
                         k7_value = value
                     self._record(run_dir, f"{key}.json", value)
@@ -292,6 +470,11 @@ class ResearchDriver:
                                 rejects=dict(self.rejects),
                                 detail=(f"claim.verdict={declared!r} 与 host 主对比分类 "
                                         f"{expected!r} 不符（结论不得靠自述）"))
+                # K8 声明守卫对账：G-CLAIM 由上方 claim_guard 块 enforce（开启时），
+                # 关闭时在此记 deferred 行（不静默跳过）。
+                run_rows.extend(self._process_declared_guards(
+                    "K8", stage_id, registered_sha))
+                self._record(run_dir, "guard_ledger.json", {"rows": run_rows})
             except GuardViolation as exc:
                 # 守卫拒绝 = 协议级停止码（如 G-CLAIM 的 CLAIM_INVALID），原码上报
                 return DriverResult("human_failure", exc.code, run_idx,
@@ -308,16 +491,30 @@ class ResearchDriver:
                                     rejects=dict(self.rejects),
                                     detail=f"{type(exc).__name__}: {exc}\n{_tb_str}")
 
+            gate_bypassed = self.gate_source == "autonomous"
             card = {"stage_id": stage_id, "run_idx": run_idx, "claim": claim,
-                    "evidence": str(run_dir), "rejects": dict(self.rejects)}
+                    "evidence": str(run_dir), "rejects": dict(self.rejects),
+                    "gate_source": self.gate_source}
             self._record(run_dir, "gate2_card.json", card)
             decision = self.gate2_hook(card, stage_id)
             self._record(run_dir, "gate2_decision.json",
                          {"approved": decision.approved,
-                          "human_notes": decision.human_notes, "ref": decision.ref})
+                          "human_notes": decision.human_notes, "ref": decision.ref,
+                          "gate_source": self.gate_source,
+                          "gate_bypassed": gate_bypassed})
             if decision.approved:
+                # L2-03：要求真人门时，非 human 来源的"无 ref 批准"一律拒。
+                if (self.require_human_gate and self.gate_source != "human"
+                        and not (decision.ref or "").strip()):
+                    return DriverResult(
+                        "human_failure", "GATE_SOURCE_UNVERIFIED", run_idx,
+                        rejects=dict(self.rejects),
+                        detail=("require_human_gate=True 但 gate_source="
+                                f"{self.gate_source!r} 且门未回传可验证 ref"))
                 return DriverResult("done", "APPROVED", run_idx, claim=claim,
-                                    rejects=dict(self.rejects))
+                                    rejects=dict(self.rejects),
+                                    gate_bypassed=gate_bypassed,
+                                    gate_source=self.gate_source)
             if not decision.human_notes:
                 return DriverResult("human_failure", "REJECT_WITHOUT_NOTES", run_idx,
                                     rejects=dict(self.rejects),
@@ -366,6 +563,11 @@ class ResearchDriver:
         while True:
             decision = self.gate1_hook(card)
             if decision.approved:
+                # L2-03：要求真人门时，非 human 来源的"无 ref 批准"一律拒。
+                if (self.require_human_gate and self.gate_source != "human"
+                        and not (decision.ref or "").strip()):
+                    return {"status": "human_failure",
+                            "code": "GATE_SOURCE_UNVERIFIED", "stage": "gate1"}
                 break
             if not decision.human_notes:
                 return {"status": "human_failure", "code": "REJECT_WITHOUT_NOTES",
@@ -394,9 +596,14 @@ class ResearchDriver:
         outcome = {
             "status": "done" if all(r.status == "done" for r in results.values()) else "human_failure",
             "stages": {k: {"status": v.status, "code": v.code, "run_idx": v.run_idx,
-                           "claim": v.claim, "rejects": v.rejects, "detail": v.detail}
+                           "claim": v.claim, "rejects": v.rejects, "detail": v.detail,
+                           "gate_bypassed": v.gate_bypassed,
+                           "gate_source": v.gate_source}
                        for k, v in results.items()},
             "rejects": dict(self.rejects),
             "touchpoints_last_run": self.touchpoints_used,
+            # L2-03：campaign 级门来源红印（autonomous 明示未经真人逐条背书）。
+            "gate_source": self.gate_source,
+            "gate_bypassed": self.gate_source == "autonomous",
         }
         return outcome

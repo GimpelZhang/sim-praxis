@@ -517,7 +517,7 @@ def _run_one(*, campaign_root: Path, instance: Mapping[str, Any], task,
         claim_guard=True, assignment_salt=salt,
         touchpoint_budget=TOUCHPOINT_BUDGET, diagnose_budget=DIAGNOSE_BUDGET,
         max_rejects_per_stage=GATE2_MAX_REJECTS_PER_STAGE,
-        harness=arm, nc_sensitivity=nc_sensitivity)
+        harness=arm, gate_source="autonomous", nc_sensitivity=nc_sensitivity)
     progress.write("trial_start", label=label, arm=arm, family=family)
     outcome = driver.run_campaign(
         {"goal": label}, {family: _stage_spec(task, family, task.sha256)})

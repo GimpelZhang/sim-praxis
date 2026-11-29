@@ -203,6 +203,7 @@ def run_studies() -> int:
             confirmer=default_confirmer,
             claim_guard=True,
             harness="v2",
+            gate_source="autonomous",
             nc_sensitivity=nc_sensitivity.get(study_name),
             touchpoint_budget=5,  # 3 + 2 修复
             diagnose_budget=2)

@@ -40,12 +40,19 @@ def run_design(
     discriminability: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None,
     delta: float = 0.001,
     max_repair: int = 2,
+    allow_missing_discriminability: bool = False,
+    allow_missing_nc: bool = False,
 ) -> DesignRunResult:
     """跑开放设计前端。
 
     actor(name, contract, value)：System 2 触点（HeadlessActor 同接口）。
       * name="propose_design"：value={"domain_brief": brief.public_document()}；
       * name="propose_design_repair"：value 另含 previous_design + gate_report(public)。
+
+    L2-05：``discriminability`` / ``nc_check`` 缺省时门判 ``DESIGN_GATE_INCOMPLETE``
+    （不再静默放行）；确无该折可判（如 S2d 无 regime 世界、单测无 NC 回调）的
+    调用方显式传 ``allow_missing_discriminability=True`` / ``allow_missing_nc=True``，
+    公开面分别记 ``skipped_by_caller``。
     """
     reports: "list[dict]" = []
     # k0c：冻结简报（登记公开面身份；brief 已由 campaign 预注册，捕获即可）
@@ -55,7 +62,9 @@ def run_design(
     design = dict(actor("propose_design", _CONTRACT,
                         {"domain_brief": public_doc, "_k0c_frozen": frozen}))
     gate = check_design(design, brief, nc_check=nc_check, pilot_effect=pilot_effect,
-                        discriminability=discriminability, delta=delta)
+                        discriminability=discriminability, delta=delta,
+                        allow_missing_discriminability=allow_missing_discriminability,
+                        allow_missing_nc=allow_missing_nc)
     reports.append(gate.to_dict())
     repairs = 0
     while not gate.passed and repairs < max_repair:
@@ -66,7 +75,9 @@ def run_design(
                              "gate_report": gate.public,
                              "_k0c_frozen": frozen}))
         gate = check_design(design, brief, nc_check=nc_check, pilot_effect=pilot_effect,
-                            discriminability=discriminability, delta=delta)
+                            discriminability=discriminability, delta=delta,
+                            allow_missing_discriminability=allow_missing_discriminability,
+                            allow_missing_nc=allow_missing_nc)
         reports.append(gate.to_dict())
 
     result = DesignRunResult(status="DESIGN_NOT_READY", design=design,
