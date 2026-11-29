@@ -453,3 +453,16 @@ T2-5 流体、T2-6 触觉**。
 Track 2 的流体（T2-5）**不继承** Task8 的 85% 目标/8 轮帽/旧证据——新实验须新预注册；
 Q1 冰面 DR 与 Task8 负结果保持只读。IsaacLab-Arena 本轮只探针登记前置条件，不下载安装。
 冻结面改动仅限用户授权的 `abs_gt(δ)` 命题面；δ/α/CI/旧判件不改。
+
+### S2e 执行状态（2026-11-29）
+
+- 分支 `rsi-track`；账 2914（`QuotaLedger.rsi_track()`）网关面帽 40 / 会话面帽 150。
+- 阶段 0–2 已闭：记分牌更正、2914 七处登记、7 项可行性矩阵与真实参考复现、
+  两闭环 + A4/A5 验收 + 双审 + 打包 + 两份 LOCK（09:08Z 冻结）+ 结案机判；
+  `tests/milestoneTrack` 52 项；验收仪器真实正控 ACCEPT + 7 类事故负控全拒。
+- 阶段 3：**T2-6 触觉**机判 ACCEPT/A5（2 会话、0 修复），双审 FAIL → **部分完成**；
+  **T1-3 Gazebo** 经 5 轮（9 个仪器缺陷已全修）仍未取到最终读数 → **未完成**。
+- 判词 `TRACK-FIRST-BATCH`（completed=1/accepted=1，**不作 R2 主张**）；未清：
+  `LOCK_SIGNERS<2`（verifier 未签）、`T1-3:LOOP_RESULT_MISSING`、`T2-6:REVIEW_FAIL`。
+- 偏差 D-01…D-04 与仪器缺陷账 I-1…I-9 见 `~/文档/RSI_S2e_Plan_Complete.md`。
+- **Gate1/Gate2 本轮为自批**（用户 2026-11-29 总授权），真实飞书卡未行使。
