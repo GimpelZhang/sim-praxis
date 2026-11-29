@@ -191,6 +191,13 @@ class EngineeringExecutor:
                               if p.is_file()]
         return report
 
+    #: 隐藏变体/复跑只比物理主指标（世界不同 → iterations/sim_time/x 本就可不同）
+    COMPARE_METRICS = ("box_z_final",)
+
+    def accept(self, evidence, **kw):
+        return A.accept_engineering(evidence,
+                                    compare_metrics=self.COMPARE_METRICS, **kw)
+
     def evidence_fn(self, _task, *, phase: str) -> Mapping[str, Any]:
         if phase == "official_sample":
             # 验收证据必须是 {schema, official_sample: report} 形状；直接把 report
@@ -205,10 +212,11 @@ class EngineeringExecutor:
             official = self._official_from_actor()
             rerun = self._host_run(world="official", out_sub="rerun")
             diffs = 0
-            for key, value in (official.get("metrics") or {}).items():
+            for key in self.COMPARE_METRICS:
+                value = (official.get("metrics") or {}).get(key)
                 other = (rerun.get("metrics") or {}).get(key)
-                if other is None or abs(float(value) - float(other)) > \
-                        max(1e-6, 0.05 * abs(float(value))):
+                if value is None or other is None or \
+                        abs(float(value) - float(other)) > max(1e-6, 0.05 * abs(float(value))):
                     diffs += 1
             return {"ok": diffs == 0, "n_diffs": diffs}
         raise AssertionError(phase)
@@ -289,7 +297,7 @@ def main(argv: "list[str] | None" = None) -> int:
                                fingerprint_fn=ex.fingerprint_fn,
                                evidence_fn=ex.evidence_fn,
                                fingerprint_mismatches_fn=ex.mismatches_fn,
-                               accept_fn=A.accept_engineering)
+                               accept_fn=ex.accept)
         result = loop.run()
         _write(workroot / "loop_result.json", result.to_dict())
         try:

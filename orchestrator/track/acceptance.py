@@ -110,7 +110,8 @@ def level_of(official: Mapping[str, Any]) -> str:
 def accept_engineering(evidence: Mapping[str, Any], *,
                        fingerprint_mismatches: "Sequence[str]" = (),
                        rel_tol: float = 0.05, abs_tol: float = 1e-6,
-                       check_pack: bool = True) -> Verdict:
+                       check_pack: bool = True,
+                       compare_metrics: "Sequence[str] | None" = None) -> Verdict:
     """Track 1 验收（宿主侧调用；``fingerprint_mismatches`` 由 runtime_fingerprint.compare 给）。"""
     reasons: "list[str]" = []
     detail: "dict[str, Any]" = {}
@@ -140,7 +141,8 @@ def accept_engineering(evidence: Mapping[str, Any], *,
         else:
             hm, om = hidden.get("metrics") or {}, official.get("metrics") or {}
             if om:
-                shared = sorted(set(hm) & set(om))
+                keys = set(compare_metrics) if compare_metrics else (set(hm) & set(om))
+                shared = sorted(keys & set(hm) & set(om))
                 bad = [name for name in shared
                        if not _metric_consistent(om[name], hm[name],
                                                  rel_tol=rel_tol, abs_tol=abs_tol)]
