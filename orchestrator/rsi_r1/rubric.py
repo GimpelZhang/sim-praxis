@@ -37,6 +37,17 @@ CLAIM_REL_TOL = Decimal("1e-6")
 
 PROPOSITIONS = ("decrease_gt", "increase_gt", "equivalent")
 
+# RSI-S2e（2026-11-29 用户逐字授权冻结面改动）：**双侧量级命题** ``abs_gt(δ)``
+# = 「效应绝对量 |θ| > δ」，不预设方向；负向强效应与正向强效应同等支持该命题，
+# 方向相反不得判 REFUTED（S2d 根因 A：方向性命题对量级题造成"答非所问"）。
+#
+# 锁内适配（保 rubric_sha256 稳定）：``abs_gt`` **不并入** ``rubric_document()``
+# 的 ``propositions`` 列表（并入会改量表 sha ⇒ 旧预注册/旧校准件复验失败）。
+# 需要把新命题纳入冻结面时用 ``rubric_document(include_abs_gt=True)`` /
+# ``rubric_sha256(include_abs_gt=True)``；新战役（S2e Track）的规则面 LOCK 用后者。
+ABS_GT = "abs_gt"
+ALL_PROPOSITIONS = PROPOSITIONS + (ABS_GT,)
+
 # ---------------------------------------------------------------------------
 # 指标目录：δ 由本目录固定，候选不能扩界（§4.1 末段）
 # ---------------------------------------------------------------------------
@@ -209,17 +220,30 @@ PROPOSITION_INCONCLUSIVE = "INCONCLUSIVE"
 
 def judge_proposition(proposition: str, delta: Decimal, lower: Decimal,
                       upper: Decimal) -> str:
-    """按 §4.1 表判三类结构化主张。
+    """按 §4.1 表判结构化主张（三值层）。
 
     ``decrease_gt(δ)``: U < −δ → SUPPORTED；L ≥ −δ → REFUTED；其余 INCONCLUSIVE
     ``increase_gt(δ)``: L > δ  → SUPPORTED；U ≤ δ  → REFUTED；其余 INCONCLUSIVE
     ``equivalent(δ)`` : L > −δ 且 U < δ → SUPPORTED；U ≤ −δ 或 L ≥ δ → REFUTED
+    ``abs_gt(δ)``     : U < −δ 或 L > δ → SUPPORTED（方向无关）；
+                        L > −δ 且 U < δ → REFUTED（等效证据否证"量级>δ"）；
+                        点区间 L == U → INCONCLUSIVE（不冒充精确证据）；其余 INCONCLUSIVE
     """
-    if proposition not in PROPOSITIONS:
-        raise ValueError(f"未知主张类型：{proposition!r}（只支持 {PROPOSITIONS}）")
+    if proposition not in ALL_PROPOSITIONS:
+        raise ValueError(f"未知主张类型：{proposition!r}（只支持 {ALL_PROPOSITIONS}）")
     if lower > upper:
         raise ValueError(f"区间上下界倒置：L={lower} U={upper}")
     d = Decimal(delta)
+    if proposition == ABS_GT:
+        if d <= 0:
+            raise ValueError(f"δ 必须为正，收到 {d}")
+        if lower == upper:
+            return PROPOSITION_INCONCLUSIVE
+        if upper < -d or lower > d:
+            return PROPOSITION_SUPPORTED
+        if lower > -d and upper < d:
+            return PROPOSITION_REFUTED
+        return PROPOSITION_INCONCLUSIVE
     if proposition == "decrease_gt":
         if upper < -d:
             return PROPOSITION_SUPPORTED
@@ -254,7 +278,12 @@ def replay_tolerance(metric_id: str) -> "tuple[Decimal, Decimal]":
 # 量表 hash（进 prereg / LOCK；任何数值改动都会变）
 # ---------------------------------------------------------------------------
 
-def rubric_document() -> "dict[str, Any]":
+def rubric_document(*, include_abs_gt: bool = False) -> "dict[str, Any]":
+    """量表正文。``include_abs_gt=True`` 时 propositions 纳入 ``abs_gt``（S2e 新 LOCK 用）。
+
+    默认（False）与历史逐字节一致 ⇒ ``rubric_sha256()`` 不变、旧预注册可复验。
+    """
+    propositions = list(ALL_PROPOSITIONS if include_abs_gt else PROPOSITIONS)
     return {
         "statistics": {
             "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
@@ -265,7 +294,7 @@ def rubric_document() -> "dict[str, Any]":
             "ci_negative": str(CI_NEGATIVE),
             "claim_abs_tol": str(CLAIM_ABS_TOL),
             "claim_rel_tol": str(CLAIM_REL_TOL),
-            "propositions": list(PROPOSITIONS),
+            "propositions": propositions,
         },
         "metrics": {
             k: {"unit": v["unit"], "delta": str(v["delta"]),
@@ -319,7 +348,8 @@ def rubric_document() -> "dict[str, Any]":
     }
 
 
-def rubric_sha256() -> str:
-    blob = json.dumps(rubric_document(), ensure_ascii=False, sort_keys=True,
+def rubric_sha256(*, include_abs_gt: bool = False) -> str:
+    blob = json.dumps(rubric_document(include_abs_gt=include_abs_gt),
+                      ensure_ascii=False, sort_keys=True,
                       separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()

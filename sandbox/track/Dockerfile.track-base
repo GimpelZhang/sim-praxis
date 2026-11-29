@@ -1,0 +1,51 @@
+# RSI-S2e：Track 任务域「任务容器」基础镜像（钉死版本；**不装具体仿真工具**）。
+#
+# 定位（S2e Plan §2）：Track 1/2 的 actor 在任务容器里工作——基础镜像钉死，
+# 网络只放行包源白名单，看不到 ~/access 与宿主路径；宿主 venv 不动。
+# 本镜像只提供：shell/python 工具链、apt/pip 源配置（清华）、非 root 用户；
+# gazebo/mujoco/robocasa 等**由 actor 在任务容器内自行安装**（E2 触点）。
+#
+# 基础镜像钉死 digest：nvidia/cuda:12.4.1-base-ubuntu22.04
+#   （本机已存 0f6bfcbf267e，与 sandbox 主 Dockerfile 同家族 12.4.1）。
+# 构建：docker build --network=host -f sandbox/track/Dockerfile.track-base -t sim-praxis/track-base:1 .
+FROM nvidia/cuda:12.4.1-base-ubuntu22.04@sha256:0f6bfcbf267e65123bcc2287e2153dedfc0f24772fb5ce84afe16ac4b2fada95
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+    PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
+
+# apt 换清华源（jammy；兼容 sources.list 与 deb822 两种布局）
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list ]; then \
+      sed -i -E 's@https?://(archive|security|ports).ubuntu.com/ubuntu@https://mirrors.tuna.tsinghua.edu.cn/ubuntu@g' /etc/apt/sources.list; \
+    fi; \
+    if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+      sed -i -E 's@https?://(archive|security).ubuntu.com/ubuntu@https://mirrors.tuna.tsinghua.edu.cn/ubuntu@g' /etc/apt/sources.list.d/ubuntu.sources; \
+    fi; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl wget gnupg lsb-release sudo \
+      build-essential cmake pkg-config git \
+      python3 python3-pip python3-venv python3-dev \
+      libgl1 libegl1 libgles2 libglvnd0 libglu1-mesa libosmesa6 \
+      xvfb x11-utils ffmpeg jq \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN ln -sf /usr/bin/python3 /usr/bin/python \
+    && python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel
+
+# 非 root 工作用户（与既有 task 镜像一致 1000:1000）；workspace 由宿主侧挂载。
+# 锁内适配（S2e 阶段 1 实测）：Track 1 的 E2「在任务容器内安装」需要 apt 装
+# 仿真工具（如 gz-harmonic 需新增 apt 源与 key），故给容器内 runner 免密 sudo。
+# 风险面：容器一次性 --rm、无 docker.sock、无宿主凭据/路径挂载；宿主不受影响。
+RUN useradd -m -u 1000 -s /bin/bash runner \
+    && mkdir -p /work && chown 1000:1000 /work \
+    && echo "runner ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/runner \
+    && chmod 0440 /etc/sudoers.d/runner
+USER 1000:1000
+WORKDIR /work
+
+LABEL simpraxis.phase="rsi-s2e" \
+      simpraxis.role="track-task-base" \
+      simpraxis.tools="none"

@@ -1,0 +1,181 @@
+"""Track actor 会话执行器：**在任务容器内**跑 fresh ``claude -p``（不是宿主 bwrap）。
+
+与 ``hk.touchpoints.HeadlessSessionRunner`` 的差别只有沙箱：claude 二进制只读挂进
+``sim-praxis/track-base:1`` 容器、项目根 rw 挂到 ``/work``、网络走 host（供应商端点 +
+包源），容器 ``runner`` 用户有免密 sudo —— 对应 S2e Plan §2.1「actor 跑在任务容器里，
+不是宿主的 bwrap；宿主 venv 不动」。
+
+**容器生命周期**：一个 Track 条目一个长驻容器（``docker run -d ... sleep infinity``），
+E2 的安装与 E3 的样例在**同一容器**里累计，会话用 ``docker exec`` 进入；收尾
+``track_container_down()``。每个会话在项目根下的独立子目录里工作（``/work/<sess>``）。
+
+记账：每次会话在 ``SessionLedger`` 起止各写一行（session 面），usage 来自
+``--output-format stream-json`` 的 result 事件；缺 usage 记 UNKNOWN 不补零。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any, Mapping
+
+from orchestrator.common.fsutil import atomic_write_text, ensure_private_dir
+from orchestrator.rsi_bridge.session_ledger import SessionLedger
+from orchestrator.track.touchpoints import TOUCHPOINT_INSTRUCTIONS_TRACK
+
+CLAUDE_BIN = Path.home() / ".local" / "bin" / "claude"
+IMAGE = "sim-praxis/track-base:1"
+_ENV_KEEP = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL",
+             "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+             "ANTHROPIC_DEFAULT_HAIKU_MODEL")
+
+
+class TrackSessionError(RuntimeError):
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def _brief(touchpoint: str, workspace: str, instructions: str) -> str:
+    return (
+        "你在一个**一次性任务容器**里工作（工作区 = 当前目录）。\n"
+        f"工作区绝对路径：{workspace}\n"
+        "先读 request.json（输入）与 INSTRUCTIONS.txt（本指令全文）。\n"
+        f"触点：{touchpoint}\n\n{instructions}\n\n"
+        "完成后必须写 response.json（JSON 对象）。不得访问宿主路径/凭据；不得 push。"
+    )
+
+
+class TrackContainer:
+    """长驻任务容器（一个 Track 条目一个）。"""
+
+    def __init__(self, *, name: str, project_root: Path, image: str = IMAGE,
+                 claude_bin: Path | None = None) -> None:
+        self.name = name
+        self.project_root = ensure_private_dir(Path(project_root), mode=0o700)
+        os.chmod(self.project_root, 0o777)   # 容器 runner(1000) 需可写
+        self.image = image
+        self.claude_bin = Path(claude_bin or CLAUDE_BIN)
+        self.started = False
+
+    def up(self) -> "TrackContainer":
+        subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+        cmd = ["docker", "run", "-d", "--name", self.name, "--network", "host",
+               "--user", "1000:1000",
+               "-v", f"{self.claude_bin.resolve()}:/opt/claude:ro",
+               "-v", f"{self.project_root}:/work", "-w", "/work",
+               "-e", "HOME=/home/runner", "-e", "LANG=C.UTF-8"]
+        for name in _ENV_KEEP:
+            if os.environ.get(name):
+                cmd.extend(["-e", name])
+        cmd.extend([self.image, "sleep", "infinity"])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0:
+            raise TrackSessionError("CONTAINER_UP", (proc.stderr or "")[-800:])
+        self.started = True
+        return self
+
+    def down(self) -> None:
+        subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+        self.started = False
+
+    def exec(self, argv: "list[str]", *, workdir: str | None = None,
+             timeout: int = 3600) -> subprocess.CompletedProcess:
+        cmd = ["docker", "exec"]
+        if workdir:
+            cmd.extend(["-w", workdir])
+        cmd.extend([self.name, *argv])
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+class TrackSessionRunner:
+    def __init__(self, *, container: TrackContainer, ledger: SessionLedger,
+                 timeout_s: int = 3600, max_turns: int = 60,
+                 instructions: "Mapping[str, str] | None" = None) -> None:
+        self.container = container
+        self.ledger = ledger
+        self.timeout_s = int(timeout_s)
+        self.max_turns = int(max_turns)
+        self.instructions = dict(instructions or TOUCHPOINT_INSTRUCTIONS_TRACK)
+
+    @staticmethod
+    def _parse_stream(stdout: str) -> "tuple[str, dict[str, Any]]":
+        text, usage = "", {}
+        for line in (stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(evt, dict):
+                continue
+            if evt.get("type") == "result":
+                text = str(evt.get("result") or text)
+                u = evt.get("usage") or {}
+                usage = {k: u.get(k) for k in
+                         ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                          "cache_creation_input_tokens") if k in u}
+                if "total_cost_usd" in evt:
+                    usage["total_cost_usd"] = evt["total_cost_usd"]
+            elif evt.get("type") == "assistant" and not text:
+                msg = evt.get("message") or {}
+                parts = [c.get("text", "") for c in (msg.get("content") or [])
+                         if isinstance(c, dict) and c.get("type") == "text"]
+                if parts:
+                    text = "\n".join(parts)
+        return text, usage
+
+    def run(self, *, touchpoint: str, session_dir: Path,
+            request: Mapping[str, Any]) -> dict[str, Any]:
+        if touchpoint not in self.instructions:
+            raise TrackSessionError("UNKNOWN_TOUCHPOINT", touchpoint)
+        ws = Path(session_dir)
+        ensure_private_dir(ws.parent, mode=0o700)
+        ws.mkdir(parents=True, exist_ok=True)
+        os.chmod(ws, 0o777)
+        atomic_write_text(ws / "request.json",
+                          json.dumps(dict(request), ensure_ascii=False, indent=2,
+                                     sort_keys=True) + "\n", mode=0o644)
+        atomic_write_text(ws / "INSTRUCTIONS.txt",
+                          self.instructions[touchpoint] + "\n", mode=0o644)
+        container_ws = f"/work/{ws.name}"
+        brief = _brief(touchpoint, container_ws, self.instructions[touchpoint])
+        session_id = f"track-{touchpoint}-{uuid.uuid4().hex[:12]}"
+        model = os.environ.get("ANTHROPIC_MODEL", "UNKNOWN")
+        self.ledger.start(session_id=session_id, model=model, task=touchpoint,
+                          touchpoint=touchpoint)
+        argv = ["/opt/claude", "-p", brief, "--output-format", "stream-json",
+                "--verbose", "--max-turns", str(self.max_turns),
+                "--allowedTools", "Bash,Read,Write,Edit",
+                "--permission-mode", "acceptEdits"]
+        try:
+            proc = self.container.exec(argv, workdir=container_ws,
+                                       timeout=self.timeout_s)
+            stdout, stderr, rc = proc.stdout, proc.stderr, proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout
+            stdout = out.decode() if isinstance(out, bytes) else (out or "")
+            stderr = f"TIMEOUT after {self.timeout_s}s"
+            rc = 124
+        text, usage = self._parse_stream(stdout)
+        atomic_write_text(ws / "transcript.jsonl",
+                          (stdout or "") + (stderr or ""), mode=0o644)
+        self.ledger.finish(session_id=session_id, usage=usage or None,
+                           exit_status="OK" if rc == 0 else f"RC={rc}")
+        response: dict[str, Any] = {}
+        rp = ws / "response.json"
+        if rp.is_file():
+            try:
+                response = json.loads(rp.read_text(encoding="utf-8"))
+            except ValueError:
+                response = {}
+        return {"ok": bool(response.get("ok")) and rc == 0, "rc": rc,
+                "response": response, "text": text, "usage": usage,
+                "workspace": str(ws), "session_id": session_id,
+                "transcript": str(ws / "transcript.jsonl")}

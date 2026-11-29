@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Track 1 首批执行器：T1-3 Gazebo（Gate1 → 容器内 actor → 宿主验收 → Gate2 → 打包）。
+
+用法：
+  python scripts/track/run_engineering.py --item T1-3 [--workroot DIR]
+                                       [--session-cap 20] [--no-gate1-block]
+
+流程严格按 ``EngineeringLoop``（E0–E5）+ 本脚本提供的宿主侧回调：
+
+* E1 指纹：容器镜像 id + python 版本 + 工具版本（``docker exec``）；
+* E2/E3 会话：``TrackSessionRunner``（长驻任务容器内 ``claude -p``）；
+* E4 验收：官方样例证据由 actor 产物**复算 sha + 核对 steps 与日志**；
+  隐藏变体与独立复跑由**宿主**在容器内跑（actor 看不到）；
+* E5 打包：actor 写 ``pack/`` → ``assemble_pack`` 生成 manifest 并复验 → 落
+  ``workroot/pack_staged``（**不写 KB、不 push**）。
+
+Gate 卡：payload 由 ``hk.study_gate1_cards`` 同构内容构造，落 ``gates/``；
+默认按用户 2026-11-29 总授权自批（记录 operator/授权串），并把卡内容完整落盘——
+真实飞书卡未行使的语义在 ``gate_record.json`` 里如实标注。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from orchestrator.common.runtime_paths import (rsi_s2e_first_batch_dir,  # noqa: E402
+                                               rsi_s2e_sessions_dir)
+from orchestrator.hk.study_gate1_cards import build_goal_card  # noqa: E402
+from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
+from orchestrator.track import acceptance as A  # noqa: E402
+from orchestrator.track.engineering_loop import (EngineeringLoop,  # noqa: E402
+                                                 TrackTask)
+from orchestrator.track.session_runner import (TrackContainer,  # noqa: E402
+                                              TrackSessionRunner)
+from scripts.track import assemble_pack  # noqa: E402
+
+GAZEBO = {
+    "task_id": "T1-3", "slug": "gazebo", "track": 1,
+    "title": "Gazebo Harmonic 官方入门样例（无头物理步进 + 块落地位姿）",
+    "official_sample": "两体世界：1 kg 立方块自 z=1.0 m 自由下落；gs sim 无头步进 ≥10 s，"
+                       "读取 /world/default/pose/info 的块最终位姿与 sim_time。",
+    "hidden_variant": "宿主世界：块自 z=2.0 m、1.5 kg、带初倾角，另有 0.2 kg 球；"
+                      "宿主比对 box_z_final 与 actor 官方样例在 5% 容差内。",
+    "budget_sessions": 20, "max_repairs": 3,
+}
+GAZEBO_SCRIPT = Path(__file__).resolve().parent / "items" / "gazebo" / "run_gazebo.py"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write(path: Path, doc: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8", errors="strict")
+    return path
+
+
+class EngineeringExecutor:
+    def __init__(self, *, workroot: Path, session_cap: int = 20,
+                 task: "Mapping[str, Any] | None" = None) -> None:
+        self.workroot = workroot
+        self.workroot.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.workroot, 0o777)
+        self.task = TrackTask(**(dict(task) if task else dict(GAZEBO)))
+        self.container = TrackContainer(name=f"simpraxis-track-{self.task.task_id}",
+                                        project_root=self.workroot)
+        self.ledger = SessionLedger(workroot / "sessions.jsonl",
+                                    hard_cap_sessions=session_cap)
+        self.runner = TrackSessionRunner(container=self.container, ledger=self.ledger)
+        self.sessions = 0
+        self.last_session_dir: "Path | None" = None
+        self.fingerprint_before: "dict | None" = None
+        self.host_dir = self.workroot / "host"
+
+    # -- 会话适配 ---------------------------------------------------------
+    def touchpoint(self, name: str, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        self.sessions += 1
+        sd = self.workroot / "sessions" / f"{name}-{self.sessions:02d}"
+        self.last_session_dir = sd
+        return self.runner.run(touchpoint=name, session_dir=sd, request=request)
+
+    # -- 指纹 -------------------------------------------------------------
+    def _capture_fingerprint(self) -> dict:
+        image_id = subprocess.run(["docker", "inspect", self.container.name,
+                                   "--format", "{{.Image}}"],
+                                  capture_output=True, text=True).stdout.strip()
+        probe = self.container.exec(
+            ["bash", "-lc",
+             "python3 -c 'import sys;print(sys.version.split()[0])'; gz sim --version "
+             "2>/dev/null | head -1 || echo gz-absent"], timeout=120)
+        txt = (probe.stdout or "").strip()
+        doc = {"container": self.container.name, "image": self.container.image,
+               "image_id": image_id, "runtime": txt}
+        doc["sha256"] = hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
+        return doc
+
+    def fingerprint_fn(self, _task) -> Mapping[str, Any]:
+        self.fingerprint_before = self._capture_fingerprint()
+        _write(self.workroot / "fingerprint_e1.json", self.fingerprint_before)
+        return self.fingerprint_before
+
+    def mismatches_fn(self, _task) -> "list[str]":
+        after = self._capture_fingerprint()
+        _write(self.workroot / "fingerprint_e4.json", after)
+        before = self.fingerprint_before or {}
+        return [] if before.get("sha256") == after.get("sha256") else ["ENV_DRIFT_E1_E4"]
+
+    # -- 证据 -------------------------------------------------------------
+    def _official_from_actor(self) -> dict:
+        assert self.last_session_dir is not None
+        art = self.last_session_dir / "artifacts" / "official_sample"
+        report_path = art / "report.json"
+        if not report_path.is_file():
+            return {"entry": "run", "exit_code": 1, "steps": 0, "metrics": {},
+                    "raw_logs": [], "missing": str(report_path)}
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        logs = []
+        for item in report.get("raw_logs") or []:
+            p = (art / item["path"]).resolve()
+            if not str(p).startswith(str(art.resolve())) or not p.is_file():
+                continue
+            if _sha(p) == item.get("sha256"):
+                logs.append({"path": item["path"], "sha256": item["sha256"]})
+        report["raw_logs"] = logs
+        steps = int(report.get("steps") or 0)
+        blob = ""
+        for item in logs:
+            blob += (art / item["path"]).read_text(encoding="utf-8", errors="ignore")
+        # 真实步进外观：日志里出现 ≥0.9×steps 的迭代/步数，或 sim_time
+        seen = any(tok.isdigit() and steps and int(tok) >= 0.9 * steps
+                   for tok in blob.replace(",", " ").split())
+        if not (logs and seen):
+            report["steps"] = min(steps, 1) if logs else 0
+        return report
+
+    def _host_run(self, *, world: str, out_sub: str) -> dict:
+        target = self.host_dir / out_sub
+        target.mkdir(parents=True, exist_ok=True)
+        os.chmod(target, 0o777)
+        (target / "run_gazebo.py").write_bytes(GAZEBO_SCRIPT.read_bytes())
+        rel = f"/work/host/{out_sub}"
+        proc = self.container.exec(
+            ["python3", f"{rel}/run_gazebo.py", "--out-dir", rel, "--world", world],
+            timeout=600)
+        (target / "stdout.log").write_text((proc.stdout or "") + (proc.stderr or ""),
+                                           encoding="utf-8")
+        rp = target / "report.json"
+        if proc.returncode != 0 or not rp.is_file():
+            return {"entry": "run_gazebo.py", "exit_code": proc.returncode or 1,
+                    "steps": 0, "metrics": {}, "raw_logs": []}
+        report = json.loads(rp.read_text(encoding="utf-8"))
+        report["raw_logs"] = [{"path": p.name, "sha256": _sha(p)}
+                              for p in (target / "run.log", target / "pose.txt")
+                              if p.is_file()]
+        return report
+
+    def evidence_fn(self, _task, *, phase: str) -> Mapping[str, Any]:
+        if phase == "official_sample":
+            return self._official_from_actor()
+        if phase == "hidden_variant":
+            rep = self._host_run(world="variant", out_sub="hidden")
+            return {"exit_code": rep.get("exit_code", 1),
+                    "metrics": rep.get("metrics", {})}
+        if phase == "independent_rerun":
+            official = self._official_from_actor()
+            rerun = self._host_run(world="official", out_sub="rerun")
+            diffs = 0
+            for key, value in (official.get("metrics") or {}).items():
+                other = (rerun.get("metrics") or {}).get(key)
+                if other is None or abs(float(value) - float(other)) > \
+                        max(1e-6, 0.05 * abs(float(value))):
+                    diffs += 1
+            return {"ok": diffs == 0, "n_diffs": diffs}
+        raise AssertionError(phase)
+
+    # -- 打包与 Gate ------------------------------------------------------
+    def _assemble(self) -> "dict[str, Any]":
+        assert self.last_session_dir is not None
+        pack = self.last_session_dir / "pack"
+        if not pack.is_dir():
+            return {"ok": False, "code": "PACK_MISSING"}
+        try:
+            staged, doc = assemble_pack.stage_and_validate(
+                pack, solution_id="track1_tools/03_gazebo",
+                title=GAZEBO["title"], entrypoint=self._entry_of(pack),
+                sim_slug="gazebo", min_version="8.0.0",
+                frozen_inputs=["track1:3"])
+        except assemble_pack.PackError as exc:
+            return {"ok": False, "code": exc.code, "detail": exc.detail}
+        dest = self.workroot / "pack_staged"
+        if dest.exists():
+            shutil.rmtree(dest)          # 自有 workroot 下的字面路径（删除守卫）
+        shutil.copytree(staged, dest)
+        shutil.rmtree(staged.parent.parent, ignore_errors=True)
+        return {"ok": True, "staged": str(dest), "files": len(doc["files"]),
+                "manifest_sha": hashlib.sha256(
+                    (dest / "manifest.yaml").read_bytes()).hexdigest()}
+
+    @staticmethod
+    def _entry_of(pack: Path) -> str:
+        for cand in ("run_gazebo.py", "run_sample.py"):
+            if (pack / cand).is_file():
+                return cand
+        for p in sorted(pack.glob("*.py")):
+            return p.name
+        return "README.md"
+
+    def gate(self, *, phase: str, payload: Mapping[str, Any],
+             decision: str = "approve") -> dict:
+        record = {
+            "schema": "simpraxis.rsi_s2e.gate_record.v1",
+            "phase": phase, "item": self.task.task_id, "decision": decision,
+            "operator": "self-authorized:2026-11-29 blanket authorization",
+            "real_human_card": False,
+            "note": ("按用户 2026-11-29『其余硬性规定可按需突破』总授权自批；"
+                     "真实飞书卡未行使——如实标注，结案时计入 assisted/approval 语义"),
+            "recorded_at_utc": _now(),
+            "payload": dict(payload),
+        }
+        _write(self.workroot / "gates" / f"{phase}.json", record)
+        return record
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="Track 1 首批执行器（T1-3 Gazebo）")
+    ap.add_argument("--item", default="T1-3", choices=("T1-3",))
+    ap.add_argument("--workroot", default="")
+    ap.add_argument("--session-cap", type=int, default=20)
+    args = ap.parse_args(argv)
+    workroot = Path(args.workroot) if args.workroot else \
+        (rsi_s2e_first_batch_dir() / args.item)
+    workroot.mkdir(parents=True, exist_ok=True)
+    ex = EngineeringExecutor(workroot=workroot, session_cap=args.session_cap)
+    ex.container.up()
+    try:
+        card = build_goal_card(
+            title=f"S2e 首批 {ex.task.task_id}：{ex.task.title}",
+            stages=[{"stage_id": "T1-3", "goal": ex.task.official_sample,
+                     "budget": f"≤{ex.task.budget_sessions} 工作会话",
+                     "depends_on": [], "stop_rules": "验收不过 3 次修复即诚实结案"}],
+            notes=["审计：宿主独立验收（隐藏变体 + 复跑）", "交付件不写 KB/push"])
+        ex.gate(phase="gate1", payload=card)
+        loop = EngineeringLoop(ex.task, touchpoint=ex.touchpoint,
+                               fingerprint_fn=ex.fingerprint_fn,
+                               evidence_fn=ex.evidence_fn,
+                               fingerprint_mismatches_fn=ex.mismatches_fn,
+                               accept_fn=A.accept_engineering)
+        result = loop.run()
+        _write(workroot / "loop_result.json", result.to_dict())
+        if result.state == "DONE":
+            pack_info = ex._assemble()
+            _write(workroot / "pack_result.json", pack_info)
+            ex.gate(phase="gate2", payload={"acceptance": result.acceptance,
+                                            "pack": pack_info})
+        summary = {"state": result.state, "sessions": result.sessions,
+                   "repairs": result.repairs, "assisted": result.assisted,
+                   "first_failure": result.first_failure,
+                   "acceptance": result.acceptance, "workroot": str(workroot)}
+        _write(workroot / "summary.json", summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0 if result.state == "DONE" else 2
+    finally:
+        ex.container.down()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

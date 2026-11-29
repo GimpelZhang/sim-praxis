@@ -19,7 +19,9 @@ from typing import Any, Mapping
 SCHEMA = "simpraxis.hk.domain_brief.v2"
 
 #: 合法命题取值（必须与 ContrastV13/R.PROPOSITIONS 一致，否则 validate 拒）
-VALID_PROPOSITIONS = ("increase_gt", "decrease_gt", "equivalent")
+VALID_PROPOSITIONS = ("increase_gt", "decrease_gt", "equivalent", "abs_gt")
+# S2e（2026-11-29 用户授权）：新增双侧量级命题 ``abs_gt``——「交互量级 |θ|>δ」，
+# 方向无关；用于 S2d 根因 A 的题面（量级题不再被方向性命题误判）。
 
 __all__ = ["SCHEMA", "VALID_PROPOSITIONS", "DomainBrief", "BriefError",
            "check_within_bounds", "answers_question"]

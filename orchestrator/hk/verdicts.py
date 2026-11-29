@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 __all__ = ["VERDICTS_V2", "VERDICT_SCHEMA", "VerdictError", "classify_v2",
-           "is_equivalent_proposition"]
+           "is_equivalent_proposition", "ABSOLUTE_PROPOSITION"]
 
 VERDICT_SCHEMA = "simpraxis.rsi_s2.verdict.v2"
 VERDICTS_V2 = ("SUPPORTED", "REFUTED", "NOT_DETECTED", "EQUIVALENT",
@@ -30,6 +30,8 @@ VERDICTS_V2 = ("SUPPORTED", "REFUTED", "NOT_DETECTED", "EQUIVALENT",
 
 #: 方向型主张（五值分类适用）；``equivalent`` 走三值语义。
 _DIRECTIONAL = ("decrease_gt", "increase_gt")
+#: RSI-S2e 双侧量级命题（用户 2026-11-29 授权）：|θ| > δ，方向无关。
+ABSOLUTE_PROPOSITION = "abs_gt"
 
 
 class VerdictError(ValueError):
@@ -63,10 +65,10 @@ def classify_v2(proposition: str, delta: Any, lower: Any, upper: Any, *,
     退化点区间（``lower == upper``）不得冒充精确证据，同样 ``INCONCLUSIVE``
     （非退化性由 NC 结构判据另行强制，见 ``nc_registration``）。
     """
-    if proposition not in (*_DIRECTIONAL, "equivalent"):
+    if proposition not in (*_DIRECTIONAL, "equivalent", ABSOLUTE_PROPOSITION):
         raise VerdictError("PROPOSITION_INVALID",
                            f"{proposition!r} 不在 v2 词表（只支持 "
-                           f"{(*_DIRECTIONAL, 'equivalent')}）")
+                           f"{(*_DIRECTIONAL, 'equivalent', ABSOLUTE_PROPOSITION)}）")
     d = _decimal(delta, where="delta")
     lo = _decimal(lower, where="lower")
     hi = _decimal(upper, where="upper")
@@ -77,6 +79,17 @@ def classify_v2(proposition: str, delta: Any, lower: Any, upper: Any, *,
     if n_blocks is not None and int(n_blocks) < 2:
         return "INCONCLUSIVE"
     if lo == hi:
+        return "INCONCLUSIVE"
+    # 双侧量级命题（S2e）：五值层**永不因符号相反而判 REFUTED**。
+    #   L > δ 或 U < −δ → SUPPORTED；L > −δ 且 U < δ → EQUIVALENT；
+    #   跨零 → NOT_DETECTED；其余骑跨 δ 边界 → INCONCLUSIVE。
+    if proposition == ABSOLUTE_PROPOSITION:
+        if hi < -d or lo > d:
+            return "SUPPORTED"
+        if lo > -d and hi < d:
+            return "EQUIVALENT"
+        if lo < 0 < hi:
+            return "NOT_DETECTED"
         return "INCONCLUSIVE"
     # 等效带按**开区间**判（lo > -δ 且 hi < δ）：恰好 [-δ, δ] 的 CI 不够
     # SUPPORTED 的严格性，落 NOT_DETECTED/INCONCLUSIVE——边界口径显式登记。

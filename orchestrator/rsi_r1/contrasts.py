@@ -166,7 +166,7 @@ class ContrastV13:
                 "_negative_equivalence"):
             raise ContrastError("METRIC_INVALID",
                                 "阴性等效指标只能用于 pairwise 对照")
-        if self.proposition not in R.PROPOSITIONS:
+        if self.proposition not in R.ALL_PROPOSITIONS:
             raise ContrastError("PROPOSITION_INVALID",
                                 f"proposition={self.proposition!r}")
         # S2-1（计划 §2.1 第 2 行，撤销"DiD 等效不可注册"规则债）：
