@@ -428,8 +428,10 @@ def check_intake(root: Path) -> "tuple[list[str], dict]":
         problems.append(f"Task 0 基线 origin/main={state['origin_main']} ≠ "
                         f"{ORIGIN_MAIN}")
     # 评审 W5-01：I10 的实时判据（基线或本阶段 HEAD，且为 HEAD 祖先）。
-    live_origin = _git("rev-parse", "origin/main")
-    live_head = _git("rev-parse", "HEAD")
+    # 2026-11-29：HEAD 与 origin/main 都走「视图」取值——冻结阶段在后续提交/
+    # 分支上复核时，活 HEAD/活远端都已前进；两者缺省仍查活值，判据不变。
+    live_origin = _judge_origin()
+    live_head = _judge_head()
     ancestor = subprocess.run(
         ["git", "merge-base", "--is-ancestor", live_origin, live_head],
         cwd=str(_REPO), capture_output=True, text=True, timeout=120
@@ -977,6 +979,21 @@ def _judge_head() -> str:
     return view if view is not None else _git("rev-parse", "HEAD")
 
 
+#: 与 ``_JUDGE_HEAD_VIEW`` 对称的 **origin/main 视图**（2026-11-29 评审修复）：
+#: 冻结阶段在后续提交/分支上复核判定链时，活 origin/main 早已前进且不在
+#: ``AUTHORIZED_PUSH_HEADS`` 名单内，而 intake 的 I10 判据要问的是「**包登记
+#: 的那个提交**是否即放行锚点」。缺省 ``None`` = 活 origin/main，判据本身一字
+#: 不改（仍是精确相等 + 祖先关系）。CLI 侧同样不暴露（生产判定永远看活远端）。
+_JUDGE_ORIGIN_VIEW: "contextvars.ContextVar[str | None]" = contextvars.ContextVar(
+    "judge_origin_view", default=None)
+
+
+def _judge_origin() -> str:
+    """判定链看到的 origin/main（有显式视图用视图，否则查活远端）。"""
+    view = _JUDGE_ORIGIN_VIEW.get()
+    return view if view is not None else _git("rev-parse", "origin/main")
+
+
 def _collect_signs(root: Path) -> "tuple[list[str], list[dict], dict]":
     """三签读入 + 与 pack/commit 绑定的**单一实现**（评审 W4-18 去重）。
 
@@ -1330,20 +1347,27 @@ CHECK_FUNCS = {
 def run_judge(root: Path, *, checks: "tuple[str, ...]" = CHECKS,
               require_acceptance: bool = False,
               pack_sha256: "str | None" = None,
-              head_view: "str | None" = None) -> dict:
+              head_view: "str | None" = None,
+              origin_view: "str | None" = None) -> dict:
     """跑判定链；返回判决件 dict。
 
     ``head_view``（锁内适配，Phase 2.8.1 T0）：显式声明「以哪个提交为 HEAD
     视图」，供**封闭阶段**在后续提交上复核判定链时使用（见 ``_JUDGE_HEAD_VIEW``
     的注释）。缺省 ``None`` = 活 HEAD；判据仍是精确相等。本参数不暴露给 CLI。
+
+    ``origin_view``（2026-11-29 评审修复）：与 ``head_view`` 对称的 origin/main
+    视图，供封闭阶段在后续分支上复核时使用（见 ``_JUDGE_ORIGIN_VIEW``）。缺省
+    ``None`` = 活 origin/main；I10 判据（精确相等 + 祖先关系）一字不改。
     """
     root = Path(root)
     token = _JUDGE_HEAD_VIEW.set(head_view)
+    origin_token = _JUDGE_ORIGIN_VIEW.set(origin_view)
     try:
         return _run_judge_inner(root, checks=checks,
                                 require_acceptance=require_acceptance,
                                 pack_sha256=pack_sha256)
     finally:
+        _JUDGE_ORIGIN_VIEW.reset(origin_token)
         _JUDGE_HEAD_VIEW.reset(token)
 
 

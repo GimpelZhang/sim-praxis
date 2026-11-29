@@ -498,13 +498,17 @@ def test_ac_p281_0_11_p280_judge_unaffected():
     # ``head_view`` = 冻结包里登记的那个 commit（**唯一合法取值**，写错一个
     # 字符仍不等、仍红）；判据本身一字未改（精确相等）。CLI 不暴露该参数，
     # 2.8.0 自己的生产判定永远看活 HEAD。
+    # 2026-11-29：同一理由需要 origin/main 视图——活远端已前进且不在
+    # AUTHORIZED_PUSH_HEADS 名单内，而 I10 要问的是「包登记提交是否即放行锚点」；
+    # 故 origin_view 同样钉到 pack_commit（检测仍是精确相等 + 祖先关系）。
     manifest = json.loads((root / "evidence_pack" / "manifest.json")
                           .read_text(encoding="utf-8"))
     pack_commit = manifest["git_commit"]
     assert pack_commit == BASELINE_HEAD, (
         f"冻结包登记的 commit={pack_commit} 不是本阶段基线 {BASELINE_HEAD}")
     doc = check_closure.run_judge(root, require_acceptance=True,
-                                  head_view=pack_commit)
+                                  head_view=pack_commit,
+                                  origin_view=pack_commit)
     after = {p.name: _fingerprint(p) for p in (judge_path, pack_path)}
 
     assert before == after, "run_judge 落盘了（判决件/证据包指纹变了）"
