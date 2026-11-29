@@ -4,3 +4,6 @@ Element name 'soft', id 0
 WARNING Sun Nov 29 16:42:59 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
 Element name 'soft', id 0
 
+WARNING Sun Nov 29 17:06:40 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+

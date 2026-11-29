@@ -76,8 +76,19 @@ class TrackContainer:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             raise TrackSessionError("CONTAINER_UP", (proc.stderr or "")[-800:])
+        self._install_apt_proxy()
         self.started = True
         return self
+
+    def _install_apt_proxy(self) -> None:
+        """宿主有代理时把 apt 代理写进容器（经 stdin，不进 argv/日志；无凭据时直接用）。"""
+        proxy = os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY") or ""
+        if not proxy.startswith(("http://", "https://")):
+            return
+        conf = f'Acquire::http::Proxy "{proxy}";\nAcquire::https::Proxy "{proxy}";\n'
+        subprocess.run(["docker", "exec", "-i", self.name, "bash", "-lc",
+                        "sudo tee /etc/apt/apt.conf.d/99proxy >/dev/null"],
+                       input=conf, text=True, capture_output=True, timeout=60)
 
     def down(self) -> None:
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
@@ -144,7 +155,8 @@ class TrackSessionRunner:
                                      sort_keys=True) + "\n", mode=0o644)
         atomic_write_text(ws / "INSTRUCTIONS.txt",
                           self.instructions[touchpoint] + "\n", mode=0o644)
-        container_ws = f"/work/{ws.name}"
+        rel = ws.resolve().relative_to(self.container.project_root.resolve())
+        container_ws = f"/work/{rel.as_posix()}"
         brief = _brief(touchpoint, container_ws, self.instructions[touchpoint])
         session_id = f"track-{touchpoint}-{uuid.uuid4().hex[:12]}"
         model = os.environ.get("ANTHROPIC_MODEL", "UNKNOWN")

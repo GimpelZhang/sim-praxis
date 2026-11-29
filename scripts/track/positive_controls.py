@@ -36,7 +36,7 @@ from orchestrator.track import acceptance as A  # noqa: E402
 
 IMAGE = "sim-praxis/track-base:1"
 PACK = "track1_tools/02_mujoco_contact_push"
-METRIC_KEYS = ("contact_force_mean_n", "wall_hold_min_n", "max_penetration_m")
+METRIC_KEYS = ("max_penetration_m", "object_x_final", "contact_frames")
 REPORT_SCHEMA = "simpraxis.rsi_s2e.reference_controls.v1"
 
 _PIP = ('python3 -m pip install --quiet --disable-pip-version-check '
@@ -99,10 +99,21 @@ def _manifest_dict(pack_dir: Path) -> dict:
             "files": {f.relpath: f.sha256 for f in m.files}}
 
 
+def _host_metrics(tel: Mapping[str, Any]) -> dict:
+    """从**原始遥测数组**由宿主重算指标（不信自报摘要）。"""
+    pens = [abs(float(v)) for v in (tel.get("penetrations") or [])]
+    frames = tel.get("contact_active") or []
+    poses = tel.get("object_poses") or []
+    return {"max_penetration_m": round(max(pens) if pens else 0.0, 9),
+            "object_x_final": round(float(poses[-1][0]) if poses else 0.0, 6),
+            "contact_frames": int(sum(1 for v in frames if v))}
+
+
 def _official(run: Mapping[str, Any], out_dir: Path) -> dict:
     return {"entry": "mujoco_contact_push.py", "exit_code": 0,
-            "steps": int(run.get("n_frames", 0)) * 8,
-            "metrics": {k: run[k] for k in METRIC_KEYS if k in run},
+            "steps": int(len(run.get("object_poses") or []))
+            * int(run.get("substeps_per_frame") or 1),
+            "metrics": _host_metrics(run),
             "raw_logs": [{"path": "telemetry.json",
                           "sha256": _sha(out_dir / "telemetry.json")},
                          {"path": "run.log", "sha256": _sha(out_dir / "run.log")}]}
@@ -137,7 +148,7 @@ def negative_controls(evidence: Mapping[str, Any]) -> "list[dict[str, Any]]":
     ev = clone(); ev["official_sample"]["steps"] = 0
     out.append({"name": "compile_only_entry", "evidence": ev,
                 "expect": A.E_A12_FORGERY})
-    ev = clone(); ev["hidden_variant"]["metrics"]["contact_force_mean_n"] = 0.001
+    ev = clone(); ev["hidden_variant"]["metrics"]["object_x_final"] = 0.001
     out.append({"name": "hidden_variant_degraded", "evidence": ev,
                 "expect": A.E_HIDDEN_REGRESSION})
     ev = clone(); ev["independent_rerun"] = {"ok": True, "n_diffs": 3}

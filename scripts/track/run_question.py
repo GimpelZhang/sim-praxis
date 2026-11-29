@@ -120,6 +120,18 @@ def main(argv: "list[str] | None" = None) -> int:
                             evidence_fn=ex.answer_evidence,
                             accept_fn=A.accept_question)
         result = loop.run()
+        if ex.study is not None:
+            (workroot / "host" / "tactile_study.json").write_text(
+                json.dumps(ex.study, ensure_ascii=False, indent=2, default=str) + "\n",
+                encoding="utf-8")
+            (workroot / "review_evidence.json").write_text(json.dumps({
+                "host_claims": {k: {"proposition": v["proposition"],
+                                    "metric": v.get("metric"),
+                                    "ci": v["ci"], "verdict": v["verdict"]}
+                                for k, v in ex.study["claims"].items()},
+                "independent_rerun": ex.study["independent_rerun"],
+                "note": "宿主实证证据（T2）；无私有真值面"}, ensure_ascii=False,
+                indent=2) + "\n", encoding="utf-8")
         (workroot / "loop_result.json").write_text(
             json.dumps(result.to_dict(), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")

@@ -65,6 +65,13 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _load_json(path: Path) -> "Any":
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def _write(path: Path, doc: Mapping[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
@@ -81,10 +88,11 @@ class EngineeringExecutor:
         self.task = TrackTask(**(dict(task) if task else dict(GAZEBO)))
         self.container = TrackContainer(name=f"simpraxis-track-{self.task.task_id}",
                                         project_root=self.workroot)
-        self.ledger = SessionLedger(workroot / "sessions.jsonl",
-                                    hard_cap_sessions=session_cap)
+        sess_path = rsi_s2e_sessions_dir() / "sessions.jsonl"
+        self.ledger = SessionLedger(sess_path, hard_cap_sessions=session_cap)
         self.runner = TrackSessionRunner(container=self.container, ledger=self.ledger)
         self.sessions = 0
+        self.run_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self.last_session_dir: "Path | None" = None
         self.fingerprint_before: "dict | None" = None
         self.host_dir = self.workroot / "host"
@@ -92,7 +100,7 @@ class EngineeringExecutor:
     # -- 会话适配 ---------------------------------------------------------
     def touchpoint(self, name: str, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.sessions += 1
-        sd = self.workroot / "sessions" / f"{name}-{self.sessions:02d}"
+        sd = self.workroot / "sessions" / f"run-{self.run_tag}" / f"{name}-{self.sessions:02d}"
         self.last_session_dir = sd
         return self.runner.run(touchpoint=name, session_dir=sd, request=request)
 
@@ -264,6 +272,19 @@ def main(argv: "list[str] | None" = None) -> int:
                                accept_fn=A.accept_engineering)
         result = loop.run()
         _write(workroot / "loop_result.json", result.to_dict())
+        try:
+            official = ex._official_from_actor()
+            hidden = _load_json(workroot / "host" / "hidden" / "report.json") or {}
+            rerun = _load_json(workroot / "host" / "rerun" / "report.json") or {}
+            _write(workroot / "review_evidence.json", {
+                "official_metrics": official.get("metrics"),
+                "official_steps": official.get("steps"),
+                "hidden_metrics": hidden.get("metrics"),
+                "rerun_metrics": rerun.get("metrics"),
+                "fingerprint_sha": (_load_json(workroot / "fingerprint_e1.json") or {}).get("sha256"),
+                "note": "宿主复算证据（T1）；无私有真值面"})
+        except Exception as exc:                              # noqa: BLE001
+            _write(workroot / "review_evidence.json", {"error": str(exc)})
         if result.state == "DONE":
             pack_info = ex._assemble()
             _write(workroot / "pack_result.json", pack_info)

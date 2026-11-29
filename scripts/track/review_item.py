@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Track 交付件双审（真实网关，2 通道；账 2914 task2）。
+
+用法：python scripts/track/review_item.py --item T1-3|T2-6 [--fake]
+
+包内容：条目任务书 + 交付件摘要（T1：验收证据与 pack 清单；T2：答案报告摘要与
+宿主判词）+ 公开证据表；**不含**世界真值/宿主私有面/臂标签。
+结果：``first_batch/<item>/review.json``（merged PASS/FAIL，附两通道原文与 token）。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from orchestrator.common.runtime_paths import rsi_s2e_first_batch_dir  # noqa: E402
+from orchestrator.gateway.quota_ledger import (QuotaLedger,  # noqa: E402
+                                               RSI_S2E_NAMESPACE,
+                                               billing_context, write_approval)
+from orchestrator.gateway.router import ModelGateway  # noqa: E402
+from scripts.track import review_track as RT  # noqa: E402
+
+BATCH = "track-first-batch-review"
+
+
+def _load(p: Path) -> Any:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
+    if item == "T1-3":
+        loop = _load(wr / "loop_result.json") or {}
+        pack = _load(wr / "pack_result.json") or {}
+        acc = loop.get("acceptance") or {}
+        task = {"task_id": "T1-3", "title": "Gazebo Harmonic 官方入门样例复现包"}
+        summary = {"deliverable": "复现包（README + 入口 + manifest v1）",
+                   "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
+                   "acc_detail": acc.get("detail"),
+                   "pack_files": pack.get("files"), "manifest_sha": pack.get("manifest_sha"),
+                   "loop": {k: loop.get(k) for k in
+                            ("sessions", "repairs", "assisted", "first_failure")}}
+        return task, summary, "engineering"
+    loop = _load(wr / "loop_result.json") or {}
+    acc = loop.get("acceptance") or {}
+    task = {"task_id": "T2-6", "title": "触觉传感器仿真建模（法向力实证 / 剪切力设计）"}
+    summary = {"deliverable": "答案报告 report.md + 宿主实证 tactile_study.json",
+               "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
+               "acc_detail": acc.get("detail"),
+               "claims": [{k: c.get(k) for k in ("id", "verdict", "verdict_source")}
+                          for c in (loop.get("claims") or [])],
+               "loop": {k: loop.get(k) for k in
+                        ("sessions", "repairs", "assisted", "first_failure")}}
+    return task, summary, "question"
+
+
+def evidence_for(item: str, wr: Path) -> dict:
+    ev_path = wr / "review_evidence.json"
+    if ev_path.is_file():
+        return json.loads(ev_path.read_text(encoding="utf-8"))
+    return {"note": "宿主证据表未生成（review_evidence.json 缺失）"}
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="Track 交付件双审")
+    ap.add_argument("--item", required=True, choices=("T1-3", "T2-6"))
+    ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
+    args = ap.parse_args(argv)
+    wr = rsi_s2e_first_batch_dir() / args.item
+    task, summary, kind = build_public(args.item, wr)
+    evidence = evidence_for(args.item, wr)
+    packs = {ch: RT.build_pack(instance_id=f"{args.item}-review", kind=kind, channel=ch,
+                               task=task, public_summary=summary, evidence=evidence)
+             for ch in RT.CHANNELS}
+    if args.fake:
+        chans = {ch: RT.run_channel(RT.fake_call_factory(packs[ch]), pack=packs[ch],
+                                    channel=ch) for ch in RT.CHANNELS}
+        merged = RT.merge_channels(instance_id=args.item, channel_a=chans["channel_a"],
+                                   channel_b=chans["channel_b"])
+    else:
+        try:
+            write_approval(batch_id=BATCH, task=2, stage="coding_debug", approved=16,
+                           beyond_normal=False,
+                           note="S2e 首批交付件双审（2 项 × 2 通道，自批）",
+                           namespace=RSI_S2E_NAMESPACE)
+        except Exception as exc:                              # noqa: BLE001
+            print(f"批准件复用：{exc}")
+        gw = ModelGateway(max_attempts=1, ledger=QuotaLedger.rsi_track())
+
+        def call_factory(pack):
+            prompt = RT.render_prompt(pack)
+
+            def _call(_p: str):
+                text, tokens = gw.call("coding_debug",
+                                       [{"role": "user", "content": prompt}],
+                                       max_tokens=32768, temperature=0.0,
+                                       thinking={"type": "disabled"}, timeout=300)
+                return text, tokens
+            return _call
+
+        chans = {}
+        with billing_context(task=2, batch_id=BATCH):
+            for ch in ("channel_a", "channel_b"):
+                chans[ch] = RT.run_channel(call_factory(packs[ch]), pack=packs[ch],
+                                           channel=ch)
+        merged = RT.merge_channels(instance_id=args.item, channel_a=chans["channel_a"],
+                                   channel_b=chans["channel_b"])
+    doc = {"item": args.item, "kind": kind, "merged": merged,
+           "pack_shas": {ch: packs[ch]["pack_sha256"] for ch in packs}}
+    path = wr / "review.json"
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"item": args.item, "verdict": merged["verdict"],
+                      "channel_a": merged.get("channel_a"),
+                      "channel_b": merged.get("channel_b"), "path": str(path)},
+                     ensure_ascii=False))
+    return 0 if merged["verdict"] == "PASS" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
