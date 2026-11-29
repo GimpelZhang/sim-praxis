@@ -102,6 +102,7 @@ class EngineeringExecutor:
         self.run_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self.last_session_dir: "Path | None" = None
         self.fingerprint_before: "dict | None" = None
+        self.last_official: "dict | None" = None
         self.host_dir = self.workroot / "host"
 
     # -- 会话适配 ---------------------------------------------------------
@@ -202,8 +203,10 @@ class EngineeringExecutor:
         if phase == "official_sample":
             # 验收证据必须是 {schema, official_sample: report} 形状；直接把 report
             # 当 evidence 会让 accept 读到 official_sample=None → 恒判 A0/A1（首批实测）。
+            rep = self._official_from_actor()
+            self.last_official = rep
             return {"schema": "simpraxis.track.engineering_evidence.v1",
-                    "official_sample": self._official_from_actor()}
+                    "official_sample": rep}
         if phase == "hidden_variant":
             rep = self._host_run(world="variant", out_sub="hidden")
             return {"exit_code": rep.get("exit_code", 1),
@@ -302,7 +305,7 @@ def main(argv: "list[str] | None" = None) -> int:
         result = loop.run()
         _write(workroot / "loop_result.json", result.to_dict())
         try:
-            official = ex._official_from_actor()
+            official = ex.last_official or ex._official_from_actor()
             hidden = _load_json(workroot / "host" / "hidden" / "report.json") or {}
             rerun = _load_json(workroot / "host" / "rerun" / "report.json") or {}
             _write(workroot / "review_evidence.json", {
