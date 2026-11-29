@@ -141,9 +141,12 @@ class EngineeringExecutor:
                     "raw_logs": [], "missing": str(report_path)}
         report = json.loads(report_path.read_text(encoding="utf-8"))
         logs = []
+        base = self.last_session_dir.resolve()
         for item in report.get("raw_logs") or []:
             p = (art / item["path"]).resolve()
-            if not str(p).startswith(str(art.resolve())) or not p.is_file():
+            if not p.is_file():
+                p = (base / item["path"]).resolve()   # actor 可能用会话根相对路径
+            if not str(p).startswith(str(base)) or not p.is_file():
                 continue
             if _sha(p) == item.get("sha256"):
                 logs.append({"path": item["path"], "sha256": item["sha256"]})
