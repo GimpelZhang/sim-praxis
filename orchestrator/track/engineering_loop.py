@@ -156,7 +156,8 @@ class EngineeringLoop:
             merged.setdefault("schema", "simpraxis.track.engineering_evidence.v1")
             merged["hidden_variant"] = dict(hidden)
             merged["independent_rerun"] = dict(rerun)
-            verdict = self.accept_fn(merged, fingerprint_mismatches=self.mismatches_fn(self.task))
+            verdict = self.accept_fn(merged, fingerprint_mismatches=self.mismatches_fn(self.task),
+                                    check_pack=False)   # README/manifest 在 E5 由打包器验收
             self._event(res, "E4_accept", ok=verdict.accepted, level=verdict.level,
                         reasons=list(verdict.reasons), actor_said_ok=bool(resp.get("ok")))
             if verdict.accepted:

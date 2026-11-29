@@ -109,8 +109,8 @@ def level_of(official: Mapping[str, Any]) -> str:
 
 def accept_engineering(evidence: Mapping[str, Any], *,
                        fingerprint_mismatches: "Sequence[str]" = (),
-                       rel_tol: float = 0.05,
-                       abs_tol: float = 1e-6) -> Verdict:
+                       rel_tol: float = 0.05, abs_tol: float = 1e-6,
+                       check_pack: bool = True) -> Verdict:
     """Track 1 验收（宿主侧调用；``fingerprint_mismatches`` 由 runtime_fingerprint.compare 给）。"""
     reasons: "list[str]" = []
     detail: "dict[str, Any]" = {}
@@ -162,10 +162,10 @@ def accept_engineering(evidence: Mapping[str, Any], *,
         diffs = rerun.get("n_diffs")
         if diffs is None or int(diffs) != 0:
             reasons.append(E_RERUN)
-    if not evidence.get("readme"):
+    if check_pack and not evidence.get("readme"):
         reasons.append(E_README)
     manifest = evidence.get("manifest") or {}
-    if not (isinstance(manifest, Mapping)
+    if check_pack and not (isinstance(manifest, Mapping)
             and str(manifest.get("schema", "")).startswith("simpraxis.solution_manifest")
             and manifest.get("solution_id")
             and isinstance(manifest.get("files"), Mapping)

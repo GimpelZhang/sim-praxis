@@ -55,8 +55,13 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
     summary = {"deliverable": "答案报告 report.md + 宿主实证 tactile_study.json",
                "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
                "acc_detail": acc.get("detail"),
-               "claims": [{k: c.get(k) for k in ("id", "verdict", "verdict_source")}
-                          for c in (loop.get("claims") or [])],
+               "audited_claims": [{k: c.get(k) for k in ("id", "metric", "verdict")}
+                                  for c in (loop.get("claims") or [])
+                                  if c.get("research_ok") and c.get("verdict_source") == "host"],
+               "rejected_claims": [{"id": c.get("id"), "metric": c.get("metric"),
+                                    "reason": "not_host_audited"}
+                                   for c in (loop.get("claims") or [])
+                                   if not (c.get("research_ok") and c.get("verdict_source") == "host")],
                "loop": {k: loop.get(k) for k in
                         ("sessions", "repairs", "assisted", "first_failure")}}
     return task, summary, "question"

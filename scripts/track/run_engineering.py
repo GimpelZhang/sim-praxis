@@ -109,13 +109,14 @@ class EngineeringExecutor:
         image_id = subprocess.run(["docker", "inspect", self.container.name,
                                    "--format", "{{.Image}}"],
                                   capture_output=True, text=True).stdout.strip()
+        # 指纹只覆盖**基础环境**（镜像 + python + OS）；E2 安装的仿真工具不在此，
+        # 否则"装工具"本身会把 E1/E4 指纹判成漂移（首批实测教训）。
         probe = self.container.exec(
-            ["bash", "-lc",
-             "python3 -c 'import sys;print(sys.version.split()[0])'; gz sim --version "
-             "2>/dev/null | head -1 || echo gz-absent"], timeout=120)
+            ["bash", "-lc", "python3 -c 'import sys;print(sys.version.split()[0])'; "
+             "cat /etc/os-release | head -2"], timeout=120)
         txt = (probe.stdout or "").strip()
         doc = {"container": self.container.name, "image": self.container.image,
-               "image_id": image_id, "runtime": txt}
+               "image_id": image_id, "base_runtime": txt}
         doc["sha256"] = hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
         return doc
 
@@ -251,12 +252,17 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--item", default="T1-3", choices=("T1-3",))
     ap.add_argument("--workroot", default="")
     ap.add_argument("--session-cap", type=int, default=20)
+    ap.add_argument("--reuse-container", action="store_true",
+                    help="复用已存在的同名容器（已有安装，不重复下载）")
     args = ap.parse_args(argv)
     workroot = Path(args.workroot) if args.workroot else \
         (rsi_s2e_first_batch_dir() / args.item)
     workroot.mkdir(parents=True, exist_ok=True)
     ex = EngineeringExecutor(workroot=workroot, session_cap=args.session_cap)
-    ex.container.up()
+    reused = args.reuse_container and subprocess.run(
+        ["docker", "inspect", ex.container.name], capture_output=True).returncode == 0
+    if not reused:
+        ex.container.up()
     try:
         card = build_goal_card(
             title=f"S2e 首批 {ex.task.task_id}：{ex.task.title}",
@@ -298,7 +304,8 @@ def main(argv: "list[str] | None" = None) -> int:
         print(json.dumps(summary, ensure_ascii=False))
         return 0 if result.state == "DONE" else 2
     finally:
-        ex.container.down()
+        if not reused:
+            ex.container.down()
 
 
 if __name__ == "__main__":
