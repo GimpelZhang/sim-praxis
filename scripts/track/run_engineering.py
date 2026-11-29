@@ -53,6 +53,13 @@ GAZEBO = {
     "hidden_variant": "宿主世界：块自 z=2.0 m、1.5 kg、带初倾角，另有 0.2 kg 球；"
                       "宿主比对 box_z_final 与 actor 官方样例在 5% 容差内。",
     "budget_sessions": 20, "max_repairs": 3,
+    "evidence_contract": {
+        "world": "地面平面 + 边长 0.1 m、质量 1 kg 立方块，初始 z=1.0 m 自由下落；步长 0.001 s，仿真 ≥10 s",
+        "metrics_required": ["box_z_final", "box_x_final", "sim_time_s"],
+        "expected": "box_z_final ≈ 0.05（0.1 m 立方块落地静止）；世界几何不同即非官方样例",
+        "report_path": "artifacts/official_sample/report.json",
+        "raw_logs": "路径相对会话根，逐件 sha256",
+    },
 }
 GAZEBO_SCRIPT = Path(__file__).resolve().parent / "items" / "gazebo" / "run_gazebo.py"
 

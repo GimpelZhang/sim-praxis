@@ -46,13 +46,16 @@ class TrackTask:
     hidden_variant: str
     budget_sessions: int = 20
     max_repairs: int = 3
+    evidence_contract: "Mapping[str, Any] | None" = None
 
     def to_dict(self) -> "dict[str, Any]":
         return {"task_id": self.task_id, "slug": self.slug, "track": self.track,
                 "title": self.title, "official_sample": self.official_sample,
                 "hidden_variant": self.hidden_variant,
                 "budget_sessions": self.budget_sessions,
-                "max_repairs": self.max_repairs}
+                "max_repairs": self.max_repairs,
+                **({"evidence_contract": dict(self.evidence_contract)}
+                   if self.evidence_contract else {})}
 
 
 @dataclass
@@ -146,9 +149,11 @@ class EngineeringLoop:
         attempt = 0
         while True:
             attempt += 1
-            resp = self._call(res, "work_session",
-                              {"task": self.task.to_dict(), "phase": "official_sample",
-                               "attempt": attempt})
+            req = {"task": self.task.to_dict(), "phase": "official_sample",
+                   "attempt": attempt}
+            if self.task.evidence_contract:
+                req["evidence_contract"] = dict(self.task.evidence_contract)
+            resp = self._call(res, "work_session", req)
             evidence = self.evidence_fn(self.task, phase="official_sample")
             hidden = self.evidence_fn(self.task, phase="hidden_variant")
             rerun = self.evidence_fn(self.task, phase="independent_rerun")
