@@ -87,8 +87,9 @@ source scripts/00_env.sh                       # 凭据/路径注入，值不回
      sha256 集逐字钉死 `aac53313…` 基线（只增不改；新 md 必须用户签收并显式登记
      `memory_flywheel/kb_pins.py::KNOWLEDGE_ADDITIONS`）；当前 HEAD 必须是迁移提交
      `c5712e9f73fc17cd2649cae359aad216e8f3bd07`（solutions/ 首次写入）的后代；
-     `solutions/` 5 方案（7 脚本；Task7 攒批86 追加 track1_tools/03_libero Gate2 accept
-     回收件）随 git 公开，追加走新提交，公开历史不回收。
+     `solutions/` 6 方案（8 脚本；Task7 攒批86 追加 track1_tools/03_libero、
+     Phase 2.7 Task6 追加 track1_tools/04_libero_vla，均 Gate2 accept 回收件）
+     随 git 公开，追加走新提交，公开历史不回收。
      单真值在 kb_pins（preflight/ingest/e2e/matrix 四断言统一调它，禁止抄字面量）。
    - **数据层**（闭源、永不入库）：lancedb/blobs/bundles 实体在
      `/mnt/artifacts/embodied-kb/data`（0700），`$KB_ROOT/data` 是软链，
@@ -107,8 +108,9 @@ source scripts/00_env.sh                       # 凭据/路径注入，值不回
      de8910c9/c19b5c0d/b267d1d4 + human_failure_agent_run 9 行；run_5 三机判墙
      是三个独立新行 54b27b59/b6eb36a2/1b5db0a5——曾误记「key-collapse 不增行」，
      结案活库查询复核更正；仅 54b27b59 的 created_at 在重放事故被覆写））；
-     solution_chunks 独立第三表（现 94 块/5 方案，Task0b 首灌 82 块/4 方案 +
-     Task7 攒批86 追加 03_libero 12 块），老三表对它恒只读。
+     solution_chunks 独立第三表（现 106 块/6 方案，Task0b 首灌 82 块/4 方案 +
+     Task7 攒批86 追加 03_libero 12 块 + Phase 2.7 Task6 追加 04_libero_vla 12 块
+     ——KB `b5de4bd`，2026-11-06 入库；2026-11-29 活库复核更新），老三表对它恒只读。
 4. **凭据纪律**：只从 `~/access/` 与 `~/.bashrc` 的 `ANTHROPIC_*` 按 export 名等值读取；
    禁止 `source ~/.bashrc`、禁止回显/入 URL/入日志/提交；git 认证用内存 extraheader 不落盘；
    fixture 不得像真密钥（scan_secrets.sh 10 条 + common.secrets Python 10 条严口径单一源）。
@@ -178,9 +180,10 @@ source scripts/00_env.sh                       # 凭据/路径注入，值不回
   516 行经实际 req 证据逐字节互证 + 同线程 Gate2 accept 反证成功结果，
   机判 `scripts/verification/check_recall_closure.py` rc=0（报告
   recall/adoption_crosscheck_2026-10-26T021811Z.json）。
-- `solution_chunks`（Task0b 第三张表）：5 方案 README/manifest 原子块 + 脚本 code 块，
-  relpath 前缀 `solutions/`，现 94 块（Task0b 首灌 82 块/4 方案 + Task7 攒批86
-  追加 03_libero 12 块）；`python -m memory_flywheel.scripts.ingest_solutions`
+- `solution_chunks`（Task0b 第三张表）：6 方案 README/manifest 原子块 + 脚本 code 块，
+  relpath 前缀 `solutions/`，现 106 块（Task0b 首灌 82 块/4 方案 + Task7 攒批86
+  追加 03_libero 12 块 + Phase 2.7 Task6 追加 04_libero_vla 12 块，KB `b5de4bd`，
+  2026-11-29 活库复核）；`python -m memory_flywheel.scripts.ingest_solutions`
   幂等先删后写，入库前后强对账 kb_chunks=1542/phase1_learnings=44 不变（fail-closed
   期望值随活表基线，2026-10-28 Task8 结案活表基线对账；ingest_solutions CLI 的
   `--expect-learnings` 自 Task 6（攢批119）起为**必填无默认**（`required=True`，
@@ -199,7 +202,7 @@ bash scripts/verification/gate_static.sh                      # 六步静态门�
 # 真跑 test_04 批次须 SIMPRAXIS_ALLOW_PAID=1 且按规则 2 自批落 quota/approvals/
 # kb_integration（活 KB/活数据层）默认同构 skip；迁移/入库后显式跑：
 SIMPRAXIS_KB_INTEGRATION=1 /mnt/venvs/simpraxis/bin/python -m pytest tests -m kb_integration -q
-python scripts/kb/check_solutions.py                          # 内容层分层校验（5 方案+data 忽略）
+python scripts/kb/check_solutions.py                          # 内容层分层校验（6 方案+data 忽略）
 /mnt/venvs/simpraxis/bin/python -m memory_flywheel.scripts.validate_capability_matrix
 python scripts/verification/check_blueprint_evidence.py
 ```
@@ -236,7 +239,8 @@ by_stage macro=3/coding=93/visual=24）+6 次 preflight_blocked（seq=null，占
   成功 → Gate2 卡#3 真人 approve（14:47:24 CST，No Fake Approval 完好）→ persist
   首崩（rungs 契约）→ 攢批85 修复 + checkpoint 手术 → r27 resume → phase1_learnings
   accept 行 1b10ac8d（rung=1 核验级）→ 方案按计划 L166 回收 KB
-  solutions/track1_tools/03_libero（攢批86，94 块/5 方案）。
+  solutions/track1_tools/03_libero（攢批86，当时 94 块/5 方案；后续 Phase 2.7
+  Task6 追加 04_libero_vla 后为 106 块/6 方案）。
 - Task8 Genesis 流体 **Stage1 诚实负结果结案**（2026-10-28 用户 AskUserQuestion
   裁决）：Stage0 sph_ok 探针（A800 1000 粒子 10 步坐标全 finite）独立成立；
   Stage1 五战役——run_1..4 四次真人 Gate2 reject（静止液体/穿模漏桌/壶杯不动/
