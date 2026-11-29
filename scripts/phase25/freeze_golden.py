@@ -141,7 +141,15 @@ def _task7_spec(build_root: Path):
     s0_dir = build_root / "stage0_t7"
     s0_dir.mkdir(parents=True, exist_ok=True)
     s0 = s0_dir / t7.STAGE0_REPORT_NAME
-    s0.write_text(json.dumps(_ok_report(), ensure_ascii=False), encoding="utf-8")
+    # L2-06（评审 2026-11-29）：Stage0 报告必须带可复算的 probe_artifacts；
+    # golden 合成件同样写真产物并登记其 sha256（相对报告目录）。
+    _report = _ok_report()
+    _art = s0_dir / "compat_probe.log"
+    _art.write_text("stage0 libero compat probe artifact (golden)\n",
+                    encoding="utf-8")
+    _report["probe_artifacts"] = {
+        _art.name: hashlib.sha256(_art.read_bytes()).hexdigest()}
+    s0.write_text(json.dumps(_report, ensure_ascii=False), encoding="utf-8")
     orig_root = t7.solutions_root
     t7.solutions_root = lambda: empty_kb  # noqa: E731 —— 临时替身，finally 还原
     try:
@@ -171,7 +179,13 @@ def _task8_spec(build_root: Path):
     s0_dir = build_root / "stage0_t8"
     s0_dir.mkdir(parents=True, exist_ok=True)
     s0 = s0_dir / t8f.STAGE0_REPORT_NAME
-    s0.write_text(json.dumps(_good_s0(), ensure_ascii=False), encoding="utf-8")
+    # L2-06（评审 2026-11-29）：同 task7，golden 合成件也要有真实来源绑定。
+    _report = _good_s0()
+    _art = s0_dir / "probe.log"
+    _art.write_text("stage0 fluid probe artifact (golden)\n", encoding="utf-8")
+    _report["probe_artifacts"] = {
+        _art.name: hashlib.sha256(_art.read_bytes()).hexdigest()}
+    s0.write_text(json.dumps(_report, ensure_ascii=False), encoding="utf-8")
     orig_root = t8f.solutions_root
     t8f.solutions_root = lambda: empty_kb  # noqa: E731 —— 临时替身，finally 还原
     try:

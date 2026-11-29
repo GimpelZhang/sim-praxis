@@ -408,7 +408,7 @@ problems=0 gaps=2）。**推送状态（2026-11-18 用户指示）**：S0 的 14
   **4740 passed / 17 failed / 17 skipped / 102 deselected**——17 红全部是开工前
   既有（R0.2 9 + RV 8，基线 worktree `4aa2d82` 逐文件实测同数），S0 **零新增红**；
   另登记开工前未记录的已推头 `4aa2d82` 进 `AUTHORIZED_PUSH_HEADS`（`dbb4c0c`）。
-  容器 0、显存 14 MiB、`/mnt` 正常；本地领先 origin/main（未推送）。
+  容器 0、显存 14 MiB、`/mnt` 正常；当时本地领先 origin/main（未推送，S0 结题状态）。
 - 评审三签：executor / reviewer×3 轮（13 项→2 HIGH 回归→APPROVE_WITH_COMMENTS）/
   verifier（AC-01..18 现取数）；残尾：AST `mj_step` 可绕过、无逐点 host 仿真、
   headless 记账面缺口——三条转 S1。

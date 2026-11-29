@@ -108,19 +108,31 @@ else SIMPRAXIS_LLM_DEFAULT_MODEL="$(_sp_bashrc_value ANTHROPIC_MODEL)" || return
 export SIMPRAXIS_LLM_BASE_URL SIMPRAXIS_LLM_TOKEN SIMPRAXIS_LLM_DEFAULT_MODEL
 
 # 形状硬校验：URL 必须 https 且 host 在白名单（值不打印）。
-# 三 host 白名单（锁内适配：机械同步用户 2026-11-02 换供应商 tokenhub 裁决
+# 四 host 白名单（锁内适配：机械同步用户 2026-11-02 换供应商 tokenhub 裁决
 # 攢批129 —— bashrc ANTHROPIC_* 已切 tokenhub.tencentmaas.com/plan/anthropic
 # 端点，本校验原双 host 白名单滞后致 `source scripts/00_env.sh` 返回 1；
 # ark / mimo 两 host 留作遗留白名单防回切）。
-# token 前缀三许：sk-（tokenhub，当前）/ ark-（方舟遗留）/ tp-（mimo 端点
-# token-plan）；三者长度下限同 40。
+# 2026-11-29 用户指示加入 opencode.ai（当前会话实际端点）；其令牌无固定前缀，
+# 故该 host 走「长度 ≥40 + 安全字符集」的独立形状（仍拒绝空/空白/换行/占位串）。
+# 其余三 host 的 token 前缀三许不变：sk-（tokenhub）/ ark-（方舟遗留）/
+# tp-（mimo 端点 token-plan）；三者长度下限同 40。
 # 默认模型名非空且只含安全字符。
 printf '%s' "$SIMPRAXIS_LLM_BASE_URL" \
-  | grep -Eq '^https://(ark\.cn-beijing\.volces\.com|token-plan-cn\.xiaomimimo\.com|tokenhub\.tencentmaas\.com)(/.*)?$' \
+  | grep -Eq '^https://(ark\.cn-beijing\.volces\.com|token-plan-cn\.xiaomimimo\.com|tokenhub\.tencentmaas\.com|opencode\.ai)(/.*)?$' \
   || { echo "[00_env] ANTHROPIC_BASE_URL 形状/host 不符（拒绝）" >&2; return 1; }
-_sp_check_shape SIMPRAXIS_LLM_TOKEN "$SIMPRAXIS_LLM_TOKEN" \
-  '^(ark|tp|sk)-[A-Za-z0-9][A-Za-z0-9._-]{39,}$' \
-  '检查 ~/.bashrc 的 ANTHROPIC_AUTH_TOKEN export（或已导出的 SIMPRAXIS_LLM_TOKEN）' || return 1
+case "$SIMPRAXIS_LLM_BASE_URL" in
+  https://opencode.ai|https://opencode.ai/*)
+    # opencode.ai：令牌无固定前缀，仍强制非空 + 长度 + 安全字符集。
+    _sp_check_shape SIMPRAXIS_LLM_TOKEN "$SIMPRAXIS_LLM_TOKEN" \
+      '^[A-Za-z0-9][A-Za-z0-9._-]{39,}$' \
+      '检查 ~/.bashrc 的 ANTHROPIC_AUTH_TOKEN export（或已导出的 SIMPRAXIS_LLM_TOKEN）' || return 1
+    ;;
+  *)
+    _sp_check_shape SIMPRAXIS_LLM_TOKEN "$SIMPRAXIS_LLM_TOKEN" \
+      '^(ark|tp|sk)-[A-Za-z0-9][A-Za-z0-9._-]{39,}$' \
+      '检查 ~/.bashrc 的 ANTHROPIC_AUTH_TOKEN export（或已导出的 SIMPRAXIS_LLM_TOKEN）' || return 1
+    ;;
+esac
 printf '%s' "$SIMPRAXIS_LLM_DEFAULT_MODEL" \
   | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{2,}$' \
   || { echo "[00_env] ANTHROPIC_MODEL 形状不符（拒绝）" >&2; return 1; }
