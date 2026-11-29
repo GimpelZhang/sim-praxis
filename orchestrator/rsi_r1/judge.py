@@ -176,14 +176,19 @@ def _times(record: Mapping[str, Any]) -> "list[float]":
 
 def _stop_time(times: "Sequence[float]", vx: "Sequence[float]") -> "float | None":
     eps = float(R.STOP_VX_EPS_MPS)
-    hold = int(round(float(R.STOP_HOLD_S) / (times[1] - times[0])))
+    hold_s = float(R.STOP_HOLD_S)
     n = len(times)
+    # L3-08：以**秒**比较保持窗，不再 round(hold_s/dt) 折算成采样数——dt 不能整除
+    # hold_s 时 round 会向上/向下偏一个采样，令停止时刻在非整除 dt 下漂移。
     for i in range(n):
         if abs(vx[i]) >= eps:
             continue
-        if i + hold >= n:
+        window_end = times[i] + hold_s
+        if times[-1] + 1e-9 < window_end:
+            # 剩余采样不足以覆盖完整保持窗：右删失，不把"看起来停了"当停稳。
             return None
-        if all(abs(vx[j]) < eps for j in range(i, i + hold + 1)):
+        if all(abs(vx[j]) < eps for j in range(i, n)
+               if times[j] <= window_end + 1e-9):
             return float(times[i])
     return None
 
@@ -226,6 +231,14 @@ def _metric_b(record: Mapping[str, Any], *, amplitude_rad: Any) -> "dict[str, An
             "nsteps": len(times), "instability": False}
 
 
+def _physical_param(spec: E.ExperimentSpec, name: str) -> Any:
+    """取 spec 物理参数；缺键走域错误 ``PARAM_MISSING``（L3-07），不抛裸 KeyError。"""
+    params = spec.physical_params
+    if name not in params:
+        raise JudgeError("PARAM_MISSING", f"{spec.run_id}:{name}")
+    return params[name]
+
+
 def recompute_metrics(*, plan: C.ResearchPlan, artifacts: Mapping[str, Mapping[str, Any]],
                       specs: Mapping[str, E.ExperimentSpec]) -> "dict[str, dict[str, Any]]":
     """逐 run 重算指标；``artifacts[run_id] = {"meta", "record"}``。"""
@@ -249,8 +262,13 @@ def recompute_metrics(*, plan: C.ResearchPlan, artifacts: Mapping[str, Mapping[s
             raise JudgeError("CONDITION_SWAP", f"{run_id}: meta={meta.get('condition_id')}")
         if plan.study_id == "A":
             rest = _metric_a(record, initial_x_m=meta.get("initial_x_m"))
+        elif plan.study_id == "B":
+            rest = _metric_b(record, amplitude_rad=_physical_param(
+                spec, "target_amplitude_rad"))
         else:
-            rest = _metric_b(record, amplitude_rad=spec.physical_params["target_amplitude_rad"])
+            # L3-05：本重算器只实现 A/B。C/D 指标由 rsi_bridge/host_recompute
+            # 处理；落到 else 分支等于用 B 的口径静默误判，显式拒绝。
+            raise JudgeError("STUDY_UNSUPPORTED", str(plan.study_id))
         out[run_id] = {**rest, "condition_id": spec.condition_id,
                        "block_id": spec.block_id,
                        "spec_hash": spec.spec_hash}
@@ -789,7 +807,9 @@ def write_report(path: Any, report: Mapping[str, Any]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = p.with_suffix(p.suffix + ".tmp")
+    # L3-06：禁止把 NaN/Inf 写成非法 JSON（与 contracts.canonical_json 同口径）。
     tmp.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True,
-                              indent=2) + "\n", encoding="utf-8")
+                              indent=2, allow_nan=False) + "\n",
+                   encoding="utf-8")
     tmp.chmod(0o600)
     tmp.replace(p)

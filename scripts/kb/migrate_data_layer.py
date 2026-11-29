@@ -44,7 +44,8 @@ if str(_REPO_ROOT) not in sys.path:
 import lancedb  # noqa: E402
 
 from memory_flywheel.embedding_selector import select_embedding  # noqa: E402
-from memory_flywheel.kb_pins import DEFAULT_KB_ROOT, head as kb_head  # noqa: E402
+from memory_flywheel.kb_pins import (  # noqa: E402
+    DEFAULT_KB_ROOT, EXPECTED_KB_CHUNKS_ROWS, head as kb_head)
 from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
 from orchestrator.common.fsutil import (  # noqa: E402
     atomic_write_text, ensure_private_dir)
@@ -148,11 +149,21 @@ def assert_expected_rows(state: dict, *, expect_kb: int, expect_learn: int) -> N
 
 
 def same_device_required(src: Path, data_root: Path) -> None:
-    ensure_private_dir(data_root, mode=0o700)
-    if src.stat().st_dev != data_root.stat().st_dev:
+    """st_dev 断言（L4-02：dry-run 不得建目录）。
+
+    ``data_root`` 可能尚不存在；设备号用**最近存在的祖先**取（mkdir 只留给
+    实跑路径 ``migrate()``）。旧实现在这里 ensure_private_dir，令 dry-run 在
+    磁盘上留下空 data_root，与「不动文件系统布局」的承诺矛盾。
+    """
+    probe = data_root
+    while not probe.exists():
+        if probe.parent == probe:
+            raise MigrationError(f"无法确定 data_root 的设备号：{data_root}")
+        probe = probe.parent
+    if src.stat().st_dev != probe.stat().st_dev:
         raise MigrationError(
             f"跨设备拒绝 mv：src dev={src.stat().st_dev} "
-            f"dst dev={data_root.stat().st_dev}（计划要求同盘 rename；"
+            f"dst dev={probe.stat().st_dev}（计划要求同盘 rename；"
             "确认 --src/--data-root 均在 /mnt 同一块设备后再跑）")
 
 
@@ -200,6 +211,8 @@ def migrate(*, src: Path, data_root: Path, kb_root: Path,
         raise MigrationError(f"目的已存在：{dst}{hint}")
 
     same_device_required(src, data_root)
+    # 实跑路径才建布局（L4-02：dry-run 不建 data_root）。
+    ensure_private_dir(data_root, mode=0o700)
     print(f"[migrate] 同盘确认（st_dev={src.stat().st_dev}）")
     pre = collect_state(src, with_recall=True)
     assert_expected_rows(pre, expect_kb=expect_kb, expect_learn=expect_learn)
@@ -291,14 +304,23 @@ def main() -> int:
     ap.add_argument("--src", type=Path, default=DEFAULT_SRC)
     ap.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     ap.add_argument("--kb-root", type=Path, default=DEFAULT_KB_ROOT)
-    ap.add_argument("--expect-kb-rows", type=int, default=1542)
-    ap.add_argument("--expect-learnings", type=int, default=5)
+    ap.add_argument("--expect-kb-rows", type=int,
+                    default=EXPECTED_KB_CHUNKS_ROWS)
+    # L4-06：旧 default=5 停在 Task0b 时点（活表已增长），不再提供安全默认。
+    # 干跑/实跑必须显式给活表行数；verify_only 路径不使用该参数，故不做
+    # argparse required=True（避免让纯验证重入也强制传参）。
+    ap.add_argument("--expect-learnings", type=int, default=None,
+                    help="phase1_learnings 期望行数（干跑/实跑必填，无默认）")
     ap.add_argument("--apply", action="store_true", help="实际执行迁移；缺省 dry-run")
     ap.add_argument("--no-link", action="store_true", help="不建 $KB_ROOT/data 软链")
     args = ap.parse_args()
 
     try:
         if args.src.exists():
+            if args.expect_learnings is None:
+                raise MigrationError(
+                    "缺 --expect-learnings（干跑/实跑必填；活表行数随批次变化，"
+                    "不提供陈旧默认）")
             if not args.apply:
                 same_device_required(args.src, args.data_root)
                 state = collect_state(args.src, with_recall=True)

@@ -9,8 +9,9 @@ JSON Pointer 下引用格式不稳定（键名 `pointer/path/value` 混用、层
   - ``{"case_id": ...}`` / ``{"type":"case","case_id":...}``；
   - 任意 ``pointer/path/value/json_pointer``，只要其**最长存在前缀**落在
     ``/cases/<i>``；字段层级对错不影响引用有效性（case 是证据单位）。
-* 正式审查（formal）：引用单位是 **包内节点**。指针必须解析到包内实际存在
-  的节点（允许最长存在前缀，且深度 ≥1）；不存在的顶层键仍拒绝。
+* 正式审查（formal）：引用单位是 **包内节点**。指针必须**完整解析到叶子**，
+  或归到 ``FORMAL_PREFIX_ALLOWLIST`` 登记的粗粒度证据段；仅"首段恰好存在"
+  （如 ``/study/foo``、``/schema/x``）不再算有效引用。负下标按越界拒绝。
 
 策略以常量文档形式随模块进 LOCK 闭包；请求 prompt 明示该策略。
 """
@@ -22,6 +23,24 @@ from typing import Any, Mapping
 
 POLICY_SCHEMA = "simpraxis.rsi_r13.review_ref_policy.v1"
 ALIASES = ("pointer", "path", "json_pointer", "value")
+
+#: 正式审查里可作为**粗粒度证据单元**整体引用的包内节点前缀（L3-10）。不含
+#: schema/study/task_sha256 等标量元数据：这些只允许精确命中叶子，否则任何
+#: 「首段恰好存在」的深路径（如 /study/foo）都会被当成有效引用。
+FORMAL_PREFIX_ALLOWLIST = (
+    "/task",
+    "/primary_contrast",
+    "/design_intent",
+    "/design_audit",
+    "/assignment_summary",
+    "/block_table",
+    "/primary_recomputation",
+    "/candidate_report",
+    "/candidate_excerpts",
+    "/evidence_index",
+    "/sources",
+    "/rules",
+)
 
 
 class RefPolicyError(ValueError):
@@ -45,7 +64,11 @@ def policy_document() -> "dict[str, Any]":
         "formal": {
             "unit": "packet node",
             "accepted": ["pointer/path/json_pointer/value"],
-            "resolution": "longest_existing_prefix; depth >= 1",
+            "resolution": ("must resolve to a leaf, or to a real subtree "
+                           "prefix (depth >= 2), or to an allowlisted "
+                           "top-level evidence section; a single merely-existing "
+                           "token is not enough"),
+            "allowed_prefixes": list(FORMAL_PREFIX_ALLOWLIST),
         },
         "aliases": list(ALIASES),
         "packet_sha_field": "packet_sha256",
@@ -71,13 +94,20 @@ class RefResolver:
         self.mode = mode
 
     # -- JSON pointer 前缀 -------------------------------------------------
-    def _longest_prefix(self, pointer: str) -> "tuple[bool, list[str]]":
+    def _longest_prefix(
+            self, pointer: str) -> "tuple[bool, list[str], bool, bool, bool]":
+        """返回 (有命中, 最长前缀 tokens, 完整叶子, 前缀是子树, 下标非法)。
+
+        ``下标非法`` 指进入列表后遇到非整数/越界（含负下标）的 token：这不是
+        "粗粒度引用"，不享受白名单前缀兜底，必须直接拒绝（L3-12 同族）。
+        """
         if not isinstance(pointer, str) or not pointer.startswith("/"):
-            return False, []
+            return False, [], False, False, False
         tokens = [t.replace("~1", "/").replace("~0", "~")
                   for t in pointer.split("/")[1:]]
         node: Any = self.packet
         good: "list[str]" = []
+        invalid_index = False
         for token in tokens:
             if isinstance(node, Mapping) and token in node:
                 good.append(token)
@@ -85,13 +115,20 @@ class RefResolver:
             elif isinstance(node, list):
                 try:
                     idx = int(token)
-                    node = node[idx]
-                except (ValueError, IndexError):
+                except ValueError:
+                    invalid_index = True
                     break
+                # L3-12 同族：负下标不是"末元素"别名，越界即停止解析。
+                if not 0 <= idx < len(node):
+                    invalid_index = True
+                    break
+                node = node[idx]
                 good.append(token)
             else:
                 break
-        return bool(good), good
+        leaf = bool(good) and len(good) == len(tokens)
+        container = isinstance(node, (Mapping, list))
+        return bool(good), good, leaf, container, invalid_index
 
     def resolve(self, locator: Any) -> "dict[str, Any]":
         if isinstance(locator, str):
@@ -111,7 +148,7 @@ class RefResolver:
             raise RefPolicyError("REF_INVALID", str(locator))
         if pointer is None:
             raise RefPolicyError("REF_INVALID", "缺 pointer/path/value/case_id")
-        ok, prefix = self._longest_prefix(pointer)
+        ok, prefix, leaf, container, bad_index = self._longest_prefix(pointer)
         if not ok:
             raise RefPolicyError("REF_UNRESOLVED", pointer)
         if self.mode == "calibration":
@@ -127,6 +164,19 @@ class RefResolver:
             return {"case_id": str(cases[idx].get("case_id") or idx),
                     "index": idx,
                     "pointer_prefix": "/" + "/".join(prefix)}
+        if not leaf:
+            coarse = "/" + "/".join(prefix)
+            # L3-10：非叶子引用必须落在**真子树**上，且要么深度 ≥2（显式写到
+            # 子段），要么该顶层段本身是登记的证据段。单凭"首段恰好存在"（如
+            # /study/foo、/schema/x）不再算有效引用。下标非法（负/越界/非整数）
+            # 不享受前缀兜底——那是畸形指针，不是粗粒度引用。
+            allowed = (not bad_index) and container and (
+                len(prefix) >= 2 or coarse in FORMAL_PREFIX_ALLOWLIST)
+            if not allowed:
+                raise RefPolicyError(
+                    "REF_UNRESOLVED",
+                    f"{pointer} 只命中 {coarse}（未完整解析，且不是允许的"
+                    "证据子树/白名单段）")
         return {"pointer_prefix": "/" + "/".join(prefix)}
 
     def _case(self, case_id: str) -> "dict[str, Any]":

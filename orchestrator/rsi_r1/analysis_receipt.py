@@ -384,7 +384,17 @@ def claim_consistency(claims: Sequence[Mapping[str, Any]],
     delta}``（来自冻结 plan）。任何不一致只报字段名。
     """
     problems: "list[str]" = []
-    by_contrast = output.get("contrasts") or {}
+    # L3-04：与 judge._claim_check 同口径——``contrasts`` 既可能是
+    # ``{cid: item}`` 也可能是 replay 回存的 list；先归一化再 ``.get``，
+    # 否则 list 形态会抛裸 AttributeError 而非逐字段 PROBLEM。
+    raw_contrasts = output.get("contrasts") or {}
+    if isinstance(raw_contrasts, Mapping):
+        by_contrast = {str(k): v for k, v in raw_contrasts.items()}
+    elif isinstance(raw_contrasts, (list, tuple)):
+        by_contrast = {str(item.get("contrast_id")): item
+                       for item in raw_contrasts if isinstance(item, Mapping)}
+    else:
+        by_contrast = {}
     seen: "set[str]" = set()
     for i, claim in enumerate(claims):
         hid = str(claim.get("hypothesis_id"))

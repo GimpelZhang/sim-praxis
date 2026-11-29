@@ -26,6 +26,10 @@ from pathlib import Path
 DEFAULT_KB_ROOT = Path(
     os.environ.get("KB_ROOT", "/home/vipuser/embodied-ai-sim-knowledge-base"))
 
+#: kb_chunks 冻结行数（单真值）：ingest/migrate/入库对账统一引用本常量，
+#: 禁止在脚本里再写 1542 字面量（L4-07）。
+EXPECTED_KB_CHUNKS_ROWS = 1542
+
 # knowledge/ 全量只读基线提交（Phase 0/1 钉点；Task0b 后仍是 knowledge 树状态锚）
 KNOWLEDGE_BASELINE_SHA = "aac53313c620efa6217fd51a55834b006d78e689"
 # Task0b 回填：KB 仓 solutions/ 首次写入提交（引擎仓测试可指向的真实提交）。

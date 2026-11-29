@@ -96,9 +96,13 @@ def _resolve_pointer(doc: Any, pointer: str) -> Any:
             node = node[token]
         elif isinstance(node, list):
             try:
-                node = node[int(token)]
-            except (ValueError, IndexError):
+                index = int(token)
+            except ValueError:
                 raise G2.G2Error("BINDING_INVALID", pointer) from None
+            # L3-12：负下标不是"末元素"别名（Python 语义），越界一律拒绝。
+            if not 0 <= index < len(node):
+                raise G2.G2Error("BINDING_INVALID", pointer)
+            node = node[index]
         else:
             raise G2.G2Error("BINDING_INVALID", pointer)
     return node

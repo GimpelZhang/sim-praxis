@@ -741,7 +741,7 @@ def cmd_review_permit(args: Any) -> int:
 
 def cmd_review_calibrate(args: Any) -> int:
     ctx, doc, _consent, _lock, _image, _spend = _paid(str(args.envelope))
-    RR.check_permit(ctx)
+    RR.check_permit(ctx, namespace=QL.RSI_R1N_NAMESPACE)
     out = RR.run_calibration(ctx, ctx.relative("calibration"),
                              envelope=ctx.envelope_id,
                              namespace=QL.RSI_R1N_NAMESPACE)

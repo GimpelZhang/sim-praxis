@@ -55,6 +55,9 @@ class CombinedReview:
     reviewers: "tuple[str, ...]"
     science_inconclusive: bool
     codes: "tuple[str, ...]"
+    #: 两审中至少一份收据的隔离开自续跑重建（reused）；结构校验放行，但
+    #: 判决件必须显式披露，不得冒充"本次新证明的隔离"（L3-02）。
+    reused_isolation: bool = False
 
     def to_dict(self) -> "dict[str, Any]":
         return {
@@ -67,6 +70,7 @@ class CombinedReview:
             "science_inconclusive": self.science_inconclusive,
             "codes": list(self.codes),
             "third_vote": False,
+            "reused_isolation": self.reused_isolation,
         }
 
 
@@ -143,8 +147,12 @@ def combine_reviews(reviews: Sequence[Any], *,
         raise ReviewError("REVIEW_NOT_INDEPENDENT",
                           "review_id/reviewer_id 必须两两不同（复制旧件不算独立）")
     # 收据必须绑定同一 packet、同一 reviewer、双向不可见另一审
+    reused_isolation = False
     for receipt, parsed_row in zip(receipts, parsed):
         _verify_receipt(receipt, parsed_row, expected_packet_sha256)
+        iso = receipt.get("isolation") if isinstance(receipt, Mapping) else None
+        if isinstance(iso, Mapping) and bool(iso.get("reused")):
+            reused_isolation = True
     items: "dict[str, str]" = {}
     reasons: "list[str]" = []
     failed = False
@@ -178,16 +186,18 @@ def combine_reviews(reviews: Sequence[Any], *,
     return CombinedReview(verdict=verdict, items=items, reasons=tuple(reasons),
                           reviewers=tuple(sorted(who)),
                           science_inconclusive=bool(science_inconclusive),
-                          codes=codes)
+                          codes=codes, reused_isolation=reused_isolation)
 
 
 def _verify_receipt(receipt: Mapping[str, Any], parsed: Mapping[str, Any],
                     packet_sha: str) -> None:
     from orchestrator.rsi_r1 import review_receipt as RRc
 
+    # 合并双审只做结构/绑定校验：续跑收据(reused)在此放行，但 reused_isolation
+    # 会写进判决件；显式要求"fresh isolation"的断言仍由默认 require_fresh=True 拒绝。
     RRc.verify_receipt(receipt, review_id=parsed["review_id"],
                        reviewer_id=parsed["reviewer_id"],
-                       packet_sha256=packet_sha)
+                       packet_sha256=packet_sha, require_fresh=False)
 
 
 def public_rubric() -> "dict[str, Any]":

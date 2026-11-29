@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.agentic.image_pin import BASE_IMAGE
+from orchestrator.rsi_r1 import artifact_selector as SEL
 from orchestrator.rsi_r1 import assembly as A
 from orchestrator.rsi_r1 import backend as BK
 from orchestrator.rsi_r1 import contracts as C
@@ -64,10 +65,10 @@ def run_replay(ctx: Any, study: str, task: TS.TaskSpecV13) -> "dict[str, Any]":
     base = ctx.subdir("observations")
     original = {}
     for run_id in specs:
-        hits = list(base.glob(f"*/{run_id}.jsonl"))
-        if not hits:
-            raise Replay13Error("RAW_MISSING", run_id)
-        original[run_id] = json.loads(hits[0].read_text(encoding="utf-8"))
+        path = SEL.unique_artifact(
+            base, f"*/{run_id}.jsonl", what=run_id,
+            make_error=lambda code, detail: Replay13Error(code, detail))
+        original[run_id] = json.loads(path.read_text(encoding="utf-8"))
     for outcome in ev.outcomes:
         rec_o = original.get(outcome.run_id) or {}
         rec_n = outcome.record or {}

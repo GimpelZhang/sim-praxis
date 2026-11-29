@@ -7,7 +7,9 @@
 判据（任一命中即 rc=1，硬错误 rc=2，干净 rc=0）：
   1. staging 中任一文件路径含闭源 tier 名（research_memory/archives/promoted_params）；
   2. staging 中任一文件字节 sha256 与 product 包闭源 tier 清单撞库；
-  3. staging 为 git 仓时，已跟踪文件集合与 manifest 闭源清单求交（防"已提交"泄漏）。
+  3. staging 为 git 仓时，已跟踪文件集合与 manifest 闭源清单求交（防"已提交"泄漏）；
+  4. staging 中任一软链（含软链到目录）一律判泄漏——rglob 不下降、is_dir() 跟随，
+     否则可借软链把闭源树挂进 push 面。
 只读、0 付费、不触网。
 """
 from __future__ import annotations
@@ -65,12 +67,21 @@ def scan(staging: Path, index: dict[str, str]) -> list[dict]:
     shas = set(index.values())
     leaked: list[dict] = []
     for path in sorted(staging.rglob("*")):
-        if ".git" in path.parts or path.is_dir():
+        if ".git" in path.parts:
             continue
         rel = path.relative_to(staging).as_posix()
         reasons = []
         if any(part in PRODUCT_CLOSED_TIERS for part in Path(rel).parts):
             reasons.append("closed-tier-path")
+        # L4-01：rglob 不下降进软链目录，且 is_dir() 跟随软链——"软链到闭源目录"
+        # 会在 is_dir() 处被静默跳过。这里先判 is_symlink() 一律记 symlink 并
+        # 拒绝（与 bundle_kb_asset.copy_tree_private / verify_bundle 口径对齐）。
+        if path.is_symlink():
+            reasons.append("symlink")
+            leaked.append({"path": rel, "reasons": reasons})
+            continue
+        if path.is_dir():
+            continue
         if path.is_file() and _sha256(path) in shas:
             reasons.append("closed-bytes-sha256")
         if reasons:

@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from orchestrator.common.fsutil import atomic_write_text
 from orchestrator.rsi_r0.contracts import sha256_of
 
 SCHEMA = "rsi_r0.pricing_contract.v1"
@@ -72,8 +73,10 @@ def build_contract(**overrides: Any) -> dict[str, Any]:
 def write_contract(path: Path, **overrides: Any) -> dict[str, Any]:
     doc = build_contract(**overrides)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8")
+    # L4-10：合同件用原子写 + 0600（与其余证据件同纪律），不裸 write_text。
+    atomic_write_text(
+        path, json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        mode=0o600)
     return doc
 
 

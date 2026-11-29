@@ -12,6 +12,12 @@ Plan §4 的落地：诊断是**候选自己算**的描述性信息，不改变�
 
 本模块**不执行候选代码**，只从宿主 raw 复算；也不把正确均值/分组答案回灌
 候选（错误只报 schema/来源/数值一致性，不报"正确答案"）。
+
+口径边界（L3-11，2026-11-29 评审）：``contrasts`` / 逐 block 效应 /
+``threshold_counts`` 三类数值**逐位从 raw 重算**；``summaries`` 不同——
+任务合同没有 group→block 的登记映射，宿主无法知道某个 ``group_id`` 应包含哪些
+block，因此只做结构/有限性/排序/预登记纪律校验，**不重算**其 mean/median/min/
+max。报告/判词不得把 summaries 当作"已复算的数值"引用。
 """
 from __future__ import annotations
 
@@ -80,6 +86,11 @@ def _close(candidate: Any, reference: float, *, where: str) -> None:
 
 
 def _summaries(summaries: Any, *, treat_preregistered: bool) -> "list[dict[str, Any]]":
+    """校验 summaries 的结构/有限性/排序/预登记纪律（**不重算**统计量）。
+
+    L3-11：任务合同不登记 group→block 成员关系，宿主无法独立复算某 group 的
+    mean/median/min/max；故这里只做描述性校验，不得对外声称这些数值已被复算。
+    """
     if summaries is None:
         return []
     if not isinstance(summaries, (list, tuple)):
@@ -246,7 +257,9 @@ def public_schema() -> "dict[str, Any]":
         "rules": {
             "coverage": "blocks 必须恰等于 trusted raw 的 block 集",
             "contrasts": "只允许任务登记的主对比；effect/lower/upper/n_blocks/逐 block 效应由宿主复算",
-            "summaries": "任务未预登记分组时 preregistered 必须为 false（标 exploratory）",
+            "summaries": ("描述性信息：只校验结构/有限性/排序与 preregistered "
+                          "纪律，不逐位重算（任务无 group→block 登记映射）；"
+                          "任务未预登记分组时 preregistered 必须为 false（标 exploratory）"),
             "threshold_counts": "预登记 δ 两侧计数，仅描述性，不构成新检验",
             "phase_comparability": "explore/confirm 目标总体异同必须声明 rationale",
         },

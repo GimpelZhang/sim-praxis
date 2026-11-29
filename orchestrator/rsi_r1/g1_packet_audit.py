@@ -260,11 +260,12 @@ def load_study_inputs(root: Any, study: str) -> "dict[str, Any]":
     specs = J.build_specs(plan, manifest)
     artifacts: "dict[str, dict[str, Any]]" = {}
     base = root / "observations"
+    from orchestrator.rsi_r1 import artifact_selector as _SEL
     for run_id in specs:
-        hits = list(base.glob(f"*/{run_id}.jsonl"))
-        if not hits:
-            raise FileNotFoundError(f"缺 run 观测：{run_id}")
-        path = hits[0]
+        path = _SEL.unique_artifact(
+            base, f"*/{run_id}.jsonl", what=run_id,
+            make_error=lambda code, detail: FileNotFoundError(
+                f"[{code}] {detail}"))
         artifacts[run_id] = {
             "record": _json.loads(path.read_text(encoding="utf-8")),
             "meta": _json.loads(path.with_name(f"{run_id}.meta.json")

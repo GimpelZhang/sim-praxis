@@ -32,6 +32,12 @@ def _assert_text_only(messages: list[dict[str, Any]]) -> None:
         raise ModelConfigError("messages 必须是非空消息列表")
     for index, message in enumerate(messages):
         content = message.get("content") if isinstance(message, Mapping) else None
+        # L4-08：content 也可以是单个 block（裸 dict），旧实现只查 list 形态，
+        # 裸 {"type":"image",...} 漏检（网关递归守卫兜底，但纵深不完整）。
+        if isinstance(content, Mapping) and content.get("type") == "image":
+            raise ModelConfigError(
+                f"messages[{index}] 含 image block：macro/coding 阶段视觉未测，"
+                "视觉唯一入口是 ModelGateway.call_visual（硬规则 1）")
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, Mapping) and block.get("type") == "image":

@@ -54,6 +54,11 @@ class IsolationEvidence:
     other_review_inputs_present: bool
     created_by: str
     evidence: "tuple[dict[str, Any], ...]"
+    #: 续跑/重解析路径从持久化的 call.json 重建收据时置真：隔离事实来自**上一
+    #: 次进程**的落盘，不是本次新证明的。上层若断言"fresh isolation"必须拒绝
+    #: 这类收据（L3-02）。
+    reused: bool = False
+    reuse_reason: str = ""
 
     def to_dict(self) -> "dict[str, Any]":
         return {
@@ -64,14 +69,21 @@ class IsolationEvidence:
             "other_review_inputs_present": self.other_review_inputs_present,
             "created_by": self.created_by,
             "evidence": [dict(e) for e in self.evidence],
+            "reused": self.reused,
+            "reuse_reason": self.reuse_reason,
         }
 
     @classmethod
     def from_dict(cls, doc: Any) -> "IsolationEvidence":
-        if not isinstance(doc, Mapping) or set(doc) != {
-                "fresh_context", "fresh_process", "env_scrubbed", "cache_dir",
-                "other_review_inputs_present", "created_by", "evidence"}:
+        # 向后兼容：旧收据只有 7 个键（无 reused/reuse_reason），按"非复用"解析。
+        base = {"fresh_context", "fresh_process", "env_scrubbed", "cache_dir",
+                "other_review_inputs_present", "created_by", "evidence"}
+        if not isinstance(doc, Mapping) or not set(doc) <= base | {
+                "reused", "reuse_reason"} or not base <= set(doc):
             raise ReceiptError("ISOLATION_INVALID", "隔离事实字段集不符")
+        reused = doc.get("reused", False)
+        if not isinstance(reused, bool):
+            raise ReceiptError("ISOLATION_INVALID", "reused 必须是布尔")
         evidence = doc["evidence"]
         if not isinstance(evidence, (list, tuple)) or not evidence:
             raise ReceiptError("ISOLATION_INVALID", "隔离证据为空（自述不算证据）")
@@ -88,7 +100,9 @@ class IsolationEvidence:
                    cache_dir=str(doc["cache_dir"]),
                    other_review_inputs_present=bool(
                        doc["other_review_inputs_present"]),
-                   created_by=str(doc["created_by"]), evidence=tuple(rows))
+                   created_by=str(doc["created_by"]), evidence=tuple(rows),
+                   reused=reused,
+                   reuse_reason=str(doc.get("reuse_reason") or ""))
 
 
 def build_receipt(*, review_id: str, reviewer_id: str, session_id: str,
@@ -125,7 +139,8 @@ def build_receipt(*, review_id: str, reviewer_id: str, session_id: str,
 
 
 def verify_receipt(receipt: Any, *, review_id: str, reviewer_id: str,
-                   packet_sha256: str) -> "dict[str, Any]":
+                   packet_sha256: str,
+                   require_fresh: bool = True) -> "dict[str, Any]":
     if not isinstance(receipt, Mapping):
         raise ReceiptError("REVIEW_PROVENANCE_UNVERIFIED", "收据不是对象")
     unknown = sorted(set(receipt) - _KEYS)
@@ -165,6 +180,13 @@ def verify_receipt(receipt: Any, *, review_id: str, reviewer_id: str,
     if isolation.created_by != "scheduler":
         raise ReceiptError("REVIEW_PROVENANCE_UNVERIFIED",
                            "隔离证据必须由调度器创建")
+    # L3-02：布尔全真还不够——续跑重建的收据把隔离标为 reused，不得冒充
+    # "本次新证明的隔离"。要求 fresh 的调用方必须显式拒绝；只做结构校验的
+    # 续跑路径须传 require_fresh=False。
+    if isolation.reused and require_fresh:
+        raise ReceiptError(
+            "REVIEW_ISOLATION_REUSED",
+            f"隔离事实来自续跑重建，不是本次新证明：{isolation.reuse_reason}")
     allow = receipt["input_allowlist"]
     if not isinstance(allow, list) or not allow:
         raise ReceiptError("REVIEW_PROVENANCE_UNVERIFIED", "输入白名单为空")
@@ -179,6 +201,7 @@ def public_schema() -> "dict[str, Any]":
             "required": ["fresh_context", "fresh_process", "env_scrubbed",
                          "cache_dir", "other_review_inputs_present",
                          "created_by", "evidence"],
+            "optional": ["reused", "reuse_reason"],
             "rule": ("身份不同/自述 false 都不够；调度器须给出隔离目录、"
                      "输入白名单与请求/响应逐字节哈希"),
         },

@@ -140,6 +140,7 @@ CLOSURE_GROUPS_R12: "dict[str, tuple[str, ...]]" = {
 CLOSURE_GROUPS_R13: "dict[str, tuple[str, ...]]" = {
     **CLOSURE_GROUPS_R12,
     "instrument": tuple(sorted(set(CLOSURE_GROUPS_R12["instrument"]) | {
+        "orchestrator/rsi_r1/artifact_selector.py",
         "orchestrator/rsi_r1/contracts_r13.py",
         "orchestrator/rsi_r1/lock_r13.py",
         "orchestrator/rsi_r1/r13_replay.py",

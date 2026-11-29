@@ -136,6 +136,9 @@ def _params(study_id: str, spec: E.ExperimentSpec,
         if meta.get("initial_x_m") is None:
             raise ReplayError("PARAM_MISSING", "A 缺 initial_x_m")
         return {"initial_x_m": meta["initial_x_m"]}
+    # L3-07：缺物理参数是域错误 PARAM_MISSING，不是裸 KeyError。
+    if "target_amplitude_rad" not in spec.physical_params:
+        raise ReplayError("PARAM_MISSING", "B 缺 target_amplitude_rad")
     return {"amplitude_rad": spec.physical_params["target_amplitude_rad"]}
 
 

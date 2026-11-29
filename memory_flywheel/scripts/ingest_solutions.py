@@ -5,16 +5,17 @@
 - 同库（SIMPRAXIS_LANCEDB_URI / $KB_ROOT/data/lancedb）同嵌入（mpnet 768，
   复用 /mnt 缓存，绝不二次下载），但独立新表 solution_chunks；
 - kb_chunks（恒 1542 行）与 phase1_learnings（活表现 44 行）全程只读：
-  写入前后各数一次，不一致即失败（期望 1542/N 必须显式给参：
-  --expect-kb-rows 默认 1542；--expect-learnings 必填、无默认值，
+  写入前后各数一次，不一致即失败（--expect-kb-rows 默认取 kb_pins 单真值常量
+  EXPECTED_KB_CHUNKS_ROWS；--expect-learnings 必填、无默认值，
   活库当前传 44，彩排库按夹具实际行数传——锁内适配（Phase 2.5 Task6
   AC-T6-7）：原默认 5 停在 Task0b 时点，已与活表长期不符）；
 - 切块口径复用 ingest_kb 的 TARGET_CHARS=1200/HARD_CHARS=2000 与
   chunk_section：每方案 README 一块（atomic=True）、manifest 一块，脚本
   源码按 HARD_CHARS 行窗切 code 块，relpath 一律带 solutions/ 前缀。
 
-幂等：全部方案校验+向量化完成后，按 solution_id 先删后写，重跑行数不翻倍；
-任何方案 fail-closed 都发生在首笔写入之前，不留半批新行。
+幂等：全部方案校验+向量化完成后**先写新块、再删差集旧块**（L4-04：逐方案
+原子替换——add 失败时该方案旧块尚未删除，不留"删了没写"的空洞），重跑行数
+不翻倍；校验/向量化类 fail-closed 仍发生在首笔写入之前。
 
 用法：
   # 全量幂等（活库：phase1_learnings 现 44 行，必须显式给，缺参 fail-closed）
@@ -310,13 +311,32 @@ class SolutionIngester:
             vectorized.append((name, recs, vectors))
 
         tbl = self.table(create=True)
+        # L4-04：先把表内现有 (id, solution_id) 读出，才能"先写后删"。
+        # 旧实现先 delete 再 add：add 在磁盘满/句柄错误时旧块已删、新块未入，
+        # 该方案在 solution_chunks 里静默消失。新顺序保证 add 失败时一行未删。
+        existing = tbl.search(None).select(["id", "solution_id"]).to_list()
+        existing_by_solution: "dict[str, set[str]]" = {}
+        for row in existing:
+            existing_by_solution.setdefault(
+                str(row["solution_id"]), set()).add(str(row["id"]))
         for name, recs, vectors in vectorized:
             sid = recs[0]["solution_id"]
-            tbl.delete(f"solution_id = '{sid}'")
+            have = existing_by_solution.get(sid, set())
+            new_ids = {r["id"] for r in recs}
             for r, vec in zip(recs, vectors):
                 r["vector"] = vec
-            tbl.add(recs)
-            print(f"[ingest-solutions] {name}: {len(recs)} 块（先删后写，幂等）")
+            # 1) 先写新块（id 未变的块已存在，跳过以免重复）。注意：id 由
+            #    rel|idx|content_hash 派生，内容未变的块不重写 ⇒ 保留原
+            #    ingested_at（不刷新时间戳）；行数与幂等语义不变。
+            fresh = [r for r in recs if r["id"] not in have]
+            if fresh:
+                tbl.add(fresh)
+            # 2) 再删差集：只删不在新 id 集合里的旧行，绝不碰刚写入的新行。
+            stale = sorted(have - new_ids)
+            for rid in stale:
+                tbl.delete(f"id = '{rid}'")
+            print(f"[ingest-solutions] {name}: {len(recs)} 块"
+                  f"（先写后删差集，幂等；新增 {len(fresh)} 删旧 {len(stale)}）")
 
         after = self.old_table_rows()
         if after != before:
@@ -351,7 +371,9 @@ def main() -> int:
                     help="KB 内容仓根（默认取 solutions 目录上一级或 $KB_ROOT）")
     ap.add_argument("--solutions-root", default=None)
     ap.add_argument("--uri", default=None, help="lancedb 目录（默认 env/新数据层）")
-    ap.add_argument("--expect-kb-rows", type=int, default=1542)
+    # L4-07：kb_chunks 期望行数取 kb_pins 单真值，不再重复 1542 字面量。
+    ap.add_argument("--expect-kb-rows", type=int,
+                    default=kb_pins.EXPECTED_KB_CHUNKS_ROWS)
     # AC-T6-7：取消 Task0b 时点的 default=5（活表现 44 行），缺参 argparse
     # 直接 exit 2 fail-closed；活库传 44，彩排/测试按夹具实际行数显式传。
     ap.add_argument("--expect-learnings", type=int, required=True,

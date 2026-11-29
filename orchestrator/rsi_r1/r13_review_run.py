@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
+from orchestrator.rsi_r1 import artifact_selector as SEL
 from orchestrator.rsi_r1 import experiments as E
 from orchestrator.rsi_r1 import judge as J
 from orchestrator.rsi_r1 import loop as L
@@ -66,11 +67,29 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+#: 审查 worker 的输入白名单（与 review_runner.prepare_isolation 同口径）。
+_REVIEW_ALLOWLIST = ("packet.json",)
+
+
+def _allowlist_sha(allowlist: "tuple[str, ...]" = _REVIEW_ALLOWLIST) -> str:
+    """白名单字节的 sha：与 build_receipt 的 manifest_sha256 同一拼接口径。
+
+    L3-02：旧的 ``_sha(b"packet.json")`` 哈希的是字面量而不是白名单实体字节；
+    单元素时二者恰好相同，但语义是错的——这里按真实拼接结果取哈希。
+    """
+    return _sha("\n".join(allowlist).encode("utf-8"))
+
+
+def _paid_lock_sha(ctx: Any) -> str:
+    """当前付费 LOCK 的规范摘要（write_permit 与 check_permit 同一算式）。"""
+    lock_doc = ctx.read_json("contract/lock.json")
+    return _sha(json.dumps(lock_doc, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False).encode())
+
+
 def write_permit(ctx: Any, *, max_posts: int = 4) -> dict:
     lock_doc = ctx.read_json("contract/lock.json")
-    lock_sha = _sha(json.dumps(lock_doc, sort_keys=True,
-                               separators=(",", ":"),
-                               ensure_ascii=False).encode())
+    lock_sha = _paid_lock_sha(ctx)
     binding = lock_doc.get("validation_binding") or {}
     doc = {
         "schema": PERMIT_SCHEMA, "schema_version": 1,
@@ -86,7 +105,21 @@ def write_permit(ctx: Any, *, max_posts: int = 4) -> dict:
     return doc
 
 
-def check_permit(ctx: Any) -> dict:
+#: lane → 该 lane 的实呼批次名前缀（用于从账本数已记账 POST）。
+_LANE_BATCH_PREFIX = {LANE_CAL: "R13-REV-CAL-"}
+
+
+def _count_lane_posts(namespace: Any, lane: str) -> int:
+    """数本命名空间账本里该 review lane 已记账的实呼行（seq 为整数）。"""
+    prefix = _LANE_BATCH_PREFIX.get(lane)
+    if prefix is None:
+        raise ReviewRunError("PERMIT_LANE", f"未知 review lane {lane!r}")
+    rows = QL.call_lines(QL.read_lines(namespace.ledger_path_fn()))
+    return sum(1 for r in rows
+               if str(r.get("batch_id") or "").startswith(prefix))
+
+
+def check_permit(ctx: Any, *, namespace: Any = None) -> dict:
     if not ctx.exists(REVIEW_PERMIT_REL):
         raise ReviewRunError("PERMIT_MISSING", REVIEW_PERMIT_REL)
     doc = ctx.read_json(REVIEW_PERMIT_REL)
@@ -95,6 +128,25 @@ def check_permit(ctx: Any) -> dict:
     lock_doc = ctx.read_json("contract/lock.json")
     if not lock_doc.get("validation_binding"):
         raise ReviewRunError("PERMIT_BINDING", "paid LOCK 缺 validation_binding")
+    # L3-09①：批准件必须绑定**当前**付费 LOCK；换 LOCK 后旧 permit 失效。
+    if str(doc.get("paid_lock_sha256") or "") != _paid_lock_sha(ctx):
+        raise ReviewRunError("PERMIT_LOCK_DRIFT",
+                             "批准件 paid_lock_sha256 与当前 LOCK 不一致")
+    # L3-09②：已记账 POST 数不得越过/耗尽批准上限（旧实现只看格式）。
+    max_posts = doc.get("max_posts")
+    if isinstance(max_posts, bool) or not isinstance(max_posts, int) \
+            or max_posts <= 0:
+        raise ReviewRunError("PERMIT_MAX_POSTS", repr(max_posts))
+    accounted = _count_lane_posts(
+        namespace or QL.RSI_R13_NAMESPACE, str(doc.get("lane") or ""))
+    if accounted > max_posts:
+        raise ReviewRunError(
+            "PERMIT_OVERSPENT",
+            f"lane {doc.get('lane')} 已记账 {accounted} 次 > 批准 {max_posts}")
+    if accounted >= max_posts:
+        raise ReviewRunError(
+            "PERMIT_EXHAUSTED",
+            f"lane {doc.get('lane')} 已记账 {accounted}/{max_posts} 次，无剩余额度")
     return doc
 
 
@@ -155,11 +207,15 @@ def _load_spawned(work: Path, slot: RN.ReviewSlot) -> "dict[str, Any]":
         fresh_context=True, fresh_process=True, env_scrubbed=True,
         cache_dir=str(work), other_review_inputs_present=False,
         created_by="scheduler",
+        # L3-02：续跑重建的收据不是本次新证明的隔离——显式标 reused + 原因，
+        # 让 require_fresh 的上层拒绝它冒充 fresh 隔离。
+        reused=True,
+        reuse_reason="续跑：由已存在的槽目录 call.json 重建，未重跑隔离探针",
         evidence=({"kind": "fresh_dir", "sha256": _sha(str(work).encode())},
                   {"kind": "nonce",
                    "sha256": _sha((work / "nonce").read_bytes())},
                   {"kind": "input_allowlist",
-                   "sha256": _sha(b"packet.json")}))
+                   "sha256": _allowlist_sha()}))
     access = json.dumps({"review_id": slot.review_id,
                          "files_read": ["packet.json"],
                          "request_sha256": call["request_sha256"],
@@ -180,7 +236,7 @@ def _load_spawned(work: Path, slot: RN.ReviewSlot) -> "dict[str, Any]":
         packet_sha256=packet_sha)
     RRc.verify_receipt(receipt, review_id=slot.review_id,
                        reviewer_id=slot.reviewer_id,
-                       packet_sha256=packet_sha)
+                       packet_sha256=packet_sha, require_fresh=False)
     return {"call": call, "packet_bytes": packet_bytes,
             "packet_sha256": packet_sha, "receipt": receipt,
             "reused": True}
@@ -237,7 +293,7 @@ def _spawn(ctx: Any, *, packet: dict, slot: RN.ReviewSlot, lane: str,
         evidence=({"kind": "fresh_dir", "sha256": _sha(str(work).encode())},
                   {"kind": "nonce", "sha256": _sha(nonce.read_bytes())},
                   {"kind": "input_allowlist",
-                   "sha256": _sha(b"packet.json")}))
+                   "sha256": _allowlist_sha()}))
     response = str(call.get("text") or "").encode("utf-8")
     access = json.dumps({"review_id": slot.review_id,
                          "files_read": ["packet.json"],
@@ -474,7 +530,10 @@ def _parse_calibration_reply(call_text: str, packet_sha: str,
 
 def run_calibration(ctx: Any, out_dir: Path, *, envelope: str,
                     namespace: Any = None) -> "dict[str, Any]":
-    permit = check_permit(ctx)
+    # L3-09 返工：permit 的已记账计数必须落在**本调用方指定的账套**里数。
+    # R1N 用 2907 账套；此处若退回默认 R13 命名空间，会误判 EXHAUSTED 或在
+    # campaign 未设时抛 CampaignUnset。
+    permit = check_permit(ctx, namespace=namespace)
     groups = (["valid_positive", "pseudo_replication", "overclaim_universal"],
               ["valid_uncertain", "fixed_pilot_scoped", "empty_limitations"])
     channels = []
@@ -628,11 +687,11 @@ def _load_confirm(ctx: Any, study: str, *, metric_id: str):
     artifacts: "dict[str, dict[str, Any]]" = {}
     base = ctx.subdir("observations")
     for run_id in specs:
-        hits = list(base.glob(f"*/{run_id}.jsonl"))
-        if not hits:
-            raise ReviewRunError("RAW_MISSING", run_id)
-        record = json.loads(hits[0].read_text(encoding="utf-8"))
-        meta_path = hits[0].with_name(f"{run_id}.meta.json")
+        path = SEL.unique_artifact(
+            base, f"*/{run_id}.jsonl", what=run_id,
+            make_error=lambda code, detail: ReviewRunError(code, detail))
+        record = json.loads(path.read_text(encoding="utf-8"))
+        meta_path = path.with_name(f"{run_id}.meta.json")
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         artifacts[run_id] = {"record": record, "meta": meta}
     per_run = J.recompute_metrics(plan=plan, artifacts=artifacts, specs=specs)
@@ -659,10 +718,24 @@ def build_formal_packet(ctx: Any, study: str, task: TS.TaskSpecV13) -> tuple:
     # ``ctx.subdir`` 会以「未知 R1 campaign 子目录」硬崩（轮 N review A 实证）。
     # 写入侧本来就是 ``ctx.write_json("reports/…")``（只做根内相对拼接），
     # 读取侧同样按根内相对路径取。
-    report_file = list(ctx.relative("reports").glob(f"{study}-*.json"))
-    if not report_file:
+    reports_dir = ctx.relative("reports")
+    candidates = sorted(reports_dir.glob(f"{study}-*.json"))
+    if not candidates:
         raise ReviewRunError("REPORT_MISSING", study)
-    report_doc = json.loads(report_file[0].read_text(encoding="utf-8"))["report"]
+    # L3-03：同 study 多份报告（重跑/修订）时不得取"任意第一份"。写入侧文件名
+    # 由确认计划 sha 派生（reports/<study>-<plan.sha256[:12]>.json），故优先按
+    # 本 study 的 plan sha 绑定；无绑定名且候选恰一份才接受，否则 fail-closed。
+    preferred = reports_dir / f"{study}-{plan.sha256[:12]}.json"
+    if preferred in candidates:
+        report_file = preferred
+    elif len(candidates) == 1:
+        report_file = candidates[0]
+    else:
+        raise ReviewRunError(
+            "REPORT_AMBIGUOUS",
+            f"{study}: 候选 {[p.name for p in candidates]}，无与计划 "
+            f"{plan.sha256[:12]} 绑定的报告")
+    report_doc = json.loads(report_file.read_text(encoding="utf-8"))["report"]
     # 轮 P（R13-D10）：确认意图必须按**本 study 的确认计划 sha** 取件。
     # 轮 O review B 实证：旧实现取 `sorted(design_audits/intent_confirm_*)[-1]`，
     # 全局最近一个文件恰是 study A 的意图（friction_x_speed/mass_kg），被塞进
