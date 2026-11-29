@@ -9,7 +9,13 @@ echo "== [gate 1/6] bash -n 全部交付 shell =="
 # m-a：门禁在 git add 之前运行，必须同时覆盖 tracked 与未跟踪新文件（-co --exclude-standard）
 mapfile -t SH < <(git ls-files -co --exclude-standard '*.sh' ':!*.sample')
 [ "${#SH[@]}" -gt 0 ] || { echo "[gate] 尚无 .sh，跳过"; }
-for f in "${SH[@]:-}"; do [ -z "$f" ] && continue; bash -n "$f" && echo "  ok $f"; done
+# 评审 L1-01：`bash -n "$f" && echo` 的失败命令在 AND-list 非末位，set -e 不触发，
+# 语法损坏的 .sh 会被放过。改为显式 if !，语法错误即非零退出（其余语义不变）。
+for f in "${SH[@]:-}"; do
+  [ -z "$f" ] && continue
+  if ! bash -n "$f"; then echo "[gate FAIL] $f" >&2; exit 1; fi
+  echo "  ok $f"
+done
 
 echo "== [gate 2/6] py_compile 全部交付 python =="
 mapfile -t PY < <(git ls-files -co --exclude-standard '*.py')

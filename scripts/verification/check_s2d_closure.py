@@ -12,6 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from orchestrator.common.fsutil import atomic_write_text, ensure_private_dir
+
 EV = Path("/mnt/artifacts/simpraxis/rsi_s2d/evidence")
 B_IDS = ("B_c_damp_v0", "B_c_damp_drop", "B_c_v0_drop",
          "B_d_freq_damping", "B_d_freq_spring", "B_d_damping_spring")
@@ -66,11 +68,11 @@ def main() -> int:
     args = ap.parse_args()
     rd = recompute_r1_design()
     gng = go_no_go(rd)
-    co = EV / "closeout"; co.mkdir(parents=True, exist_ok=True)
+    co = ensure_private_dir(EV / "closeout")
     if args.finalize:
-        (co / "r1_design_s2d.json").write_text(json.dumps(
+        atomic_write_text(co / "r1_design_s2d.json", json.dumps(
             {"schema": "simpraxis.s2d.r1_design.v1", **rd}, ensure_ascii=False, indent=2, default=str))
-        (co / "go_no_go_s2d.json").write_text(json.dumps(
+        atomic_write_text(co / "go_no_go_s2d.json", json.dumps(
             {"schema": "simpraxis.s2d.go_no_go.v1", **gng}, ensure_ascii=False, indent=2, default=str))
     changes = _load(co / "r1_design_s2d.json")
     problems, gaps = [], []
@@ -78,7 +80,8 @@ def main() -> int:
         if changes.get("r1_design") != rd["r1_design"]:
             problems.append(f"R1-DESIGN 判件 {changes.get('r1_design')!r} != 复算 {rd['r1_design']!r}")
     else:
-        gaps.append("R1-DESIGN 判件缺（跑 --finalize 生成）")
+        # 评审 R2：判件缺失不得静默 pass（与 R2 脚本口径一致）——缺失即 problem、rc=1。
+        problems.append("R1-DESIGN 判件缺（closeout/r1_design_s2d.json 不存在；跑 --finalize 生成）")
     gg = _load(co / "go_no_go_s2d.json")
     if gg and gg.get("branch") != gng["branch"]:
         problems.append("go/no-go 判件分支 != 复算")
@@ -87,7 +90,7 @@ def main() -> int:
            "go_no_go": gng, "fixed_points": fixed, "problems": problems, "gaps": gaps,
            "pass": not problems}
     out = args.report or (co / "closure_judge_s2d.json")
-    out.write_text(json.dumps(doc, ensure_ascii=False, indent=2, default=str))
+    atomic_write_text(out, json.dumps(doc, ensure_ascii=False, indent=2, default=str))
     print(f"R1-DESIGN 复算: {rd['r1_design']} (完成 {len(rd['completed'])}/6, 双审 {len(rd['dual_pass'])}, "
           f"一次过门 {len(rd['first_pass_gate'])})")
     print(f"go/no-go: {gng['branch']}")

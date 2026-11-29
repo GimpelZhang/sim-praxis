@@ -21,6 +21,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "s2d"))
 
+from orchestrator.common.fsutil import atomic_write_text, ensure_private_dir
+
 EV = Path("/mnt/artifacts/simpraxis/rsi_s2d/evidence")
 H_IDS = ("H_c_damp_v0b", "H_c_damp_dropb", "H_c_v0_dropb",
          "H_d_freq_dampingb", "H_d_freq_springb", "H_d_damping_springb")
@@ -164,19 +166,38 @@ def main() -> int:
     ap = argparse.ArgumentParser(); ap.add_argument("--finalize", action="store_true")
     args = ap.parse_args()
     rd = recompute()
-    co = EV / "closeout"; co.mkdir(parents=True, exist_ok=True)
+    co = ensure_private_dir(EV / "closeout")
     if args.finalize:
-        (co / "r2_s2d.json").write_text(json.dumps(rd, ensure_ascii=False, indent=2, default=str))
+        atomic_write_text(co / "r2_s2d.json",
+                          json.dumps(rd, ensure_ascii=False, indent=2, default=str))
+    # 评审 L1-02：判词不得写死 pass=True。把复算结果与落盘判件逐字段比较；
+    # 不一致或判件缺失 → problems（rc=1），pass = not problems。fixed_points
+    # 记落盘件的 sha，供不动点复核（非「写后自哈希」）。
+    # 评审 R2：#2 只比 r2/conditions 不够——判决相关的全部字段都必须在盘上复现；
+    # 缺键（disk.get 返回 None）同样视为不一致。
+    _CMP_KEYS = ("r2", "conditions", "n_done", "review_pass", "p_value",
+                 "reason", "pairs", "both_arms_at_floor")
+    disk = _load(co / "r2_s2d.json")
+    problems, gaps = [], []
+    if disk is None:
+        problems.append("R2 判件缺（closeout/r2_s2d.json 不存在；跑 --finalize 生成）")
+    else:
+        for key in _CMP_KEYS:
+            if disk.get(key) != rd[key]:
+                problems.append(f"判件字段 {key} = {disk.get(key)!r} != 复算 {rd[key]!r}")
     fixed = {n: _sha(co / n) for n in ("r2_s2d.json",)}
+    pass_ = not problems
     doc = {"schema": "simpraxis.s2d.r2_closure_judge.v1", "r2_recompute": rd,
-           "fixed_points": fixed, "problems": [], "gaps": [], "pass": True}
-    (co / "closure_judge_r2_s2d.json").write_text(
-        json.dumps(doc, ensure_ascii=False, indent=2, default=str))
+           "fixed_points": fixed, "problems": problems, "gaps": gaps,
+           "pass": pass_}
+    atomic_write_text(co / "closure_judge_r2_s2d.json",
+                      json.dumps(doc, ensure_ascii=False, indent=2, default=str))
     print(f"R2 复算: {rd['r2']}  reason={rd['reason']}")
     print(f"  cond={rd['conditions']}")
     print(f"done {rd['n_done']}/12  review_pass {rd['review_pass']}  "
           f"cost_win={rd['cost_win']} p={rd['p_value']}")
-    return 0
+    print(f"problems={len(problems)} gaps={len(gaps)} pass={pass_}")
+    return 0 if pass_ else 1
 
 
 if __name__ == "__main__":

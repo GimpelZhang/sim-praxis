@@ -1815,6 +1815,46 @@ class QuotaLedger:
                 batch_prior = sum(1 for r in rows
                                   if r.get("batch_id") == batch_id)
             batch_after = batch_prior + 1
+            # L1-03（评审 2026-11-28）：preflight 与 record 各持一把 _FileLock，
+            # 两个并发 preflight 可同时读到 cap-1 都放行，随后各自追加 cap / cap+1
+            # 击穿硬帽。record 已在锁内重读当前用量——追加前再复检一次：若本次
+            # 追加会越过全局/任务/批次帽，则不落呼行（不递增 seq/global），使硬帽
+            # 在并发下也绝不被击穿。
+            #
+            # 取舍（评审 R2 #3）：本分支只在并发窗口触发（单线程 preflight 正常路径
+            # 永不走到——preflight 已保证追加后 <= 帽）；触发时该次调用已发出且已
+            # 计费，却因越帽不落呼行，属于「宁可不越帽、也不让账本记出 cap+1」的
+            # 有意选择。为不丢失「有一次付费调用被拒记」的痕迹，这里用既有的
+            # blocked 审计行（seq=null、不新增 schema）留痕，再抛 GatewayPausedError；
+            # 调用方据此把原始异常按失败处理。
+            task_used_now = sum(1 for r in rows if r.get("task") == task)
+            task_cap = self.ns.task_caps.get(task)
+            over: "tuple[str, dict, dict] | None" = None
+            if global_after > self.ns.hard_cap:
+                over = ("global_hard_cap",
+                        {"stage": stage, "task": task, "batch_id": batch_id,
+                         "global_used": global_after - 1,
+                         "global_cap": self.ns.hard_cap}, {})
+            elif task_cap is not None and task_used_now >= task_cap:
+                over = ("task_hard_cap",
+                        {"stage": stage, "task": task, "batch_id": batch_id,
+                         "task_used": task_used_now, "task_hard_cap": task_cap},
+                        {"stage": stage, "scope": "task",
+                         "affected_stages": [stage]})
+            elif batch_approved is not None and batch_after > batch_approved:
+                over = ("batch_budget_reached",
+                        {"stage": stage, "task": task, "batch_id": batch_id,
+                         "batch_used": batch_after - 1,
+                         "batch_approved": batch_approved}, {})
+            if over is not None:
+                reason, trigger, extra = over
+                # 既有 blocked 审计行（event=preflight_blocked、seq=null）留痕：
+                # 复用同一 schema，不新增事件类型。err 前缀标明是 record 期越帽。
+                self._record_blocked(
+                    stage, task, batch_id,
+                    f"record_blocked: {reason}（追加会越帽，已拒绝落呼行）")
+                state = _write_budget_pause(reason, trigger, ns=self.ns, **extra)
+                raise GatewayPausedError(state)
             row = {
                 "ts_iso": _now_iso(), "event": "call",
                 "stage": stage, "model": model, "thread_id": thread_id,

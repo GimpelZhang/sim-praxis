@@ -1156,6 +1156,9 @@ class ModelGateway:
             except Exception as exc:  # noqa: BLE001
                 if attempt + 1 >= 2:
                     raise GatewayError(f"未分类错误连续出现：{_error_text(exc)}") from exc
+                # L1-05（评审 2026-11-28）：未分类错误的唯一一次重试同样计入传输
+                # 重试审计/轮级预算，与类型化分支对称（此前只退避不记账）。
+                self._record_transport_retry(stage, attempt, exc)
                 # S-10/G-6：未分类错误的唯一一次重试也并入累计等待预算
                 # （max_total_wait=300s 共用），预算外等待不再存在。
                 u_wait = min(self.max_backoff, self.base_backoff)
