@@ -42,9 +42,12 @@ TOUCHPOINT_INSTRUCTIONS_TRACK = {
         "response.json 写 {\"ok\": true, \"pack_dir\": \"pack\", \"files\": [...]}。"),
     "decompose_question": (
         "任务：阅读 request.json 的题面（Track 2 工程题），产出：\n"
-        "① `subquestions`：题面逐个子问（id + 原文要点）；② `claims`：2–4 条**可检验主张**，\n"
-        "每条 {id, statement, proposition, metric}，proposition ∈ {increase_gt, decrease_gt, "
-        "equivalent, abs_gt}（量级题/方向未知用 abs_gt）；③ 方案骨架（哪些做仿真实证、哪些写边界）。\n"
+        "① `subquestions`：题面逐个子问（id + 原文要点）；② `claims`：**最多 3 条**可检验主张，\n"
+        "每条 {id, statement, proposition, metric}：proposition ∈ {increase_gt, decrease_gt, "
+        "equivalent, abs_gt}（量级/方向未知用 abs_gt）；**metric 必须逐字取自** "
+        "{\"peak_touch_force_n\"（跌落冲击的触点力峰值 N）, "
+        "\"steady_force_rel_error\"（稳态法向力相对 m·g 的相对误差）}——本机只有这两个实证面，"
+        "其余主张如实写边界；③ 方案骨架。不要长篇推演。\n"
         "只写 response.json，不写代码。不得声称做过任何实验。"),
     "write_answer": (
         "任务：根据 request.json 的宿主实证结果（claims 的 host 判词与 evidence、被剔除主张、\n"

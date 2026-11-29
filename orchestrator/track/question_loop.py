@@ -96,8 +96,9 @@ class QuestionLoop:
         res = QuestionResult(task_id=self.task.task_id, state=STATE_BLOCKED)
         self._event(res, "R0_decompose_request", task=self.task.to_dict())
         try:
-            plan = dict(self._call(res, "decompose_question",
-                                   {"task": self.task.to_dict(), "phase": "decompose"}))
+            raw = self._call(res, "decompose_question",
+                             {"task": self.task.to_dict(), "phase": "decompose"})
+            plan = dict(raw.get("response") or raw)   # 执行器返回壳 → 取 response 本体
         except Exception as exc:                                # noqa: BLE001
             self._event(res, "R0_decompose", ok=False, error=str(exc))
             res.first_failure = "DECOMPOSE_FAILED"

@@ -82,7 +82,7 @@ def _parse_pose_topic(text: str) -> "dict[str, tuple[float, float, float]]":
         pos = re.search(r"position \{(.*?)\}", block, re.S)
         if not pos:
             continue
-        vals = dict(re.findall(r"([xyz]):\s*(-?[0-9.eE+]+)", pos.group(1)))
+        vals = dict(re.findall(r"([xyz]):\s*(-?[0-9.]+(?:[eE][+-]?[0-9]+)?)", pos.group(1)))
         if {"x", "y", "z"} <= set(vals):
             out.setdefault(name, (float(vals["x"]), float(vals["y"]), float(vals["z"])))
     return out
@@ -97,6 +97,11 @@ def _sim_time(text: str) -> "float | None":
     return int(sec) + int(nsec) / 1e9
 
 
+def _iterations(text: str) -> "int | None":
+    m = re.search(r"iterations:\s*(\d+)", text)
+    return int(m.group(1)) if m else None
+
+
 def run(*, out_dir: Path, world: str, run_seconds: float = 10.0,
         target_body: str = "box") -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -106,6 +111,11 @@ def run(*, out_dir: Path, world: str, run_seconds: float = 10.0,
     pose_path = out_dir / "pose.txt"
     if not shutil.which("gz"):
         raise SystemExit("gz 未安装（先在任务容器内安装 gz-harmonic）")
+    # 锁内适配（2026-11-29 容器实测）：容器内 gz-transport 默认发现不走 host 网络，
+    # 必须 GZ_IP=127.0.0.1 + 共享 topic storage，server 与 CLI 才能互见话题。
+    os.environ.setdefault("GZ_IP", "127.0.0.1")
+    os.environ.setdefault("GZ_TRANSPORT_TOPIC_STORAGE", "/tmp/gzstore")
+    Path(os.environ["GZ_TRANSPORT_TOPIC_STORAGE"]).mkdir(parents=True, exist_ok=True)
     log = log_path.open("w")
     proc = subprocess.Popen(["gz", "sim", "-s", "-r", "-v", "2", str(world_path)],
                             stdout=log, stderr=subprocess.STDOUT)
@@ -119,12 +129,16 @@ def run(*, out_dir: Path, world: str, run_seconds: float = 10.0,
         t_end = time.time() + run_seconds
         stats_text = ""
         while time.time() < t_end:
-            stats_text = _run(["gz", "topic", "-e", "-t", "/world/default/stats",
-                               "-n", "1"], 15).stdout or stats_text
+            try:
+                stats_text = _run(["gz", "topic", "-e", "-t", "/world/default/stats",
+                                   "-n", "1"], 12).stdout or stats_text
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(1.0)
         pose_text = _run(["gz", "topic", "-e", "-t", "/world/default/pose/info",
                           "-n", "1"], 20).stdout or ""
         pose_path.write_text(pose_text, encoding="utf-8")
+        (out_dir / "stats.txt").write_text(stats_text or "", encoding="utf-8")
     finally:
         proc.send_signal(signal.SIGINT)
         try:
@@ -137,13 +151,15 @@ def run(*, out_dir: Path, world: str, run_seconds: float = 10.0,
         raise SystemExit(f"位姿话题里没有 {target_body!r}（话题输出见 {pose_path}）")
     x, y, z = poses[target_body]
     sim_time = _sim_time(stats_text) or 0.0
-    steps = int(round(sim_time / STEP_S))
+    iterations = _iterations(stats_text)
+    steps = int(iterations) if iterations is not None else int(round(sim_time / STEP_S))
     report = {
         "entry": "run_gazebo.py", "exit_code": 0, "steps": steps,
         "metrics": {"box_z_final": round(z, 6), "box_x_final": round(x, 6),
-                    "sim_time_s": round(sim_time, 6)},
-        "raw_logs": [{"path": "run.log", "sha256": _sha(log_path)},
-                     {"path": "pose.txt", "sha256": _sha(pose_path)}],
+                    "sim_time_s": round(sim_time, 6), "iterations": steps},
+        "raw_logs": [{"path": "stats.txt", "sha256": _sha(out_dir / "stats.txt")},
+                     {"path": "pose.txt", "sha256": _sha(pose_path)},
+                     {"path": "run.log", "sha256": _sha(log_path)}],
         "world": world_path.name, "target_body": target_body,
     }
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False,
