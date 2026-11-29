@@ -36,6 +36,22 @@ def _load(p: Path) -> Any:
         return None
 
 
+def _pack_digest(wr: Path) -> dict:
+    """交付件正文摘要（文件清单 + README/报告头部），供审查者看实物而非只看摘要。"""
+    cands = list(wr.glob("pack_staged_layout/**/03_gazebo")) + list(wr.glob("pack_staged/**"))
+    d = next((c for c in cands if c.is_dir() and (c / "manifest.yaml").is_file()), None)
+    if d is None:
+        return {}
+    files = sorted(p.name for p in d.rglob("*") if p.is_file())
+    head = ""
+    for name in ("README.md", "report.md"):
+        f = d / name
+        if f.is_file():
+            head = f.read_text(encoding="utf-8", errors="ignore")[:1200]
+            break
+    return {"dir": str(d), "files": files, "readme_or_report_head": head}
+
+
 def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
     if item == "T1-3":
         loop = _load(wr / "loop_result.json") or {}
@@ -46,6 +62,7 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
                    "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
                    "acc_detail": acc.get("detail"),
                    "pack_files": pack.get("files"), "manifest_sha": pack.get("manifest_sha"),
+                   "pack_contents": _pack_digest(wr),
                    "loop": {k: loop.get(k) for k in
                             ("sessions", "repairs", "assisted", "first_failure")}}
         return task, summary, "engineering"
