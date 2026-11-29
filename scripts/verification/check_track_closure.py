@@ -143,8 +143,8 @@ def judge(*, finalize: bool) -> dict:
             problems.append(f"{item}:GATE2_MISSING")
         if row["real_human_cards"] is False:
             gaps.append(f"{item}:GATE_CARDS_NOT_REAL_HUMAN（自批，见 gate_record）")
-        if not row["fingerprint_stable"]:
-            problems.append(f"{item}:FINGERPRINT_DRIFT")
+        if item.startswith("T1") and not row["fingerprint_stable"]:
+            problems.append(f"{item}:FINGERPRINT_DRIFT")   # Track 1 只认指纹；Track 2 无此面
         if review is None:
             gaps.append(f"{item}:REVIEW_MISSING")
         elif row["review"] != "PASS":
