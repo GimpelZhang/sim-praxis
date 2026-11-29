@@ -186,7 +186,10 @@ class EngineeringExecutor:
 
     def evidence_fn(self, _task, *, phase: str) -> Mapping[str, Any]:
         if phase == "official_sample":
-            return self._official_from_actor()
+            # 验收证据必须是 {schema, official_sample: report} 形状；直接把 report
+            # 当 evidence 会让 accept 读到 official_sample=None → 恒判 A0/A1（首批实测）。
+            return {"schema": "simpraxis.track.engineering_evidence.v1",
+                    "official_sample": self._official_from_actor()}
         if phase == "hidden_variant":
             rep = self._host_run(world="variant", out_sub="hidden")
             return {"exit_code": rep.get("exit_code", 1),
