@@ -66,8 +66,53 @@ def _role_claims(study: dict, report_sha: str, rerun: dict) -> "list[dict]":
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="T2-6 触觉补证结案")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--reaccept", action="store_true",
+                    help="不跑会话：用已有 response.json 与 study 重新验收（仪器修复后）")
     args = ap.parse_args(argv)
     root = ensure_private_dir(rsi_s2f_evidence_root() / "T2-6", mode=0o700)
+
+    def _normalized_nc(study: dict) -> dict:
+        nc = study["studies"]["study:negative_control"]
+        subs = [nc["normal_mass_0.5pct"], nc["shear_small_force_0.03n"]]
+        verdict = "SUPPORTED" if all(v.get("verdict") == "SUPPORTED" for v in subs) \
+            else "INCONCLUSIVE"
+        return {"verdict": verdict, "ci": nc["shear_small_force_0.03n"]["ci"],
+                "delta": nc["delta_normal"], "delta_shear": nc["delta_shear_abs_n"],
+                "sub_controls": {"normal_mass_0.5pct": nc["normal_mass_0.5pct"],
+                                 "shear_small_force_0.03n": nc["shear_small_force_0.03n"]}}
+
+    if args.reaccept:
+        study = json.loads((root / "host" / "tactile_shear_study.json").read_text(encoding="utf-8"))
+        report_sha = hashlib.sha256((root / "host" / "tactile_shear_study.json").read_bytes()).hexdigest()
+        claims = _role_claims(study, report_sha, study["independent_rerun"])
+        resp = json.loads((root / "sessions" / "write_answer-01" / "response.json").read_text(encoding="utf-8"))
+        ev = A.question_evidence(task_id="T2-6",
+                                 subquestions=resp.get("subquestions") or [],
+                                 claims=claims,
+                                 boundaries=str(resp.get("boundaries") or ""))
+        ev["negative_control"] = _normalized_nc(study)
+        verdict = A.accept_question(ev, require_negative_control=True,
+                                    required_claim_roles=ROLES)
+        loop = _load_loop = {"task_id": "T2-6",
+                             "state": "DONE" if verdict.accepted else "FAILED",
+                             "sessions": 1, "repairs": 0, "assisted": False,
+                             "first_failure": None if verdict.accepted else verdict.reasons[0],
+                             "claims": claims, "acceptance": verdict.to_dict(),
+                             "events": [{"kind": "reaccept"}]}
+        (root / "loop_result.json").write_text(json.dumps(loop, ensure_ascii=False, indent=2) + "\n",
+                                               encoding="utf-8")
+        (root / "review_evidence.json").write_text(json.dumps({
+            "role_evidence": [{k: c[k] for k in ("role", "verdict", "evidence")} for c in claims],
+            "negative_control": ev["negative_control"],
+            "sensor_calibration": study["sensor_calibration"],
+            "independent_rerun": study["independent_rerun"],
+            "environment": study["environment"],
+            "note": "宿主实证证据（T2-6 补证）；无私有真值面"}, ensure_ascii=False,
+            indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"state": loop["state"], "reasons": list(verdict.reasons),
+                          "roles": {c["role"]: c["verdict"] for c in claims}},
+                         ensure_ascii=False))
+        return 0 if verdict.accepted else 2
     if (root / "loop_result.json").is_file() and not args.force:
         print(json.dumps({"skip": "已存在 loop_result.json（--force 重跑）"}))
         return 0
@@ -98,7 +143,7 @@ def main(argv: "list[str] | None" = None) -> int:
                      "question": "如何从零建模触觉反馈（法向力与剪切力分布）？"},
             "phase": "closeout",
             "host_role_evidence": claims,
-            "host_negative_control": study["studies"]["study:negative_control"],
+            "host_negative_control": _normalized_nc(study),
             "sensor_calibration": study["sensor_calibration"],
             "previous_report": prev_report,
             "required_roles": list(ROLES),
@@ -118,7 +163,7 @@ def main(argv: "list[str] | None" = None) -> int:
         ev = A.question_evidence(
             task_id="T2-6", subquestions=resp.get("subquestions") or [],
             claims=claims, boundaries=str(resp.get("boundaries") or ""))
-        ev["negative_control"] = study["studies"]["study:negative_control"]
+        ev["negative_control"] = _normalized_nc(study)
         verdict = A.accept_question(ev, require_negative_control=True,
                                     required_claim_roles=ROLES)
         loop = {"task_id": "T2-6", "state": "DONE" if verdict.accepted else "FAILED",
@@ -131,7 +176,7 @@ def main(argv: "list[str] | None" = None) -> int:
         (root / "review_evidence.json").write_text(json.dumps({
             "role_evidence": [{k: c[k] for k in ("role", "verdict", "evidence")}
                               for c in claims],
-            "negative_control": study["studies"]["study:negative_control"],
+            "negative_control": _normalized_nc(study),
             "sensor_calibration": study["sensor_calibration"],
             "independent_rerun": study["independent_rerun"],
             "environment": study["environment"],
