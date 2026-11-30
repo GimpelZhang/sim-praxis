@@ -191,3 +191,27 @@ def test_question_negative_unaudited_and_boundary():
     v3 = A.accept_question(ev3)
     assert A.Q_BOUNDARY_MISSING in v3.reasons
     assert v3.detail.get("inconclusive_not_in_boundaries") == ["c9"]
+
+
+def test_fixed_iterations_contract_enforced():
+    ev = _evidence()
+    assert A.accept_engineering(ev, expected_steps=1200).accepted
+    v = A.accept_engineering(ev, expected_steps=1201)
+    assert not v.accepted and A.E_STEPS in v.reasons
+
+
+def test_question_requires_negative_control_when_asked():
+    ev = _q_evidence()
+    v = A.accept_question(ev, require_negative_control=True)
+    assert not v.accepted and A.Q_NO_NC in v.reasons
+    ev["negative_control"] = {"verdict": "SUPPORTED", "ci": [0.0, 0.001],
+                              "delta": "0.02"}
+    assert A.accept_question(ev, require_negative_control=True).accepted
+
+
+def test_variant_comparison_scoped_to_compare_metrics():
+    ev = _evidence(hidden_variant={"exit_code": 0,
+                                   "metrics": {"contact_force_n": 0.1,
+                                               "final_x_m": 0.41}})
+    v = A.accept_engineering(ev, compare_metrics=("final_x_m",))
+    assert v.accepted, v.reasons
