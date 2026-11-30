@@ -110,6 +110,7 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
     ap.add_argument("--root", default="", help="证据根覆盖（S2f 用 rsi_s2f/evidence/<item>）")
     ap.add_argument("--namespace", default="s2e", choices=("s2e", "s2f"))
+    ap.add_argument("--batch", default="", help="覆盖批次 id（如仪器修复补审批次）")
     args = ap.parse_args(argv)
     wr = Path(args.root) if args.root else (rsi_s2e_first_batch_dir() / args.item)
     task, summary, kind = build_public(args.item, wr)
@@ -141,10 +142,11 @@ def main(argv: "list[str] | None" = None) -> int:
             seg = {"T2-6": 1, "T2-3": 2, "T1-5": 3, "T2-4": 4}.get(args.item, 1)
             caps = {1: 8, 2: 4, 3: 8, 4: 4}
             ns, batch, task, cap = (RSI_S2F_NAMESPACE,
-                                    f"s2f-review-task{seg}", seg, caps[seg])
+                                    args.batch or f"s2f-review-task{seg}", seg,
+                                    caps[seg])
             ledger = QuotaLedger.rsi_s2f()
         else:
-            ns, batch, task, cap = RSI_S2E_NAMESPACE, BATCH_S2E, 2, 16
+            ns, batch, task, cap = RSI_S2E_NAMESPACE, (args.batch or BATCH_S2E), 2, 16
             ledger = QuotaLedger.rsi_track()
         try:
             write_approval(batch_id=batch, task=task, stage="coding_debug", approved=cap,
