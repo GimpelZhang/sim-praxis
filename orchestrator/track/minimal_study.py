@@ -134,6 +134,17 @@ def judge(study: "dict[str, Any]", *, seed: int = ST.STATISTICS_SEED) -> "dict[s
                                      "note": ("稳态力相对误差受块间质量抖动影响，CI 非退化；"
                                               "等效判据按 90% 区间（CI_NEGATIVE）判")},
         },
+        # 指标序列（供宿主按**主张者自己的命题**判词，而不是要求猜中宿主命题）
+        "metric_series": {
+            "peak_touch_force_n": {"estimate": est["effect"],
+                                   "ci": [est["lower"], est["upper"]],
+                                   "delta": str(DELTA_PEAK_N),
+                                   "ci_level": str(R.CI_PRIMARY)},
+            "steady_force_rel_error": {"estimate": steady["effect"],
+                                       "ci": [steady["lower"], steady["upper"]],
+                                       "delta": str(DELTA_STEADY_REL),
+                                       "ci_level": str(R.CI_NEGATIVE)},
+        },
         "delta_peak_n": str(DELTA_PEAK_N),
         "delta_steady_rel": str(DELTA_STEADY_REL),
         "ci_primary": str(R.CI_PRIMARY),

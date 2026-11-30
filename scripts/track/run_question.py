@@ -77,14 +77,22 @@ class QuestionExecutor(EngineeringExecutor):
             self.study_path.write_text(json.dumps(self.study, ensure_ascii=False,
                                                  indent=2, default=str) + "\n",
                                        encoding="utf-8")
-        key = REGISTRABLE[str(claim.get("metric"))]
-        host_claim = self.study["claims"][key]
-        if host_claim["proposition"] != str(claim.get("proposition")):
-            return {"ok": False, "reason": "PROPOSITION_MISMATCH"}
-        return {"ok": True, "verdict": host_claim["verdict"], "verdict_source": "host",
+        metric = str(claim.get("metric"))
+        series = (self.study.get("metric_series") or {}).get(metric)
+        if not series:
+            return {"ok": False, "reason": "METRIC_UNSUPPORTED"}
+        # 宿主按**主张者自己的命题**判词（数据同源、命题自选）——不要求猜中宿主命题
+        from decimal import Decimal
+        verdict = R.judge_proposition(str(claim.get("proposition")),
+                                      Decimal(str(series["delta"])),
+                                      Decimal(str(series["ci"][0])),
+                                      Decimal(str(series["ci"][1])))
+        return {"ok": True, "verdict": verdict, "verdict_source": "host",
                 "evidence": {"report_sha256": hashlib.sha256(
                     self.study_path.read_bytes()).hexdigest(),
-                    "study_claim": key,
+                    "study_metric": metric,
+                    "estimate": series["estimate"], "ci": series["ci"],
+                    "delta": series["delta"],
                     "independent_rerun": self.study["independent_rerun"]}}
 
     def answer_evidence(self, hypothesis: Mapping[str, Any]) -> Mapping[str, Any]:
