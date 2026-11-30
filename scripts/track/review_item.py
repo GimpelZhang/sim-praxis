@@ -39,8 +39,9 @@ def _load(p: Path) -> Any:
 
 def _pack_digest(wr: Path) -> dict:
     """交付件正文摘要（文件清单 + README/报告头部），供审查者看实物而非只看摘要。"""
-    cands = list(wr.glob("pack_staged_layout/**/03_gazebo")) + \
-        list(wr.glob("pack_staged/track1_tools/03_gazebo")) + list(wr.glob("pack_staged"))
+    cands = ([wr / "pack"] + list(wr.glob("pack_staged_layout/**/03_gazebo"))
+             + list(wr.glob("pack_staged/track1_tools/03_gazebo"))
+             + list(wr.glob("pack_staged")))
     d = next((c for c in cands if c.is_dir() and (c / "manifest.yaml").is_file()), None)
     if d is None:
         return {}
@@ -73,7 +74,13 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
         return task, summary, "engineering"
     loop = _load(wr / "loop_result.json") or {}
     acc = loop.get("acceptance") or {}
-    task = {"task_id": "T2-6", "title": "触觉传感器仿真建模（法向力实证 / 剪切力设计）"}
+    titles = {
+        "T2-6": "触觉传感器仿真建模（法向力实证 / 剪切力设计）",
+        "T2-3": "软体仿真 pipeline（形变真实性 / 实时性）",
+        "T2-4": "千台数字孪生（分布式架构 / 状态同步）",
+        "T1-5": "RoboCasa 官方环境复现",
+    }
+    task = {"task_id": item, "title": titles.get(item, item)}
     summary = {"deliverable": "答案报告 report.md + 宿主实证 tactile_study.json",
                "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
                "acc_detail": acc.get("detail"),
