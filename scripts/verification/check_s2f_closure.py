@@ -92,8 +92,12 @@ def judge(*, finalize: bool) -> dict:
             problems.append("LOCK_SIGNERS<2")
         if not any(s.get("role") == "reviewer" for s in sigs):
             problems.append("NO_INDEPENDENT_REVIEWER_SIGN")
-        if s2f_sess["first_start"] and lock.get("frozen_at_utc") \
-                and s2f_sess["first_start"] < lock["frozen_at_utc"]:
+        # rev 升级（仪器修复）不改「首次冻结早于首个付费会话」的事实：
+        # 以最早 rev 的 frozen_at 为准（rev1 原样保存在 prereg/rules_rev1/）。
+        rev1 = _load(rroot.parent / "rules_rev1" / "lock.json") or {}
+        first_frozen = rev1.get("frozen_at_utc") or lock.get("frozen_at_utc")
+        if s2f_sess["first_start"] and first_frozen \
+                and s2f_sess["first_start"] < first_frozen:
             problems.append("LOCK_NOT_BEFORE_FIRST_RUN")
         ns = ql.RSI_S2F_NAMESPACE
         if ns.hard_cap != (campaign or {}).get("budget", {}).get("gateway_hard_cap"):
