@@ -106,8 +106,17 @@ def main(argv: "list[str] | None" = None) -> int:
     wr = Path(args.root) if args.root else (rsi_s2e_first_batch_dir() / args.item)
     task, summary, kind = build_public(args.item, wr)
     evidence = evidence_for(args.item, wr)
-    extra = {k: evidence[k] for k in ("role_evidence", "environment", "repro_commands")
-             if isinstance(evidence, dict) and k in evidence}
+    extra = {}
+    if isinstance(evidence, dict):
+        for k in ("role_evidence", "environment", "repro_commands"):
+            if k in evidence:
+                extra[k] = evidence[k]
+        re_ = extra.get("role_evidence")
+        if isinstance(re_, list):       # 证据文件里是列表 → 包内要映射
+            extra["role_evidence"] = {
+                str(r.get("role")): {"verdict": r.get("verdict"),
+                                     "evidence": r.get("evidence")}
+                for r in re_ if isinstance(r, dict) and r.get("role")}
     packs = {ch: RT.build_pack(instance_id=f"{args.item}-review", kind=kind, channel=ch,
                                task=task, public_summary=summary, evidence=evidence,
                                **extra)
