@@ -26,7 +26,8 @@ from orchestrator.gateway.quota_ledger import (QuotaLedger,  # noqa: E402
 from orchestrator.gateway.router import ModelGateway  # noqa: E402
 from scripts.track import review_track as RT  # noqa: E402
 
-BATCH = "track-first-batch-review"
+BATCH_S2E = "track-first-batch-review"
+BATCH_S2F = "s2f-tactile-review"
 
 
 def _load(p: Path) -> Any:
@@ -100,6 +101,7 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--item", required=True, choices=("T1-3", "T2-6"))
     ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
     ap.add_argument("--root", default="", help="证据根覆盖（S2f 用 rsi_s2f/evidence/<item>）")
+    ap.add_argument("--namespace", default="s2e", choices=("s2e", "s2f"))
     args = ap.parse_args(argv)
     wr = Path(args.root) if args.root else (rsi_s2e_first_batch_dir() / args.item)
     task, summary, kind = build_public(args.item, wr)
@@ -113,14 +115,21 @@ def main(argv: "list[str] | None" = None) -> int:
         merged = RT.merge_channels(instance_id=args.item, channel_a=chans["channel_a"],
                                    channel_b=chans["channel_b"])
     else:
+        from orchestrator.gateway.quota_ledger import (RSI_S2F_NAMESPACE,
+                                                       billing_context as _bc)
+        if args.namespace == "s2f":
+            ns, batch, task, cap = RSI_S2F_NAMESPACE, BATCH_S2F, 1, 8
+            ledger = QuotaLedger.rsi_s2f()
+        else:
+            ns, batch, task, cap = RSI_S2E_NAMESPACE, BATCH_S2E, 2, 16
+            ledger = QuotaLedger.rsi_track()
         try:
-            write_approval(batch_id=BATCH, task=2, stage="coding_debug", approved=16,
+            write_approval(batch_id=batch, task=task, stage="coding_debug", approved=cap,
                            beyond_normal=False,
-                           note="S2e 首批交付件双审（2 项 × 2 通道，自批）",
-                           namespace=RSI_S2E_NAMESPACE)
+                           note=f"{args.namespace} 交付件双审（自批）", namespace=ns)
         except Exception as exc:                              # noqa: BLE001
             print(f"批准件复用：{exc}")
-        gw = ModelGateway(max_attempts=1, ledger=QuotaLedger.rsi_track())
+        gw = ModelGateway(max_attempts=1, ledger=ledger)
 
         def call_factory(pack):
             prompt = RT.render_prompt(pack)
@@ -134,7 +143,7 @@ def main(argv: "list[str] | None" = None) -> int:
             return _call
 
         chans = {}
-        with billing_context(task=2, batch_id=BATCH):
+        with billing_context(task=task, batch_id=batch):
             for ch in ("channel_a", "channel_b"):
                 chans[ch] = RT.run_channel(call_factory(packs[ch]), pack=packs[ch],
                                            channel=ch)

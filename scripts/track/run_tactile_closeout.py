@@ -28,8 +28,8 @@ sys.path.insert(0, str(REPO))
 
 from orchestrator.common.runtime_paths import (ensure_private_dir,  # noqa: E402
                                                rsi_s2e_first_batch_dir,
-                                               rsi_s2e_sessions_dir,
-                                               rsi_s2f_evidence_root)
+                                               rsi_s2f_evidence_root,
+                                               rsi_s2f_sessions_dir)
 from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
 from orchestrator.track import acceptance as A  # noqa: E402
 from orchestrator.track import tactile_shear_study as TS  # noqa: E402
@@ -90,7 +90,7 @@ def main(argv: "list[str] | None" = None) -> int:
 
     container = TrackContainer(name="simpraxis-s2f-T2-6", project_root=root).up()
     try:
-        ledger = SessionLedger(rsi_s2e_sessions_dir() / "sessions.jsonl",
+        ledger = SessionLedger(rsi_s2f_sessions_dir() / "sessions.jsonl",
                                hard_cap_sessions=CAP)
         runner = TrackSessionRunner(container=container, ledger=ledger)
         req = {
