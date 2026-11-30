@@ -7,3 +7,219 @@ Element name 'soft', id 0
 WARNING Sun Nov 29 17:06:40 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
 Element name 'soft', id 0
 
+WARNING Mon Nov 30 16:48:20 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:21 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:21 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:21 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:21 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:22 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:22 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:22 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:23 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:23 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:23 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:24 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:24 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:24 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:25 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:25 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:25 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:26 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:26 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:26 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:44 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:45 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:45 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:45 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:46 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:46 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:46 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:46 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:47 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:47 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:47 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:48 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:48 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:48 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:49 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:49 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:49 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:50 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:50 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:50 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:51 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:51 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:51 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:48:52 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:25 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:25 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:25 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:26 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:26 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:26 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:27 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:28 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:28 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:28 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:29 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:29 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:29 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:30 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:30 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:30 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:31 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:31 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:31 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:32 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
+WARNING Mon Nov 30 16:49:32 2026: flex 'soft' is not rigid and has no equality constraints or passive forces
+Element name 'soft', id 0
+
