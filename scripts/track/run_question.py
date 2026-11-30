@@ -93,9 +93,12 @@ class QuestionExecutor(EngineeringExecutor):
             claims.append({"id": row["id"], "verdict": row["verdict"],
                            "verdict_source": row["verdict_source"],
                            "evidence": row["evidence"]})
-        return A.question_evidence(
+        ev = A.question_evidence(
             task_id="T2-6", subquestions=resp.get("subquestions") or [],
             claims=claims, boundaries=str(resp.get("boundaries") or ""))
+        if self.study:
+            ev["negative_control"] = self.study.get("negative_control") or {}
+        return ev
 
 
 def main(argv: "list[str] | None" = None) -> int:
@@ -121,14 +124,16 @@ def main(argv: "list[str] | None" = None) -> int:
                             claim_registrable_fn=ex.claim_registrable,
                             research_fn=ex.research,
                             evidence_fn=ex.answer_evidence,
-                            accept_fn=A.accept_question)
+                            accept_fn=lambda e, **kw: A.accept_question(
+                                e, require_negative_control=True, **kw))
         result = loop.run()
         if ex.study is not None:
             (workroot / "host" / "tactile_study.json").write_text(
                 json.dumps(ex.study, ensure_ascii=False, indent=2, default=str) + "\n",
                 encoding="utf-8")
             (workroot / "review_evidence.json").write_text(json.dumps({
-                "host_claims": {k: {"proposition": v["proposition"],
+                # 键加 study: 前缀，避免与 actor 主张 id（c1/c2）命名空间冲突
+                "host_claims": {"study:" + k: {"proposition": v["proposition"],
                                     "metric": v.get("metric"),
                                     "ci": v["ci"], "verdict": v["verdict"]}
                                 for k, v in ex.study["claims"].items()},

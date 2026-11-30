@@ -42,7 +42,7 @@ _XML = """
     </body>
     <body name="ball" pos="{x} 0 {z}">
       <freejoint/>
-      <geom type="sphere" size="0.02" mass="{mass}"/>
+      <geom type="sphere" size="{radius}" mass="{mass}"/>
     </body>
   </worldbody>
   <sensor><touch name="touch" site="touchsite"/></sensor>
@@ -58,11 +58,12 @@ def _block_nuisance(block: int) -> "tuple[float, float]":
     return mass, x
 
 
-def _one_run(*, height_m: float, mass: float, x_offset: float, steps: int = 3000) -> dict:
+def _one_run(*, height_m: float, mass: float, x_offset: float, radius: float = 0.02,
+             steps: int = 3000) -> dict:
     import mujoco  # 延迟 import：单测可注入假实现
 
     xml = _XML.format(x=f"{x_offset:.4f}", z=f"{height_m + 0.10:.3f}",
-                      mass=f"{mass:.4f}")
+                      mass=f"{mass:.4f}", radius=f"{radius:.5f}")
     model = mujoco.MjModel.from_xml_string(xml)
     data = mujoco.MjData(model)
     peak = 0.0
@@ -95,6 +96,17 @@ def judge(study: "dict[str, Any]", *, seed: int = ST.STATISTICS_SEED) -> "dict[s
     peak_claim = R.judge_proposition("increase_gt", DELTA_PEAK_N,
                                      Decimal(str(est["lower"])),
                                      Decimal(str(est["upper"])))
+    # 阴性对照（sham）：球半径 +0.5% 亚阈微扰 → 稳态法向力相对变化应在 δ 内（等效）
+    nc_deltas = {}
+    for row in study["blocks"]:
+        base = row["low"]["steady_touch_force_n"]
+        sham = _one_run(height_m=0.20, mass=row["mass_kg"], x_offset=row["x_offset_m"],
+                        radius=0.0201)["steady_touch_force_n"]
+        nc_deltas[f"b{row['block']}"] = abs(sham - base) / max(base, 1e-12)
+    nc = ST.estimate(nc_deltas, level=R.CI_NEGATIVE, seed=seed)
+    nc_verdict = R.judge_proposition("equivalent", DELTA_STEADY_REL,
+                                     Decimal(str(nc["lower"])),
+                                     Decimal(str(nc["upper"])))
     rel_errors = [abs(row["low"]["steady_touch_force_n"] - row["low"]["expected_mg_n"])
                   / row["low"]["expected_mg_n"] for row in study["blocks"]]
     steady = ST.estimate({f"b{i}": v for i, v in enumerate(rel_errors)},
@@ -121,6 +133,19 @@ def judge(study: "dict[str, Any]", *, seed: int = ST.STATISTICS_SEED) -> "dict[s
                                      "n_blocks": len(rel_errors),
                                      "note": ("稳态力相对误差受块间质量抖动影响，CI 非退化；"
                                               "等效判据按 90% 区间（CI_NEGATIVE）判")},
+        },
+        "delta_peak_n": str(DELTA_PEAK_N),
+        "delta_steady_rel": str(DELTA_STEADY_REL),
+        "ci_primary": str(R.CI_PRIMARY),
+        "negative_control": {
+            "kind": "sham_radius_perturbation",
+            "perturbation": "球半径 +0.5%（亚阈微扰，与主因子无关）",
+            "metric": "steady_force_rel_change",
+            "delta": str(DELTA_STEADY_REL),
+            "ci_level": str(R.CI_NEGATIVE),
+            "estimate": nc["effect"],
+            "ci": [nc["lower"], nc["upper"]],
+            "verdict": nc_verdict,
         },
     }
 

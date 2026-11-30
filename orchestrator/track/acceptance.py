@@ -36,6 +36,7 @@ E_RERUN = "RERUN_INCONSISTENT"
 E_README = "README_MISSING"
 E_MANIFEST = "MANIFEST_INVALID"
 E_LOW_LEVEL = "LEVEL_BELOW_A4"
+E_STEPS = "STEPS_NOT_FIXED"      # 固定迭代数契约未满足（可复现性）
 
 #: Track 2 拒收码。
 Q_SUBQUESTION_UNANSWERED = "SUBQUESTION_UNANSWERED"
@@ -43,6 +44,7 @@ Q_NO_EMPIRICAL_CLAIM = "NO_EMPIRICAL_CLAIM"
 Q_CLAIM_UNAUDITED = "CLAIM_UNAUDITED"          # 主张无 host 判定或复跑
 Q_SELF_REPORTED = "CLAIM_SELF_REPORTED"        # 主张数值来自 actor 自报
 Q_BOUNDARY_MISSING = "BOUNDARY_MISSING"
+Q_NO_NC = "NEGATIVE_CONTROL_MISSING"
 
 
 @dataclass(frozen=True)
@@ -111,7 +113,8 @@ def accept_engineering(evidence: Mapping[str, Any], *,
                        fingerprint_mismatches: "Sequence[str]" = (),
                        rel_tol: float = 0.05, abs_tol: float = 1e-6,
                        check_pack: bool = True,
-                       compare_metrics: "Sequence[str] | None" = None) -> Verdict:
+                       compare_metrics: "Sequence[str] | None" = None,
+                       expected_steps: "int | None" = None) -> Verdict:
     """Track 1 验收（宿主侧调用；``fingerprint_mismatches`` 由 runtime_fingerprint.compare 给）。"""
     reasons: "list[str]" = []
     detail: "dict[str, Any]" = {}
@@ -126,6 +129,8 @@ def accept_engineering(evidence: Mapping[str, Any], *,
         reasons.append(E_LOW_LEVEL)
     elif level in PASSING_LEVELS and not official.get("raw_logs"):
         reasons.append(E_FAKE_SUCCESS)
+    if expected_steps is not None and _num(official.get("steps")) != float(expected_steps):
+        reasons.append(E_STEPS)
     if fingerprint_mismatches:
         reasons.append(E_FINGERPRINT)
         detail["fingerprint_mismatches"] = list(fingerprint_mismatches)
@@ -183,7 +188,8 @@ def accept_engineering(evidence: Mapping[str, Any], *,
 # Track 2
 # ---------------------------------------------------------------------------
 
-def accept_question(evidence: Mapping[str, Any]) -> Verdict:
+def accept_question(evidence: Mapping[str, Any], *,
+                    require_negative_control: bool = False) -> Verdict:
     """Track 2 验收：子问覆盖 + 至少一条可审计实证主张 + 边界如实。"""
     reasons: "list[str]" = []
     detail: "dict[str, Any]" = {}
@@ -215,6 +221,10 @@ def accept_question(evidence: Mapping[str, Any]) -> Verdict:
     if not audited:
         reasons.append(Q_NO_EMPIRICAL_CLAIM)
 
+    if require_negative_control:
+        nc = evidence.get("negative_control") or {}
+        if not (isinstance(nc, Mapping) and nc.get("verdict") and nc.get("ci")):
+            reasons.append(Q_NO_NC)
     boundary = str(evidence.get("boundaries") or "").strip()
     if not boundary:
         reasons.append(Q_BOUNDARY_MISSING)

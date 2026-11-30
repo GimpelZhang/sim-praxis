@@ -102,7 +102,7 @@ def _iterations(text: str) -> "int | None":
     return int(m.group(1)) if m else None
 
 
-def run(*, out_dir: Path, world: str, run_seconds: float = 10.0,
+def run(*, out_dir: Path, world: str, iterations: int = 12000,
         target_body: str = "box") -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     world_path = out_dir / "world.sdf"
@@ -126,15 +126,20 @@ def run(*, out_dir: Path, world: str, run_seconds: float = 10.0,
             if "/world/default/pose/info" in topics and "/world/default/stats" in topics:
                 break
             time.sleep(1)
-        t_end = time.time() + run_seconds
+        # 固定迭代数（可复现性）：轮询 stats 直到 iterations 达到目标即停，
+        # 不再按墙钟定时——否则官方/复跑的 iterations 与 sim_time 必然漂移。
+        deadline = time.time() + 600
         stats_text = ""
-        while time.time() < t_end:
+        while time.time() < deadline:
             try:
                 stats_text = _run(["gz", "topic", "-e", "-t", "/world/default/stats",
                                    "-n", "1"], 12).stdout or stats_text
             except subprocess.TimeoutExpired:
                 pass
-            time.sleep(1.0)
+            it = _iterations(stats_text or "")
+            if it is not None and it >= iterations:
+                break
+            time.sleep(0.5)
         pose_text = _run(["gz", "topic", "-e", "-t", "/world/default/pose/info",
                           "-n", "1"], 20).stdout or ""
         pose_path.write_text(pose_text, encoding="utf-8")
@@ -171,10 +176,10 @@ def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--world", default="official", choices=("official", "variant"))
-    ap.add_argument("--seconds", type=float, default=10.0)
+    ap.add_argument("--iterations", type=int, default=12000)
     args = ap.parse_args(argv)
     world = OFFICIAL_WORLD if args.world == "official" else VARIANT_WORLD
-    report = run(out_dir=Path(args.out_dir), world=world, run_seconds=args.seconds)
+    report = run(out_dir=Path(args.out_dir), world=world, iterations=args.iterations)
     print(json.dumps(report, ensure_ascii=False))
     return 0 if report["steps"] > 0 else 2
 

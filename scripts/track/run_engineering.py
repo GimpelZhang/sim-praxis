@@ -57,6 +57,8 @@ GAZEBO = {
         "world": "地面平面 + 边长 0.1 m、质量 1 kg 立方块，初始 z=1.0 m 自由下落；步长 0.001 s，仿真 ≥10 s",
         "metrics_required": ["box_z_final", "box_x_final", "sim_time_s"],
         "expected": "box_z_final ≈ 0.05（0.1 m 立方块落地静止）；世界几何不同即非官方样例",
+        "fixed_iterations": 12000,
+        "reproducibility": "必须跑到 stats.iterations == 12000 后停止（sim_time≈12.0 s），不得按墙钟定时",
         "report_path": "artifacts/official_sample/report.json",
         "raw_logs": "路径相对会话根，逐件 sha256",
     },
@@ -195,9 +197,12 @@ class EngineeringExecutor:
     #: 隐藏变体/复跑只比物理主指标（世界不同 → iterations/sim_time/x 本就可不同）
     COMPARE_METRICS = ("box_z_final",)
 
+    FIXED_ITERATIONS = 12000
+
     def accept(self, evidence, **kw):
         return A.accept_engineering(evidence,
-                                    compare_metrics=self.COMPARE_METRICS, **kw)
+                                    compare_metrics=self.COMPARE_METRICS,
+                                    expected_steps=self.FIXED_ITERATIONS, **kw)
 
     def evidence_fn(self, _task, *, phase: str) -> Mapping[str, Any]:
         if phase == "official_sample":
@@ -221,6 +226,8 @@ class EngineeringExecutor:
                 if value is None or other is None or \
                         abs(float(value) - float(other)) > max(1e-6, 0.05 * abs(float(value))):
                     diffs += 1
+            if int(official.get("steps") or 0) != int(rerun.get("steps") or -1):
+                diffs += 1      # 固定迭代数契约：复跑步数必须逐位相同
             return {"ok": diffs == 0, "n_diffs": diffs}
         raise AssertionError(phase)
 

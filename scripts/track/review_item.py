@@ -38,11 +38,12 @@ def _load(p: Path) -> Any:
 
 def _pack_digest(wr: Path) -> dict:
     """交付件正文摘要（文件清单 + README/报告头部），供审查者看实物而非只看摘要。"""
-    cands = list(wr.glob("pack_staged_layout/**/03_gazebo")) + list(wr.glob("pack_staged/**"))
+    cands = list(wr.glob("pack_staged_layout/**/03_gazebo")) + \
+        list(wr.glob("pack_staged/track1_tools/03_gazebo")) + list(wr.glob("pack_staged"))
     d = next((c for c in cands if c.is_dir() and (c / "manifest.yaml").is_file()), None)
     if d is None:
         return {}
-    files = sorted(p.name for p in d.rglob("*") if p.is_file())
+    files = sorted({p.relative_to(d).as_posix() for p in d.rglob("*") if p.is_file()})
     head = ""
     for name in ("README.md", "report.md"):
         f = d / name
@@ -63,6 +64,9 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
                    "acc_detail": acc.get("detail"),
                    "pack_files": pack.get("files"), "manifest_sha": pack.get("manifest_sha"),
                    "pack_contents": _pack_digest(wr),
+                   "hidden_variant_note": ("隐藏变体由宿主自建（块 2.0 m/1.5 kg + 球，x 偏移 5 cm，"
+                                           "异世界）；按契约只比对 box_z_final（同义物理量），"
+                                           "iterations/sim_time/x 不要求跨世界一致"),
                    "loop": {k: loop.get(k) for k in
                             ("sessions", "repairs", "assisted", "first_failure")}}
         return task, summary, "engineering"
