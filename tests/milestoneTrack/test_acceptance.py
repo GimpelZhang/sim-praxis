@@ -244,3 +244,26 @@ def test_variant_expectation_and_discrimination():
     v3 = A.accept_engineering(ev, variant_expectations={"final_x_m": 0.5},
                               require_variant_discriminating=True)
     assert v3.accepted, v3.reasons
+
+
+def _role_claim(role, verdict="SUPPORTED"):
+    return {"id": role, "role": role, "verdict": verdict, "verdict_source": "host",
+            "evidence": {"report_sha256": "4" * 64,
+                         "independent_rerun": {"ok": True, "n_diffs": 0}}}
+
+
+def test_required_claim_roles_enforced():
+    ev = _q_evidence(claims=[_role_claim("normal_force")])
+    v = A.accept_question(ev, required_claim_roles=("normal_force", "shear_force"))
+    assert not v.accepted and "Q_MISSING_REQUIRED_ROLE:shear_force" in v.reasons
+    ev["claims"].append(_role_claim("shear_force"))
+    assert A.accept_question(
+        ev, required_claim_roles=("normal_force", "shear_force")).accepted
+
+
+def test_missing_role_not_removable_by_rewriting_report():
+    # 角色证据必须 host + 复跑：actor 自报相同 role 不算
+    bad = _role_claim("shear_force"); bad["verdict_source"] = "actor"
+    ev = _q_evidence(claims=[_role_claim("normal_force"), bad])
+    v = A.accept_question(ev, required_claim_roles=("normal_force", "shear_force"))
+    assert not v.accepted and "Q_MISSING_REQUIRED_ROLE:shear_force" in v.reasons

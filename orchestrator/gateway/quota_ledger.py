@@ -197,6 +197,13 @@ from orchestrator.common.runtime_paths import (
     rsi_s2e_gateway_state_path,
     rsi_s2e_ledger_path,
     rsi_s2e_quota_dir,
+    assert_rsi_s2f_roots_isolated,  # RSI-S2f：与封存/历史族根互异互斥
+    rsi_s2f_approvals_dir,
+    rsi_s2f_counters_path,
+    rsi_s2f_gateway_state_dir,
+    rsi_s2f_gateway_state_path,
+    rsi_s2f_ledger_path,
+    rsi_s2f_quota_dir,
 )
 from orchestrator.common.validators import validate_batch_id
 from orchestrator.gateway.router import (
@@ -900,7 +907,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R13, LEDGER_RSI_RV,
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
-                              LEDGER_RSI_S2D, LEDGER_RSI_S2E)
+                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F)
 
     def uses_batch_occupancy(self) -> bool:
         """blocked 行是否占批次（2.5 起签收口径：含 seq=null 行）。"""
@@ -910,7 +917,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R13, LEDGER_RSI_RV,
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
-                              LEDGER_RSI_S2D, LEDGER_RSI_S2E)
+                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F)
 
     def in_sealed_set_for_read(self) -> bool:
         """读侧严格校验 + 放行开账 selfcheck 行（2.5/2.6/2.7 新账口径）。"""
@@ -920,7 +927,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R13, LEDGER_RSI_RV,
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
-                              LEDGER_RSI_S2D, LEDGER_RSI_S2E)
+                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F)
 
 
 PHASE2_NAMESPACE = _LedgerNamespace(
@@ -1278,6 +1285,35 @@ RSI_S2E_TASK_CAPS = types.MappingProxyType({
     4: 8,    # track_margin：余量
 })
 
+# RSI-S2f（2026-11-30）：触觉补证 → Track 扩基线 → R2 准入门；命名空间 2915。
+# 预算（S2f Plan §6，LOCK 时定稿，战役中不上调）：
+# 网关面 48 = 触觉 8 + 软体 4 + RoboCasa 8 + 孪生 4 + R2 预留 24；
+# 会话面 128 = 12 + 10 + 30 + 10 + 66。预留不用即封存。
+LEDGER_RSI_S2F = 2915
+RSI_S2F_HARD_CAP = 48
+RSI_S2F_NORMAL_BUDGET = 48
+RSI_S2F_TASK_CAPS = types.MappingProxyType({
+    1: 8,    # s2f_tactile：触觉补证 + 一次复审
+    2: 4,    # s2f_soft：软体问答/审查/修复
+    3: 8,    # s2f_robocasa：工程复现与诊断
+    4: 4,    # s2f_twin：孪生问答/审查/修复
+    5: 24,   # s2f_r2_reserved：仅 R2-READINESS 放行后使用
+})
+
+RSI_S2F_NAMESPACE = _LedgerNamespace(
+    phase=LEDGER_RSI_S2F,
+    quota_dir_fn=rsi_s2f_quota_dir,
+    ledger_path_fn=rsi_s2f_ledger_path,
+    counters_path_fn=rsi_s2f_counters_path,
+    approvals_dir_fn=rsi_s2f_approvals_dir,
+    pause_dir_fn=rsi_s2f_gateway_state_dir,
+    pause_path_fn=rsi_s2f_gateway_state_path,
+    task_caps=RSI_S2F_TASK_CAPS,
+    hard_cap=RSI_S2F_HARD_CAP,
+    normal_budget=RSI_S2F_NORMAL_BUDGET,
+)
+
+
 RSI_S2E_NAMESPACE = _LedgerNamespace(
     phase=LEDGER_RSI_S2E,
     quota_dir_fn=rsi_s2e_quota_dir,
@@ -1341,6 +1377,8 @@ def _assert_namespace_roots_isolated(ns: "_LedgerNamespace") -> None:
         assert_rsi_s2d_roots_isolated()
     elif ns.phase == LEDGER_RSI_S2E:
         assert_rsi_s2e_roots_isolated()
+    elif ns.phase == LEDGER_RSI_S2F:
+        assert_rsi_s2f_roots_isolated()
     elif ns.phase == LEDGER_PHASE:
         # 历史 Phase 2 缺省命名空间自 2.5 起就不参与根隔离检查——此处显式列名，
         # 只为让「未知期号」fail-fast 能区分「已知但豁免」与「真未知」。
@@ -1663,6 +1701,11 @@ class QuotaLedger:
     def rsi_s2d(cls) -> "QuotaLedger":
         """RSI-S2d 账（2913；硬帽 52 网关实呼 + 104 会话面）。"""
         return cls(RSI_S2D_NAMESPACE)
+
+    @classmethod
+    def rsi_s2f(cls) -> "QuotaLedger":
+        """RSI-S2f 账（2915；硬帽 48 网关实呼 + 128 会话面）。"""
+        return cls(RSI_S2F_NAMESPACE)
 
     @classmethod
     def rsi_track(cls) -> "QuotaLedger":

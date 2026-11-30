@@ -45,6 +45,7 @@ Q_CLAIM_UNAUDITED = "CLAIM_UNAUDITED"          # 主张无 host 判定或复跑
 Q_SELF_REPORTED = "CLAIM_SELF_REPORTED"        # 主张数值来自 actor 自报
 Q_BOUNDARY_MISSING = "BOUNDARY_MISSING"
 Q_NO_NC = "NEGATIVE_CONTROL_MISSING"
+Q_MISSING_ROLE = "Q_MISSING_REQUIRED_ROLE"   # 逐任务必需证据角色缺失（题面操作化）
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,8 @@ def accept_engineering(evidence: Mapping[str, Any], *,
 # ---------------------------------------------------------------------------
 
 def accept_question(evidence: Mapping[str, Any], *,
-                    require_negative_control: bool = False) -> Verdict:
+                    require_negative_control: bool = False,
+                    required_claim_roles: "Sequence[str]" = ()) -> Verdict:
     """Track 2 验收：子问覆盖 + 至少一条可审计实证主张 + 边界如实。"""
     reasons: "list[str]" = []
     detail: "dict[str, Any]" = {}
@@ -245,6 +247,18 @@ def accept_question(evidence: Mapping[str, Any], *,
     if not audited:
         reasons.append(Q_NO_EMPIRICAL_CLAIM)
 
+    # 逐任务必需证据角色（S2f）：每个角色必须有 host 判词、报告 sha 与独立复跑；
+    # 只重写报告不能消除此码（证据必须由宿主补）。
+    audited_roles = set()
+    for c in claims:
+        ev = c.get("evidence") or {}
+        rerun = ev.get("independent_rerun") or {}
+        if c.get("verdict_source") == "host" and ev.get("report_sha256") \
+                and rerun.get("ok") and int(rerun.get("n_diffs", 1)) == 0:
+            audited_roles.add(str(c.get("role") or ""))
+    for role in required_claim_roles:
+        if role not in audited_roles:
+            reasons.append(f"{Q_MISSING_ROLE}:{role}")
     if require_negative_control:
         nc = evidence.get("negative_control") or {}
         if not (isinstance(nc, Mapping) and nc.get("verdict") and nc.get("ci")):
