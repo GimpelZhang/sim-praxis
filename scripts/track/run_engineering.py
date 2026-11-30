@@ -343,6 +343,7 @@ def main(argv: "list[str] | None" = None) -> int:
                 "hidden_metrics": hidden.get("metrics"),
                 "rerun_metrics": rerun.get("metrics"),
                 "fingerprint_sha": (_load_json(workroot / "fingerprint_e1.json") or {}).get("sha256"),
+                "fingerprint": _load_json(workroot / "fingerprint_e1.json"),
                 "note": "宿主复算证据（T1）；无私有真值面"})
         except Exception as exc:                              # noqa: BLE001
             _write(workroot / "review_evidence.json", {"error": str(exc)})
