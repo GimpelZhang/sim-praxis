@@ -49,11 +49,11 @@ VARIANT_WORLD = """<?xml version="1.0"?>
     <model name="ground"><static>true</static><link name="l">
       <collision name="c"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry></collision>
     </link></model>
-    <model name="box"><pose>0.05 0 2.0 0.1 0 0</pose><link name="l">
+    <model name="box"><pose>0.05 0 2.0 0 0 0</pose><link name="l">
       <collision name="c"><geometry><box><size>0.1 0.1 0.1</size></box></geometry></collision>
       <inertial><mass>1.5</mass></inertial>
     </link></model>
-    <model name="ball"><pose>-0.3 0 0.6 0 0 0</pose><link name="l">
+    <model name="ball"><pose>-0.5 0 0.6 0 0 0</pose><link name="l">
       <collision name="c"><geometry><sphere><radius>0.05</radius></sphere></geometry></collision>
       <inertial><mass>0.2</mass></inertial>
     </link></model>
