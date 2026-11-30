@@ -130,7 +130,10 @@ def main(argv: "list[str] | None" = None) -> int:
         from orchestrator.gateway.quota_ledger import (RSI_S2F_NAMESPACE,
                                                        billing_context as _bc)
         if args.namespace == "s2f":
-            ns, batch, task, cap = RSI_S2F_NAMESPACE, BATCH_S2F, 1, 8
+            seg = {"T2-6": 1, "T2-3": 2, "T1-5": 3, "T2-4": 4}.get(args.item, 1)
+            caps = {1: 8, 2: 4, 3: 8, 4: 4}
+            ns, batch, task, cap = (RSI_S2F_NAMESPACE,
+                                    f"s2f-review-task{seg}", seg, caps[seg])
             ledger = QuotaLedger.rsi_s2f()
         else:
             ns, batch, task, cap = RSI_S2E_NAMESPACE, BATCH_S2E, 2, 16
