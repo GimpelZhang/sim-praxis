@@ -55,7 +55,8 @@ TOUCHPOINT_INSTRUCTIONS_TRACK = {
         "子问清单）写答案报告 `report.md`：\n"
         "① 逐子问回答（可引用实证或说明边界）；② 每条主张：结论 + 证据指针（不复制数值口径，\n"
         "数值以宿主为准）；③ 边界节：明确列出未做/不可做的部分与原因（INCONCLUSIVE 必须出现）。\n"
-        "response.json 写 {\"ok\": true, \"subquestions\": [{id, answered, answer_ref}], "
+        "response.json 写 {\"ok\": true, \"subquestions\": [{id, answered, answer_ref, "
+        "boundary_reason}], "
         "\"boundaries\": \"<文本>\"}。不得编造未提供的证据。"),
 }
 

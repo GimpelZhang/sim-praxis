@@ -219,15 +219,18 @@ def accept_question(evidence: Mapping[str, Any], *,
     if not isinstance(evidence, Mapping) or evidence.get("schema") != SCHEMA_QUESTION:
         return Verdict("REJECT", "A0", (E_SCHEMA,), {})
     subs = evidence.get("subquestions") or []
-    boundary_text = str(evidence.get("boundaries") or "")
-    # 计划口径：子问「有回答」= 报告实质回答，或**如实写成边界**（做不到也有交代）。
     def _covered(s: Mapping[str, Any]) -> bool:
-        # 计划口径：实质回答，或**如实写进边界**。actor 常用 answered=false 表示
-        # 「只给了边界」；若 response 给了 answer_ref 且 boundaries 非空，视为已覆盖
-        # （I-26：id 逐字出现非唯一证据；逐字出现的更强情形仍优先）。
+        """结构化覆盖判定（S2f rev2，按 design 裁决）：
+        answered=true → 必须有非空 answer_ref；
+        answered=false → answer_ref 与本子问的 boundary_reason **均非空**。
+        不再依赖 "id 出现在全局边界文本"。
+        """
         ref = str(s.get("answer_ref") or "").strip()
-        sid = str(s.get("id"))
-        return bool(ref) and (bool(s.get("answered")) or sid in boundary_text)
+        if not ref:
+            return False
+        if bool(s.get("answered")):
+            return True
+        return bool(str(s.get("boundary_reason") or "").strip())
     unanswered = [str(s.get("id")) for s in subs
                   if not isinstance(s, Mapping) or not _covered(s)]
     if not subs or unanswered:

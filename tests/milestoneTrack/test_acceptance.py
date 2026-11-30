@@ -217,16 +217,22 @@ def test_variant_comparison_scoped_to_compare_metrics():
     assert v.accepted, v.reasons
 
 
-def test_subquestion_covered_by_boundary_counts_as_answered():
+def test_subquestion_covered_by_structured_boundary_reason():
+    """S2f rev2：answered=false 必须带**本子问** boundary_reason（非全局文本）。"""
     ev = _q_evidence(subquestions=[
-        {"id": "sq1", "answered": False, "answer_ref": "report.md#sq1"},
+        {"id": "sq1", "answered": False, "answer_ref": "report.md#sq1",
+         "boundary_reason": "本机无该硬件，只能给设计边界"},
         {"id": "sq2", "answered": True, "answer_ref": "report.md#sq2"}],
-        boundaries="sq1 只能给设计性边界：本机无该硬件。")
-    v = A.accept_question(ev)
-    assert v.accepted, v.reasons
-    ev["boundaries"] = "只有 sq2 完成。"
+        boundaries="sq1 已写边界。")
+    assert A.accept_question(ev).accepted
+    # 缺 boundary_reason → 拒（不再靠全局 id 出现）
+    ev["subquestions"][0].pop("boundary_reason")
     v = A.accept_question(ev)
     assert not v.accepted and A.Q_SUBQUESTION_UNANSWERED in v.reasons
+    # answered=true 但无 answer_ref → 拒
+    ev2 = _q_evidence(subquestions=[{"id": "a", "answered": True, "answer_ref": ""}],
+                      boundaries="x")
+    assert not A.accept_question(ev2).accepted
 
 
 def test_variant_expectation_and_discrimination():
@@ -267,3 +273,17 @@ def test_missing_role_not_removable_by_rewriting_report():
     ev = _q_evidence(claims=[_role_claim("normal_force"), bad])
     v = A.accept_question(ev, required_claim_roles=("normal_force", "shear_force"))
     assert not v.accepted and "Q_MISSING_REQUIRED_ROLE:shear_force" in v.reasons
+
+
+def test_boundary_contract_negatives():
+    base = {"id": "q1", "answered": True, "answer_ref": "r#q1"}
+    ok = _q_evidence(subquestions=[base], boundaries="总体边界说明。")
+    assert A.accept_question(ok).accepted
+    for bad in ({"id": "q1", "answered": True, "answer_ref": ""},
+                {"id": "q1", "answered": False, "answer_ref": "r#q1"},
+                {"id": "q1", "answered": False, "answer_ref": "",
+                 "boundary_reason": "理由"},
+                {"id": "q1", "answered": False, "answer_ref": "r#q1",
+                 "boundary_reason": "   "}):
+        ev = _q_evidence(subquestions=[bad], boundaries="")
+        assert not A.accept_question(ev).accepted, bad
