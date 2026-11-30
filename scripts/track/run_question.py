@@ -146,11 +146,12 @@ def main(argv: "list[str] | None" = None) -> int:
                 json.dumps(ex.study, ensure_ascii=False, indent=2, default=str) + "\n",
                 encoding="utf-8")
             (workroot / "review_evidence.json").write_text(json.dumps({
-                # 键加 study: 前缀，避免与 actor 主张 id（c1/c2）命名空间冲突
-                "host_claims": {"study:" + k: {"proposition": v["proposition"],
-                                    "metric": v.get("metric"),
-                                    "ci": v["ci"], "verdict": v["verdict"]}
-                                for k, v in ex.study["claims"].items()},
+                # 只发布「指标序列 + 阴性对照 + 样本量」；**不发布**宿主 study 的
+                # claim 名（与 actor 主张 id 同名会被误读为矛盾）。
+                "metric_series": ex.study.get("metric_series"),
+                "negative_control": ex.study.get("negative_control"),
+                "n_blocks": 8,
+                "environment": {"engine": "mujoco 3.15.0", "model": "touch site on rigid pad"},
                 "independent_rerun": ex.study["independent_rerun"],
                 "note": "宿主实证证据（T2）；无私有真值面"}, ensure_ascii=False,
                 indent=2) + "\n", encoding="utf-8")
