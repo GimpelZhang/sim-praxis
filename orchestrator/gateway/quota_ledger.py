@@ -1296,7 +1296,8 @@ RSI_S2F_TASK_CAPS = types.MappingProxyType({
     1: 8,    # s2f_tactile：触觉补证 + 一次复审
     2: 4,    # s2f_soft：软体问答/审查/修复
     3: 8,    # s2f_robocasa：工程复现与诊断
-    4: 4,    # s2f_twin：孪生问答/审查/修复
+    4: 6,    # s2f_twin：孪生问答/审查/修复；rev3 一次性 +2（仪器修复后补审，见
+             # quota/approvals/s2f-t2-4-review-retry.json；全局硬帽 48 不动）
     5: 24,   # s2f_r2_reserved：仅 R2-READINESS 放行后使用
 })
 

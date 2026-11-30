@@ -98,9 +98,12 @@ def judge(*, finalize: bool) -> dict:
         ns = ql.RSI_S2F_NAMESPACE
         if ns.hard_cap != (campaign or {}).get("budget", {}).get("gateway_hard_cap"):
             problems.append("GATEWAY_CAP_MISMATCH")
+        override = (campaign or {}).get("cap_override") or {}
         for seg, cap in (ns.task_caps or {}).items():
             want = ((campaign or {}).get("budget", {}).get("per_segment", {})
                     .get(str(seg), {}).get("gateway"))
+            if override.get("task") == seg:
+                want = override.get("to", want)   # 有效帽叠加明文 cap_override
             if want is not None and cap != want:
                 problems.append(f"SEGMENT_CAP_MISMATCH:{seg}")
         lock_ok = not any(p.startswith(("LOCK_", "RULES_", "CAMPAIGN_", "NO_INDEP"))

@@ -155,6 +155,12 @@ CAMPAIGN = {
         ],
         "else": "R2-READINESS=BLOCKED，本计划到此结案，不开 proposer",
     },
+    "cap_override": {"rev": 3, "task": 4, "from": 4, "to": 6,
+                     "scope": "仅 task4 网关帽；全局 48 与其他 caps/会话帽不动",
+                     "reason": ("两次仪器缺陷导致的审查消耗：首审任务身份错位、"
+                                "二审证据面缺指标/NC；非科学结果"),
+                     "approval": "quota/approvals/s2f-t2-4-review-retry.json",
+                     "by": "design 会话裁决（用户授权路径）"},
     "one_round": "一个预注册对应一个判词；TRACK-FIRST-BATCH-CLOSED / TRACK-BASELINE-5 / R2-READINESS 分轴",
 }
 
