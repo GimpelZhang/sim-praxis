@@ -50,7 +50,7 @@ VARIANT_WORLD = """<?xml version="1.0"?>
       <collision name="c"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry></collision>
     </link></model>
     <model name="box"><pose>0.05 0 2.0 0 0 0</pose><link name="l">
-      <collision name="c"><geometry><box><size>0.1 0.1 0.1</size></box></geometry></collision>
+      <collision name="c"><geometry><box><size>0.2 0.2 0.2</size></box></geometry></collision>
       <inertial><mass>1.5</mass></inertial>
     </link></model>
     <model name="ball"><pose>-0.5 0 0.6 0 0 0</pose><link name="l">

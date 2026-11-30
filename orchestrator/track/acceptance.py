@@ -114,7 +114,9 @@ def accept_engineering(evidence: Mapping[str, Any], *,
                        rel_tol: float = 0.05, abs_tol: float = 1e-6,
                        check_pack: bool = True,
                        compare_metrics: "Sequence[str] | None" = None,
-                       expected_steps: "int | None" = None) -> Verdict:
+                       expected_steps: "int | None" = None,
+                       variant_expectations: "Mapping[str, float] | None" = None,
+                       require_variant_discriminating: bool = False) -> Verdict:
     """Track 1 验收（宿主侧调用；``fingerprint_mismatches`` 由 runtime_fingerprint.compare 给）。"""
     reasons: "list[str]" = []
     detail: "dict[str, Any]" = {}
@@ -145,7 +147,24 @@ def accept_engineering(evidence: Mapping[str, Any], *,
             detail["hidden"] = "exit_code"
         else:
             hm, om = hidden.get("metrics") or {}, official.get("metrics") or {}
-            if om:
+            if variant_expectations:
+                # 变体按**自身物理期望**判（异世界），并要求与被比量有区分度
+                bad = [k for k, want in variant_expectations.items()
+                       if k not in hm or not _metric_consistent(want, hm[k],
+                                                                rel_tol=rel_tol,
+                                                                abs_tol=abs_tol)]
+                if bad:
+                    reasons.append(E_HIDDEN_REGRESSION)
+                    detail["hidden_expectation_misses"] = bad
+                if require_variant_discriminating and om:
+                    same = [k for k in variant_expectations
+                            if k in om and _metric_consistent(om[k], hm.get(k),
+                                                              rel_tol=rel_tol,
+                                                              abs_tol=abs_tol)]
+                    if same:
+                        reasons.append(E_HIDDEN_REGRESSION)
+                        detail["hidden_degenerate_metrics"] = same
+            elif om:
                 keys = set(compare_metrics) if compare_metrics else (set(hm) & set(om))
                 shared = sorted(keys & set(hm) & set(om))
                 bad = [name for name in shared

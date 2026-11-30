@@ -227,3 +227,20 @@ def test_subquestion_covered_by_boundary_counts_as_answered():
     ev["boundaries"] = "只有 sq2 完成。"
     v = A.accept_question(ev)
     assert not v.accepted and A.Q_SUBQUESTION_UNANSWERED in v.reasons
+
+
+def test_variant_expectation_and_discrimination():
+    ev = _evidence(hidden_variant={"exit_code": 0,
+                                   "metrics": {"contact_force_n": 3.2,
+                                               "final_x_m": 0.41}})
+    # 与官方同值 + 要求区分度 → 拒（隐藏变体退化）
+    v = A.accept_engineering(ev, variant_expectations={"final_x_m": 0.5})
+    assert not v.accepted and "final_x_m" in v.detail.get("hidden_expectation_misses", [])
+    v2 = A.accept_engineering(ev, variant_expectations={"final_x_m": 0.41},
+                              require_variant_discriminating=True)
+    assert not v2.accepted and "final_x_m" in v2.detail.get("hidden_degenerate_metrics", [])
+    # 变体取自身物理期望且与官方不同 → 过
+    ev["hidden_variant"]["metrics"]["final_x_m"] = 0.5
+    v3 = A.accept_engineering(ev, variant_expectations={"final_x_m": 0.5},
+                              require_variant_discriminating=True)
+    assert v3.accepted, v3.reasons
