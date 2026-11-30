@@ -166,11 +166,28 @@ class EngineeringExecutor:
         blob = ""
         for item in logs:
             blob += Path(item["_abs"]).read_text(encoding="utf-8", errors="ignore")
-        # 真实步进外观：日志里出现 ≥0.9×steps 的迭代/步数，或 sim_time
-        seen = any(tok.isdigit() and steps and int(tok) >= 0.9 * steps
-                   for tok in blob.replace(",", " ").split())
-        if not (logs and seen):
-            report["steps"] = min(steps, 1) if logs else 0
+        # 真实步进外观（三条任一，I-14 修正：不再因数字粘连/按步日志而误判）：
+        # ① 日志里出现 ≥0.9×steps 的整数；② 按步日志行数 ≥ steps/8；
+        # ③ 报告 sim_time_s ≈ steps × step_size（stats 口径自洽）。
+        import re as _re
+        nums = [int(x) for x in _re.findall(r"\d+", blob)]
+        seen_num = bool(steps) and any(n >= 0.9 * steps for n in nums)
+        trace_dense = bool(steps) and blob.count("\n") >= steps / 8
+        metrics = report.get("metrics") or {}
+        sim_t = metrics.get("sim_time_s")
+        step_sz = metrics.get("step_size_s", 0.001)
+        try:
+            time_consistent = bool(steps) and sim_t is not None and abs(
+                float(sim_t) - steps * float(step_sz)) <= max(0.01, 0.01 * steps * float(step_sz))
+        except (TypeError, ValueError):
+            time_consistent = False
+        report["_logs_verified"] = len(logs)
+        report["_step_evidence"] = ("num" if seen_num else "trace" if trace_dense
+                                    else "time" if time_consistent else "none")
+        if not logs:
+            report["steps"] = 0
+        elif not (seen_num or trace_dense or time_consistent):
+            report["steps"] = 0
         return report
 
     def _host_run(self, *, world: str, out_sub: str) -> dict:
