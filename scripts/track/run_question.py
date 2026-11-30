@@ -49,7 +49,9 @@ T2 = {
 REGISTRABLE = {"peak_touch_force_n": "c1_peak_increase",
                "steady_force_rel_error": "c2_steady_equivalent"}
 #: 指标 → 证据角色（S2f：证据以 study:<role> 命名，actor id 只作引用）
-ROLE_BY_METRIC = {"peak_touch_force_n": "shear_force",
+# 两个指标都是**法向**量（峰值力/稳态相对误差）；剪切角色只由 S2f 的
+# tactile_shear_study 提供，legacy 两指标路径不产生 shear_force。
+ROLE_BY_METRIC = {"peak_touch_force_n": "normal_force",
                   "steady_force_rel_error": "normal_force"}
 
 
@@ -108,7 +110,8 @@ class QuestionExecutor(EngineeringExecutor):
             # 只有宿主审计通过的主张才进验收面；被剔除/不可登记的主张如实归边界
             if not row.get("research_ok") or row.get("verdict_source") != "host":
                 continue
-            claims.append({"id": row["id"], "verdict": row["verdict"],
+            claims.append({"id": row["id"], "role": row.get("role", ""),
+                           "verdict": row["verdict"],
                            "verdict_source": row["verdict_source"],
                            "evidence": row["evidence"]})
         ev = A.question_evidence(

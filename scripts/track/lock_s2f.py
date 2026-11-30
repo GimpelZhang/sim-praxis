@@ -76,7 +76,7 @@ RULES = {
             A.E_HIDDEN_REGRESSION, A.E_RERUN, A.E_STEPS, A.E_README,
             A.E_MANIFEST, A.E_LOW_LEVEL, A.Q_SUBQUESTION_UNANSWERED,
             A.Q_NO_EMPIRICAL_CLAIM, A.Q_CLAIM_UNAUDITED, A.Q_SELF_REPORTED,
-            A.Q_BOUNDARY_MISSING, A.Q_NO_NC, "Q_MISSING_REQUIRED_ROLE",
+            A.Q_BOUNDARY_MISSING, A.Q_NO_NC, A.Q_MISSING_REQUIRED_ROLE,
         ],
         "role_rule": ("每个必需角色必须有 verdict_source=host、report_sha256 与独立复跑；"
                       "缺角色给 Q_MISSING_REQUIRED_ROLE:<role>，只重写报告不能消除"),
