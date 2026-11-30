@@ -50,10 +50,14 @@ def build() -> dict:
     starts = {str(r.get("session_id")): r for r in rows
               if r.get("kind") == "session_start"}
     tot = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
-           "reported": 0, "unknown": 0}
+           "reported": 0, "unknown": 0, "unclosed": 0}
+    unclosed = 0
     for sid in starts:
-        u = usage.get(sid)
-        if not u or u.get("status") == "UNKNOWN":
+        if sid not in usage:
+            unclosed += 1          # 有 start 无 end：用量未测（与 closure_judge 的 UNKNOWN 口径分开）
+            continue
+        u = usage[sid]
+        if u.get("status") == "UNKNOWN":
             tot["unknown"] += 1
             continue
         tot["reported"] += 1
@@ -62,6 +66,7 @@ def build() -> dict:
             if isinstance(v, (int, float)):
                 tot[k] += int(v)
 
+    tot["unclosed"] = unclosed
     items = []
     base = rsi_s2e_first_batch_dir()
     for item in ITEMS:

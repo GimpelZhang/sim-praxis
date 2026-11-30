@@ -117,14 +117,14 @@ def judge(study: "dict[str, Any]", *, seed: int = ST.STATISTICS_SEED) -> "dict[s
     return {
         "schema": SCHEMA,
         "claims": {
-            "c1_peak_increase": {"proposition": "increase_gt",
+            "host_peak_increase": {"proposition": "increase_gt",
                                  "metric": "peak_touch_force_n",
                                  "delta": str(DELTA_PEAK_N),
                                  "estimate": est["effect"],
                                  "ci": [est["lower"], est["upper"]],
                                  "verdict": peak_claim,
                                  "n_blocks": len(diffs)},
-            "c2_steady_equivalent": {"proposition": "equivalent",
+            "host_steady_equivalent": {"proposition": "equivalent",
                                      "metric": "steady_force_rel_error",
                                      "delta": str(DELTA_STEADY_REL),
                                      "estimate": steady["effect"],
