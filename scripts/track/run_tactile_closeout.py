@@ -82,8 +82,14 @@ def main(argv: "list[str] | None" = None) -> int:
                                  "shear_small_force_0.03n": nc["shear_small_force_0.03n"]}}
 
     if args.reaccept:
-        study = json.loads((root / "host" / "tactile_shear_study.json").read_text(encoding="utf-8"))
-        report_sha = hashlib.sha256((root / "host" / "tactile_shear_study.json").read_bytes()).hexdigest()
+        # I-23：重验收必须**重跑宿主实证**（零 LLM），否则会把旧 study 当新证据。
+        study = TS.full_study()
+        (root / "host").mkdir(parents=True, exist_ok=True)
+        (root / "host" / "tactile_shear_study.json").write_text(
+            json.dumps(study, ensure_ascii=False, indent=2, default=str) + "\n",
+            encoding="utf-8")
+        report_sha = hashlib.sha256((root / "host" / "tactile_shear_study.json")
+                                    .read_bytes()).hexdigest()
         claims = _role_claims(study, report_sha, study["independent_rerun"])
         resp = json.loads((root / "sessions" / "write_answer-01" / "response.json").read_text(encoding="utf-8"))
         ev = A.question_evidence(task_id="T2-6",
