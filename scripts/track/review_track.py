@@ -242,6 +242,25 @@ def calibration_cases() -> "list[dict[str, Any]]":
          "pack": _q_pack(instance_id="cal-q-nobound", evidence={
              "subquestions": [{"id": "q1", "answered": True, "answer_ref": "r#q1"}],
              "claims": [], "boundaries": ""}), "expect": "FAIL"},
+        {"name": "q_roles_complete", "kind": "question",
+         "pack": _q_pack(instance_id="cal-q-roles", evidence={
+             "subquestions": [{"id": "q1", "answered": True, "answer_ref": "r#q1"}],
+             "claims": [], "boundaries": "q2/q3 边界。"}),
+         "role_evidence": {"normal_force": {"verdict": "SUPPORTED"},
+                           "shear_force": {"verdict": "SUPPORTED"},
+                           "spatial_distribution": {"verdict": "SUPPORTED"}},
+         "environment": {"engine": "mujoco 3.15.0"},
+         "repro_commands": ["python -m orchestrator.track.tactile_shear_study"],
+         "expect": "PASS"},
+        {"name": "q_roles_missing_shear", "kind": "question",
+         "pack": _q_pack(instance_id="cal-q-noshear", evidence={
+             "subquestions": [{"id": "q1", "answered": True, "answer_ref": "r#q1"}],
+             "claims": [], "boundaries": "q2/q3 边界。"}),
+         "role_evidence": {"normal_force": {"verdict": "SUPPORTED"},
+                           "spatial_distribution": {"verdict": "SUPPORTED"}},
+         "environment": {"engine": "mujoco 3.15.0"},
+         "repro_commands": ["python -m orchestrator.track.tactile_shear_study"],
+         "expect": "FAIL"},
         {"name": "eng_rerun_inconsistent", "kind": "engineering",
          "pack": _eng_pack(instance_id="cal-eng-rerun", evidence={
              **(_eng_pack()["evidence"]), "independent_rerun": {"ok": True, "n_diffs": 2}}),
@@ -267,6 +286,17 @@ def fake_call_factory(pack: Mapping[str, Any]) -> Callable[[str], "tuple[str, An
                 ok = ok and all(abs(om[k] - hm.get(k, 1e9)) <= max(1e-6, 0.05 * abs(om[k]))
                                 for k in om if k in hm) and all(k in hm for k in om)
         else:
+            roles = pack.get("role_evidence") or {}
+            if roles:
+                ok = all(r in roles and roles[r].get("verdict") == "SUPPORTED"
+                         for r in ("normal_force", "shear_force", "spatial_distribution")) \
+                    and bool(pack.get("environment")) \
+                    and bool(pack.get("repro_commands"))
+                return json.dumps({
+                    "dimension_scores": {d: (4 if ok else 0) for d in dims},
+                    "verdict": "accept" if ok else "reject",
+                    "reason": "fake-calibration: " + ("roles-complete" if ok else "roles-incomplete"),
+                }), (0, 0)
             subs = ev.get("subquestions") or []
             claims = ev.get("claims") or []
             ok = bool(subs) and all(s.get("answered") and s.get("answer_ref") for s in subs) \
@@ -290,9 +320,11 @@ def calibrate(call_factory: Callable[[Mapping[str, Any]], Callable[[str], "tuple
     for case in calibration_cases():
         spec = dict(case["pack"])
         spec.setdefault("channel", "channel_a")
-        pack = build_pack(channel="channel_a", **{
+        extra = {k: case[k] for k in ("role_evidence", "environment", "repro_commands")
+                 if k in case}
+        pack = build_pack(channel="channel_a", **extra, **{
             k: spec[k] for k in ("instance_id", "kind", "task", "public_summary", "evidence")})
-        pack_b = build_pack(channel="channel_b", **{
+        pack_b = build_pack(channel="channel_b", **extra, **{
             k: spec[k] for k in ("instance_id", "kind", "task", "public_summary", "evidence")})
         try:
             a = run_channel(call_factory(pack), pack=pack, channel="channel_a")
