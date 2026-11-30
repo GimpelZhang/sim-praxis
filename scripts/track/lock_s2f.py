@@ -96,6 +96,15 @@ RULES = {
         "static_check": "单球静止总法向 ≈ m*g（±1%）",
         "tolerance_rule": "剪切/法向比与摩擦模型容差未定前不得写判词",
     },
+    "module_anchor_policy": {
+        "frozen_modules": "见 frozen_module_anchors（签前实现的共享仪器，sha 逐件钉死）",
+        "new_study_modules": ("阶段 1/3/5 新建的 study/checklist 模块不入 hashed anchors；"
+                              "其 sha 由各阶段脚本写 evidence/<task>/module_anchors.json，"
+                              "改件即新证据，不回改已签 LOCK"),
+        "record_helper": "scripts/track/lock_s2f.py::record_module_anchors",
+    },
+    "per_task_negative_control": {"T2-6": True, "T2-3": True, "T2-4": True,
+                                  "T1-3": False, "T1-5": False},
     "protected_kernel": list(PROTECTED_KERNEL),
     "frozen_module_anchors": {m: hashlib.sha256((REPO / m).read_bytes()).hexdigest()
                               for m in FROZEN_MODULES},
@@ -117,6 +126,14 @@ CAMPAIGN = {
          "deliverable": "千台孪生答案报告（本机吞吐 + 状态一致性 + 外推边界）"},
     ],
     "existing": [{"item": "T1-3", "status": "实质完成（S2e，双审 PASS）"}],
+    "budget": {"gateway_hard_cap": 48, "session_hard_cap": 128,
+               "per_segment": {"1": {"gateway": 8, "sessions": 12},
+                               "2": {"gateway": 4, "sessions": 10},
+                               "3": {"gateway": 8, "sessions": 30},
+                               "4": {"gateway": 4, "sessions": 10},
+                               "5": {"gateway": 24, "sessions": 66,
+                                     "reserved": "仅 R2-READINESS 放行后"}},
+               "raise_policy": "战役中不上调；未用额度不挪用"},
     "stop_rules": [
         "触觉参考实验不稳定/通道语义不符 → DESIGN_NOT_READY，改设计不改 δ，不付费",
         "T2-6 补证后仍双审 FAIL → 停止，不反复重审；R2-READINESS=BLOCKED",
@@ -125,18 +142,32 @@ CAMPAIGN = {
         "新仪器误拒 → 记 I-20+、修复并加回归；R2 前必须清账",
         "预算触顶 → 停止，不中途提帽",
         "需要账号/许可/大下载 → 暂停上报，actor 不自行注册或获取",
+        "供应商失败 → 占分母、不补考；恢复后断点续跑",
+        "出现 skip/xfail/TODO 占位 → 视为未完成，不得结案",
     ],
     "r2_gate": {
         "conditions": [
             "五项（T1-3/T2-6/T2-3/T1-5/T2-4）均有完成判词",
             "每项有独立复跑与双审，无未解决仪器诱发拒收，I-1…I-19 有处置",
-            "至少一个有余量主指标（首次双审通过率/修复次数/首失败点/墙钟/token）",
+            ("至少一个有余量主指标（首次双审通过率/修复次数/首失败点/墙钟/token）；"
+             "会话数已常为 2–3，不得再单独拿它冒充有余量"),
             "τ_k 含 5 项完整轨迹与成本，不含人工诊断答案",
         ],
         "else": "R2-READINESS=BLOCKED，本计划到此结案，不开 proposer",
     },
     "one_round": "一个预注册对应一个判词；TRACK-FIRST-BATCH-CLOSED / TRACK-BASELINE-5 / R2-READINESS 分轴",
 }
+
+
+def record_module_anchors(paths: "list[Path]", out: Path) -> dict:
+    """把新 study/checklist 模块的 sha 写入 evidence 侧（不进已签 LOCK）。"""
+    doc = {"schema": "simpraxis.rsi_s2f.module_anchors.v1",
+           "modules": {str(Path(p)): hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                       for p in paths}}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                   encoding="utf-8")
+    return doc
 
 
 def _sha(doc) -> str:

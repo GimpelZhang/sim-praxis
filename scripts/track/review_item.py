@@ -99,8 +99,9 @@ def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="Track 交付件双审")
     ap.add_argument("--item", required=True, choices=("T1-3", "T2-6"))
     ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
+    ap.add_argument("--root", default="", help="证据根覆盖（S2f 用 rsi_s2f/evidence/<item>）")
     args = ap.parse_args(argv)
-    wr = rsi_s2e_first_batch_dir() / args.item
+    wr = Path(args.root) if args.root else (rsi_s2e_first_batch_dir() / args.item)
     task, summary, kind = build_public(args.item, wr)
     evidence = evidence_for(args.item, wr)
     packs = {ch: RT.build_pack(instance_id=f"{args.item}-review", kind=kind, channel=ch,

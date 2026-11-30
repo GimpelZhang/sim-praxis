@@ -176,7 +176,13 @@ class QuestionLoop:
                 res.first_failure = verdict.reasons[0] if verdict.reasons else "ACCEPT_REJECT"
             # 宿主侧拒因（主张未审计/自报/无实证）actor 改写报告也修不了 →
             # 不再烧会话重写答案（仪器/证据面问题，如实结案）。
-            host_side = {A.Q_SELF_REPORTED, A.Q_CLAIM_UNAUDITED, A.Q_NO_EMPIRICAL_CLAIM}
+            host_side = {A.Q_SELF_REPORTED, A.Q_CLAIM_UNAUDITED, A.Q_NO_EMPIRICAL_CLAIM,
+                         A.Q_NO_NC, A.Q_MISSING_REQUIRED_ROLE}
+            if any(str(r).startswith(A.Q_MISSING_REQUIRED_ROLE + ":")
+                   for r in verdict.reasons):
+                res.state = STATE_FAILED
+                res.acceptance = verdict.to_dict()
+                return res
             if set(verdict.reasons) <= host_side:
                 res.state = STATE_FAILED
                 res.acceptance = verdict.to_dict()

@@ -45,7 +45,9 @@ Q_CLAIM_UNAUDITED = "CLAIM_UNAUDITED"          # 主张无 host 判定或复跑
 Q_SELF_REPORTED = "CLAIM_SELF_REPORTED"        # 主张数值来自 actor 自报
 Q_BOUNDARY_MISSING = "BOUNDARY_MISSING"
 Q_NO_NC = "NEGATIVE_CONTROL_MISSING"
-Q_MISSING_ROLE = "Q_MISSING_REQUIRED_ROLE"   # 逐任务必需证据角色缺失（题面操作化）
+#: 逐任务必需证据角色缺失（S2f，题面「法向+剪切分布」的操作化）。
+Q_MISSING_REQUIRED_ROLE = "Q_MISSING_REQUIRED_ROLE"
+Q_MISSING_ROLE = Q_MISSING_REQUIRED_ROLE   # 兼容别名
 
 
 @dataclass(frozen=True)
@@ -258,7 +260,7 @@ def accept_question(evidence: Mapping[str, Any], *,
             audited_roles.add(str(c.get("role") or ""))
     for role in required_claim_roles:
         if role not in audited_roles:
-            reasons.append(f"{Q_MISSING_ROLE}:{role}")
+            reasons.append(f"{Q_MISSING_REQUIRED_ROLE}:{role}")
     if require_negative_control:
         nc = evidence.get("negative_control") or {}
         if not (isinstance(nc, Mapping) and nc.get("verdict") and nc.get("ci")):

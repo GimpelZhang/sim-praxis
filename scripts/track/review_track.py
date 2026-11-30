@@ -68,7 +68,10 @@ def pack_id(*, instance_id: str, kind: str, salt: str) -> str:
 
 def build_pack(*, instance_id: str, kind: str, channel: str,
                task: Mapping[str, Any], public_summary: Mapping[str, Any],
-               evidence: Mapping[str, Any]) -> "dict[str, Any]":
+               evidence: Mapping[str, Any],
+               role_evidence: "Mapping[str, Any] | None" = None,
+               environment: "Mapping[str, Any] | None" = None,
+               repro_commands: "Sequence[str] | None" = None) -> "dict[str, Any]":
     params = CHANNELS.get(channel)
     if params is None:
         raise TrackReviewError("CHANNEL_UNKNOWN", channel)
@@ -81,6 +84,9 @@ def build_pack(*, instance_id: str, kind: str, channel: str,
         "task": dict(task),
         "public_summary": dict(public_summary),
         "evidence": dict(evidence),
+        "role_evidence": dict(role_evidence or {}),
+        "environment": dict(environment or {}),
+        "repro_commands": list(repro_commands or []),
         "dimensions": list(dims),
         "rules": {
             "score": "每维 0–4 整数",

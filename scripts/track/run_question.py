@@ -48,6 +48,9 @@ T2 = {
 }
 REGISTRABLE = {"peak_touch_force_n": "c1_peak_increase",
                "steady_force_rel_error": "c2_steady_equivalent"}
+#: 指标 → 证据角色（S2f：证据以 study:<role> 命名，actor id 只作引用）
+ROLE_BY_METRIC = {"peak_touch_force_n": "shear_force",
+                  "steady_force_rel_error": "normal_force"}
 
 
 class QuestionExecutor(EngineeringExecutor):
@@ -88,6 +91,7 @@ class QuestionExecutor(EngineeringExecutor):
                                       Decimal(str(series["ci"][0])),
                                       Decimal(str(series["ci"][1])))
         return {"ok": True, "verdict": verdict, "verdict_source": "host",
+                "study_key": f"study:{ROLE_BY_METRIC.get(metric, metric)}",
                 "evidence": {"report_sha256": hashlib.sha256(
                     self.study_path.read_bytes()).hexdigest(),
                     "study_metric": metric,
