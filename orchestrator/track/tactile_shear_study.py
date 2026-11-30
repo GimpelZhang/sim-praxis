@@ -176,8 +176,11 @@ def run_once() -> dict:
         row = {"block": b,
                "normal_center": _one_run(mass=mass_j, x_ball=0.0, vx=0.0),
                "normal_high": _one_run(mass=mass_j + 0.2, x_ball=0.0, vx=0.0),
-               "spatial_left": _one_run(mass=mass_j, x_ball=-PAD_X, vx=0.0),
-               "spatial_right": _one_run(mass=mass_j, x_ball=+PAD_X, vx=0.0),
+               # 偏移 1 cm（滑块仍跨两板 → 份额在 0–1 之间随位置变化）
+               "spatial_left": _one_run(mass=mass_j,
+                                        x_ball=-0.010 + 0.0006 * (b - NB / 2), vx=0.0),
+               "spatial_right": _one_run(mass=mass_j,
+                                         x_ball=+0.010 + 0.0006 * (b - NB / 2), vx=0.0),
                "shear_low": _one_run(mass=mass_j, x_ball=0.0, vx=0.30),
                "shear_high": _one_run(mass=mass_j, x_ball=0.0, vx=0.90),
                "nc_normal": _one_run(mass=mass_j * 1.005, x_ball=0.0, vx=0.0),
@@ -256,6 +259,8 @@ def judge(study: "dict[str, Any]") -> "dict[str, Any]":
         "studies": {
             "study:normal_force": {
                 "metric": "normal_rel_error", "delta": str(NORMAL_REL_DELTA),
+                "estimate": n_est["effect"],
+                "ci": [n_est["lower"], n_est["upper"]],
                 "n_blocks": NB, "verdict": normal_verdict,
                 "per_block": {f"b{r['block']}": {
                     "normal_n": r["normal_center"]["normal_n"],

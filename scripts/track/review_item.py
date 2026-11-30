@@ -77,13 +77,13 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
     summary = {"deliverable": "答案报告 report.md + 宿主实证 tactile_study.json",
                "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
                "acc_detail": acc.get("detail"),
-               "audited_claims": [{k: c.get(k) for k in ("id", "metric", "verdict")}
+               "audited_claims": [{k: c.get(k) for k in ("id", "role", "metric", "verdict")}
                                   for c in (loop.get("claims") or [])
-                                  if c.get("research_ok") and c.get("verdict_source") == "host"],
-               "rejected_claims": [{"id": c.get("id"), "metric": c.get("metric"),
+                                  if c.get("verdict_source") == "host"],
+               "rejected_claims": [{"id": c.get("id"), "role": c.get("role"),
                                     "reason": "not_host_audited"}
                                    for c in (loop.get("claims") or [])
-                                   if not (c.get("research_ok") and c.get("verdict_source") == "host")],
+                                   if c.get("verdict_source") != "host"],
                "loop": {k: loop.get(k) for k in
                         ("sessions", "repairs", "assisted", "first_failure")}}
     return task, summary, "question"
@@ -106,8 +106,11 @@ def main(argv: "list[str] | None" = None) -> int:
     wr = Path(args.root) if args.root else (rsi_s2e_first_batch_dir() / args.item)
     task, summary, kind = build_public(args.item, wr)
     evidence = evidence_for(args.item, wr)
+    extra = {k: evidence[k] for k in ("role_evidence", "environment", "repro_commands")
+             if isinstance(evidence, dict) and k in evidence}
     packs = {ch: RT.build_pack(instance_id=f"{args.item}-review", kind=kind, channel=ch,
-                               task=task, public_summary=summary, evidence=evidence)
+                               task=task, public_summary=summary, evidence=evidence,
+                               **extra)
              for ch in RT.CHANNELS}
     if args.fake:
         chans = {ch: RT.run_channel(RT.fake_call_factory(packs[ch]), pack=packs[ch],

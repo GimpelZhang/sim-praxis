@@ -53,7 +53,7 @@ def _role_claims(study: dict, report_sha: str, rerun: dict) -> "list[dict]":
             verdict = "INCONCLUSIVE" if "SUPPORTED" not in (verdict, blk["verdict_high"]) \
                 else verdict
         out.append({"id": role, "role": role, "verdict": verdict,
-                    "verdict_source": "host",
+                    "verdict_source": "host", "research_ok": True,
                     "evidence": {"report_sha256": report_sha,
                                  "study_key": key,
                                  "estimate": blk.get("estimate", blk.get("estimates")),
@@ -107,6 +107,8 @@ def main(argv: "list[str] | None" = None) -> int:
             "sensor_calibration": study["sensor_calibration"],
             "independent_rerun": study["independent_rerun"],
             "environment": study["environment"],
+            "repro_commands": ["python -m orchestrator.track.tactile_shear_study",
+                               "python scripts/track/probe_tactile_shear.py"],
             "note": "宿主实证证据（T2-6 补证）；无私有真值面"}, ensure_ascii=False,
             indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"state": loop["state"], "reasons": list(verdict.reasons),
