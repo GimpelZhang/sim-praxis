@@ -215,3 +215,15 @@ def test_variant_comparison_scoped_to_compare_metrics():
                                                "final_x_m": 0.41}})
     v = A.accept_engineering(ev, compare_metrics=("final_x_m",))
     assert v.accepted, v.reasons
+
+
+def test_subquestion_covered_by_boundary_counts_as_answered():
+    ev = _q_evidence(subquestions=[
+        {"id": "sq1", "answered": False, "answer_ref": "report.md#sq1"},
+        {"id": "sq2", "answered": True, "answer_ref": "report.md#sq2"}],
+        boundaries="sq1 只能给设计性边界：本机无该硬件。")
+    v = A.accept_question(ev)
+    assert v.accepted, v.reasons
+    ev["boundaries"] = "只有 sq2 完成。"
+    v = A.accept_question(ev)
+    assert not v.accepted and A.Q_SUBQUESTION_UNANSWERED in v.reasons

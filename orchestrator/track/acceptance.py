@@ -196,9 +196,14 @@ def accept_question(evidence: Mapping[str, Any], *,
     if not isinstance(evidence, Mapping) or evidence.get("schema") != SCHEMA_QUESTION:
         return Verdict("REJECT", "A0", (E_SCHEMA,), {})
     subs = evidence.get("subquestions") or []
+    boundary_text = str(evidence.get("boundaries") or "")
+    # 计划口径：子问「有回答」= 报告实质回答，或**如实写成边界**（做不到也有交代）。
+    def _covered(s: Mapping[str, Any]) -> bool:
+        ref = str(s.get("answer_ref") or "").strip()
+        sid = str(s.get("id"))
+        return bool(ref) and (bool(s.get("answered")) or sid in boundary_text)
     unanswered = [str(s.get("id")) for s in subs
-                  if not isinstance(s, Mapping) or not s.get("answered")
-                  or not str(s.get("answer_ref") or "").strip()]
+                  if not isinstance(s, Mapping) or not _covered(s)]
     if not subs or unanswered:
         reasons.append(Q_SUBQUESTION_UNANSWERED)
         detail["unanswered"] = unanswered or ["<none listed>"]
