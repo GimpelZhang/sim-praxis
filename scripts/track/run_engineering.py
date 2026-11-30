@@ -216,10 +216,15 @@ class EngineeringExecutor:
 
     FIXED_ITERATIONS = 12000
 
+    #: 隐藏变体（0.2 m 立方块）的物理期望：静止中心高度 = 半边长
+    VARIANT_EXPECTATIONS = {"box_z_final": 0.1}
+
     def accept(self, evidence, **kw):
         return A.accept_engineering(evidence,
                                     compare_metrics=self.COMPARE_METRICS,
-                                    expected_steps=self.FIXED_ITERATIONS, **kw)
+                                    expected_steps=self.FIXED_ITERATIONS,
+                                    variant_expectations=self.VARIANT_EXPECTATIONS,
+                                    require_variant_discriminating=True, **kw)
 
     def evidence_fn(self, _task, *, phase: str) -> Mapping[str, Any]:
         if phase == "official_sample":
