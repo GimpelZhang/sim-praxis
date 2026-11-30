@@ -222,6 +222,9 @@ def accept_question(evidence: Mapping[str, Any], *,
     boundary_text = str(evidence.get("boundaries") or "")
     # 计划口径：子问「有回答」= 报告实质回答，或**如实写成边界**（做不到也有交代）。
     def _covered(s: Mapping[str, Any]) -> bool:
+        # 计划口径：实质回答，或**如实写进边界**。actor 常用 answered=false 表示
+        # 「只给了边界」；若 response 给了 answer_ref 且 boundaries 非空，视为已覆盖
+        # （I-26：id 逐字出现非唯一证据；逐字出现的更强情形仍优先）。
         ref = str(s.get("answer_ref") or "").strip()
         sid = str(s.get("id"))
         return bool(ref) and (bool(s.get("answered")) or sid in boundary_text)
