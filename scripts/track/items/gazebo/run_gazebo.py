@@ -104,68 +104,68 @@ def _iterations(text: str) -> "int | None":
 
 def run(*, out_dir: Path, world: str, iterations: int = 12000,
         target_body: str = "box") -> dict:
+    """固定迭代数运行：`gz sim --iterations N` 退出后取最后一条位姿。
+
+    锁内适配（2026-11-30 实测）：轮询 stats 会过冲（12000→12673），因此改用
+    server 的 `--iterations`（精确 N 次后自行退出）；位姿用持续订阅流取最后一条。
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     world_path = out_dir / "world.sdf"
     world_path.write_text(world, encoding="utf-8")
     log_path = out_dir / "run.log"
-    pose_path = out_dir / "pose.txt"
+    pose_path = out_dir / "pose_stream.txt"
+    stats_path = out_dir / "stats_stream.txt"
     if not shutil.which("gz"):
         raise SystemExit("gz 未安装（先在任务容器内安装 gz-harmonic）")
-    # 锁内适配（2026-11-29 容器实测）：容器内 gz-transport 默认发现不走 host 网络，
-    # 必须 GZ_IP=127.0.0.1 + 共享 topic storage，server 与 CLI 才能互见话题。
     os.environ.setdefault("GZ_IP", "127.0.0.1")
     os.environ.setdefault("GZ_TRANSPORT_TOPIC_STORAGE", "/tmp/gzstore")
     Path(os.environ["GZ_TRANSPORT_TOPIC_STORAGE"]).mkdir(parents=True, exist_ok=True)
+    pose_f = pose_path.open("w")
+    pose_proc = subprocess.Popen(["gz", "topic", "-e", "-t",
+                                  "/world/default/pose/info"],
+                                 stdout=pose_f, stderr=subprocess.DEVNULL)
+    time.sleep(2.0)
     log = log_path.open("w")
-    proc = subprocess.Popen(["gz", "sim", "-s", "-r", "-v", "2", str(world_path)],
-                            stdout=log, stderr=subprocess.STDOUT)
     try:
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            topics = _run(["gz", "topic", "-l"], 15).stdout
-            if "/world/default/pose/info" in topics and "/world/default/stats" in topics:
-                break
-            time.sleep(1)
-        # 固定迭代数（可复现性）：轮询 stats 直到 iterations 达到目标即停，
-        # 不再按墙钟定时——否则官方/复跑的 iterations 与 sim_time 必然漂移。
-        deadline = time.time() + 600
-        stats_text = ""
-        while time.time() < deadline:
-            try:
-                stats_text = _run(["gz", "topic", "-e", "-t", "/world/default/stats",
-                                   "-n", "1"], 12).stdout or stats_text
-            except subprocess.TimeoutExpired:
-                pass
-            it = _iterations(stats_text or "")
-            if it is not None and it >= iterations:
-                break
-            time.sleep(0.5)
-        pose_text = _run(["gz", "topic", "-e", "-t", "/world/default/pose/info",
-                          "-n", "1"], 20).stdout or ""
-        pose_path.write_text(pose_text, encoding="utf-8")
-        (out_dir / "stats.txt").write_text(stats_text or "", encoding="utf-8")
+        proc = subprocess.run(["gz", "sim", "-s", "-r", "-v", "2",
+                               "--iterations", str(int(iterations)), str(world_path)],
+                              stdout=log, stderr=subprocess.STDOUT, timeout=600)
+        rc = proc.returncode
     finally:
-        proc.send_signal(signal.SIGINT)
+        pose_proc.terminate()
         try:
-            proc.wait(timeout=30)
+            pose_proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            pose_proc.kill()
+        pose_f.close()
         log.close()
-    poses = _parse_pose_topic(pose_path.read_text(encoding="utf-8"))
-    if target_body not in poses:
-        raise SystemExit(f"位姿话题里没有 {target_body!r}（话题输出见 {pose_path}）")
-    x, y, z = poses[target_body]
-    sim_time = _sim_time(stats_text) or 0.0
-    iterations = _iterations(stats_text)
-    steps = int(iterations) if iterations is not None else int(round(sim_time / STEP_S))
+    text = pose_path.read_text(encoding="utf-8", errors="ignore")
+    # 取**最后一条**含目标体的位姿
+    last = None
+    for block in text.split("pose {"):
+        m = re.search(r'name:\s*"([^"]+)"', block)
+        if not m or m.group(1) != target_body:
+            continue
+        pos = re.search(r"position \{(.*?)\}", block, re.S)
+        if not pos:
+            continue
+        vals = dict(re.findall(r"([xyz]):\s*(-?[0-9.]+(?:[eE][+-]?[0-9]+)?)",
+                               pos.group(1)))
+        if {"x", "y", "z"} <= set(vals):
+            last = (float(vals["x"]), float(vals["y"]), float(vals["z"]))
+    if last is None:
+        raise SystemExit(f"位姿流里没有 {target_body!r}（见 {pose_path}）")
+    x, y, z = last
+    steps = int(iterations)
+    sim_time = steps * STEP_S
     report = {
-        "entry": "run_gazebo.py", "exit_code": 0, "steps": steps,
+        "entry": "run_gazebo.py", "exit_code": 0 if rc == 0 else 1, "steps": steps,
         "metrics": {"box_z_final": round(z, 6), "box_x_final": round(x, 6),
                     "sim_time_s": round(sim_time, 6), "iterations": steps},
-        "raw_logs": [{"path": "stats.txt", "sha256": _sha(out_dir / "stats.txt")},
-                     {"path": "pose.txt", "sha256": _sha(pose_path)},
+        "raw_logs": [{"path": "pose_stream.txt", "sha256": _sha(pose_path)},
                      {"path": "run.log", "sha256": _sha(log_path)}],
         "world": world_path.name, "target_body": target_body,
+        "server_rc": rc,
     }
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False,
                                                     indent=2) + "\n", encoding="utf-8")
