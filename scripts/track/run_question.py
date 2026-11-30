@@ -58,6 +58,12 @@ class QuestionExecutor(EngineeringExecutor):
         self.study: "dict[str, Any] | None" = None
         self.study_path = workroot / "host" / "tactile_study.json"
 
+    def touchpoint(self, name: str, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        req = dict(request)
+        if name == "write_answer" and self.study:
+            req["host_negative_control"] = self.study.get("negative_control")
+        return super().touchpoint(name, req)
+
     def claim_registrable(self, claim: Mapping[str, Any]) -> "tuple[bool, str]":
         metric = str(claim.get("metric") or "")
         prop = str(claim.get("proposition") or "")
