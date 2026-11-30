@@ -98,7 +98,8 @@ def evidence_for(item: str, wr: Path) -> dict:
 
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="Track 交付件双审")
-    ap.add_argument("--item", required=True, choices=("T1-3", "T2-6"))
+    ap.add_argument("--item", required=True,
+                    choices=("T1-3", "T2-6", "T2-3", "T1-5", "T2-4"))
     ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
     ap.add_argument("--root", default="", help="证据根覆盖（S2f 用 rsi_s2f/evidence/<item>）")
     ap.add_argument("--namespace", default="s2e", choices=("s2e", "s2f"))
