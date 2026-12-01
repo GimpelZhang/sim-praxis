@@ -103,10 +103,10 @@ def _perturb_check(reference_qpos: "list[float]") -> dict:
             "verdict": "SUPPORTED" if (sub_ok and sens_rejected) else "REFUTED"}
 
 
-def run_once(*, reps: int = REPS) -> dict:
+def run_once(*, reps: int = REPS, counts=COUNTS, steps: int = STEPS) -> dict:
     rows = []
-    for c in COUNTS:
-        trials = [_spawn(c) for _ in range(reps)]
+    for c in counts:
+        trials = [_spawn(c, steps) for _ in range(reps)]
         rates = [t["steps_per_s_total"] for t in trials]
         rows.append({"instances": c, "reps": reps,
                      "steps_per_s_median": round(statistics.median(rates), 3),
@@ -126,17 +126,17 @@ def run_once(*, reps: int = REPS) -> dict:
         picks = sorted({0, r["instances"] // 2, r["instances"] - 1})
         diffs = 0
         for i in picks:
-            ref = _standalone(i)
+            ref = _standalone(i, steps)
             if ref["qpos"] != batch[i]["qpos"] or ref["hash"] != batch[i]["hash"]:
                 diffs += 1
         consistency.append({"instances": r["instances"], "checked": picks,
                             "n_diffs": diffs})
-    ref0 = _standalone(0)
+    ref0 = _standalone(0, steps)
     nc = _perturb_check(ref0["qpos"])
     return {"rows": rows, "consistency": consistency, "sync_protocol_nc": nc}
 
 
-def judge(study: dict) -> dict:
+def judge(study: dict, *, counts=COUNTS, reps: int = REPS) -> dict:
     rows = study["rows"]
     scaling_ok = all(r["speedup_vs_1"] > 1.0 for r in rows if r["instances"] > 1)
     n_diffs = sum(r["n_diffs"] for r in study["consistency"])
@@ -160,7 +160,7 @@ def judge(study: dict) -> dict:
                              "note": "亚阈 1e-9 接受 + 1e-2 拒绝；等效带非空虚"},
         "environment": {"python": platform.python_version(), "cpu": os.cpu_count(),
                         "platform": platform.platform(), "steps": STEPS,
-                        "counts": list(COUNTS), "reps": REPS},
+                        "counts": list(counts), "reps": reps},
         "reproducibility": ("计时量不逐位复现（±负载抖动），以中位数+极差报告；"
                             "一致性量（qpos/hash/n_diffs）与 NC 为确定性量，可独立复跑"),
     }
@@ -179,8 +179,9 @@ def independent_rerun(*, first: dict) -> dict:
             "note": "确定性量（qpos/hash/NC）逐值一致；计时量不参与逐位比对"}
 
 
-def full_study(*, reps: int = REPS) -> dict:
-    out = judge(run_once(reps=reps))
+def full_study(*, reps: int = REPS, counts=COUNTS, steps: int = STEPS) -> dict:
+    out = judge(run_once(reps=reps, counts=counts, steps=steps), counts=counts,
+                reps=reps)
     out["independent_rerun"] = independent_rerun(first=out["studies"][
         "study:sync_protocol_nc"])
     return out

@@ -114,11 +114,12 @@ def run_once(*, ped_x_half: float, seed: int, steps: int = STEPS, nb: int = NB) 
 CONDITIONS = ("narrow", "wide", "subthreshold", "sensitivity")
 
 
-def run_study(*, nb: int = NB, steps: int = STEPS) -> dict:
+def run_study(*, nb: int = NB, steps: int = STEPS,
+              plan: "tuple | None" = None) -> dict:
     tracemalloc.start()
     blocks: "dict[str, list[dict]]" = {k: [] for k in CONDITIONS}
-    plan = (("narrow", PED_X_NARROW), ("wide", PED_X_WIDE),
-            ("subthreshold", PED_X_SUB), ("sensitivity", PED_X_SENS))
+    plan = plan or (("narrow", PED_X_NARROW), ("wide", PED_X_WIDE),
+                    ("subthreshold", PED_X_SUB), ("sensitivity", PED_X_SENS))
     for seed in range(nb):
         for key, xhalf in plan:
             blocks[key].append(run_once(ped_x_half=xhalf, seed=seed, steps=steps, nb=nb))
@@ -230,8 +231,9 @@ def independent_rerun(first: "dict[str, Any]", *, nb: int = NB,
             "note": "性能量（step_s/steps_per_s）不参与逐位比对"}
 
 
-def full_study(*, nb: int = NB, steps: int = STEPS, rerun: bool = True) -> dict:
-    raw = run_study(nb=nb, steps=steps)
+def full_study(*, nb: int = NB, steps: int = STEPS, rerun: bool = True,
+               plan: "tuple | None" = None) -> dict:
+    raw = run_study(nb=nb, steps=steps, plan=plan)
     out = judge(raw)
     out["raw_blocks"] = raw["blocks"]
     if rerun:

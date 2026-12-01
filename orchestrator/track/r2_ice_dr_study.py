@@ -68,17 +68,22 @@ print(json.dumps(rows))
 '''
 
 
-def _all_mus() -> "list[float]":
+def _all_mus(params: "dict | None" = None) -> "list[float]":
+    if params:
+        lo, hi = params["dr_range"]
+        dr = [round(lo + (hi - lo) * (i + 0.5) / NB, 6) for i in range(NB)]
+        return [params["mu_nominal"], params["mu_ice"], params["mu_oil"],
+                params["nc_sub_mu"], params["sens_mu"], *dr]
     return [MU_NOMINAL, MU_ICE, MU_OIL, NC_SUB_MU, SENS_MU, *_dr_samples()]
 
 
-def _seed_rows(seed: int) -> "list[dict]":
+def _seed_rows(seed: int, params: "dict | None" = None) -> "list[dict]":
     v0 = V0 * (1.0 + 0.005 * ((seed % 5) - 2) / 2.0)  # 逐 seed 初速抖动 ±0.5%
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
         fh.write(_CHILD)
         path = fh.name
     try:
-        proc = subprocess.run([sys.executable, path, json.dumps(_all_mus()),
+        proc = subprocess.run([sys.executable, path, json.dumps(_all_mus(params)),
                                str(seed), repr(v0)],
                               capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
@@ -89,7 +94,7 @@ def _seed_rows(seed: int) -> "list[dict]":
         os.unlink(path)
 
 
-def run_once() -> dict:
+def run_once(params: "dict | None" = None) -> dict:
     """全部 seed 并行（每 seed 一个进程，进程内按 μ 顺序重建场景）。"""
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
         fh.write(_CHILD)
@@ -99,7 +104,7 @@ def run_once() -> dict:
         for seed in range(NB):
             v0 = V0 * (1.0 + 0.005 * ((seed % 5) - 2) / 2.0)
             procs.append(subprocess.Popen(
-                [sys.executable, path, json.dumps(_all_mus()), str(seed), repr(v0)],
+                [sys.executable, path, json.dumps(_all_mus(params)), str(seed), repr(v0)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         outs = []
         for p in procs:
@@ -113,12 +118,18 @@ def run_once() -> dict:
     for rows in outs:
         for r in rows:
             by_mu.setdefault(float(r["mu"]), []).append(r)
-    cond = {"nominal": _cond_from(by_mu[MU_NOMINAL]),
-            "ice": _cond_from(by_mu[MU_ICE]),
-            "oil": _cond_from(by_mu[MU_OIL]),
-            "nc_sub": _cond_from(by_mu[NC_SUB_MU]),
-            "sensitivity": _cond_from(by_mu[SENS_MU])}
-    dr = [_cond_from(by_mu[mu]) for mu in _dr_samples()]
+    p = params or {}
+    cond = {"nominal": _cond_from(by_mu[p.get("mu_nominal", MU_NOMINAL)]),
+            "ice": _cond_from(by_mu[p.get("mu_ice", MU_ICE)]),
+            "oil": _cond_from(by_mu[p.get("mu_oil", MU_OIL)]),
+            "nc_sub": _cond_from(by_mu[p.get("nc_sub_mu", NC_SUB_MU)]),
+            "sensitivity": _cond_from(by_mu[p.get("sens_mu", SENS_MU)])}
+    if params:
+        lo, hi = p["dr_range"]
+        dr = [_cond_from(by_mu[round(lo + (hi - lo) * (i + 0.5) / NB, 6)])
+              for i in range(NB)]
+    else:
+        dr = [_cond_from(by_mu[mu]) for mu in _dr_samples()]
     return {"conditions": cond, "dr_samples": dr}
 
 
@@ -204,8 +215,8 @@ def independent_rerun(*, first: dict) -> dict:
     return {"ok": diffs == 0, "n_diffs": diffs, "checked": checked}
 
 
-def full_study() -> dict:
-    out = judge(run_once())
+def full_study(params: "dict | None" = None) -> dict:
+    out = judge(run_once(params))
     out["independent_rerun"] = independent_rerun(first=out)
     return out
 

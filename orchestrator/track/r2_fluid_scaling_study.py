@@ -99,10 +99,11 @@ _PLAN = (("low", H_LOW), ("high", H_HIGH), ("subthreshold", H_SUB),
          ("sensitivity", H_SENS))
 
 
-def run_study(*, nb: int = NB) -> dict:
+def run_study(*, nb: int = NB, plan: "tuple | None" = None) -> dict:
     blocks: "dict[str, list[dict]]" = {k: [] for k in CONDITIONS}
+    plan = plan or _PLAN
     for seed in range(nb):
-        for key, h in _PLAN:
+        for key, h in plan:
             blocks[key].append(_run_block(height=h, seed=seed))
     return {"blocks": blocks}
 
@@ -169,8 +170,8 @@ def independent_rerun(*, first: dict) -> dict:
     return {"ok": diffs == 0, "n_diffs": diffs}
 
 
-def full_study(*, nb: int = NB) -> dict:
-    raw = run_study(nb=nb)
+def full_study(*, nb: int = NB, plan: "tuple | None" = None) -> dict:
+    raw = run_study(nb=nb, plan=plan)
     out = judge(raw)
     out["raw_blocks"] = raw["blocks"]
     out["independent_rerun"] = independent_rerun(first=raw)
