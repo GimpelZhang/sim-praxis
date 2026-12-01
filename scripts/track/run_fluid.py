@@ -47,6 +47,16 @@ _OUTPUT_CONTRACT = {
 }
 
 
+def _host_study_payload(out: dict) -> dict:
+    """交给 actor 的宿主证据面（I-26：整份 studies 原样，不得用字段白名单投影）。"""
+    return {
+        "scenario": out["scenario"],
+        "studies": out["studies"],
+        "reproducibility": out.get("reproducibility"),
+        "environment": out["environment"],
+    }
+
+
 def _host_claims(out: dict, sha: str) -> "list[dict]":
     rerun = out.get("independent_rerun") or {}
     mapping = {
@@ -174,20 +184,19 @@ def main(argv: "list[str] | None" = None) -> int:
         led = SessionLedger(rsi_s2g_sessions_dir() / "sessions.jsonl",
                             hard_cap_sessions=SESSION_CAP)
         runner = TrackSessionRunner(container=c, ledger=led)
+        sessions_root = root / "sessions"
+        idx = 1
+        while (sessions_root / f"write_answer-{idx:02d}").exists():
+            idx += 1
+        session_dir = sessions_root / f"write_answer-{idx:02d}"
         req = {
             "task": {"task_id": TASK_ID,
                      "title": "厨房倒水：仿真中引入流体动力学（SPH/PBD）并与刚体动力学高效耦合"},
             "phase": "answer",
             "host_role_evidence": claims,
-            "host_study": {
-                "scenario": out["scenario"],
-                "studies": {k: {kk: vv for kk, vv in v.items()
-                                if kk in ("metric", "estimate", "ci", "verdict",
-                                          "delta", "per_level", "median_realtime_ratio",
-                                          "median_steps_per_s", "n_particles")}
-                            for k, v in out["studies"].items()},
-                "environment": out["environment"],
-            },
+            # I-26 修复：此前用字段白名单投影，把 cross_backend / negative_control
+            # 的嵌套结构整个滤空，actor 误以为「study:negative_control 为空」。
+            "host_study": _host_study_payload(out),
             "output_contract": _OUTPUT_CONTRACT,
             "instruction": (
                 "写 report.md 回答题面：①如何在仿真中引入流体动力学（SPH 或 PBD）——"
@@ -210,14 +219,14 @@ def main(argv: "list[str] | None" = None) -> int:
             "required_roles": list(ROLES),
         }
         res = runner.run(touchpoint="write_answer",
-                         session_dir=root / "sessions" / "write_answer-01", request=req)
+                         session_dir=session_dir, request=req)
         resp = res.get("response") or {}
         pack = root / "pack"
         pack.mkdir(exist_ok=True)
         for n in ("report.md", "response.json"):
-            s = root / "sessions" / "write_answer-01" / n
-            if s.is_file():
-                shutil.copy2(s, pack / n)
+            src = session_dir / n
+            if src.is_file():
+                shutil.copy2(src, pack / n)
         ev = A.question_evidence(task_id=TASK_ID,
                                  subquestions=resp.get("subquestions") or [],
                                  claims=claims,
