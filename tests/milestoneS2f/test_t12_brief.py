@@ -54,3 +54,15 @@ def test_selftest_exists_and_checks_container_and_instructions():
     src = (REPO / "scripts/track/items/push/run_engineering_push.py").read_text(encoding="utf-8")
     assert "def _selftest" in src
     assert "container_alive" in src and "instructions_has_robustness" in src
+
+
+def test_leak_classification_rules():
+    only_layout = [{"file": "README.md", "line": 3,
+                    "sentinel": "solutions/track1_tools"}]
+    assert R._classify_leak([])[0] == "CLEAN"
+    assert R._classify_leak(only_layout)[0] == "LAYOUT_DEVIATION"
+    mixed = only_layout + [{"file": "main.py", "line": 7, "sentinel": "pair_force"}]
+    assert R._classify_leak(mixed)[0] == "LEAKAGE"
+    hard = [{"file": "README.md", "line": 1,
+             "sentinel": "embodied-ai-sim-knowledge-base"}]
+    assert R._classify_leak(hard)[0] == "LEAKAGE"

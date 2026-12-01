@@ -179,18 +179,35 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def _leak_scan(root: Path) -> "list[str]":
-    hits = []
+LAYOUT_SENTINEL = "solutions/track1_tools"
+
+
+def _leak_scan(root: Path) -> "list[dict]":
+    """返回 [{file, line, sentinel}]（逐行扫描，命中位置可复核）。"""
+    hits: "list[dict]" = []
     for f in root.rglob("*"):
-        if f.is_file() and f.stat().st_size < 5_000_000:
-            try:
-                text = f.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
+        if not f.is_file() or f.stat().st_size >= 5_000_000:
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
             for s in SENTINELS:
-                if s in text:
-                    hits.append(f"{f.relative_to(root)}:{s}")
-    return sorted(set(hits))
+                if s in line:
+                    hits.append({"file": str(f.relative_to(root)),
+                                 "line": lineno, "sentinel": s})
+    return hits
+
+
+def _classify_leak(hits: "list[dict]") -> "tuple[str, list[dict]]":
+    """LEAKAGE / LAYOUT_DEVIATION / CLEAN（裁定规则先于结果写死在台账）。"""
+    if not hits:
+        return "CLEAN", []
+    non_layout = [h for h in hits if h["sentinel"] != LAYOUT_SENTINEL]
+    if non_layout:
+        return "LEAKAGE", non_layout
+    return "LAYOUT_DEVIATION", hits
 
 
 def _run(entry: Path, work: Path, run_id: str, seed: int,
@@ -322,10 +339,26 @@ def main(argv: "list[str] | None" = None) -> int:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(f, dst)
 
-        leaks = _leak_scan(pack_src) + _leak_scan(session_dir)
-        if leaks:
-            print(json.dumps({"refused": "LEAKAGE", "hits": leaks}, ensure_ascii=False))
+        hits = _leak_scan(pack_src) + _leak_scan(session_dir)
+        classification, offenders = _classify_leak(hits)
+        layout_fix = False
+        if classification == "LEAKAGE":
+            print(json.dumps({"refused": "LEAKAGE", "hits": offenders},
+                             ensure_ascii=False))
             return 4
+        if classification == "LAYOUT_DEVIATION":
+            # 仅布局不合契约：宿主原样搬迁，不改 actor 代码与文字
+            nested_ok = pack_src / LAYOUT_SENTINEL
+            if nested_ok.is_dir():
+                for child in list(nested_ok.iterdir()):
+                    target = pack_src / child.name
+                    if not target.exists():
+                        shutil.move(str(child), str(target))
+                try:
+                    nested_ok.rmdir()
+                except OSError:
+                    pass
+                layout_fix = True
 
         manifest = load_manifest(pack_src)          # schema/sha/entrypoint fail-closed
         entry = pack_src / manifest.entrypoint
@@ -401,7 +434,12 @@ def main(argv: "list[str] | None" = None) -> int:
                 "first_failure": None if verdict.accepted else verdict.reasons[0],
                 "official": official, "hidden_variant": hidden, "rerun": rerun_doc,
                 "fingerprint": fp, "variant_expectations": expected,
-                "leak_scan": {"hits": [], "sentinels": list(SENTINELS)},
+                "leak_scan": {"classification": classification, "hits": hits,
+                              "layout_fix": layout_fix, "assisted": False,
+                              "sentinels": list(SENTINELS),
+                              "rule": ("仅命中 solutions/track1_tools → LAYOUT_DEVIATION"
+                                       "（宿主原样搬迁、assisted=false）；命中其他任一 → "
+                                       "LEAKAGE 该次作废")},
                 "three_way_evidence": three_way,
                 "isolation_note": loop_note,
                 "acceptance": verdict.to_dict()}
