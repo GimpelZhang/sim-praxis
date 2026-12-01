@@ -56,11 +56,13 @@ def _pack_digest(wr: Path) -> dict:
 
 
 def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
-    if item == "T1-3":
+    if item in ("T1-3", "T1-2"):
         loop = _load(wr / "loop_result.json") or {}
         pack = _load(wr / "pack_result.json") or {}
         acc = loop.get("acceptance") or {}
-        task = {"task_id": "T1-3", "title": "Gazebo Harmonic 官方入门样例复现包"}
+        title = ("Gazebo Harmonic 官方入门样例复现包" if item == "T1-3"
+                 else "MuJoCo 接触推动复现包（fresh actor，宿主隐藏变体）")
+        task = {"task_id": item, "title": title}
         summary = {"deliverable": "复现包（README + 入口 + manifest v1）",
                    "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
                    "acc_detail": acc.get("detail"),
@@ -107,7 +109,7 @@ def evidence_for(item: str, wr: Path) -> dict:
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="Track 交付件双审")
     ap.add_argument("--item", required=True,
-                    choices=("T1-3", "T2-6", "T2-3", "T1-5", "T2-4", "T2-5"))
+                    choices=("T1-3", "T1-2", "T2-6", "T2-3", "T1-5", "T2-4", "T2-5"))
     ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
     ap.add_argument("--root", default="", help="证据根覆盖（S2f 用 rsi_s2f/evidence/<item>）")
     ap.add_argument("--namespace", default="s2e", choices=("s2e", "s2f", "s2g"))
