@@ -66,7 +66,7 @@ BRIEF = {
                            "--cube-mass <kg>", "--wall-x <m>", "--goal-x <m>"],
         "stdout_contract": ("结束时向 stdout 打印**恰好一行 JSON**，字段：status(\"ok\")、"
                             "run_id、n_frames（真实步进帧数>0）、obj_end_x、obj_end_y、"
-                            "obj_end_z、contact_force_mean_n、max_penetration_m、"
+                            "obj_end_z、contact_force_mean_n、max_penetration_depth_m、"
                             "cube_half_m、cube_mass_kg、wall_x_m、goal_x_m"),
         "artifacts": "在 --out-dir 写 telemetry.json（与 stdout 同内容）",
         "manifest": ("manifest.yaml 必须符合 simpraxis.solution_manifest.v1："
@@ -76,8 +76,10 @@ BRIEF = {
     },
     "acceptance": {
         "level": "A4/A5（真实步进 + 功能指标）",
-        "hidden_variant": ("宿主会用不同参数重跑你的入口（通过 --cube-mass/--wall-x/--goal-x），"
-                           "并要求末位姿落在按新参数计算的目标盒内；不要硬编码默认几何"),
+        "hidden_variant": ("宿主会**改变方块质量与挡块位置**，用你的入口重跑，并要求方块"
+                           "在这些变化下仍被推到挡块、末位姿落在按新参数计算的目标盒内。"
+                           "**具体数值不披露**；交付代码必须自行处理这类变化，"
+                           "不得写死推程、时长或默认几何"),
         "independent_rerun": "宿主会用相同参数在干净目录重跑一次，遥测须逐值一致（1e-9）",
         "fingerprint": "mujoco 3.15.0 / numpy 1.26.4 / python 3.10",
     },
@@ -120,7 +122,8 @@ def _run(entry: Path, work: Path, run_id: str, seed: int,
     return {"exit_code": proc.returncode, "steps": int(telem.get("n_frames") or 0),
             "metrics": {"obj_end_x": telem.get("obj_end_x"),
                         "contact_force_mean_n": telem.get("contact_force_mean_n"),
-                        "max_penetration_m": telem.get("max_penetration_m")},
+                        "max_penetration_depth_m":
+                            telem.get("max_penetration_depth_m")},
             "telemetry": telem,
             "raw_logs": [{"path": str(log), "sha256": _sha(log)}]}
 
@@ -140,6 +143,13 @@ def main(argv: "list[str] | None" = None) -> int:
     if (root / "loop_result.json").is_file() and not args.force:
         print(json.dumps({"skip": "exists"}))
         return 0
+
+    # 任务书/契约文本自身不得含哨兵串（否则 actor 照抄指标名会误触 LEAKAGE）
+    brief_hits = [s for s in SENTINELS if s in json.dumps(BRIEF, ensure_ascii=False)]
+    if brief_hits:
+        print(json.dumps({"refused": "BRIEF_CONTAINS_SENTINELS", "hits": brief_hits},
+                         ensure_ascii=False))
+        return 5
 
     c = TrackContainer(name="simpraxis-s2f-T1-2", project_root=root).up()
     try:
@@ -198,7 +208,7 @@ def main(argv: "list[str] | None" = None) -> int:
         expected = {"obj_end_x": round(v_wall - cube_half, 6)}
 
         diffs = sum(1 for k in ("obj_end_x", "contact_force_mean_n",
-                                "max_penetration_m")
+                                "max_penetration_depth_m")
                     if official["metrics"].get(k) is None
                     or rerun["metrics"].get(k) is None
                     or abs(float(official["metrics"][k])
@@ -242,6 +252,11 @@ def main(argv: "list[str] | None" = None) -> int:
                      "步进证据、以及宿主在新目录新进程独立复跑 actor 代码得到同一结果"
                      "三者合读"),
         }
+        loop_note = {
+            "leak_defense": ("主防线 = 容器不挂载 KB/仓内副本 + 网络白名单；"
+                             "特征串审计只是兜底。未命中 ≠ 已证明无泄漏，"
+                             "只能说「未发现特征串命中」"),
+        }
         loop = {"task_id": ITEM, "state": "DONE" if verdict.accepted else "FAILED",
                 "sessions": 1, "repairs": 0, "assisted": False,
                 "first_failure": None if verdict.accepted else verdict.reasons[0],
@@ -249,6 +264,7 @@ def main(argv: "list[str] | None" = None) -> int:
                 "fingerprint": fp, "variant_expectations": expected,
                 "leak_scan": {"hits": [], "sentinels": list(SENTINELS)},
                 "three_way_evidence": three_way,
+                "isolation_note": loop_note,
                 "acceptance": verdict.to_dict()}
         (root / "loop_result.json").write_text(
             json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
