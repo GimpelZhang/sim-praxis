@@ -153,7 +153,20 @@ def main(argv: "list[str] | None" = None) -> int:
                                  subquestions=resp.get("subquestions") or [],
                                  claims=claims,
                                  boundaries=str(resp.get("boundaries") or ""))
-        v = A.accept_question(ev, required_claim_roles=ROLES)
+        # 负控面：两路对照都必须 SUPPORTED 才算 NC 成立；CI 取亚阈扰动那条
+        # （无流体那条是零点恒等、CI 退化，只作「有流体才有位移」的存在性对照）
+        ncblk = out["studies"]["study:negative_control"]
+        nc_ok = all(ncblk[k]["verdict"] == "SUPPORTED"
+                    for k in ("no_fluid", "subthreshold_load_perturbation"))
+        ev["negative_control"] = {
+            "verdict": "SUPPORTED" if nc_ok else "REFUTED",
+            "ci": ncblk["subthreshold_load_perturbation"]["ci"],
+            "controls": {"no_fluid": ncblk["no_fluid"]["verdict"],
+                         "subthreshold_load_perturbation":
+                             ncblk["subthreshold_load_perturbation"]["verdict"]},
+        }
+        v = A.accept_question(ev, require_negative_control=True,
+                              required_claim_roles=ROLES)
         loop = {"task_id": TASK_ID, "state": "DONE" if v.accepted else "FAILED",
                 "sessions": 1, "repairs": 0, "assisted": False,
                 "first_failure": None if v.accepted else v.reasons[0],
