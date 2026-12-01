@@ -132,7 +132,19 @@ def test_shim_accepts_real_trajectory():
     results = {"obj_end_xyz": [0.05, -0.05, 0.094]}
     shim = {"steps": 1200, "cube_first": [0.05, -0.05, 0.02],
             "cube_last": [0.0501, -0.0502, 0.0942]}
-    assert D1._shim_problems(shim, results, None, None) == []
+    shim_h = {"steps": 1200, "cube_first": [-0.02, 0.06, 0.02],
+              "cube_last": [-0.0199, 0.0601, 0.0581]}
+    hidden = {"obj_end_xyz": [-0.02, 0.06, 0.0582]}
+    assert D1._shim_problems(shim, results, shim_h, hidden) == []
+
+
+def test_shim_rejects_missing_hidden_run():
+    results = {"obj_end_xyz": [0.05, -0.05, 0.094]}
+    shim = {"steps": 1200, "cube_first": [0.05, -0.05, 0.02],
+            "cube_last": [0.0501, -0.0502, 0.0942]}
+    probs = D1._shim_problems(shim, results, {"steps": 0}, None)
+    assert "SHIM_HIDDEN_NO_REAL_STEPS" in probs
+    assert "SHIM_HIDDEN_NO_CUBE_TRACE" in probs
 
 
 def test_shim_rejects_position_mismatch():

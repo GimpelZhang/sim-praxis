@@ -418,7 +418,7 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
                                   "n_diffs")},
         "leak_scan": "CLEAN" if not leak else "HITS",
         "leak_hits": leak[:20],
-        "instrument_defects": [],
+        "instrument_defects": ([hard_error] if hard_error else []),
         "acceptance": verdict.to_dict() if verdict else None,
         "claims": claims if verdict else [],
         "proxy_log": str(proxy_log),

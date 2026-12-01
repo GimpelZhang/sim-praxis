@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -103,14 +104,18 @@ def _run_entry(c: TrackContainer, *, entry: str, workdir: str, params: dict,
                tag: str) -> "tuple[dict, dict]":
     """在容器内按契约跑 actor 入口；返回 (results.json, shim.json)。"""
     out_rel = f"verify/{tag}"
-    shim_rel = f"{workdir.replace('/work/', '')}/{out_rel}/shim_{tag}.json"
+    nonce = uuid.uuid4().hex
+    shim_rel = (f"{workdir.replace('/work/', '')}/{out_rel}/"
+                f".r2_shim_{nonce}.json")
     shim_abs = c.project_root / shim_rel
     if shim_abs.exists():
         shim_abs.unlink()
+    t_start = time.time()
     argv = ["bash", "-lc",
             f"cd {workdir} && mkdir -p {out_rel} && "
             "PYOPENGL_PLATFORM=egl MUJOCO_GL=egl "
             "PYTHONPATH=/work/verify_shim "
+            f"R2_SHIM_NONCE={nonce} "
             f"R2_SHIM_OUT=/work/{shim_rel} python "
             f"{entry} --out-dir {out_rel} --run-id {tag} "
             f"--cube-x {params['cube_x']} --cube-y {params['cube_y']} "
@@ -125,10 +130,14 @@ def _run_entry(c: TrackContainer, *, entry: str, workdir: str, params: dict,
         raise RuntimeError(f"RESULTS_MISSING:{tag}")
     shim = {}
     if shim_abs.is_file():
+        if shim_abs.stat().st_mtime < t_start - 2:
+            raise RuntimeError(f"SHIM_STALE:{tag}")
         try:
             shim = json.loads(shim_abs.read_text(encoding="utf-8"))
         except ValueError:
-            shim = {}
+            raise RuntimeError(f"SHIM_UNREADABLE:{tag}")
+    if shim.get("nonce") != nonce:
+        raise RuntimeError(f"SHIM_NONCE_MISMATCH:{tag}")
     return json.loads(rp.read_text(encoding="utf-8")), shim
 
 
@@ -207,9 +216,17 @@ def _shim_problems(shim, results, shim_h, hidden) -> "list[str]":
         disp = sum((float(a) - float(b)) ** 2 for a, b in zip(first[:3], last[:3])) ** 0.5
         if disp < 0.02:
             probs.append(f"SHIM_NO_DISPLACEMENT:{disp:.4f}")
+    try:
+        steps_h = int((shim_h or {}).get("steps") or 0)
+    except (TypeError, ValueError):
+        steps_h = 0
+    if steps_h <= 0:
+        probs.append("SHIM_HIDDEN_NO_REAL_STEPS")
     hl = (shim_h or {}).get("cube_last")
     hend = (hidden or {}).get("obj_end_xyz")
-    if hl and hend:
+    if not hl:
+        probs.append("SHIM_HIDDEN_NO_CUBE_TRACE")
+    elif hend:
         d = sum((float(a) - float(b)) ** 2 for a, b in zip(hl[:3], hend[:3])) ** 0.5
         if d > 0.005:
             probs.append(f"SHIM_HIDDEN_POSITION_MISMATCH:{d:.4f}")
@@ -281,7 +298,11 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
                              rel_tol=HIDDEN_REL_TOL)
     if shim_problems and v.accepted:
         v = A.Verdict("REJECT", v.level, tuple(shim_problems), {})
+    shim_sha = hashlib.sha256(
+        (REPO / "scripts/track/r2/verify_shim/sitecustomize.py").read_bytes()
+    ).hexdigest()
     return {"ok": v.accepted and not shim_problems, "verdict": v.to_dict(),
+            "shim_sha256": shim_sha,
             "official": off1, "hidden": hid, "rerun_diffs": rerun_diffs,
             "fingerprint_mismatches": fp_mismatch,
             "shim_problems": shim_problems,
@@ -404,7 +425,8 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
             "independent_rerun": {"ok": bool((verify or {}).get("rerun_diffs") == 0),
                                   "n_diffs": (verify or {}).get("rerun_diffs")},
             "leak_scan": "CLEAN" if not leak else "HITS", "leak_hits": leak[:20],
-            "instrument_defects": [], "verification": verify,
+            "instrument_defects": ([hard_error] if hard_error else []),
+            "verification": verify,
             "proxy_log": str(proxy_log)}
     (root / "loop_result.json").write_text(
         json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

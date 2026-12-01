@@ -50,6 +50,7 @@ FROZEN_MODULES = (
     "scripts/track/r2/lock_baseline.py",
     "scripts/track/r2/run_baseline.py",
     "scripts/track/r2/run_baseline_d1.py",
+    "scripts/track/r2/verify_shim/sitecustomize.py",
     "scripts/track/r2/review_baseline.py",
     "scripts/track/r2/selftest_isolation.py",
     "orchestrator/track/r2_digital_twin_study.py",

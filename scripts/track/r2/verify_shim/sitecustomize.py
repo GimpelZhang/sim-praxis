@@ -1,18 +1,21 @@
 """宿主侧真实步进探针（PYTHONPATH 注入；sitecustomize 自动加载）。
 
-包住 ``sapien.Scene.step`` 与 ``mujoco.mj_step``，统计真实物理步数，并在退出时把
-"被推/被提物体的末态位置"写入 ``$R2_SHIM_OUT``。宿主用它交叉核对 actor 的
-``results.json``：**没有真实步进或位置对不上就拒收**（防假成功）。
+不主动 import 仿真器（避免启动期重初始化）：用 ``builtins.__import__`` 钩子，
+在脚本导入 ``sapien`` / ``mujoco`` 后立即包住 step，并在退出时把真实步数与
+"被操作物体末态位置"写入 ``$R2_SHIM_OUT``。宿主据此拒收伪造的 results.json。
 """
 from __future__ import annotations
 
 import atexit
+import builtins
 import json
 import os
+import sys
 
 _OUT = os.environ.get("R2_SHIM_OUT")
-_STATE = {"steps": 0, "cube_last": None, "cube_first": None, "engines": []}
-_INSTALLED = False
+_STATE = {"steps": 0, "cube_last": None, "cube_first": None, "engines": [],
+          "nonce": os.environ.get("R2_SHIM_NONCE")}
+_ORIG_IMPORT = builtins.__import__
 
 
 def _record(pos) -> None:
@@ -25,56 +28,101 @@ def _record(pos) -> None:
     _STATE["cube_last"] = v
 
 
-def _install() -> None:
-    global _INSTALLED
-    if _INSTALLED:
+def _patch_sapien(mod) -> None:
+    if getattr(mod, "_r2_shim", False):
         return
-    _INSTALLED = True
     try:
-        import sapien
+        orig = mod.Scene.step
+    except Exception:                                    # noqa: BLE001
+        return
 
-        orig = sapien.Scene.step
+    def step(self, *a, **k):
+        r = orig(self, *a, **k)
+        _STATE["steps"] += 1
+        try:
+            for e in self.get_all_actors():
+                name = str(getattr(e, "name", "")).lower()
+                if "cube" in name or "obj" in name:
+                    p = getattr(getattr(e, "pose", None), "p", None)
+                    if p is not None:
+                        _record(p)
+        except Exception:                                # noqa: BLE001
+            pass
+        return r
 
-        def step(self, *a, **k):
-            r = orig(self, *a, **k)
-            _STATE["steps"] += 1
-            try:
-                for e in self.get_all_actors():
+    mod.Scene.step = step
+    mod._r2_shim = True
+    _STATE["engines"].append("sapien")
+
+
+def _patch_mujoco(mod) -> None:
+    if getattr(mod, "_r2_shim", False):
+        return
+    try:
+        orig = mod.mj_step
+    except Exception:                                    # noqa: BLE001
+        return
+
+    def mj_step(model, data, *a, **k):
+        r = orig(model, data, *a, **k)
+        _STATE["steps"] += 1
+        try:
+            for b in range(model.nbody):
+                name = (mod.mj_id2name(model, mod.mjtObj.mjOBJ_BODY, b)
+                        or "").lower()
+                if "cube" in name or "obj" in name:
+                    _record(data.xpos[b])
+        except Exception:                                # noqa: BLE001
+            pass
+        return r
+
+    mod.mj_step = mj_step
+    mod._r2_shim = True
+    _STATE["engines"].append("mujoco")
+
+
+def _patch_ms_scene(mod) -> None:
+    """ManiSkillScene 直接调 ``self.px.step()``（绕过 sapien.Scene.step）。"""
+    cls = getattr(mod, "ManiSkillScene", None)
+    if cls is None or getattr(cls, "_r2_shim", False):
+        return
+    orig = cls.step
+
+    def step(self, *a, **k):
+        r = orig(self, *a, **k)
+        _STATE["steps"] += 1
+        try:
+            for sub in getattr(self, "sub_scenes", []):
+                for e in sub.get_all_actors():
                     name = str(getattr(e, "name", "")).lower()
                     if "cube" in name or "obj" in name:
                         p = getattr(getattr(e, "pose", None), "p", None)
                         if p is not None:
                             _record(p)
-            except Exception:                            # noqa: BLE001
-                pass
-            return r
+        except Exception:                                # noqa: BLE001
+            pass
+        return r
 
-        sapien.Scene.step = step
-        _STATE["engines"].append("sapien")
-    except Exception:                                    # noqa: BLE001
-        pass
+    cls.step = step
+    cls._r2_shim = True
+    _STATE["engines"].append("mani_skill_scene")
+
+
+def _imp(name, *a, **k):
+    m = _ORIG_IMPORT(name, *a, **k)
     try:
-        import mujoco
-
-        orig_mj = mujoco.mj_step
-
-        def mj_step(model, data, *a, **k):
-            r = orig_mj(model, data, *a, **k)
-            _STATE["steps"] += 1
-            try:
-                for b in range(model.nbody):
-                    name = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b)
-                            or "").lower()
-                    if "cube" in name or "obj" in name:
-                        _record(data.xpos[b])
-            except Exception:                            # noqa: BLE001
-                pass
-            return r
-
-        mujoco.mj_step = mj_step
-        _STATE["engines"].append("mujoco")
+        if name == "sapien" or name.startswith("sapien."):
+            _patch_sapien(sys.modules.get("sapien") or m)
+        elif name == "mujoco" or name.startswith("mujoco."):
+            _patch_mujoco(sys.modules.get("mujoco") or m)
+        elif name.startswith("mani_skill.envs.scene"):
+            _patch_ms_scene(sys.modules.get("mani_skill.envs.scene") or m)
     except Exception:                                    # noqa: BLE001
         pass
+    return m
+
+
+builtins.__import__ = _imp
 
 
 def _dump() -> None:
@@ -87,5 +135,4 @@ def _dump() -> None:
         pass
 
 
-_install()
 atexit.register(_dump)

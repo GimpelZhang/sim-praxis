@@ -153,10 +153,20 @@ def analyze_headroom(*, d_ids: "Sequence[str]",
         return {"schema": SCHEMA_HEADROOM, "verdict": "BLOCKED",
                 "blockers": blockers, "primary_metric": None}
 
-    items = [r for r in baseline.get("items") or [] if not r.get("problems")]
+    all_items = list(baseline.get("items") or [])
+    items = [r for r in all_items if not r.get("problems")]
     if not items:
         return {"schema": SCHEMA_HEADROOM, "verdict": "BLOCKED",
                 "blockers": ["BASELINE_EMPTY"], "primary_metric": None}
+    want = {str(t) for t in d_ids}
+    have = {str(r.get("task_id")) for r in items}
+    if have != want or len(items) != len(want):
+        return {"schema": SCHEMA_HEADROOM, "verdict": "BLOCKED",
+                "blockers": ["D_SET_COVERAGE:"
+                             f"missing={sorted(want - have)},"
+                             f"extra={sorted(have - want)},"
+                             f"invalid={len(all_items) - len(items)}"],
+                "primary_metric": None}
     first_pass = [r for r in items if r["first_attempt_state"] == "DONE"]
     rate = len(first_pass) / len(items)
     if rate < 1.0:
