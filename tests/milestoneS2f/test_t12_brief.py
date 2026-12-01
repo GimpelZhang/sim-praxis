@@ -101,3 +101,23 @@ def test_review_item_t12_variant_note_is_not_t13_text():
     src = (REPO / "scripts/track/review_item.py").read_text(encoding="utf-8")
     assert "质量 ×2" in src and "obj_end_x = wall_x'" in src
     assert "box_z_final" in src  # T1-3 文案仍保留但分支化
+
+
+def test_safe_rel_rejects_traversal_and_absolute():
+    assert R._safe_rel("solution.py") == "solution.py"
+    assert R._safe_rel("sub/dir/x.py") == "sub/dir/x.py"
+    assert R._safe_rel("../x.py") is None
+    assert R._safe_rel("a/../../x.py") is None
+    assert R._safe_rel("/etc/passwd") is None
+    assert R._safe_rel("~/x") is None
+    assert R._safe_rel("") is None
+
+
+def test_runner_guards_present():
+    src = (REPO / "scripts/track/items/push/run_engineering_push.py").read_text(encoding="utf-8")
+    assert 'state") == "DONE" and not args.force' in src        # H6：只跳过成功件
+    assert "is_symlink()" in src and src.count("is_symlink()") >= 3   # H5：不跟随符号链接
+    assert "MANIFEST_UNREADABLE" in src                          # H2
+    assert "MANIFEST_SOLUTION_ID_INVALID" in src                 # H4
+    assert "_classify_leak(hits, pack_dir=pack_src)" in src      # M1
+    assert 'startswith("3.10")' in src and 'startswith("1.26")' in src  # L3

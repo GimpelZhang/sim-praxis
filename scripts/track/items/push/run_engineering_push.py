@@ -469,6 +469,8 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
         shutil.rmtree(stage)
     stage = ensure_private_dir(stage, mode=0o700)
     for f in pack_src.rglob("*"):
+        if f.is_symlink():
+            continue                    # 不跟随符号链接（避免把宿主文件读进证据）
         if f.is_file():
             rel = _safe_rel(str(f.relative_to(pack_src)))
             if rel is None:
@@ -768,8 +770,14 @@ def main(argv: "list[str] | None" = None) -> int:
         return rc
 
     root = ensure_private_dir(rsi_s2f_evidence_root() / ITEM / "actor", mode=0o700)
-    if (root / "loop_result.json").is_file() and not args.force:
-        print(json.dumps({"skip": "exists"}))
+    _prev = None
+    if (root / "loop_result.json").is_file():
+        try:
+            _prev = json.loads((root / "loop_result.json").read_text(encoding="utf-8"))
+        except ValueError:
+            _prev = None
+    if (_prev or {}).get("state") == "DONE" and not args.force:
+        print(json.dumps({"skip": "done"}))
         return 0
 
     # 放进 actor 工作区的每个文本都不得含哨兵串（任务书、request、runner 提示）
@@ -844,7 +852,10 @@ def main(argv: "list[str] | None" = None) -> int:
                 rel = _safe_rel(str((item or {}).get("relpath") or ""))
                 if not rel or (pack_src / rel).exists():
                     continue
-                src = (top / rel).resolve()
+                cand_link = top / rel
+                if cand_link.is_symlink():
+                    continue
+                src = cand_link.resolve()
                 if top.resolve() not in src.parents and src.parent != top.resolve():
                     continue
 
@@ -858,6 +869,8 @@ def main(argv: "list[str] | None" = None) -> int:
         nested = session_dir / "pack"
         if nested.is_dir():
             for f in nested.rglob("*"):
+                if f.is_symlink():
+                    continue
                 if f.is_file():
                     dst = pack_src / f.relative_to(nested)
                     dst.parent.mkdir(parents=True, exist_ok=True)
