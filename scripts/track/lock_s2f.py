@@ -57,6 +57,8 @@ REQUIRED_ROLES = {
     "T2-4": ["scaling_performance", "state_consistency"],
     "T1-3": ["official_sample", "hidden_variant", "independent_rerun"],
     "T1-5": ["official_sample", "hidden_variant", "independent_rerun"],
+    # S2f rev4（design 2026-12-01 裁决）：T1-2 既有包 fresh actor 复跑，作 R2 第 5 项
+    "T1-2": ["official_sample", "hidden_variant", "independent_rerun"],
 }
 
 RULES = {
@@ -67,6 +69,9 @@ RULES = {
         4: {"name": "digital_twin", "gateway": 4, "sessions": 10},
         5: {"name": "r2_reserved", "gateway": 24, "sessions": 66,
             "note": "仅 R2-READINESS 放行后可用；不用即封存"},
+        # rev4：T1-2 既有包 fresh actor 复跑（R2 第 5 项）；actor 不用网关，
+        # 8 只留给一次双通道审查与可能的仪器补审
+        6: {"name": "t12_fresh", "gateway": 8, "sessions": 12},
     },
     "required_claim_roles": REQUIRED_ROLES,
     "acceptance": {
@@ -124,6 +129,14 @@ CAMPAIGN = {
         {"item": "T2-4", "kind": "question", "segment": 4,
          "required_roles": REQUIRED_ROLES["T2-4"],
          "deliverable": "千台孪生答案报告（本机吞吐 + 状态一致性 + 外推边界）"},
+        # S2f rev4（design 2026-12-01）：第 5 项 = T1-2 既有包 fresh actor 复跑。
+        # 隔离要求：actor 容器不挂 KB solutions/ 与仓内副本，只给任务书与环境；
+        # 网络只放行包源；transcript 做特征串审计（出现即泄漏，该次不计）。
+        {"item": "T1-2", "kind": "engineering", "segment": 6,
+         "required_roles": REQUIRED_ROLES["T1-2"],
+         "deliverable": "MuJoCo 接触推动复现包（entrypoint + README + manifest v1）",
+         "isolation": ("actor 容器不挂 KB/仓内副本；只给任务书与环境；"
+                       "宿主自建隐藏变体不披露；transcript 特征串审计")},
     ],
     "existing": [{"item": "T1-3", "status": "实质完成（S2e，双审 PASS）"}],
     "budget": {"gateway_hard_cap": 48, "session_hard_cap": 128,
@@ -132,7 +145,8 @@ CAMPAIGN = {
                                "3": {"gateway": 8, "sessions": 30},
                                "4": {"gateway": 4, "sessions": 10},
                                "5": {"gateway": 24, "sessions": 66,
-                                     "reserved": "仅 R2-READINESS 放行后"}},
+                                     "reserved": "仅 R2-READINESS 放行后"},
+                               "6": {"gateway": 8, "sessions": 12}},
                "raise_policy": "战役中不上调；未用额度不挪用"},
     "stop_rules": [
         "触觉参考实验不稳定/通道语义不符 → DESIGN_NOT_READY，改设计不改 δ，不付费",

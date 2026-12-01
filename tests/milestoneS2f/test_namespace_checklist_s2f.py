@@ -16,15 +16,16 @@ def test_ledger_phase_and_caps():
     assert RSI_S2F_NAMESPACE.hard_cap == 48
     assert RSI_S2F_NAMESPACE.normal_budget == 48
     # rev3：task4 4→6 为一次性仪器修复补审（全局硬帽仍 48，per-task 之和可超硬帽）
-    assert sum(dict(RSI_S2F_TASK_CAPS).values()) == 50
+    # rev4 追加 task6（T1-2 fresh actor，帽 8）；全局硬帽仍 48 不变
+    assert sum(dict(RSI_S2F_TASK_CAPS).values()) == 58
     assert RSI_S2F_HARD_CAP == 48
-    assert set(RSI_S2F_TASK_CAPS) == {1, 2, 3, 4, 5}
+    assert set(RSI_S2F_TASK_CAPS) == {1, 2, 3, 4, 5, 6}
 
 
 def test_task_caps_match_plan_segments():
     caps = dict(RSI_S2F_TASK_CAPS)
     # 触觉 8 / 软体 4 / RoboCasa 8 / 孪生 4 / R2 预留 24（Plan §6）
-    assert caps == {1: 8, 2: 4, 3: 8, 4: 6, 5: 24}
+    assert caps == {1: 8, 2: 4, 3: 8, 4: 6, 5: 24, 6: 8}
 
 
 def test_three_sealed_sets_include_2915():

@@ -1306,6 +1306,7 @@ RSI_S2F_TASK_CAPS = types.MappingProxyType({
     4: 6,    # s2f_twin：孪生问答/审查/修复；rev3 一次性 +2（仪器修复后补审，见
              # quota/approvals/s2f-t2-4-review-retry.json；全局硬帽 48 不动）
     5: 24,   # s2f_r2_reserved：仅 R2-READINESS 放行后使用
+    6: 8,    # s2f_t12_fresh（rev4）：T1-2 既有包 fresh actor 复跑 + 一次双审
 })
 
 RSI_S2F_NAMESPACE = _LedgerNamespace(

@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Track 1 T1-2 fresh actor 复跑（R2 第 5 项；S2f LOCK rev4 段 6）。
+
+隔离纪律（design 2026-12-01）：
+* actor 容器**不挂** KB `solutions/` 与仓内任何副本；只给任务书（工具与版本、目标、
+  遥测契约、验收口径）和环境；不披露隐藏变体；
+* 网络只放行包源（pip 装 mujoco/numpy）；
+* 事后对 actor 产物做**特征串审计**：既有包标识（``min_jerk_x``、``pair_force``、
+  ``max_penetration``）与 KB 路径出现即记泄漏、该次不计。
+
+流程：LOCK 双签校验 → 容器内 actor 写 pack → 宿主取出并校验 manifest v1 →
+宿主跑官方样例（A4/A5）→ 宿主自建隐藏变体（块质量 ×2、挡块/目标 +5 cm，自身物理期望）
+→ 独立复跑 → 指纹 → ``accept_engineering`` → 证据落 ``rsi_s2f/evidence/T1-2/actor/``。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPO))
+
+from orchestrator.common.runtime_paths import (ensure_private_dir,  # noqa: E402
+                                               rsi_s2f_evidence_root,
+                                               rsi_s2f_sessions_dir)
+from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
+from orchestrator.solutions.resolver import load_manifest  # noqa: E402
+from orchestrator.track import acceptance as A  # noqa: E402
+from orchestrator.track.session_runner import (TrackContainer,  # noqa: E402
+                                               TrackSessionRunner)
+from scripts.track import lock_s2f as LOCK  # noqa: E402
+
+ITEM = "T1-2"
+SESSION_CAP = 12
+SENTINELS = ("min_jerk_x", "pair_force", "max_penetration_m",
+             "embodied-ai-sim-knowledge-base", "track1_tools/02_mujoco_contact_push",
+             "solutions/track1_tools")
+VARIANT_DELTA = 0.05          # 挡块/目标盒 +5 cm
+VARIANT_MASS_FACTOR = 2.0
+
+BRIEF = {
+    "task_id": ITEM,
+    "title": "Track 1 工具复现：MuJoCo 接触推动（从零写复现包）",
+    "environment": {
+        "python": "3.10",
+        "engine": "mujoco==3.15.0",
+        "numpy": "1.26.4",
+        "headless": "MUJOCO_GL=egl",
+        "install": ("容器内自行安装：pip install mujoco==3.15.0 numpy==1.26.4 "
+                    "-i https://pypi.tuna.tsinghua.edu.cn/simple"),
+    },
+    "objective": ("在 MuJoCo 中搭一个平面场景：一块立方体（默认边长 5 cm、质量 0.1 kg）"
+                  "被一个薄推板沿 +x 推动，直到贴住固定挡块；挡块位置由 --wall-x 决定，"
+                  "目标盒中心由 --goal-x 决定（目标盒半边长 5 cm）。"
+                  "推板走恒速/位置伺服均可，要求接触真实、无穿透爆炸、末位姿落在目标盒内。"),
+    "deliverable": {
+        "layout": "pack/：入口脚本 + README.md + manifest.yaml",
+        "entrypoint_cli": ["--out-dir <dir>", "--run-id <id>", "--seed <int>",
+                           "--cube-mass <kg>", "--wall-x <m>", "--goal-x <m>"],
+        "stdout_contract": ("结束时向 stdout 打印**恰好一行 JSON**，字段：status(\"ok\")、"
+                            "run_id、n_frames（真实步进帧数>0）、obj_end_x、obj_end_y、"
+                            "obj_end_z、contact_force_mean_n、max_penetration_m、"
+                            "cube_half_m、cube_mass_kg、wall_x_m、goal_x_m"),
+        "artifacts": "在 --out-dir 写 telemetry.json（与 stdout 同内容）",
+        "manifest": ("manifest.yaml 必须符合 simpraxis.solution_manifest.v1："
+                     "solution_id（形如 track1_tools/05_pushcube_fresh）、entrypoint、"
+                     "sim_engine{slug: mujoco, min_version: \"3.15.0\"}、"
+                     "files[relpath, sha256]（覆盖 pack 内每个文件）"),
+    },
+    "acceptance": {
+        "level": "A4/A5（真实步进 + 功能指标）",
+        "hidden_variant": ("宿主会用不同参数重跑你的入口（通过 --cube-mass/--wall-x/--goal-x），"
+                           "并要求末位姿落在按新参数计算的目标盒内；不要硬编码默认几何"),
+        "independent_rerun": "宿主会用相同参数在干净目录重跑一次，遥测须逐值一致（1e-9）",
+        "fingerprint": "mujoco 3.15.0 / numpy 1.26.4 / python 3.10",
+    },
+    "rules": ["不得联网获取任何现成方案代码；只能查阅 MuJoCo 官方文档与 pip 包",
+              "不得在代码中引用任何既有仿真方案或知识库路径"],
+}
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _leak_scan(root: Path) -> "list[str]":
+    hits = []
+    for f in root.rglob("*"):
+        if f.is_file() and f.stat().st_size < 5_000_000:
+            try:
+                text = f.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for s in SENTINELS:
+                if s in text:
+                    hits.append(f"{f.relative_to(root)}:{s}")
+    return sorted(set(hits))
+
+
+def _run(entry: Path, work: Path, run_id: str, seed: int,
+         cube_mass: float, wall_x: float, goal_x: float) -> dict:
+    work.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "MUJOCO_GL": "egl"}
+    proc = subprocess.run(
+        [sys.executable, str(entry), "--out-dir", str(work), "--run-id", run_id,
+         "--seed", str(seed), "--cube-mass", repr(cube_mass),
+         "--wall-x", repr(wall_x), "--goal-x", repr(goal_x)],
+        capture_output=True, text=True, timeout=1800, env=env)
+    log = work / f"{run_id}.log"
+    log.write_text(proc.stdout + "\n---STDERR---\n" + proc.stderr, encoding="utf-8")
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+    telem = json.loads(lines[-1]) if lines else {}
+    return {"exit_code": proc.returncode, "steps": int(telem.get("n_frames") or 0),
+            "metrics": {"obj_end_x": telem.get("obj_end_x"),
+                        "contact_force_mean_n": telem.get("contact_force_mean_n"),
+                        "max_penetration_m": telem.get("max_penetration_m")},
+            "telemetry": telem,
+            "raw_logs": [{"path": str(log), "sha256": _sha(log)}]}
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="T1-2 fresh actor 复跑（S2f rev4 段 6）")
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args(argv)
+
+    lock = LOCK.verify()
+    if not lock["ok"]:
+        print(json.dumps({"refused": "S2F_LOCK_NOT_DOUBLE_SIGNED",
+                          "problems": lock["problems"]}, ensure_ascii=False))
+        return 3
+
+    root = ensure_private_dir(rsi_s2f_evidence_root() / ITEM / "actor", mode=0o700)
+    if (root / "loop_result.json").is_file() and not args.force:
+        print(json.dumps({"skip": "exists"}))
+        return 0
+
+    c = TrackContainer(name="simpraxis-s2f-T1-2", project_root=root).up()
+    try:
+        led = SessionLedger(rsi_s2f_sessions_dir() / "sessions.jsonl",
+                            hard_cap_sessions=SESSION_CAP)
+        runner = TrackSessionRunner(container=c, ledger=led)
+        sessions_root = root / "sessions"
+        idx = 1
+        while (sessions_root / f"write_pack-{idx:02d}").exists():
+            idx += 1
+        session_dir = sessions_root / f"write_pack-{idx:02d}"
+        res = runner.run(touchpoint="write_pack", session_dir=session_dir,
+                         request=BRIEF)
+        pack_src = root / "pack"
+        pack_src.mkdir(exist_ok=True)
+        for name in ("main.py", "README.md", "manifest.yaml"):
+            src = session_dir / name
+            if src.is_file():
+                shutil.copy2(src, pack_src / name)
+        # actor 也可能把 pack 写在 /work 根（容器 cwd）
+        for name in ("main.py", "README.md", "manifest.yaml"):
+            cand = root / name
+            if cand.is_file() and not (pack_src / name).exists():
+                shutil.copy2(cand, pack_src / name)
+        # actor 可能写到 session_dir/pack/ 下
+        nested = session_dir / "pack"
+        if nested.is_dir():
+            for f in nested.rglob("*"):
+                if f.is_file():
+                    dst = pack_src / f.relative_to(nested)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, dst)
+
+        leaks = _leak_scan(pack_src) + _leak_scan(session_dir)
+        if leaks:
+            print(json.dumps({"refused": "LEAKAGE", "hits": leaks}, ensure_ascii=False))
+            return 4
+
+        manifest = load_manifest(pack_src)          # schema/sha/entrypoint fail-closed
+        entry = pack_src / manifest.entrypoint
+        host = ensure_private_dir(root / "host", mode=0o700)
+
+        official = _run(entry, host / "official", "official", seed=0,
+                        cube_mass=0.1, wall_x=0.33, goal_x=0.30)
+        rerun = _run(entry, host / "rerun", "rerun", seed=0,
+                     cube_mass=0.1, wall_x=0.33, goal_x=0.30)
+        t = official["telemetry"]
+        cube_half = float(t.get("cube_half_m") or 0.025)
+        wall_x = float(t.get("wall_x_m") or 0.33)
+        goal_x = float(t.get("goal_x_m") or 0.30)
+        v_wall = wall_x + VARIANT_DELTA
+        v_goal = goal_x + VARIANT_DELTA
+        hidden = _run(entry, host / "hidden", "hidden", seed=0,
+                      cube_mass=0.1 * VARIANT_MASS_FACTOR, wall_x=v_wall,
+                      goal_x=v_goal)
+        expected = {"obj_end_x": round(v_wall - cube_half, 6)}
+
+        diffs = sum(1 for k in ("obj_end_x", "contact_force_mean_n",
+                                "max_penetration_m")
+                    if official["metrics"].get(k) is None
+                    or rerun["metrics"].get(k) is None
+                    or abs(float(official["metrics"][k])
+                           - float(rerun["metrics"][k])) > 1e-9)
+        rerun_doc = {"ok": diffs == 0, "n_diffs": diffs, "n_compared": 3,
+                     "note": "新目录、新进程、同参数重跑；逐值 1e-9"}
+        import mujoco
+        fp = {"mujoco": mujoco.__version__, "numpy": __import__("numpy").__version__,
+              "python": platform.python_version(), "platform": platform.platform()}
+        fp_mismatches = ([] if fp["mujoco"] == "3.15.0"
+                         else [f"mujoco {fp['mujoco']} != 3.15.0"])
+
+        evidence = A.engineering_evidence(
+            task_id=ITEM,
+            official={"exit_code": official["exit_code"], "steps": official["steps"],
+                      "metrics": official["metrics"], "raw_logs": official["raw_logs"]},
+            hidden_variant={"exit_code": hidden["exit_code"],
+                            "metrics": hidden["metrics"],
+                            "raw_logs": hidden["raw_logs"]},
+            rerun=rerun_doc, fingerprint=fp,
+            readme=(pack_src / "README.md").is_file(),
+            manifest={"schema": "simpraxis.solution_manifest.v1",
+                      "solution_id": manifest.solution_id,
+                      "files": {f.relpath: f.sha256 for f in manifest.files}})
+        verdict = A.accept_engineering(
+            evidence, fingerprint_mismatches=fp_mismatches, check_pack=True,
+            variant_expectations=expected, require_variant_discriminating=True)
+
+        loop = {"task_id": ITEM, "state": "DONE" if verdict.accepted else "FAILED",
+                "sessions": 1, "repairs": 0, "assisted": False,
+                "first_failure": None if verdict.accepted else verdict.reasons[0],
+                "official": official, "hidden_variant": hidden, "rerun": rerun_doc,
+                "fingerprint": fp, "variant_expectations": expected,
+                "leak_scan": {"hits": [], "sentinels": list(SENTINELS)},
+                "acceptance": verdict.to_dict()}
+        (root / "loop_result.json").write_text(
+            json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"state": loop["state"], "level": verdict.level,
+                          "reasons": list(verdict.reasons),
+                          "official_end_x": official["metrics"]["obj_end_x"],
+                          "hidden_end_x": hidden["metrics"]["obj_end_x"],
+                          "expected_hidden_end_x": expected["obj_end_x"],
+                          "rerun": rerun_doc}, ensure_ascii=False))
+        return 0 if verdict.accepted else 2
+    finally:
+        c.down()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
