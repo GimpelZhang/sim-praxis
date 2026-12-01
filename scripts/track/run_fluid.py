@@ -198,11 +198,15 @@ def main(argv: "list[str] | None" = None) -> int:
             "role_evidence": {cl["role"]: {"verdict": cl["verdict"],
                                            "evidence": cl["evidence"]} for cl in claims},
             "cross_backend_reading": {
-                "summary": ("GPU 后端在绝对位移上相对 CPU 存在约 0–1.85 mm 的偏差"
-                            "（逐 seed 带符号差均值 −3.1e-5 m、中位 0；"
-                            "max|Δ| 由 seed 0 单点贡献），在配对对比量里抵消："
-                            "两水平配对差 GPU−CPU = −3.7e-5 m、亚阈 +2.3e-4 m、"
-                            "灵敏度 +1.1e-4 m；六判词一致。性能量是在 GPU 后端上测的。"),
+                "summary": ("GPU 后端在绝对位移上相对 CPU 有约 1e-4 m 量级的小偏移，"
+                            "另有一个单点离群：低载+高载 16 值均值 −2.013e-5 m、"
+                            "中位 −1.233e-6 m、min −1.849e-3、max +7.913e-4；"
+                            "seed 0 高载单点 −1.849 mm（同 seed 低载仅 +8.8e-8），"
+                            "剔除该单点后其余 15 值合计 +1.527 mm、均值 +1.018e-4 m"
+                            "——不能称为「非系统偏移」，只能说偏移小且量级约 1e-4 m。"
+                            "配对差仍小（GPU−CPU = −3.7e-5 m）是因为高/低载同 seed 偏移"
+                            "部分抵消；亚阈 +2.3e-4、灵敏度 +1.1e-4；六判词一致。"
+                            "性能量是在 GPU 后端上测的。完整逐 seed 带符号 Δdx 表见分析文件。"),
                 "analysis_file": str(root / "host" / ".." / "cross_backend_analysis.json"),
                 "near_tolerance": (cross or {}).get("near_tolerance"),
                 "delta_margins": (cross or {}).get("delta_margins"),
