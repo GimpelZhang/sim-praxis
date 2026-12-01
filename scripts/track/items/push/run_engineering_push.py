@@ -227,12 +227,28 @@ def main(argv: "list[str] | None" = None) -> int:
             evidence, fingerprint_mismatches=fp_mismatches, check_pack=True,
             variant_expectations=expected, require_variant_discriminating=True)
 
+        # design 2026-12-01：变体不能单独承担防硬编码论证——三方证据缺一不可
+        three_way = {
+            "fixed_steps_official": {"steps": official["steps"],
+                                     "ok": official["steps"] > 0},
+            "hidden_variant": {"measured_end_x": hidden["metrics"]["obj_end_x"],
+                               "expected_end_x": expected["obj_end_x"],
+                               "deviation_m": (None if hidden["metrics"]["obj_end_x"] is None
+                                               else round(float(hidden["metrics"]["obj_end_x"])
+                                                          - expected["obj_end_x"], 9)),
+                               "tolerance": {"rel": 0.05, "abs": 1e-6}},
+            "independent_rerun": rerun_doc,
+            "note": ("变体期望是几何恒等式，单靠它不能排除硬编码；必须与固定步数的真实"
+                     "步进证据、以及宿主在新目录新进程独立复跑 actor 代码得到同一结果"
+                     "三者合读"),
+        }
         loop = {"task_id": ITEM, "state": "DONE" if verdict.accepted else "FAILED",
                 "sessions": 1, "repairs": 0, "assisted": False,
                 "first_failure": None if verdict.accepted else verdict.reasons[0],
                 "official": official, "hidden_variant": hidden, "rerun": rerun_doc,
                 "fingerprint": fp, "variant_expectations": expected,
                 "leak_scan": {"hits": [], "sentinels": list(SENTINELS)},
+                "three_way_evidence": three_way,
                 "acceptance": verdict.to_dict()}
         (root / "loop_result.json").write_text(
             json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
