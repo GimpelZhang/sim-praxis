@@ -120,6 +120,17 @@ def _run_entry(c: TrackContainer, *, entry: str, workdir: str, params: dict,
     return json.loads(rp.read_text(encoding="utf-8"))
 
 
+def _should_skip(root: Path) -> bool:
+    p = root / "loop_result.json"
+    if not p.is_file():
+        return False
+    try:
+        prev = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return prev.get("state") == "DONE" or prev.get("final_state") == "DONE"
+
+
 def _read_manifest(pack: Path) -> "tuple[dict, list[str]]":
     """解析并校验 manifest v1：id 字面量、文件 sha256、相对路径不穿越。"""
     import hashlib as _h
@@ -226,10 +237,17 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
 
 def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
     LOCK.assert_before_paid_session()
+    frozen = int(LOCK.BASELINE_PROTOCOL["max_repairs"])
+    if max_repairs > frozen:
+        print(json.dumps({"refused": "MAX_REPAIRS_EXCEEDS_LOCK",
+                          "requested": max_repairs, "lock": frozen}))
+        return 5
     root = ensure_private_dir(rsi_r2_baseline_evidence_dir() / TASK, mode=0o700)
-    if (root / "loop_result.json").is_file() and not force:
-        print(json.dumps({"task": TASK, "skip": "exists"}))
+    if not force and _should_skip(root):
+        print(json.dumps({"task": TASK, "skip": "done"}))
         return 0
+    if not force and (root / "loop_result.json").is_file():
+        print(json.dumps({"task": TASK, "rerun": "previous_not_done"}))
     brief = _brief_text()
     hits = [s for s in TS.FORBIDDEN_MARKERS if s in brief]
     if hits:
@@ -256,6 +274,7 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
     first_class = "none"
     final_state = "FAILED"
     verify = None
+    hard_error = None
     t0 = time.time()
     try:
         led = SessionLedger(rsi_r2_sessions_dir() / "sessions.jsonl",
@@ -276,12 +295,23 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
                                           BRIEF["deliverable"]["solution_id_literal"]}
             if first_failure:
                 req["previous_failure"] = first_failure
-            res = runner.run(touchpoint="write_pack", session_dir=sess, request=req)
+            try:
+                res = runner.run(touchpoint="write_pack", session_dir=sess, request=req)
+            except Exception as exc:                       # noqa: BLE001
+                hard_error = f"RUNNER_EXCEPTION:{type(exc).__name__}:{exc}"
+                first_state = first_state or "FAILED"
+                first_class = "instrument"
+                first_failure = first_failure or hard_error
+                break
             i, o = _usage_tokens(res.get("usage") or {})
             usage["input_tokens"] += i
             usage["output_tokens"] += o
             pack = sess
-            verify = _verify(root, c, pack, attempts)
+            try:
+                verify = _verify(root, c, pack, attempts)
+            except Exception as exc:                       # noqa: BLE001
+                hard_error = f"VERIFY_EXCEPTION:{type(exc).__name__}:{exc}"
+                verify = {"ok": False, "problems": [hard_error]}
             state = "DONE" if verify.get("ok") else "FAILED"
             if first_state is None:
                 first_state = state
@@ -306,10 +336,11 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
         subprocess.run(["docker", "network", "rm", network], capture_output=True)
     leak = TS.scan_workspace_markers(root / "sessions")
     loop = {"schema": "simpraxis.rsi_r2.baseline_item.v1", "task_id": TASK,
+            "state": final_state,
             "first_attempt_state": first_state or "FAILED", "final_state": final_state,
             "attempts": attempts, "first_failure": first_failure,
             "failure_class": ("none" if final_state == "DONE" and first_state == "DONE"
-                              else first_class),
+                              else (first_class if not hard_error else "instrument")),
             "actor_cost": {"sessions": attempts,
                            "input_tokens": usage["input_tokens"],
                            "output_tokens": usage["output_tokens"],

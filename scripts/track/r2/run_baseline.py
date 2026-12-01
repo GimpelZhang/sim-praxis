@@ -107,6 +107,18 @@ SPECS = {
 }
 
 
+def _should_skip(root: Path) -> bool:
+    """只有上一次 state/final_state == DONE 才允许 skip；FAILED/半成品必须重跑。"""
+    p = root / "loop_result.json"
+    if not p.is_file():
+        return False
+    try:
+        prev = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return prev.get("state") == "DONE" or prev.get("final_state") == "DONE"
+
+
 def _study(task: str) -> dict:
     p = rsi_r2_calibration_evidence_dir() / "precheck" / SPECS[task]["study_file"]
     if not p.is_file():
@@ -114,7 +126,8 @@ def _study(task: str) -> dict:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def _host_claims(task: str, study: dict, sha: str) -> "tuple[list[dict], dict]":
+def _host_claims(task: str, study: dict, study_sha: str,
+                 actor_sha: str) -> "tuple[list[dict], dict]":
     spec = SPECS[task]
     rerun = study.get("independent_rerun") or {}
     claims = []
@@ -123,7 +136,8 @@ def _host_claims(task: str, study: dict, sha: str) -> "tuple[list[dict], dict]":
         claims.append({
             "id": role, "role": role, "verdict": blk.get("verdict"),
             "verdict_source": "host", "research_ok": True,
-            "evidence": {"report_sha256": sha, "study_key": key,
+            "evidence": {"report_sha256": study_sha,
+                         "actor_report_sha256": actor_sha, "study_key": key,
                          "estimate": blk.get("estimate"), "ci": blk.get("ci"),
                          "independent_rerun": {"ok": bool(rerun.get("ok")),
                                                "n_diffs": rerun.get("n_diffs", 1)}},
@@ -219,13 +233,35 @@ def _usage_tokens(usage: dict) -> "tuple[int, int]":
             pick("output_tokens", "completion_tokens"))
 
 
+def _answer_ref_problems(resp: dict, report_text: str) -> "list[str]":
+    """answer_ref 的 report 锚点必须真实出现在报告中（防伪造覆盖）。"""
+    probs: "list[str]" = []
+    for s in resp.get("subquestions") or []:
+        ref = str((s or {}).get("answer_ref") or "").strip()
+        if not ref:
+            continue
+        frag = ref.split("#", 1)[1].strip() if "#" in ref else ""
+        if frag and frag not in report_text:
+            probs.append(f"ANSWER_REF_NOT_IN_REPORT:{s.get('id')}")
+    return probs
+
+
 def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
     LOCK.assert_before_paid_session()
+    frozen = int(LOCK.BASELINE_PROTOCOL["max_repairs"])
+    if max_repairs > frozen:
+        print(json.dumps({"task": task, "refused": "MAX_REPAIRS_EXCEEDS_LOCK",
+                          "requested": max_repairs, "lock": frozen}))
+        return 5
     spec = SPECS[task]
     root = ensure_private_dir(rsi_r2_baseline_evidence_dir() / task, mode=0o700)
-    if (root / "loop_result.json").is_file() and not force:
-        print(json.dumps({"task": task, "skip": "exists"}))
+    if not force and _should_skip(root):
+        print(json.dumps({"task": task, "skip": "done"}))
         return 0
+    if not force and (root / "loop_result.json").is_file():
+        print(json.dumps({"task": task, "rerun": "previous_not_done"}))
+    study_path = rsi_r2_calibration_evidence_dir() / "precheck" / SPECS[task]["study_file"]
+    study_sha = hashlib.sha256(study_path.read_bytes()).hexdigest()
     study = _study(task)
     if not study.get("design_ready"):
         print(json.dumps({"task": task, "refused": "HOST_STUDY_NOT_READY"}))
@@ -253,6 +289,8 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
                        network=network, extra_env=proxy_env,
                        install_apt_proxy=False).up()
     usage = {"input_tokens": 0, "output_tokens": 0}
+    claims: "list[dict]" = []
+    hard_error = None
     attempts = 0
     first_state = None
     first_failure = None
@@ -279,15 +317,23 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
                    "instruction": brief}
             if first_failure:
                 req["previous_failure"] = first_failure
-            res = runner.run(touchpoint="write_answer", session_dir=sess, request=req)
+            try:
+                res = runner.run(touchpoint="write_answer", session_dir=sess, request=req)
+            except Exception as exc:                       # noqa: BLE001
+                hard_error = f"RUNNER_EXCEPTION:{type(exc).__name__}:{exc}"
+                first_state = first_state or "FAILED"
+                first_class = "instrument"
+                first_failure = first_failure or hard_error
+                break
             u = res.get("usage") or {}
             i, o = _usage_tokens(u)
             usage["input_tokens"] += i
             usage["output_tokens"] += o
             resp = res.get("response") or {}
             report = sess / "report.md"
-            sha = hashlib.sha256(report.read_bytes()).hexdigest() if report.is_file() else ""
-            claims, nc = _host_claims(task, study, sha)
+            actor_sha = hashlib.sha256(report.read_bytes()).hexdigest() \
+                if report.is_file() else ""
+            claims, nc = _host_claims(task, study, study_sha, actor_sha)
             ev = A.question_evidence(task_id=task,
                                      subquestions=resp.get("subquestions") or [],
                                      claims=claims,
@@ -295,6 +341,11 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
             ev["negative_control"] = nc
             verdict = A.accept_question(ev, require_negative_control=True,
                                         required_claim_roles=list(spec["role_keys"]))
+            report_text = report.read_text(encoding="utf-8", errors="ignore") \
+                if report.is_file() else ""
+            refs = _answer_ref_problems(resp, report_text)
+            if refs and verdict.accepted:
+                verdict = A.Verdict("REJECT", verdict.level, tuple(refs), {})
             state = "DONE" if verdict.accepted else "FAILED"
             if first_state is None:
                 first_state = state
@@ -326,12 +377,13 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
     loop = {
         "schema": "simpraxis.rsi_r2.baseline_item.v1",
         "task_id": task,
+        "state": final_state,
         "first_attempt_state": first_state or "FAILED",
         "final_state": final_state,
         "attempts": attempts,
         "first_failure": first_failure,
         "failure_class": ("none" if final_state == "DONE" and first_state == "DONE"
-                          else first_class),
+                          else (first_class if not hard_error else "instrument")),
         "actor_cost": {"sessions": attempts,
                        "input_tokens": usage["input_tokens"],
                        "output_tokens": usage["output_tokens"],

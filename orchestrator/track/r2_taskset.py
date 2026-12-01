@@ -42,15 +42,15 @@ TASK_POOL: "tuple[dict[str, Any], ...]" = (
     {"id": "D3", "name": "ice_dr_new_instance", "kind": "question",
      "engine": "genesis", "backup": False,
      "new_instance": "新条件/新种子/新载荷；不继承 Phase 2 Q1 判词与证据",
-     "roles": ("dr_effect", "dr_extrapolation", "boundary")},
+     "roles": ("dr_effect", "dr_extrapolation")},
     {"id": "D4", "name": "lidar_weather_new_instance", "kind": "question",
      "engine": "carla", "backup": False,
      "new_instance": "新天气参数/新场景；不继承既有 Q2 答案",
-     "roles": ("weather_attenuation", "detection_degradation", "boundary")},
+     "roles": ("weather_attenuation", "detection_degradation")},
     {"id": "D5", "name": "digital_twin_repeat_timing", "kind": "question",
      "engine": "mujoco", "backup": False,
      "new_instance": "补重复计时与不确定度（修 T2-4 仪器缺口）；新实例规模",
-     "roles": ("scaling_performance", "state_consistency", "boundary")},
+     "roles": ("scaling_performance", "state_consistency")},
     {"id": "D6", "name": "robocasa", "kind": "engineering",
      "engine": "robocasa+mujoco", "backup": True,
      "new_instance": "仅当包与最小资产参考复现已成立",
@@ -60,12 +60,23 @@ TASK_POOL: "tuple[dict[str, Any], ...]" = (
      "engine": "mujoco", "backup": True,
      "new_instance": "新几何/边界条件；复用 MjSpec flex 能力，不对旧场景重跑",
      "roles": ("deformation_validity", "overhang_effect",
-               "realtime_performance", "boundary")},
+               "realtime_performance")},
     {"id": "D8", "name": "fluid_new_scene", "kind": "question",
      "engine": "genesis", "backup": True,
      "new_instance": "新场景；不继承 Task8/S2g 证据与目标",
-     "roles": ("fluid_dynamics", "front_scaling", "boundary")},
+     "roles": ("fluid_dynamics", "front_scaling")},
 )
+
+#: LOCK 里真正被验收强制执行的 claim 角色（boundary 是文本要求，不是 claim 角色）。
+ENFORCED_CLAIM_ROLES = {
+    "D1": (),
+    "D3": ("dr_effect", "dr_extrapolation"),
+    "D4": ("weather_attenuation", "detection_degradation"),
+    "D5": ("scaling_performance", "state_consistency"),
+    "D6": (),
+    "D7": ("deformation_validity", "overhang_effect", "realtime_performance"),
+    "D8": ("fluid_dynamics", "front_scaling"),
+}
 
 #: 每个 Track 2 任务必须带亚阈阴性对照（S2d/S2f/S2g 口径）。
 REQUIRED_NC = {"D3": True, "D4": True, "D5": True, "D7": True, "D8": True}

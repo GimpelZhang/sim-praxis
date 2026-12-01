@@ -200,7 +200,7 @@ def build(*, rev: int = 1) -> "dict":
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
         "protected_kernel": list(PROTECTED_KERNEL),
-        "required_roles": {t["id"]: list(t["roles"]) for t in TS.TASK_POOL},
+        "required_roles": {k: list(v) for k, v in TS.ENFORCED_CLAIM_ROLES.items()},
         "required_nc": dict(TS.REQUIRED_NC),
         "new_instance_policy": {
             "kb_technical_reference_allowed_for_host_only": True,
@@ -226,6 +226,8 @@ def build(*, rev: int = 1) -> "dict":
 
 
 def sign(*, signer: str, role: str) -> dict:
+    if role not in ("executor", "reviewer"):
+        raise SystemExit(json.dumps({"refused": "SIGN_ROLE_INVALID", "role": role}))
     rroot = rsi_r2_baseline_prereg_dir()
     lock_path = rroot / "lock.json"
     lock = json.loads(lock_path.read_text(encoding="utf-8"))

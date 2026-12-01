@@ -173,7 +173,7 @@ def independent_rerun(*, first: dict, steps: int = STEPS) -> dict:
     diffs = 0 if (ref_a["qpos"] == ref_b["qpos"]
                   and ref_a["hash"] == ref_b["hash"]) else 1
     nc_b = _perturb_check(ref_b["qpos"])
-    if nc_b != first.get("sync_protocol_nc"):
+    if nc_b != first:
         diffs += 1
     return {"ok": diffs == 0, "n_diffs": diffs,
             "note": "确定性量（qpos/hash/NC）逐值一致；计时量不参与逐位比对"}

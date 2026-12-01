@@ -87,6 +87,8 @@ def normalize_item(item: Mapping[str, Any]) -> dict[str, Any]:
     rerun = item.get("independent_rerun") or {}
     if not isinstance(rerun, Mapping) or "ok" not in rerun:
         problems.append("RERUN_INVALID")
+    elif not rerun.get("ok"):
+        problems.append("RERUN_NOT_OK")
     out = {"schema": SCHEMA_BASELINE, "task_id": str(item.get("task_id") or ""),
            "first_attempt_state": fa, "final_state": fin,
            "attempts": _int(item.get("attempts", 1)),
