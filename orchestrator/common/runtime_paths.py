@@ -2910,3 +2910,137 @@ def assert_rsi_s2g_roots_isolated() -> None:
         message=(f"RSI-S2g 根必须与封存期根及 R0…S2f 族根互异且互不嵌套（解析后）："
                  f"rsi_s2g={rsi_s2g_root().resolve(strict=False)} "
                  f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
+
+
+# ---------------------------------------------------------------------------
+# RSI-R2（2026-12-01）：Track 任务域首次受控自改战役；命名空间 2917。
+# 与 S2e/S2f/S2g 三本 Track 账**互不继承**：新任务集（D/H 两集）、新基线测量、
+# 新候选流程、新预算、新停止条件。旧根一律只读（写前 fail-fast）。
+# 子目录：
+#   quota/{ledger.jsonl,counters.json,approvals/,gateway_state/} —— 网关面账
+#   prereg/{baseline,campaign} —— R2 两份 LOCK（与 S2e/S2f/S2g LOCK 根互异）
+#   evidence/{baseline,confirm,candidate,select,calibration} —— 证据根
+#   sessions/   会话账（双面记账的会话面）
+#   briefs/     任务书与契约模板（含哨兵自检件）
+#   review/     审查包与双审记录
+#   closeout/   结案判件（r2_baseline.json / r2.json）
+# ---------------------------------------------------------------------------
+
+_RSI_R2_ROOT_ENV = "SIMPRAXIS_RSI_R2_ROOT"
+
+_RSI_R2_SUBDIRS = frozenset({
+    "quota", "quota/approvals", "quota/gateway_state",
+    "prereg", "prereg/baseline", "prereg/campaign",
+    "evidence", "evidence/baseline", "evidence/confirm", "evidence/candidate",
+    "evidence/select", "evidence/calibration",
+    "sessions", "briefs", "review", "closeout",
+})
+
+
+def rsi_r2_root() -> Path:
+    """RSI-R2 根：显式 env 优先；否则 ``$DATA_ROOT/rsi_r2``。"""
+    root = os.environ.get(_RSI_R2_ROOT_ENV)
+    if root:
+        return Path(root)
+    return Path(DEFAULT_DATA_ROOT) / "rsi_r2"
+
+
+def _r2_dir(name: str) -> Path:
+    if name not in _RSI_R2_SUBDIRS:
+        raise ValueError(f"未知 RSI-R2 子目录：{name!r}")
+    return ensure_private_dir(rsi_r2_root() / name)
+
+
+def rsi_r2_quota_dir() -> Path:
+    return _r2_dir("quota")
+
+
+def rsi_r2_ledger_path() -> Path:
+    return rsi_r2_quota_dir() / "ledger.jsonl"
+
+
+def rsi_r2_counters_path() -> Path:
+    return rsi_r2_quota_dir() / "counters.json"
+
+
+def rsi_r2_approvals_dir() -> Path:
+    return _r2_dir("quota/approvals")
+
+
+def rsi_r2_gateway_state_dir() -> Path:
+    return _r2_dir("quota/gateway_state")
+
+
+def rsi_r2_gateway_state_path() -> Path:
+    return rsi_r2_gateway_state_dir() / "gateway_state.json"
+
+
+def rsi_r2_baseline_prereg_dir() -> Path:
+    return _r2_dir("prereg/baseline")
+
+
+def rsi_r2_campaign_prereg_dir() -> Path:
+    return _r2_dir("prereg/campaign")
+
+
+def rsi_r2_evidence_root() -> Path:
+    return _r2_dir("evidence")
+
+
+def rsi_r2_baseline_evidence_dir() -> Path:
+    return _r2_dir("evidence/baseline")
+
+
+def rsi_r2_confirm_evidence_dir() -> Path:
+    return _r2_dir("evidence/confirm")
+
+
+def rsi_r2_candidate_evidence_dir() -> Path:
+    return _r2_dir("evidence/candidate")
+
+
+def rsi_r2_select_evidence_dir() -> Path:
+    return _r2_dir("evidence/select")
+
+
+def rsi_r2_calibration_evidence_dir() -> Path:
+    return _r2_dir("evidence/calibration")
+
+
+def rsi_r2_sessions_dir() -> Path:
+    return _r2_dir("sessions")
+
+
+def rsi_r2_briefs_dir() -> Path:
+    return _r2_dir("briefs")
+
+
+def rsi_r2_review_dir() -> Path:
+    return _r2_dir("review")
+
+
+def rsi_r2_closeout_dir() -> Path:
+    return _r2_dir("closeout")
+
+
+def assert_rsi_r2_roots_isolated() -> None:
+    """RSI-R2 根与封存期根、R0…S2g 族根互异且互不嵌套（写前 fail-fast）。"""
+    protected = rsi_r1n_protected_write_roots()
+    roots = dict(protected)
+    roots["rsi_r1n"] = rsi_r1n_root()
+    roots["rsi_s0"] = rsi_s0_root()
+    roots["rsi_s1"] = rsi_s1_root()
+    roots["rsi_s2"] = rsi_s2_root()
+    roots["rsi_s2b"] = rsi_s2b_root()
+    roots["rsi_s2c"] = rsi_s2c_root()
+    roots["rsi_s2d"] = rsi_s2d_root()
+    roots["rsi_s2e"] = rsi_s2e_root()
+    roots["rsi_s2f"] = rsi_s2f_root()
+    roots["rsi_s2g"] = rsi_s2g_root()
+    _assert_roots_isolated(
+        rsi_r2_root(),
+        tuple(roots.values()),
+        label=_RSI_R2_ROOT_ENV,
+        message=(f"RSI-R2 根必须与封存期根及 R0…S2g 族根互异且互不嵌套（解析后）："
+                 f"rsi_r2={rsi_r2_root().resolve(strict=False)} "
+                 f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))

@@ -211,6 +211,13 @@ from orchestrator.common.runtime_paths import (
     rsi_s2g_gateway_state_path,
     rsi_s2g_ledger_path,
     rsi_s2g_quota_dir,
+    assert_rsi_r2_roots_isolated,  # RSI-R2：Track 首次受控自改（新账 2917）
+    rsi_r2_approvals_dir,
+    rsi_r2_counters_path,
+    rsi_r2_gateway_state_dir,
+    rsi_r2_gateway_state_path,
+    rsi_r2_ledger_path,
+    rsi_r2_quota_dir,
 )
 from orchestrator.common.validators import validate_batch_id
 from orchestrator.gateway.router import (
@@ -914,7 +921,8 @@ class _LedgerNamespace:
                               LEDGER_RSI_R13, LEDGER_RSI_RV,
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
-                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G)
+                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
+                              LEDGER_RSI_R2)
 
     def uses_batch_occupancy(self) -> bool:
         """blocked 行是否占批次（2.5 起签收口径：含 seq=null 行）。"""
@@ -924,7 +932,8 @@ class _LedgerNamespace:
                               LEDGER_RSI_R13, LEDGER_RSI_RV,
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
-                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G)
+                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
+                              LEDGER_RSI_R2)
 
     def in_sealed_set_for_read(self) -> bool:
         """读侧严格校验 + 放行开账 selfcheck 行（2.5/2.6/2.7 新账口径）。"""
@@ -934,7 +943,8 @@ class _LedgerNamespace:
                               LEDGER_RSI_R13, LEDGER_RSI_RV,
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
-                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G)
+                              LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
+                              LEDGER_RSI_R2)
 
 
 PHASE2_NAMESPACE = _LedgerNamespace(
@@ -1350,6 +1360,32 @@ RSI_S2G_NAMESPACE = _LedgerNamespace(
     normal_budget=RSI_S2G_NORMAL_BUDGET,
 )
 
+#: RSI-R2：Track 任务域首次受控自改（2026-12-01，R2 Track Plan §6）。
+#: 与 S2e/S2f/S2g 互不继承：D/H 两集、基线测量、proposer、配对确认各有独立段，
+#: 未用额度不挪用；战役中不上调硬帽。
+#: 会话面（SessionLedger，非本账）：基线 60 / proposer 12 / H 集 96 = 168。
+LEDGER_RSI_R2 = 2917
+RSI_R2_HARD_CAP = 72
+RSI_R2_NORMAL_BUDGET = 72
+RSI_R2_TASK_CAPS = types.MappingProxyType({
+    1: 24,   # r2_baseline：D 集首次尝试、当前协议内修复、复跑、基线双审
+    2: 8,    # r2_propose：fresh proposer 轨迹阅读、候选生成与机检
+    3: 40,   # r2_confirm：H 集两臂、双审、独立复跑
+})
+
+RSI_R2_NAMESPACE = _LedgerNamespace(
+    phase=LEDGER_RSI_R2,
+    quota_dir_fn=rsi_r2_quota_dir,
+    ledger_path_fn=rsi_r2_ledger_path,
+    counters_path_fn=rsi_r2_counters_path,
+    approvals_dir_fn=rsi_r2_approvals_dir,
+    pause_dir_fn=rsi_r2_gateway_state_dir,
+    pause_path_fn=rsi_r2_gateway_state_path,
+    task_caps=RSI_R2_TASK_CAPS,
+    hard_cap=RSI_R2_HARD_CAP,
+    normal_budget=RSI_R2_NORMAL_BUDGET,
+)
+
 
 RSI_S2E_NAMESPACE = _LedgerNamespace(
     phase=LEDGER_RSI_S2E,
@@ -1418,6 +1454,8 @@ def _assert_namespace_roots_isolated(ns: "_LedgerNamespace") -> None:
         assert_rsi_s2f_roots_isolated()
     elif ns.phase == LEDGER_RSI_S2G:
         assert_rsi_s2g_roots_isolated()
+    elif ns.phase == LEDGER_RSI_R2:
+        assert_rsi_r2_roots_isolated()
     elif ns.phase == LEDGER_PHASE:
         # 历史 Phase 2 缺省命名空间自 2.5 起就不参与根隔离检查——此处显式列名，
         # 只为让「未知期号」fail-fast 能区分「已知但豁免」与「真未知」。
@@ -1750,6 +1788,11 @@ class QuotaLedger:
     def rsi_s2g(cls) -> "QuotaLedger":
         """RSI-S2g 账（2916；硬帽 24 网关实呼 + 48 会话面）。"""
         return cls(RSI_S2G_NAMESPACE)
+
+    @classmethod
+    def rsi_r2(cls) -> "QuotaLedger":
+        """RSI-R2 账（2917；硬帽 72 网关实呼 + 168 会话面）。"""
+        return cls(RSI_R2_NAMESPACE)
 
     @classmethod
     def rsi_track(cls) -> "QuotaLedger":
