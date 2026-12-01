@@ -409,7 +409,7 @@ def _selftest() -> int:
 def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
     """宿主验证 + 记录（容器外；可被 --verify-existing 复用）。"""
     hits = _leak_scan(pack_src) + _leak_scan(session_dir)
-    classification, offenders = _classify_leak(hits)
+    classification, offenders = _classify_leak(hits, pack_dir=pack_src)
     layout_fix = False
     if classification == "LEAKAGE":
         print(json.dumps({"refused": "LEAKAGE", "hits": offenders},
@@ -553,8 +553,13 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
     import mujoco
     fp = {"mujoco": mujoco.__version__, "numpy": __import__("numpy").__version__,
           "python": platform.python_version(), "platform": platform.platform()}
-    fp_mismatches = ([] if fp["mujoco"] == "3.15.0"
-                     else [f"mujoco {fp['mujoco']} != 3.15.0"])
+    fp_mismatches = []
+    if fp["mujoco"] != "3.15.0":
+        fp_mismatches.append(f"mujoco {fp['mujoco']} != 3.15.0")
+    if not str(fp["python"]).startswith("3.10"):
+        fp_mismatches.append(f"python {fp['python']} != 3.10.x")
+    if not str(fp["numpy"]).startswith("1.26"):
+        fp_mismatches.append(f"numpy {fp['numpy']} != 1.26.x")
 
     evidence = A.engineering_evidence(
         task_id=ITEM,
