@@ -62,8 +62,10 @@ def _ensure_prep_image() -> str:
         subprocess.run(["docker", "rmi", "-f", PREP_IMAGE], capture_output=True)
     name = "simpraxis-t12-prep"
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    # 用镜像自身的入口（base 镜像无 ENTRYPOINT）跑 sleep，commit 后入口仍为 null，
+    # 避免把 sleep 烧进镜像导致下次误判并重建（I-38）
     up = subprocess.run(["docker", "run", "-d", "--name", name, "--network", "host",
-                         "--entrypoint", "sleep", BASE_IMAGE, "infinity"],
+                         BASE_IMAGE, "sleep", "infinity"],
                         capture_output=True, text=True)
     if up.returncode != 0:
         raise RuntimeError(f"prep container failed: {up.stderr[-400:]}")
@@ -80,9 +82,7 @@ def _ensure_prep_image() -> str:
             capture_output=True, text=True)
         if check.returncode != 0 or "3.15.0" not in check.stdout:
             raise RuntimeError(f"prep verify failed: {check.stdout} {check.stderr[-200:]}")
-        commit = subprocess.run(["docker", "commit",
-                                 "--change", "ENTRYPOINT []",
-                                 "--change", 'CMD ["/bin/bash"]', name, PREP_IMAGE],
+        commit = subprocess.run(["docker", "commit", name, PREP_IMAGE],
                                 capture_output=True, text=True)
         if commit.returncode != 0:
             raise RuntimeError(f"docker commit failed: {commit.stderr[-400:]}")
