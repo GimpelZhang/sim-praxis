@@ -107,10 +107,11 @@ class _Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def serve(*, port: int, allow: "set[str]", log_path: "Path | None") -> "_Server":
+def serve(*, port: int, allow: "set[str]", log_path: "Path | None",
+          bind: str = "127.0.0.1") -> "_Server":
     _State.allow = {a.lower() for a in allow}
     _State.log_path = log_path
-    return _Server(("127.0.0.1", port), _Handler)
+    return _Server((bind, port), _Handler)
 
 
 def main(argv: "list[str] | None" = None) -> int:
@@ -120,6 +121,8 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--log", default="")
     ap.add_argument("--print-port", action="store_true")
     ap.add_argument("--upstream", default="", help="上游代理 host:port（允许的主机经它转发）")
+    ap.add_argument("--bind", default="127.0.0.1",
+                    help="监听地址（内部网络探针用网桥网关地址）")
     args = ap.parse_args(argv)
     allow = set(args.allow) | {h for h in os.environ.get("TRACK_NET_ALLOW", "").split(",") if h}
     if not allow:
@@ -129,7 +132,7 @@ def main(argv: "list[str] | None" = None) -> int:
     if args.upstream:
         uh, _, up = args.upstream.partition(":")
         _State.upstream = (uh, int(up or "8080"))
-    srv = serve(port=args.port, allow=allow, log_path=log_path)
+    srv = serve(port=args.port, allow=allow, log_path=log_path, bind=args.bind)
     port = srv.server_address[1]
     if args.print_port:
         print(port, flush=True)

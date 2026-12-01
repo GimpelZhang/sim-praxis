@@ -101,6 +101,62 @@ def _upstream_proxy() -> str:
     return ""
 
 
+INT_NET = "simpraxis-t12-int"
+PROXY_NAME = "simpraxis-t12-proxy"
+
+
+def _ensure_internal_network() -> str:
+    """内核级隔离：--internal 用户网络（无外网 NAT），用完删除，不动宿主规则。"""
+    probe = subprocess.run(["docker", "network", "inspect", INT_NET],
+                           capture_output=True, text=True)
+    if probe.returncode == 0:
+        return INT_NET
+    made = subprocess.run(["docker", "network", "create", INT_NET,
+                           "--internal", "--subnet", "172.31.242.0/24"],
+                          capture_output=True, text=True)
+    if made.returncode != 0:
+        raise RuntimeError(f"internal network create failed: {made.stderr[-300:]}")
+    return INT_NET
+
+
+def _start_sidecar_proxy(*, network: str, log_path: Path,
+                         allow: "list[str]") -> "tuple[str, int]":
+    """在内部网络 + 默认 bridge 上起旁路代理容器；返回 (容器内可达 IP, 端口)。"""
+    subprocess.run(["docker", "rm", "-f", PROXY_NAME], capture_output=True)
+    up = subprocess.run(
+        ["docker", "run", "-d", "--name", PROXY_NAME, "--network", network,
+         "--entrypoint", "sleep",
+         "-v", f"{REPO / 'scripts/track'}:/opt/track:ro",
+         "sim-praxis/track-base:1", "infinity"],
+        capture_output=True, text=True)
+    if up.returncode != 0:
+        raise RuntimeError(f"sidecar up failed: {up.stderr[-300:]}")
+    subprocess.run(["docker", "network", "connect", "bridge", PROXY_NAME],
+                   capture_output=True)
+    port = 18999
+    ex = subprocess.run(
+        ["docker", "exec", "-d", PROXY_NAME, "python3", "/opt/track/net_whitelist_proxy.py",
+         "--port", str(port), "--bind", "0.0.0.0", "--log", str(log_path)]
+        + sum([["--allow", h] for h in allow], []),
+        capture_output=True, text=True)
+    if ex.returncode != 0:
+        raise RuntimeError(f"sidecar proxy failed: {ex.stderr[-300:]}")
+    time.sleep(2)
+    ips = subprocess.run(
+        ["docker", "inspect", "-f",
+         "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", PROXY_NAME],
+        capture_output=True, text=True).stdout.split()
+    # 取内部网络地址（由 network 指定段 172.31.242.x）
+    internal = [ip for ip in ips if ip.startswith("172.31.242.")]
+    if not internal:
+        raise RuntimeError(f"sidecar has no internal-network IP: {ips}")
+    return internal[0], port
+
+
+def _stop_sidecar() -> None:
+    subprocess.run(["docker", "rm", "-f", PROXY_NAME], capture_output=True)
+
+
 def _start_proxy(*, log_path: Path, allow: "list[str]") -> "tuple[subprocess.Popen, int]":
     """宿主白名单代理：只放行模型供应商端点，其余拒绝并留痕。"""
     proc = subprocess.Popen(
@@ -145,7 +201,9 @@ BRIEF = {
             "schema": "simpraxis.solution_manifest.v1",
             "required_fields": {
                 "schema": "simpraxis.solution_manifest.v1",
-                "solution_id": "形如 track1_tools/05_pushcube_fresh（目录名须与末段一致）",
+                "solution_id": ("照此字面填写：track1_tools/05_pushcube_fresh"
+                                "（必须以 NN_slug 形式给出两位编号；目录名由宿主按该 id "
+                                "重建，你只需放在 ./pack/ 下）"),
                 "title": "非空字符串",
                 "entrypoint": "相对路径，且必须出现在 files[] 中",
                 "args": "字符串列表（CLI 用法说明）",
@@ -260,6 +318,32 @@ def _selftest() -> int:
         checks["mujoco"] = (muj.stdout or "").strip()
     finally:
         probe.down()
+    # 内核级隔离探针：内部网络 + 旁路代理（供应商可达；原始 socket 必须失败）
+    provider_host = (urlparse(os.environ.get("ANTHROPIC_BASE_URL", "")).hostname
+                     or "api.anthropic.com")
+    net = _ensure_internal_network()
+    try:
+        ip, port = _start_sidecar_proxy(network=net,
+                                        log_path=Path("/tmp/t12-selftest-net.jsonl"),
+                                        allow=[provider_host])
+        base = ["docker", "run", "--rm", "--network", net, "--entrypoint", "bash",
+                "-e", f"HTTPS_PROXY=http://{ip}:{port}",
+                "-e", f"HTTP_PROXY=http://{ip}:{port}",
+                "-e", "NO_PROXY=127.0.0.1", image, "-lc"]
+        p1 = subprocess.run(base + [f'curl -sS -o /dev/null -w "%{{http_code}}" '
+                                    f'--max-time 25 https://{provider_host}'],
+                            capture_output=True, text=True, timeout=120)
+        raw_cmd = ("python3 - <<'PY'\nimport socket\n"
+                   "s = socket.socket(); s.settimeout(5)\n"
+                   "print('RAW_OK' if s.connect_ex(('140.82.121.3', 443)) == 0 "
+                   "else 'RAW_FAIL')\nPY")
+        p2 = subprocess.run(base + [raw_cmd], capture_output=True, text=True,
+                            timeout=120)
+        checks["net_provider_via_proxy"] = (p1.stdout or "").strip()
+        checks["net_raw_socket"] = (p2.stdout or "").strip()
+    finally:
+        _stop_sidecar()
+        subprocess.run(["docker", "network", "rm", net], capture_output=True)
     instr = dict(TOUCHPOINT_INSTRUCTIONS_TRACK)
     instr["write_pack"] = _brief_text()
     text = instr["write_pack"]
@@ -269,6 +353,8 @@ def _selftest() -> int:
     checks["sentinels_in_workspace"] = [s for s in SENTINELS
                                         if s in text or s in json.dumps(BRIEF, ensure_ascii=False)]
     ok = (checks["container_alive"] and checks["mujoco"].startswith("3.15")
+          and checks.get("net_provider_via_proxy") == "200"
+          and checks.get("net_raw_socket") == "RAW_FAIL"
           and checks["instructions_has_objective"] and checks["instructions_has_robustness"]
           and not checks["sentinels_in_workspace"])
     print(json.dumps({"selftest": "PASS" if ok else "FAIL", **checks},
@@ -456,14 +542,16 @@ def main(argv: "list[str] | None" = None) -> int:
                      or "api.anthropic.com")
     image = _ensure_prep_image()
     proxy_log = root / "net_denials.jsonl"
-    proxy, proxy_port = _start_proxy(log_path=proxy_log, allow=[provider_host])
-    proxy_url = f"http://127.0.0.1:{proxy_port}"
+    network = _ensure_internal_network()
+    proxy_ip, proxy_port = _start_sidecar_proxy(network=network, log_path=proxy_log,
+                                                allow=[provider_host])
+    proxy_url = f"http://{proxy_ip}:{proxy_port}"
     proxy_env = {"HTTPS_PROXY": proxy_url, "HTTP_PROXY": proxy_url,
                  "https_proxy": proxy_url, "http_proxy": proxy_url,
                  "ALL_PROXY": "", "NO_PROXY": "127.0.0.1,localhost"}
     c = TrackContainer(name="simpraxis-s2f-T1-2", project_root=root,
-                       image=image, extra_env=proxy_env,
-                       install_apt_proxy=False).up()   # 不写宿主 apt 代理，避免绕过白名单
+                       image=image, network=network, extra_env=proxy_env,
+                       install_apt_proxy=False).up()   # 内核级：仅内部网络，只能到旁路代理
     try:
         # LOCK module_anchor_policy：新仪器在首个付费会话前留 sha
         try:
@@ -516,7 +604,8 @@ def main(argv: "list[str] | None" = None) -> int:
         try:
             c.down()
         finally:
-            proxy.terminate()
+            _stop_sidecar()
+            subprocess.run(["docker", "network", "rm", network], capture_output=True)
 
 
 if __name__ == "__main__":
