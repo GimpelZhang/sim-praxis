@@ -123,10 +123,13 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
                          allow: "list[str]") -> "tuple[str, int]":
     """在内部网络 + 默认 bridge 上起旁路代理容器；返回 (容器内可达 IP, 端口)。"""
     subprocess.run(["docker", "rm", "-f", PROXY_NAME], capture_output=True)
+    # 日志路径必须是容器内可见的：把宿主日志目录挂进去（I-37：宿主路径直传导致代理写日志失败→ECONNRESET）
+    log_dir = log_path.parent
     up = subprocess.run(
         ["docker", "run", "-d", "--name", PROXY_NAME, "--network", network,
          "--entrypoint", "sleep",
          "-v", f"{REPO / 'scripts/track'}:/opt/track:ro",
+         "-v", f"{log_dir}:/evidence:rw",
          "sim-praxis/track-base:1", "infinity"],
         capture_output=True, text=True)
     if up.returncode != 0:
@@ -136,7 +139,8 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
     port = 18999
     ex = subprocess.run(
         ["docker", "exec", "-d", PROXY_NAME, "python3", "/opt/track/net_whitelist_proxy.py",
-         "--port", str(port), "--bind", "0.0.0.0", "--log", str(log_path)]
+         "--port", str(port), "--bind", "0.0.0.0",
+         "--log", f"/evidence/{log_path.name}"]
         + sum([["--allow", h] for h in allow], []),
         capture_output=True, text=True)
     if ex.returncode != 0:

@@ -36,9 +36,12 @@ def _log(entry: dict) -> None:
         return
     line = json.dumps({"ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                        **entry}, ensure_ascii=False)
-    with _State.lock:
-        with open(_State.log_path, "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+    try:
+        with _State.lock:
+            with open(_State.log_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except OSError:
+        pass                     # 日志失败不得中断隧道（否则客户端看到 ECONNRESET）
 
 
 class _Handler(socketserver.BaseRequestHandler):
