@@ -135,9 +135,16 @@ def main(argv: "list[str] | None" = None) -> int:
                 "刚体耦合位移、两路对照与灵敏度锚点、实时比），不得把宿主未测量的量写成实测；"
                 "宿主实测场景是「溃坝液柱+刚性桨」的**流体-刚体耦合最小实证**，"
                 "不是人形机器人厨房倒水全任务——后者必须写成边界；"
-                "coupling_efficiency 是描述性 MEASURED（报中位数/粒子数/机型/计时口径），"
-                "宿主实测实时比 <1（慢于实时），不得宣称实时或高效。同时写 response.json 按 "
-                "output_contract 逐子问给 answer_ref 或 boundary_reason。"),
+                "coupling_efficiency 是描述性 MEASURED（报中位数/范围/粒子数/机型/计时口径），"
+                "宿主实测实时比 <1（慢于实时），不得宣称实时或高效；"
+                "性能只覆盖 1000/2000 粒子、A800 共用卡（实时比范围 0.174–0.354），"
+                "不得外推到真实倒水量级。"
+                "阴性对照只以亚阈扰动（+5% 高度，CI 非退化、余量约 2.7 mm）为依据；"
+                "无流体场景是 manipulation check（结构性零、CI=[0,0]），"
+                "只能写「位移由流体引起」，不得写成等效证据。"
+                "灵敏度主要由两水平主对比（21.15 mm）支撑；+50% 锚点 6.02 mm 只高出 δ 0.47 mm，"
+                "须写成「接近阈值的检出、余量小」。"
+                "同时写 response.json 按 output_contract 逐子问给 answer_ref 或 boundary_reason。"),
             "required_roles": list(ROLES),
         }
         res = runner.run(touchpoint="write_answer",
@@ -153,17 +160,29 @@ def main(argv: "list[str] | None" = None) -> int:
                                  subquestions=resp.get("subquestions") or [],
                                  claims=claims,
                                  boundaries=str(resp.get("boundaries") or ""))
-        # 负控面：两路对照都必须 SUPPORTED 才算 NC 成立；CI 取亚阈扰动那条
-        # （无流体那条是零点恒等、CI 退化，只作「有流体才有位移」的存在性对照）
+        # 负控面（design 2026-12-01 口径）：阴性对照的证据**只取亚阈扰动那条**
+        # （CI 非退化、余量约 2.7 mm）。无流体那条是**结构性零**（paddle 无流体就不动），
+        # CI 恒为 [0,0]，不得当作等效证据——只登记为 manipulation check
+        # （"位移由流体引起，无流体时精确为零"）。
         ncblk = out["studies"]["study:negative_control"]
-        nc_ok = all(ncblk[k]["verdict"] == "SUPPORTED"
-                    for k in ("no_fluid", "subthreshold_load_perturbation"))
+        sub_nc = ncblk["subthreshold_load_perturbation"]
+        nc_ok = sub_nc["verdict"] == "SUPPORTED"
         ev["negative_control"] = {
             "verdict": "SUPPORTED" if nc_ok else "REFUTED",
-            "ci": ncblk["subthreshold_load_perturbation"]["ci"],
-            "controls": {"no_fluid": ncblk["no_fluid"]["verdict"],
-                         "subthreshold_load_perturbation":
-                             ncblk["subthreshold_load_perturbation"]["verdict"]},
+            "ci": sub_nc["ci"],
+            "evidence_control": "subthreshold_load_perturbation",
+            "manipulation_check": {
+                "name": "no_fluid",
+                "result": ncblk["no_fluid"]["estimate"],
+                "ci": ncblk["no_fluid"]["ci"],
+                "reading": ("结构性零：刚体桨在无流体场景中精确不动；说明位移由流体引起。"
+                            "CI=[0,0] 为结构性退化，**不构成等效证据**，不计入阴性对照成立依据"),
+                "machine_verdict_in_study_json": ncblk["no_fluid"]["verdict"],
+                "note": ("study JSON 里该条的三值 SUPPORTED 只是既有量表对 "
+                         "|dx|≤1 mm 的机判，不代表可估的等效结果"),
+            },
+            "controls": {"subthreshold_load_perturbation": sub_nc["verdict"],
+                         "no_fluid_manipulation_check": "EXACT_ZERO"},
         }
         v = A.accept_question(ev, require_negative_control=True,
                               required_claim_roles=ROLES)
@@ -173,9 +192,36 @@ def main(argv: "list[str] | None" = None) -> int:
                 "claims": claims, "acceptance": v.to_dict()}
         (root / "loop_result.json").write_text(
             json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        cross = out["studies"].get("study:cross_backend") or {}
+        perf = out["studies"].get("study:performance") or {}
         (root / "review_evidence.json").write_text(json.dumps({
             "role_evidence": {cl["role"]: {"verdict": cl["verdict"],
                                            "evidence": cl["evidence"]} for cl in claims},
+            "cross_backend_reading": {
+                "summary": ("GPU 后端在绝对位移上相对 CPU 存在约 0–1.85 mm 的偏差"
+                            "（逐 seed 带符号差均值 −3.1e-5 m、中位 0；"
+                            "max|Δ| 由 seed 0 单点贡献），在配对对比量里抵消："
+                            "两水平配对差 GPU−CPU = −3.7e-5 m、亚阈 +2.3e-4 m、"
+                            "灵敏度 +1.1e-4 m；六判词一致。性能量是在 GPU 后端上测的。"),
+                "analysis_file": str(root / "host" / ".." / "cross_backend_analysis.json"),
+                "near_tolerance": (cross or {}).get("near_tolerance"),
+                "delta_margins": (cross or {}).get("delta_margins"),
+            },
+            "sensitivity_reading": {
+                "primary": ("灵敏度主要由两水平主对比支撑：high−low = 21.15 mm，"
+                            "δ=5 mm，远超阈值"),
+                "anchor": ("+50% 高度锚点为 6.02 mm，仅高出 δ 0.47 mm——"
+                           "如实表述为接近阈值的检出、余量小；"
+                           "说明这套测量对 5–6 mm 量级效应是临界的"),
+            },
+            "performance_boundaries": {
+                "particles": "只测了 1000 / 2000 粒子；此规模已 <1 实时比，规模上去会更慢，不外推",
+                "hardware": ("A800-SXM4-40GB 共用卡；实时比范围 0.174–0.354（约 2×），"
+                             "性能数为共享环境下实测；事后补充的利用率采样见 "
+                             "gpu_timing_env.json（median 0%、max 63%，短场景突发）"),
+                "median_gpu": (perf.get("gpu") or {}).get("median_realtime_ratio"),
+                "median_cpu": (perf.get("cpu") or {}).get("median_realtime_ratio"),
+            },
             "environment": out["environment"],
             "repro_commands": [
                 "python -m orchestrator.track.fluid_study --out host/fluid_study.json",
