@@ -45,8 +45,8 @@ def _compact_rows(obj):
             keep = ("instances", "reps", "steps_per_s_median", "steps_per_s_min",
                     "steps_per_s_max", "range", "speedup_vs_1", "efficiency")
             return [{k: r.get(k) for k in keep if k in r} for r in obj]
-        return [_compact(v) for v in obj[:50]]
-    return _compact(obj)
+        return []          # 非 scaling rows（如 D3 逐 seed 记录）一律丢弃
+    return []
 
 
 def _compact(obj):

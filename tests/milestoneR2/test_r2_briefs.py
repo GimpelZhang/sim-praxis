@@ -68,3 +68,16 @@ def test_review_pack_carries_host_evidence(tmp_path, monkeypatch):
     assert evidence["repro_commands"]
     assert evidence["role_evidence"]["dr_effect"]["evidence"]["study_block"]
     assert evidence["host_study"]["study:dr_effect"]["verdict"] == "SUPPORTED"
+
+
+def test_compact_drops_per_seed_rows_keeps_scaling_summary():
+    from scripts.track.r2 import run_baseline as RB
+    obj = {"study:dr_effect": {"conditions": {"nominal": {
+               "dist_mean_m": 0.0586, "rows": [{"mu": 0.8, "seed": 0, "dist_m": 0.05}]}}},
+           "study:scaling_performance": {"rows": [
+               {"instances": 1, "steps_per_s_median": 5521.9, "trials": [{"x": 1}]}]}}
+    out = RB._compact(obj)
+    assert out["study:dr_effect"]["conditions"]["nominal"]["rows"] == []
+    assert out["study:dr_effect"]["conditions"]["nominal"]["dist_mean_m"] == 0.0586
+    assert out["study:scaling_performance"]["rows"] == [
+        {"instances": 1, "steps_per_s_median": 5521.9}]
