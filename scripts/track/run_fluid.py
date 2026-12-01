@@ -38,12 +38,17 @@ _OUTPUT_CONTRACT = {
     "format": "response.json",
     "fields": {
         "subquestions": [{"id": "SQ1..SQ4", "answered": "bool",
-                          "answer_ref": "report.md#锚点（answered=true 必填）",
-                          "boundary_reason": "本子问边界（answered=false 必填）"}],
+                          "answer_ref": ("report.md#锚点（**任何情况都必填**："
+                                         "answered=true 指向答案节；answered=false "
+                                         "指向报告里写该子问边界的那一节）"),
+                          "boundary_reason": "本子问边界（answered=false 时必填）"}],
         "claims": [{"role": "<必需角色>", "ref": "report.md#锚点"}],
         "boundaries": "无法实证的边界（必须写）",
     },
-    "rule": "answer_ref / boundary_reason 必须指向**本子问**；空串或缺失按未答处理",
+    "rule": ("acceptance 的覆盖判定：answer_ref 为空 → 该子问**一律**按未答处理"
+             "（Q_SUBQUESTION_UNANSWERED），无论 answered 真假；answered=false 时还需"
+             "非空 boundary_reason。因此未回答的子问也必须给 answer_ref，指向报告里讨论"
+             "该子问边界的那一节。"),
 }
 
 

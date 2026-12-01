@@ -83,3 +83,29 @@ def test_review_pack_carries_full_studies(tmp_path: Path):
     assert "raw_blocks" not in text
     assert "study:negative_control" in text
     assert "subthreshold_load_perturbation" in text
+
+
+def test_output_contract_matches_acceptance_semantics():
+    """I-27 回归：契约文本必须与 acceptance 的覆盖判定一致。
+
+    acceptance：answer_ref 为空 → 任何 answered 取值都算未答。契约必须明写
+    「answer_ref 任何情况都必填」，否则 actor 会按字段提示只给 boundary_reason。
+    """
+    rule = RF._OUTPUT_CONTRACT["rule"]
+    ref_hint = RF._OUTPUT_CONTRACT["fields"]["subquestions"][0]["answer_ref"]
+    assert "一律" in rule and "answer_ref" in rule
+    assert "必填" in ref_hint
+    # 行为核对：answered=false + 空 ref 被拒；补上 ref 后被接受
+    def ev(ref: str) -> dict:
+        return {"schema": A.SCHEMA_QUESTION, "task_id": "T2-5",
+                "subquestions": [{"id": "SQ1", "answered": True,
+                                  "answer_ref": "report.md#sq1"}],
+                "claims": [], "boundaries": "b", "negative_control": {}}
+    doc = ev("")
+    doc["subquestions"] = [{"id": "SQ3", "answered": False, "answer_ref": "",
+                            "boundary_reason": "边界"}]
+    v = A.accept_question(doc)
+    assert A.Q_SUBQUESTION_UNANSWERED in v.reasons
+    doc["subquestions"][0]["answer_ref"] = "report.md#sq3-boundary"
+    v2 = A.accept_question(doc)
+    assert A.Q_SUBQUESTION_UNANSWERED not in v2.reasons
