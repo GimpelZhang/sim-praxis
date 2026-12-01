@@ -70,11 +70,67 @@ def _host_claims(out: dict, sha: str) -> "list[dict]":
     return claims
 
 
+def _write_review_evidence(root: Path, out: dict, claims: "list[dict]") -> Path:
+    """按当前口径重写 review_evidence.json（可由 --rewrite-evidence 单独重算）。"""
+    cross = out["studies"].get("study:cross_backend") or {}
+    perf = out["studies"].get("study:performance") or {}
+    path = root / "review_evidence.json"
+    path.write_text(json.dumps({
+        "role_evidence": {cl["role"]: {"verdict": cl["verdict"],
+                                       "evidence": cl["evidence"]} for cl in claims},
+        "cross_backend_reading": {
+            "robustness_worst_case": (
+                "按最坏情况判：任一 seed 的跨后端最大绝对偏移 1.85 mm **小于**"
+                "配对差的 δ（5 mm），也小于亚阈对照的余量（2.735 mm）；"
+                "配对差 CI 下界到 δ 还有 15.0 mm，单点后端偏差不可能翻转判词；"
+                "+50% 灵敏度锚点余量只有 0.47 mm（< 单点后端偏差），"
+                "已如实标为临界——其判词一致性由 8 seed 的 CI 保证，不外推到单 seed。"
+                "即：鲁棒性来自余量，而不是来自偏移碰巧抵消。"),
+            "summary": ("GPU 后端在绝对位移上相对 CPU 有约 1e-4 m 量级的小偏移，"
+                        "另有一个单点离群：低载+高载 16 值均值 −2.013e-5 m、"
+                        "中位 −1.233e-6 m、min −1.849e-3、max +7.913e-4；"
+                        "seed 0 高载单点 −1.849 mm（同 seed 低载仅 +8.8e-8），"
+                        "剔除该单点后其余 15 值合计 +1.527 mm、均值 +1.018e-4 m"
+                        "——不能称为「非系统偏移」，偏移小且量级约 1e-4 m。"
+                        "配对差仍小（GPU−CPU = −3.7e-5 m）是高/低载同 seed 偏移部分抵消"
+                        "所致（抵消只是抵消，不是结论成立的条件——见 robustness_worst_case）；"
+                        "亚阈 +2.3e-4、灵敏度 +1.1e-4；六判词一致。"
+                        "性能量是在 GPU 后端上测的。完整逐 seed 带符号 Δdx 表见分析文件。"),
+            "analysis_file": str(root / "host" / "cross_backend_analysis.json"),
+            "near_tolerance": cross.get("near_tolerance"),
+            "delta_margins": cross.get("delta_margins"),
+        },
+        "sensitivity_reading": {
+            "primary": ("灵敏度主要由两水平主对比支撑：high−low = 21.15 mm，"
+                        "δ=5 mm，远超阈值"),
+            "anchor": ("+50% 高度锚点为 6.02 mm，仅高出 δ 0.47 mm——"
+                       "如实表述为接近阈值的检出、余量小；"
+                       "说明这套测量对 5–6 mm 量级效应是临界的"),
+        },
+        "performance_boundaries": {
+            "particles": "只测了 1000 / 2000 粒子；此规模已 <1 实时比，规模上去会更慢，不外推",
+            "hardware": ("A800-SXM4-40GB 共用卡；实时比范围 0.174–0.354（约 2×），"
+                         "性能数为共享环境下实测；事后补充的利用率采样见 "
+                         "gpu_timing_env.json（median 0%、max 63%，短场景突发）"),
+            "median_gpu": (perf.get("gpu") or {}).get("median_realtime_ratio"),
+            "median_cpu": (perf.get("cpu") or {}).get("median_realtime_ratio"),
+        },
+        "environment": out["environment"],
+        "repro_commands": [
+            "python -m orchestrator.track.fluid_study --out host/fluid_study.json",
+            "python scripts/track/run_fluid.py --regenerate-study"],
+        "note": "宿主参考正控证据（T2-5，S2g 新实例）；不含世界真值/私有面",
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="T2-5 流体问答闭环（S2g）")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--regenerate-study", action="store_true",
                     help="重跑宿主参考正控（默认复用已有 fluid_study.json）")
+    ap.add_argument("--rewrite-evidence", action="store_true",
+                    help="不跑会话，仅按当前口径重算 review_evidence.json")
     args = ap.parse_args(argv)
 
     lock = LOCK.verify()
@@ -84,6 +140,12 @@ def main(argv: "list[str] | None" = None) -> int:
         return 3
 
     root = ensure_private_dir(rsi_s2g_evidence_root() / TASK_ID, mode=0o700)
+    if args.rewrite_evidence:
+        loop = json.loads((root / "loop_result.json").read_text(encoding="utf-8"))
+        host = json.loads((root / "host" / "fluid_study.json").read_text(encoding="utf-8"))
+        path = _write_review_evidence(root, host, loop.get("claims") or [])
+        print(json.dumps({"rewritten": str(path)}, ensure_ascii=False))
+        return 0
     if (root / "loop_result.json").is_file() and not args.force:
         print(json.dumps({"skip": "exists"}))
         return 0
