@@ -36,6 +36,17 @@ def _load(p: Path):
         return None
 
 
+_DROP = ("rows", "trials", "per_instance", "raw_blocks")
+
+
+def _compact(obj):
+    if isinstance(obj, dict):
+        return {k: _compact(v) for k, v in obj.items() if k not in _DROP}
+    if isinstance(obj, list):
+        return [_compact(v) for v in obj[:50]]
+    return obj
+
+
 def build(task: str, root: Path) -> "tuple[dict, dict, dict]":
     loop = _load(root / "loop_result.json") or {}
     pack = root / "pack"
@@ -53,9 +64,31 @@ def build(task: str, root: Path) -> "tuple[dict, dict, dict]":
         "host_role_verdicts": {c.get("role"): c.get("verdict") for c in claims},
         "acceptance": (loop.get("acceptance") or {}).get("verdict"),
     }
-    evidence = {"role_evidence": {c.get("role"): {"verdict": c.get("verdict"),
-                                                  "evidence": c.get("evidence")}
-                                  for c in claims},
+    from orchestrator.common.runtime_paths import rsi_r2_calibration_evidence_dir
+    study = {}
+    sp = (rsi_r2_calibration_evidence_dir() / "precheck" /
+          SPECS[task]["study_file"])
+    if sp.is_file():
+        study = json.loads(sp.read_text(encoding="utf-8"))
+    role_map = SPECS[task]["role_keys"]
+    role_ev = {}
+    for c in claims:
+        role = c.get("role")
+        block = ((study.get("studies") or {}).get(role_map.get(role, "")) or {})
+        ev = dict(c.get("evidence") or {})
+        if ev.get("estimate") is None and "estimate" in block:
+            ev["estimate"] = block.get("estimate")
+        if ev.get("ci") is None and "ci" in block:
+            ev["ci"] = block.get("ci")
+        ev["study_block"] = _compact(block)
+        role_ev[role] = {"verdict": c.get("verdict"), "evidence": ev}
+    evidence = {"role_evidence": role_ev,
+                "environment": study.get("environment"),
+                "repro_commands": [
+                    "python scripts/track/r2/precheck_%s.py (宿主 study 生成)"
+                    % task.lower().replace("d", "d")],
+                "host_study": {k: _compact(v) for k, v in
+                               (study.get("studies") or {}).items()},
                 "independent_rerun": loop.get("independent_rerun"),
                 "leak_scan": loop.get("leak_scan")}
     task_doc = {"task_id": task, "title": spec["title"],
