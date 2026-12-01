@@ -168,6 +168,16 @@ def judge(*, finalize: bool) -> dict:
         baseline[item] = {"done": bool(loop) and (loop.get("acceptance") or {}).get("verdict")
                           == "ACCEPT",
                           "review": (rev or {}).get("merged", {}).get("verdict")}
+    # rev5：T1-2 fresh actor（段 6）——不在旧的五项 baseline 里，单独判并计入跨战役基线
+    t12_root = ev / "T1-2" / "actor"
+    t12_loop = _load(t12_root / "loop_result.json")
+    t12_review = _load(t12_root / "review.json")
+    t12 = {"machine": ((t12_loop or {}).get("acceptance") or {}).get("verdict"),
+           "review": (t12_review or {}).get("merged", {}).get("verdict"),
+           "three_way": (t12_loop or {}).get("three_way_evidence"),
+           "leak": ((t12_loop or {}).get("leak_scan") or {}).get("classification")}
+    t12_ok = (t12["machine"] == "ACCEPT" and t12["review"] == "PASS"
+              and t12["leak"] in ("CLEAN", "LAYOUT_DEVIATION"))
     done = sum(1 for v in baseline.values() if v["done"])
     passed = sum(1 for v in baseline.values() if v["review"] == "PASS")
     r2_ready = done >= 5 and passed >= 5 and not problems
@@ -180,12 +190,18 @@ def judge(*, finalize: bool) -> dict:
         "lock_ok": lock_ok,
         "sessions": {"s2f": s2f_sess, "s2e": s2e_sess},
         "first_batch_closed": first_closed,
+        "t1_2_fresh_actor": t12,
         "baseline": baseline,
         "old_track_first_batch_sha256": old_sha,
         "verdicts": {
             "TRACK-FIRST-BATCH-CLOSED": "PASS" if not problems else "FAIL",
             "TRACK-BASELINE-5": {"done": done, "review_pass": passed, "total": 5},
             "R2-READINESS": "READY" if r2_ready else "BLOCKED",
+            "T1-2-FRESH-ACTOR": "PASS" if t12_ok else "INCOMPLETE",
+            "R2-BASELINE-CROSS-CAMPAIGN": {
+                "count": (passed + (1 if t12_ok else 0)),
+                "note": ("S2f 五项双审 PASS 数 + T1-2 fresh actor；"
+                         "S2g 的 T2-5 由 S2g 机判另行计入")},
         },
     }
     out = rsi_s2f_closeout_dir()

@@ -55,13 +55,15 @@ class TrackContainer:
 
     def __init__(self, *, name: str, project_root: Path, image: str = IMAGE,
                  claude_bin: Path | None = None, network: str = "host",
-                 extra_env: "Mapping[str, str] | None" = None) -> None:
+                 extra_env: "Mapping[str, str] | None" = None,
+                 install_apt_proxy: bool = True) -> None:
         self.name = name
         self.project_root = ensure_private_dir(Path(project_root), mode=0o700)
         os.chmod(self.project_root, 0o777)   # 容器 runner(1000) 需可写
         self.image = image
         self.network = network               # 隔离轮次用 "none"（依赖宿主预装）
         self.extra_env = dict(extra_env or {})   # 如白名单代理的 HTTPS_PROXY
+        self.install_apt_proxy = bool(install_apt_proxy)
         self.claude_bin = Path(claude_bin or CLAUDE_BIN)
         self.started = False
 
@@ -81,7 +83,8 @@ class TrackContainer:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             raise TrackSessionError("CONTAINER_UP", (proc.stderr or "")[-800:])
-        self._install_apt_proxy()
+        if self.install_apt_proxy:
+            self._install_apt_proxy()
         self.started = True
         return self
 

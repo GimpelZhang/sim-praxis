@@ -462,8 +462,21 @@ def main(argv: "list[str] | None" = None) -> int:
                  "https_proxy": proxy_url, "http_proxy": proxy_url,
                  "ALL_PROXY": "", "NO_PROXY": "127.0.0.1,localhost"}
     c = TrackContainer(name="simpraxis-s2f-T1-2", project_root=root,
-                       image=image, extra_env=proxy_env).up()
+                       image=image, extra_env=proxy_env,
+                       install_apt_proxy=False).up()   # 不写宿主 apt 代理，避免绕过白名单
     try:
+        # LOCK module_anchor_policy：新仪器在首个付费会话前留 sha
+        try:
+            from scripts.track.lock_s2f import record_module_anchors
+            record_module_anchors(
+                [Path(REPO / "scripts/track/items/push/run_engineering_push.py"),
+                 Path(REPO / "scripts/track/items/push/verify_push_package.py"),
+                 Path(REPO / "scripts/track/review_item.py"),
+                 Path(REPO / "orchestrator/track/session_runner.py"),
+                 Path(REPO / "scripts/track/net_whitelist_proxy.py")],
+                root / "module_anchors.json")
+        except Exception as exc:                      # noqa: BLE001
+            print(json.dumps({"anchor_warning": str(exc)}, ensure_ascii=False))
         led = SessionLedger(rsi_s2f_sessions_dir() / "sessions.jsonl",
                             hard_cap_sessions=SESSION_CAP)
         instr = dict(TOUCHPOINT_INSTRUCTIONS_TRACK)
