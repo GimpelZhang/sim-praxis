@@ -61,6 +61,7 @@ BRIEF = {
             "  lift_cube.py: {sha256: \"<64-hex>\", path: \"lift_cube.py\"}\n"
             "  README.md: {sha256: \"<64-hex>\", path: \"README.md\"}\n"),
         "solution_id_literal": "track1_tools/05_maniskill_pick",
+        "solution_id_note": "manifest 的 solution_id 必须**等于**上面的 solution_id_literal（逐字）",
         "cli": ("python lift_cube.py --out-dir DIR --run-id ID "
                 "--cube-x F --cube-y F --goal-x F --goal-y F --goal-z F "
                 "--seed N"),
@@ -119,17 +120,55 @@ def _run_entry(c: TrackContainer, *, entry: str, workdir: str, params: dict,
     return json.loads(rp.read_text(encoding="utf-8"))
 
 
+def _read_manifest(pack: Path) -> "tuple[dict, list[str]]":
+    """解析并校验 manifest v1：id 字面量、文件 sha256、相对路径不穿越。"""
+    import hashlib as _h
+    import yaml
+    problems: "list[str]" = []
+    mp = pack / "manifest.yaml"
+    try:
+        doc = yaml.safe_load(mp.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}, ["MANIFEST_UNREADABLE"]
+    if not isinstance(doc, dict):
+        return {}, ["MANIFEST_NOT_OBJECT"]
+    if not str(doc.get("schema", "")).startswith("simpraxis.solution_manifest"):
+        problems.append("MANIFEST_SCHEMA")
+    if doc.get("solution_id") != BRIEF["deliverable"]["solution_id_literal"]:
+        problems.append("MANIFEST_SOLUTION_ID")
+    files = doc.get("files")
+    if not isinstance(files, dict) or not files:
+        problems.append("MANIFEST_FILES_EMPTY")
+        return doc, problems
+    for name, meta in files.items():
+        if not isinstance(meta, dict):
+            problems.append(f"MANIFEST_ENTRY_INVALID:{name}")
+            continue
+        rel = str(meta.get("path") or "")
+        want = str(meta.get("sha256") or "")
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            problems.append(f"MANIFEST_PATH_UNSAFE:{name}")
+            continue
+        fp = pack / rel
+        if not fp.is_file():
+            problems.append(f"MANIFEST_FILE_MISSING:{name}")
+            continue
+        if not want or _h.sha256(fp.read_bytes()).hexdigest() != want:
+            problems.append(f"MANIFEST_SHA_MISMATCH:{name}")
+    if not (pack / "lift_cube.py").is_file():
+        problems.append("ENTRY_NOT_IN_PACK")
+    if not (pack / "README.md").is_file():
+        problems.append("README_MISSING")
+    return doc, problems
+
+
 def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
     problems: "list[str]" = []
-    man = pack / "manifest.yaml"
+    manifest_doc, man_problems = _read_manifest(pack)
+    problems.extend(man_problems)
     entry = pack / "lift_cube.py"
-    readme = pack / "README.md"
-    if not man.is_file():
-        problems.append("MANIFEST_MISSING")
     if not entry.is_file():
         problems.append("ENTRY_MISSING")
-    if not readme.is_file():
-        problems.append("README_MISSING")
     if problems:
         return {"ok": False, "problems": problems}
     # 把包放进容器可执行位置（宿主挂载的 root 下）
@@ -174,9 +213,7 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
                                     "dist_to_goal_m": metric(hid, "dist_to_goal_m")}},
         rerun={"ok": rerun_diffs == 0, "n_diffs": rerun_diffs},
         fingerprint={"expected": EXPECTED_FP, "observed": fp},
-        readme=True, manifest={"schema": "simpraxis.solution_manifest.v1",
-                               "solution_id": "track1_tools/05_maniskill_pick",
-                               "files": {"lift_cube.py": "?", "README.md": "?"}},
+        readme=True, manifest=manifest_doc or {},
     )
     v = A.accept_engineering(ev, fingerprint_mismatches=fp_mismatch,
                              variant_expectations={"end_z": HIDDEN["goal_z"]},
