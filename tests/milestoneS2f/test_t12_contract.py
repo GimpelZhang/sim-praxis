@@ -24,34 +24,18 @@ from scripts.track.items.push import run_engineering_push as R  # noqa: E402
 
 
 def _write_pack(root: Path) -> Path:
-    """按任务书 required_fields 模板逐字构造最小合规 pack。"""
-    tpl = R.BRIEF["deliverable"]["manifest"]["required_fields"]
-    sid = "track1_tools/05_pushcube_fresh"       # 任务书模板里给出的写法
-    assert sid.split("/")[1] in tpl["solution_id"]
+    """照抄任务书 example_yaml（只按说明填 sha 与文件），不做任何"知情改写"。"""
+    yaml_text = R.BRIEF["deliverable"]["manifest"]["example_yaml"]
+    sid = "track1_tools/05_pushcube_fresh"
     pack = root / sid.split("/")[0] / sid.split("/")[1]
     pack.mkdir(parents=True)
     (pack / "README.md").write_text("# push\n环境 mujoco 3.15.0\n", encoding="utf-8")
-    (pack / "run_pushcube.py").write_text("print('{}')\n", encoding="utf-8")
-    files = []
-    for name in ("README.md", "run_pushcube.py"):
-        files.append({"relpath": name,
-                      "sha256": hashlib.sha256((pack / name).read_bytes()).hexdigest()})
-    manifest = {
-        "schema": tpl["schema"],
-        "solution_id": sid,
-        "title": "MuJoCo contact push (contract probe)",
-        "entrypoint": "run_pushcube.py",
-        "args": ["--out-dir <dir>", "--run-id <id>", "--cube-mass <kg>",
-                 "--wall-x <m>", "--goal-x <m>"],
-        "sim_engine": {"slug": "mujoco", "min_version": "3.15.0"},
-        "dependencies": {"python": ">=3.10", "pip": []},
-        "rung_thresholds": {"ref": "orchestrator/judge/thresholds.py", "constants": []},
-        "frozen_inputs": [{"track": "track1", "index": 2}],
-        "files": files,
-    }
-    import yaml
-    (pack / "manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False),
-                                        encoding="utf-8")
+    (pack / "solution.py").write_text("print('{}')\n", encoding="utf-8")
+    sha_solution = hashlib.sha256((pack / "solution.py").read_bytes()).hexdigest()
+    sha_readme = hashlib.sha256((pack / "README.md").read_bytes()).hexdigest()
+    filled = yaml_text.replace("<64 位小写十六进制>", sha_solution, 1)
+    filled = filled.replace("<64 位小写十六进制>", sha_readme, 1)
+    (pack / "manifest.yaml").write_text(filled, encoding="utf-8")
     return pack
 
 
@@ -77,7 +61,7 @@ def test_brief_template_pack_passes_loader(tmp_path: Path):
     pack = _write_pack(tmp_path)
     m = load_manifest(pack)
     assert m.solution_id == "track1_tools/05_pushcube_fresh"
-    assert m.entrypoint == "run_pushcube.py"
+    assert m.entrypoint == "solution.py"
     assert m.sim_min_version == "3.15.0"
 
 

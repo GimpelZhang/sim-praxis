@@ -215,6 +215,36 @@ BRIEF = {
                 "files": "[{relpath, sha256}]，覆盖 pack 内**每个**文件且不得有未登记文件",
             },
             "sha256_rule": "files 的 sha256 必须与 pack 内实际字节一致（宿主 fail-closed 复核）",
+            "example_yaml": (
+                "schema: simpraxis.solution_manifest.v1\n"
+                "solution_id: track1_tools/05_pushcube_fresh\n"
+                "title: MuJoCo contact push cube into goal (fresh reproduction)\n"
+                "entrypoint: solution.py\n"
+                "args:\n"
+                "  - \"--out-dir <dir>\"\n"
+                "  - \"--run-id <id>\"\n"
+                "  - \"--seed <int>\"\n"
+                "  - \"--cube-mass <kg>\"\n"
+                "  - \"--wall-x <m>\"\n"
+                "  - \"--goal-x <m>\"\n"
+                "sim_engine:\n"
+                "  slug: mujoco\n"
+                "  min_version: \"3.15.0\"\n"
+                "dependencies:\n"
+                "  python: \">=3.10\"\n"
+                "  pip: []\n"
+                "rung_thresholds:\n"
+                "  ref: orchestrator/judge/thresholds.py\n"
+                "  constants: []\n"
+                "frozen_inputs:\n"
+                "  - track: track1\n"
+                "    index: 2\n"
+                "files:\n"
+                "  # 按 pack 内实际文件逐条填写 relpath 与 sha256（覆盖每个文件）\n"
+                "  - relpath: solution.py\n"
+                "    sha256: <64 位小写十六进制>\n"
+                "  - relpath: README.md\n"
+                "    sha256: <64 位小写十六进制>\n"),
         },
     },
     "acceptance": {
@@ -489,6 +519,52 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
                       "hidden_end_x": hidden["metrics"]["obj_end_x"],
                       "expected_hidden_end_x": expected["obj_end_x"],
                       "rerun": rerun_doc}, ensure_ascii=False))
+    return (0 if verdict.accepted else 2), loop
+
+
+def _fake_actor() -> int:
+    """零付费全链接线：按任务书 example_yaml 造 pack，跑总部验证链（结果明标 fake）。"""
+    import hashlib as _h
+    root = ensure_private_dir(rsi_s2f_evidence_root() / ITEM / "wiring", mode=0o700)
+    yaml_text = BRIEF["deliverable"]["manifest"]["example_yaml"]
+    sid = "track1_tools/05_pushcube_fresh"
+    pack = root / "pack"
+    if pack.exists():
+        shutil.rmtree(pack)
+    pack.mkdir(parents=True)
+    script = (
+        "import argparse, json, sys\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--out-dir'); ap.add_argument('--run-id'); ap.add_argument('--seed', type=int, default=0)\n"
+        "ap.add_argument('--cube-mass', type=float, default=0.1)\n"
+        "ap.add_argument('--wall-x', type=float, default=0.33)\n"
+        "ap.add_argument('--goal-x', type=float, default=0.30)\n"
+        "a = ap.parse_args()\n"
+        "half = 0.025\n"
+        "out = {'status': 'ok', 'run_id': a.run_id, 'n_frames': 100,\n"
+        "       'obj_end_x': a.wall_x - half, 'obj_end_y': 0.0, 'obj_end_z': half,\n"
+        "       'contact_force_mean_n': 0.5, 'max_penetration_depth_m': 2e-4,\n"
+        "       'cube_half_m': half, 'cube_mass_kg': a.cube_mass,\n"
+        "       'wall_x_m': a.wall_x, 'goal_x_m': a.goal_x}\n"
+        "print(json.dumps(out))\n")
+    (pack / "solution.py").write_text(script, encoding="utf-8")
+    (pack / "README.md").write_text("# fake-actor wiring probe\n", encoding="utf-8")
+    sha_s = _h.sha256((pack / "solution.py").read_bytes()).hexdigest()
+    sha_r = _h.sha256((pack / "README.md").read_bytes()).hexdigest()
+    filled = yaml_text.replace("<64 位小写十六进制>", sha_s, 1)
+    filled = filled.replace("<64 位小写十六进制>", sha_r, 1)
+    (pack / "manifest.yaml").write_text(filled, encoding="utf-8")
+    rc, loop = _verify_and_record(pack, pack, root)
+    if loop is not None:
+        loop["fake_actor"] = True
+        loop["note"] = ("零付费接线探针：pack 由宿主按任务书模板生成，solution.py 不做真实仿真，"
+                        "只验证『任务书→load_manifest→官方/变体/复跑→accept→审查包』整链可跑通；"
+                        "**不得计入 R2 基线**")
+        (root / "loop_result.json").write_text(
+            json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"fake_actor": True, "rc": rc,
+                      "state": (loop or {}).get("state")}, ensure_ascii=False))
+    return rc
 
 
 def main(argv: "list[str] | None" = None) -> int:
@@ -496,6 +572,8 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--selftest", action="store_true",
                     help="零付费接线自检：容器存活 + 任务书注入 + 哨兵扫描")
+    ap.add_argument("--fake-actor", action="store_true",
+                    help="零付费假 actor：按任务书模板造 pack 走一遍全链（写入 wiring/，明标 fake）")
     ap.add_argument("--verify-existing", action="store_true",
                     help="不跑会话，复用最近一次会话产出的 pack 做宿主验证（仪器修复用）")
     args = ap.parse_args(argv)
@@ -508,6 +586,8 @@ def main(argv: "list[str] | None" = None) -> int:
 
     if args.selftest:
         return _selftest()
+    if args.fake_actor:
+        return _fake_actor()
     if args.verify_existing:
         root = ensure_private_dir(rsi_s2f_evidence_root() / ITEM / "actor", mode=0o700)
         sessions = sorted((root / "sessions").glob("write_pack-*"))

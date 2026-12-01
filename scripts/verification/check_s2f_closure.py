@@ -113,7 +113,23 @@ def judge(*, finalize: bool) -> dict:
         lock_ok = not any(p.startswith(("LOCK_", "RULES_", "CAMPAIGN_", "NO_INDEP"))
                           for p in problems)
 
-    # 2) 会话面
+    # 2) 收尾：不得残留本战役容器/内部网络（design 2026-12-01）
+    try:
+        import subprocess as _sp
+        names = _sp.run(["docker", "ps", "-a", "--format", "{{.Names}}"],
+                        capture_output=True, text=True, timeout=30).stdout.split()
+        nets = _sp.run(["docker", "network", "ls", "--format", "{{.Name}}"],
+                       capture_output=True, text=True, timeout=30).stdout.split()
+        bad_c = [n for n in names if n.startswith(("simpraxis-s2f-", "simpraxis-t12"))]
+        bad_n = [n for n in nets if n.startswith("simpraxis-t12")]
+        if bad_c:
+            problems.append(f"RESIDUAL_CONTAINERS:{','.join(bad_c)}")
+        if bad_n:
+            problems.append(f"RESIDUAL_NETWORKS:{','.join(bad_n)}")
+    except Exception as exc:                                  # noqa: BLE001
+        gaps.append(f"DOCKER_CHECK_UNAVAILABLE:{type(exc).__name__}")
+
+    # 3) 会话面
     for name, s in (("s2f", s2f_sess), ("s2e", s2e_sess)):
         if s["unclosed"]:
             problems.append(f"{name.upper()}_SESSION_UNCLOSED:{len(s['unclosed'])}")
