@@ -88,6 +88,8 @@ def _write_review_evidence(root: Path, out: dict, claims: "list[dict]") -> Path:
     path.write_text(json.dumps({
         "role_evidence": {cl["role"]: {"verdict": cl["verdict"],
                                        "evidence": cl["evidence"]} for cl in claims},
+        # 审查者必须看到宿主 studies 的原样结构（I-26 同类风险：只给摘要等于给空证据）
+        "host_studies": out["studies"],
         "cross_backend_reading": {
             "robustness_worst_case": (
                 "按最坏情况判：任一 seed 的跨后端最大绝对偏移 1.85 mm **小于**"
