@@ -113,12 +113,17 @@ def main(argv: "list[str] | None" = None) -> int:
         loop = _load(root / "loop_result.json") or {}
         if loop:
             loop["review"] = merged["verdict"]
-            tok = 0
+            tin = tout = 0
             for ch in ("channel_a", "channel_b"):
-                u = (chans[ch].get("usage") or {})
-                tok += int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
-            loop["review_cost"] = {"calls": 2, "input_tokens": 0, "output_tokens": 0,
-                                   "tokens_total": tok}
+                tok = chans[ch].get("tokens")
+                if isinstance(tok, dict):
+                    tin += int(tok.get("input_tokens") or tok.get("prompt_tokens") or 0)
+                    tout += int(tok.get("output_tokens") or tok.get("completion_tokens") or 0)
+                elif isinstance(tok, (list, tuple)) and len(tok) >= 2:
+                    tin += int(tok[0] or 0)
+                    tout += int(tok[1] or 0)
+            loop["review_cost"] = {"calls": 2, "input_tokens": tin,
+                                   "output_tokens": tout}
             (root / "loop_result.json").write_text(
                 json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"task": task, "review": merged["verdict"]}, ensure_ascii=False))
