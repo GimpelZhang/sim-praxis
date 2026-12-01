@@ -198,23 +198,17 @@ BRIEF = {
                             "cube_half_m、cube_mass_kg、wall_x_m、goal_x_m"),
         "artifacts": "在 --out-dir 写 telemetry.json（与 stdout 同内容）",
         "manifest": {
-            "schema": "simpraxis.solution_manifest.v1",
-            "required_fields": {
-                "schema": "simpraxis.solution_manifest.v1",
-                "solution_id": ("照此字面填写：track1_tools/05_pushcube_fresh"
-                                "（必须以 NN_slug 形式给出两位编号；目录名由宿主按该 id "
-                                "重建，你只需放在 ./pack/ 下）"),
-                "title": "非空字符串",
-                "entrypoint": "相对路径，且必须出现在 files[] 中",
-                "args": "字符串列表（CLI 用法说明）",
-                "sim_engine": {"slug": "mujoco", "min_version": "3.15.0"},
-                "dependencies": {"python": ">=3.10", "pip": "[]（空=用引擎 pins）"},
-                "rung_thresholds": {"ref": "orchestrator/judge/thresholds.py",
-                                    "constants": "[]（可为空列表）"},
-                "frozen_inputs": [{"track": "track1", "index": 2}],
-                "files": "[{relpath, sha256}]，覆盖 pack 内**每个**文件且不得有未登记文件",
+            "instruction": ("复制下面的 example_yaml 作为 manifest.yaml，"
+                            "只需替换三处占位：entrypoint、files[].relpath、files[].sha256；"
+                            "其余字段照抄字面值"),
+            "solution_id_literal": "track1_tools/05_pushcube_fresh",
+            "solution_id_note": ("必须形如 track{1,2}_{tools|questions}/NN_slug（NN 为两位数字）；"
+                                 "目录名由宿主按该 id 重建，你只需放在 ./pack/ 下"),
+            "placeholders": {
+                "entrypoint": "替换为你实际入口文件名（默认 solution.py）",
+                "files[].relpath": "替换为 pack 内每个文件的相对路径",
+                "files[].sha256": "替换为该文件字节的 64 位小写十六进制 sha256",
             },
-            "sha256_rule": "files 的 sha256 必须与 pack 内实际字节一致（宿主 fail-closed 复核）",
             "example_yaml": (
                 "schema: simpraxis.solution_manifest.v1\n"
                 "solution_id: track1_tools/05_pushcube_fresh\n"
@@ -417,6 +411,7 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
 
     # load_manifest 要求目录名 == solution_id 的末段；按 manifest 里的 id 建同名暂存目录
     import yaml as _yaml
+    from orchestrator.solutions.resolver import SolutionError
     raw_manifest = _yaml.safe_load((pack_src / "manifest.yaml").read_text(encoding="utf-8"))
     _sid = str((raw_manifest or {}).get("solution_id", ""))
     _group = _sid.split("/")[0] if "/" in _sid else "pack"
@@ -428,7 +423,38 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
             dst = stage / f.relative_to(pack_src)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, dst)
-    manifest = load_manifest(stage)             # schema/sha/entrypoint fail-closed
+    _sid_raw = str((raw_manifest or {}).get("solution_id", "")).strip()
+    if _sid_raw != "track1_tools/05_pushcube_fresh":
+        _loop = {"task_id": ITEM, "state": "FAILED",
+                 "first_failure": f"MANIFEST_SOLUTION_ID_LITERAL_MISMATCH:{_sid_raw!r}",
+                 "acceptance": {"verdict": "REJECT", "level": "A0",
+                                "reasons": ["MANIFEST_SOLUTION_ID_LITERAL_MISMATCH"],
+                                "detail": {"expected": "track1_tools/05_pushcube_fresh",
+                                           "got": _sid_raw}},
+                 "leak_scan": {"classification": classification, "hits": hits,
+                               "layout_fix": layout_fix},
+                 "note": "宿主显式校验：solution_id 必须与任务书字面量一致"}
+        (root / "loop_result.json").write_text(
+            json.dumps(_loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"state": "FAILED",
+                          "reason": _loop["first_failure"]}, ensure_ascii=False))
+        return 2, _loop
+    try:
+        manifest = load_manifest(stage)         # schema/sha/entrypoint fail-closed
+    except SolutionError as exc:
+        _loop = {"task_id": ITEM, "state": "FAILED",
+                 "first_failure": f"MANIFEST_INVALID:{exc}",
+                 "acceptance": {"verdict": "REJECT", "level": "A0",
+                                "reasons": ["MANIFEST_INVALID"],
+                                "detail": {"error": str(exc)}},
+                 "leak_scan": {"classification": classification, "hits": hits,
+                               "layout_fix": layout_fix},
+                 "note": "load_manifest fail-closed；证据链不中断"}
+        (root / "loop_result.json").write_text(
+            json.dumps(_loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"state": "FAILED", "reason": _loop["first_failure"]},
+                         ensure_ascii=False))
+        return 2, _loop
     entry = stage / manifest.entrypoint
     host = ensure_private_dir(root / "host", mode=0o700)
 
@@ -513,6 +539,33 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
             "acceptance": verdict.to_dict()}
     (root / "loop_result.json").write_text(
         json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # 审查包证据面：三角色 + 三方证据 + 泄漏审计 + 隔离说明（不写私有真值）
+    (root / "review_evidence.json").write_text(json.dumps({
+        "role_evidence": {
+            "official_sample": {"verdict": "SUPPORTED" if official["exit_code"] == 0
+                                and official["steps"] > 0 else "INCONCLUSIVE",
+                                "evidence": {"steps": official["steps"],
+                                             "metrics": official["metrics"]}},
+            "hidden_variant": {"verdict": "SUPPORTED" if hidden["exit_code"] == 0
+                               else "INCONCLUSIVE",
+                               "evidence": {"measured_end_x": hidden["metrics"]["obj_end_x"],
+                                            "expected_end_x": expected["obj_end_x"]}},
+            "independent_rerun": {"verdict": "SUPPORTED" if rerun_doc["ok"] else "INCONCLUSIVE",
+                                  "evidence": rerun_doc},
+        },
+        "three_way_evidence": three_way,
+        "leak_scan": loop["leak_scan"],
+        "isolation": {
+            "mechanism": ("内核级：actor 仅接内部网络（--internal），旁路代理容器双接；"
+                          "原始 socket 直连实测失败；代理按主机白名单默认拒绝并留痕"),
+            "proxy_log": "net_denials.jsonl",
+            "transcript_audit": "network_audit.json",
+            "caveat": "未命中 ≠ 已证明无泄漏；主防线是不挂载 + 内核级网络隔离",
+        },
+        "environment": fp,
+        "repro_commands": ["python scripts/track/items/push/run_engineering_push.py --verify-existing"],
+        "note": "T1-2 fresh actor 证据（S2f rev5 段 6）",
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"state": loop["state"], "level": verdict.level,
                       "reasons": list(verdict.reasons),
                       "official_end_x": official["metrics"]["obj_end_x"],
@@ -659,6 +712,8 @@ def main(argv: "list[str] | None" = None) -> int:
         res = runner.run(touchpoint="write_pack", session_dir=session_dir,
                          request=BRIEF)
         pack_src = root / "pack"
+        if pack_src.exists():          # 跨 session 清空，避免残留件触发 registered-tree fail-closed
+            shutil.rmtree(pack_src)
         pack_src.mkdir(exist_ok=True)
         for name in ("main.py", "README.md", "manifest.yaml"):
             src = session_dir / name

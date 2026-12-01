@@ -66,3 +66,28 @@ def test_leak_classification_rules():
     hard = [{"file": "README.md", "line": 1,
              "sentinel": "embodied-ai-sim-knowledge-base"}]
     assert R._classify_leak(hard)[0] == "LEAKAGE"
+
+
+def test_manifest_contract_is_literal_copyable():
+    """HIGH-1/HIGH-2 回归：manifest 契约必须是可复制的字面模板，不是描述句。"""
+    import re
+    import yaml
+
+    mf = R.BRIEF["deliverable"]["manifest"]
+    assert {"example_yaml", "solution_id_literal", "placeholders", "instruction"} <= set(mf)
+    sid = mf["solution_id_literal"]
+    assert re.match(r"^track[12]_(?:tools|questions)/[0-9]{2}_[a-z0-9_]+$", sid), sid
+    doc = yaml.safe_load(mf["example_yaml"])
+    for key in ("schema", "solution_id", "title", "entrypoint", "args", "sim_engine",
+                "dependencies", "rung_thresholds", "frozen_inputs", "files"):
+        assert key in doc, key
+    assert doc["solution_id"] == sid
+    assert isinstance(doc["dependencies"]["pip"], list)
+    assert isinstance(doc["rung_thresholds"]["constants"], list)
+    assert isinstance(doc["args"], list) and doc["args"]
+
+
+def test_review_item_t12_variant_note_is_not_t13_text():
+    src = (REPO / "scripts/track/review_item.py").read_text(encoding="utf-8")
+    assert "质量 ×2" in src and "obj_end_x = wall_x'" in src
+    assert "box_z_final" in src  # T1-3 文案仍保留但分支化

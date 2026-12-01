@@ -68,9 +68,13 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
                    "acc_detail": acc.get("detail"),
                    "pack_files": pack.get("files"), "manifest_sha": pack.get("manifest_sha"),
                    "pack_contents": _pack_digest(wr),
-                   "hidden_variant_note": ("隐藏变体由宿主自建（块 2.0 m/1.5 kg + 球，x 偏移 5 cm，"
-                                           "异世界）；按契约只比对 box_z_final（同义物理量），"
-                                           "iterations/sim_time/x 不要求跨世界一致"),
+                   "hidden_variant_note": (
+                       ("隐藏变体由宿主自建（块 2.0 m/1.5 kg + 球，x 偏移 5 cm，异世界）；"
+                        "按契约只比对 box_z_final（同义物理量）")
+                       if item == "T1-3" else
+                       ("隐藏变体由宿主自建且不披露：立方体质量 ×2、挡块与目标盒各 +5 cm；"
+                        "期望 obj_end_x = wall_x' − cube_half，容差 rel 5%；"
+                        "须与固定步数真实步进、宿主独立复跑三者合读")),
                    "loop": {k: loop.get(k) for k in
                             ("sessions", "repairs", "assisted", "first_failure")}}
         return task, summary, "engineering"
