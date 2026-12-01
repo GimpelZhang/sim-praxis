@@ -36,3 +36,35 @@ def test_d1_brief_contract():
 def test_d1_official_hidden_discriminate():
     assert abs(D1.OFFICIAL["goal_z"] - D1.HIDDEN["goal_z"]) >= 0.01
     assert D1.OFFICIAL["cube_x"] != D1.HIDDEN["cube_x"]
+
+
+def test_review_pack_carries_host_evidence(tmp_path, monkeypatch):
+    """I-R2-01 回归：包内必须有 environment/repro_commands 与角色 study 块。"""
+    import json
+    from scripts.track.r2 import review_baseline as RV
+    monkeypatch.setenv("SIMPRAXIS_RSI_R2_ROOT", str(tmp_path / "r2"))
+    cal = tmp_path / "r2" / "evidence" / "calibration"
+    (cal / "precheck").mkdir(parents=True)
+    study = {
+        "environment": {"engine": "genesis", "backend": "cpu"},
+        "studies": {"study:dr_effect": {"verdict": "SUPPORTED",
+                                        "conditions": {"nominal": {"dist_mean_m": 0.0586}}},
+                    "study:dr_extrapolation": {"verdict": "SUPPORTED", "rel_err": 0.02}},
+        "independent_rerun": {"ok": True, "n_diffs": 0}}
+    (cal / "precheck" / "D3_study.json").write_text(json.dumps(study), encoding="utf-8")
+    root = tmp_path / "D3"
+    (root / "pack").mkdir(parents=True)
+    (root / "pack" / "report.md").write_text("# r\n", encoding="utf-8")
+    (root / "pack" / "response.json").write_text(json.dumps(
+        {"subquestions": [], "boundaries": "b"}), encoding="utf-8")
+    (root / "loop_result.json").write_text(json.dumps(
+        {"claims": [{"role": "dr_effect", "verdict": "SUPPORTED",
+                     "evidence": {"report_sha256": "x", "estimate": None, "ci": None}},
+                    {"role": "dr_extrapolation", "verdict": "SUPPORTED",
+                     "evidence": {"report_sha256": "x", "estimate": 0.02, "ci": [0, 0.04]}}]}),
+        encoding="utf-8")
+    task, public, evidence = RV.build("D3", root)
+    assert evidence["environment"]["engine"] == "genesis"
+    assert evidence["repro_commands"]
+    assert evidence["role_evidence"]["dr_effect"]["evidence"]["study_block"]
+    assert evidence["host_study"]["study:dr_effect"]["verdict"] == "SUPPORTED"
