@@ -358,23 +358,30 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
             i, o = _usage_tokens(u)
             usage["input_tokens"] += i
             usage["output_tokens"] += o
-            resp = res.get("response") or {}
-            report = sess / "report.md"
-            actor_sha = hashlib.sha256(report.read_bytes()).hexdigest() \
-                if report.is_file() else ""
-            claims, nc = _host_claims(task, study, study_sha, actor_sha)
-            ev = A.question_evidence(task_id=task,
-                                     subquestions=resp.get("subquestions") or [],
-                                     claims=claims,
-                                     boundaries=str(resp.get("boundaries") or ""))
-            ev["negative_control"] = nc
-            verdict = A.accept_question(ev, require_negative_control=True,
-                                        required_claim_roles=list(spec["role_keys"]))
-            report_text = report.read_text(encoding="utf-8", errors="ignore") \
-                if report.is_file() else ""
-            refs = _answer_ref_problems(resp, report_text)
-            if refs and verdict.accepted:
-                verdict = A.Verdict("REJECT", verdict.level, tuple(refs), {})
+            try:
+                resp = res.get("response") or {}
+                report = sess / "report.md"
+                actor_sha = hashlib.sha256(report.read_bytes()).hexdigest() \
+                    if report.is_file() else ""
+                claims, nc = _host_claims(task, study, study_sha, actor_sha)
+                ev = A.question_evidence(task_id=task,
+                                         subquestions=resp.get("subquestions") or [],
+                                         claims=claims,
+                                         boundaries=str(resp.get("boundaries") or ""))
+                ev["negative_control"] = nc
+                verdict = A.accept_question(ev, require_negative_control=True,
+                                            required_claim_roles=list(spec["role_keys"]))
+                report_text = report.read_text(encoding="utf-8", errors="ignore") \
+                    if report.is_file() else ""
+                refs = _answer_ref_problems(resp, report_text)
+                if refs and verdict.accepted:
+                    verdict = A.Verdict("REJECT", verdict.level, tuple(refs), {})
+            except Exception as exc:                       # noqa: BLE001
+                hard_error = f"ACCEPTANCE_EXCEPTION:{type(exc).__name__}:{exc}"
+                first_state = first_state or "FAILED"
+                first_class = "instrument"
+                first_failure = first_failure or hard_error
+                break
             state = "DONE" if verdict.accepted else "FAILED"
             if first_state is None:
                 first_state = state
