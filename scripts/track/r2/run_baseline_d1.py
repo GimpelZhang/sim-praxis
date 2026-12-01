@@ -279,6 +279,12 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
         p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
                      encoding="utf-8")
         raw.append({"path": str(p), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()})
+    for tag, shimdoc in (("official", shim1), ("hidden", shim_h)):
+        p = raw_dir / f"shim_{tag}.json"
+        p.write_text(json.dumps(shimdoc, ensure_ascii=False, indent=2) + "\n",
+                     encoding="utf-8")
+        raw.append({"path": str(p), "kind": "host_shim",
+                    "sha256": hashlib.sha256(p.read_bytes()).hexdigest()})
     ev = A.engineering_evidence(
         task_id=TASK,
         official={"exit_code": 0, "steps": int(off1.get("steps") or 0),
