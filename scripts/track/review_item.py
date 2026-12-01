@@ -79,6 +79,7 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
         "T2-3": "软体仿真 pipeline（形变真实性 / 实时性）",
         "T2-4": "千台数字孪生（分布式架构 / 状态同步）",
         "T1-5": "RoboCasa 官方环境复现",
+        "T2-5": "厨房倒水：流体动力学（SPH/PBD）引入与刚体耦合",
     }
     task = {"task_id": item, "title": titles.get(item, item)}
     summary = {"deliverable": "答案报告 report.md + 宿主实证 tactile_study.json",
@@ -106,10 +107,10 @@ def evidence_for(item: str, wr: Path) -> dict:
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="Track 交付件双审")
     ap.add_argument("--item", required=True,
-                    choices=("T1-3", "T2-6", "T2-3", "T1-5", "T2-4"))
+                    choices=("T1-3", "T2-6", "T2-3", "T1-5", "T2-4", "T2-5"))
     ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
     ap.add_argument("--root", default="", help="证据根覆盖（S2f 用 rsi_s2f/evidence/<item>）")
-    ap.add_argument("--namespace", default="s2e", choices=("s2e", "s2f"))
+    ap.add_argument("--namespace", default="s2e", choices=("s2e", "s2f", "s2g"))
     ap.add_argument("--batch", default="", help="覆盖批次 id（如仪器修复补审批次）")
     args = ap.parse_args(argv)
     wr = Path(args.root) if args.root else (rsi_s2e_first_batch_dir() / args.item)
@@ -137,8 +138,14 @@ def main(argv: "list[str] | None" = None) -> int:
                                    channel_b=chans["channel_b"])
     else:
         from orchestrator.gateway.quota_ledger import (RSI_S2F_NAMESPACE,
+                                                       RSI_S2G_NAMESPACE,
                                                        billing_context as _bc)
-        if args.namespace == "s2f":
+        if args.namespace == "s2g":
+            seg = 2                     # S2g 段 2 = s2g_review（帽 16）
+            ns, batch, task, cap = (RSI_S2G_NAMESPACE,
+                                    args.batch or "s2g-review", seg, 16)
+            ledger = QuotaLedger.rsi_s2g()
+        elif args.namespace == "s2f":
             seg = {"T2-6": 1, "T2-3": 2, "T1-5": 3, "T2-4": 4}.get(args.item, 1)
             caps = {1: 8, 2: 4, 3: 8, 4: 4}
             ns, batch, task, cap = (RSI_S2F_NAMESPACE,

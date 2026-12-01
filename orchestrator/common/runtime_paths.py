@@ -2796,3 +2796,117 @@ def assert_rsi_s2f_roots_isolated() -> None:
         message=(f"RSI-S2f 根必须与封存期根及 R0…S2e 族根互异且互不嵌套（解析后）："
                  f"rsi_s2f={rsi_s2f_root().resolve(strict=False)} "
                  f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
+
+
+# ---------------------------------------------------------------------------
+# RSI-S2g（2026-12-01）：T2-5 流体**独立新预注册**（S2g/fluid 子战役）；
+# 命名空间 2916。与 S2e/S2f 两轮**互不继承**：新问题实例、新对照、新判据、
+# 新预算、新停止条件；Task8 的 85% 入杯率目标与 8 轮修复帽一律不进入本战役。
+# 子目录：
+#   quota/{ledger.jsonl,counters.json,approvals/,gateway_state/} —— 网关面账
+#   prereg/{rules,campaign}  —— S2g 两份 LOCK（与 S2e/S2f LOCK 根互异，旧件只读）
+#   evidence/   研究证据根（流体可行性、耦合实证、答案报告）
+#   sessions/   会话账（双面记账的会话面）
+#   studies/    宿主实证 study JSON（fluid_study 等）
+#   briefs/ review/ closeout/
+# ---------------------------------------------------------------------------
+
+_RSI_S2G_ROOT_ENV = "SIMPRAXIS_RSI_S2G_ROOT"
+
+_RSI_S2G_SUBDIRS = frozenset({
+    "quota", "quota/approvals", "quota/gateway_state",
+    "prereg", "prereg/rules", "prereg/campaign",
+    "evidence", "sessions", "studies", "briefs", "review", "closeout",
+})
+
+
+def rsi_s2g_root() -> Path:
+    """RSI-S2g 根：显式 env 优先；否则 ``$DATA_ROOT/rsi_s2g``。"""
+    root = os.environ.get(_RSI_S2G_ROOT_ENV)
+    if root:
+        return Path(root)
+    return Path(DEFAULT_DATA_ROOT) / "rsi_s2g"
+
+
+def _s2g_dir(name: str) -> Path:
+    if name not in _RSI_S2G_SUBDIRS:
+        raise ValueError(f"未知 RSI-S2g 子目录：{name!r}")
+    return ensure_private_dir(rsi_s2g_root() / name)
+
+
+def rsi_s2g_quota_dir() -> Path:
+    return _s2g_dir("quota")
+
+
+def rsi_s2g_ledger_path() -> Path:
+    return rsi_s2g_quota_dir() / "ledger.jsonl"
+
+
+def rsi_s2g_counters_path() -> Path:
+    return rsi_s2g_quota_dir() / "counters.json"
+
+
+def rsi_s2g_approvals_dir() -> Path:
+    return _s2g_dir("quota/approvals")
+
+
+def rsi_s2g_gateway_state_dir() -> Path:
+    return _s2g_dir("quota/gateway_state")
+
+
+def rsi_s2g_gateway_state_path() -> Path:
+    return rsi_s2g_gateway_state_dir() / "gateway_state.json"
+
+
+def rsi_s2g_rules_prereg_dir() -> Path:
+    return _s2g_dir("prereg/rules")
+
+
+def rsi_s2g_campaign_prereg_dir() -> Path:
+    return _s2g_dir("prereg/campaign")
+
+
+def rsi_s2g_evidence_root() -> Path:
+    return _s2g_dir("evidence")
+
+
+def rsi_s2g_sessions_dir() -> Path:
+    return _s2g_dir("sessions")
+
+
+def rsi_s2g_studies_dir() -> Path:
+    return _s2g_dir("studies")
+
+
+def rsi_s2g_briefs_dir() -> Path:
+    return _s2g_dir("briefs")
+
+
+def rsi_s2g_review_dir() -> Path:
+    return _s2g_dir("review")
+
+
+def rsi_s2g_closeout_dir() -> Path:
+    return _s2g_dir("closeout")
+
+
+def assert_rsi_s2g_roots_isolated() -> None:
+    """RSI-S2g 根与封存期根、R0…S2f 族根互异且互不嵌套（写前 fail-fast）。"""
+    protected = rsi_r1n_protected_write_roots()
+    roots = dict(protected)
+    roots["rsi_r1n"] = rsi_r1n_root()
+    roots["rsi_s0"] = rsi_s0_root()
+    roots["rsi_s1"] = rsi_s1_root()
+    roots["rsi_s2"] = rsi_s2_root()
+    roots["rsi_s2b"] = rsi_s2b_root()
+    roots["rsi_s2c"] = rsi_s2c_root()
+    roots["rsi_s2d"] = rsi_s2d_root()
+    roots["rsi_s2e"] = rsi_s2e_root()
+    roots["rsi_s2f"] = rsi_s2f_root()
+    _assert_roots_isolated(
+        rsi_s2g_root(),
+        tuple(roots.values()),
+        label=_RSI_S2G_ROOT_ENV,
+        message=(f"RSI-S2g 根必须与封存期根及 R0…S2f 族根互异且互不嵌套（解析后）："
+                 f"rsi_s2g={rsi_s2g_root().resolve(strict=False)} "
+                 f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
