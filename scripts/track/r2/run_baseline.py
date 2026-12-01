@@ -270,7 +270,13 @@ def _answer_ref_problems(resp: dict, report_text: str) -> "list[str]":
 
 
 def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
-    LOCK.assert_before_paid_session()
+    lock_rep = LOCK.assert_before_paid_session()
+    lock_sha = lock_rep.get("rules_sha256")
+    try:
+        lock_rev = json.loads((LOCK.rsi_r2_baseline_prereg_dir() / "lock.json")
+                              .read_text(encoding="utf-8")).get("rev")
+    except (OSError, ValueError):
+        lock_rev = None
     frozen = int(LOCK.BASELINE_PROTOCOL["max_repairs"])
     if max_repairs > frozen:
         print(json.dumps({"task": task, "refused": "MAX_REPAIRS_EXCEEDS_LOCK",
@@ -419,6 +425,8 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
         "leak_scan": "CLEAN" if not leak else "HITS",
         "leak_hits": leak[:20],
         "instrument_defects": ([hard_error] if hard_error else []),
+        "rules_sha256": lock_sha,
+        "lock_rev": lock_rev,
         "acceptance": verdict.to_dict() if verdict else None,
         "claims": claims if verdict else [],
         "proxy_log": str(proxy_log),

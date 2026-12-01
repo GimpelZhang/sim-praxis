@@ -317,7 +317,13 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
 
 
 def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
-    LOCK.assert_before_paid_session()
+    lock_rep = LOCK.assert_before_paid_session()
+    lock_sha = lock_rep.get("rules_sha256")
+    try:
+        lock_rev = json.loads((LOCK.rsi_r2_baseline_prereg_dir() / "lock.json")
+                              .read_text(encoding="utf-8")).get("rev")
+    except (OSError, ValueError):
+        lock_rev = None
     frozen = int(LOCK.BASELINE_PROTOCOL["max_repairs"])
     if max_repairs > frozen:
         print(json.dumps({"refused": "MAX_REPAIRS_EXCEEDS_LOCK",
@@ -416,6 +422,13 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
         import subprocess
         subprocess.run(["docker", "network", "rm", network], capture_output=True)
     leak = TS.scan_workspace_markers(root / "sessions")
+    if hard_error:
+        inst = [hard_error]
+    else:
+        inst = []
+        for pr in ((verify or {}).get("problems") or []):
+            if str(pr).startswith(("RUN_ERROR", "SHIM_")):
+                inst.append(str(pr))
     loop = {"schema": "simpraxis.rsi_r2.baseline_item.v1", "task_id": TASK,
             "state": final_state,
             "first_attempt_state": first_state or "FAILED", "final_state": final_state,
@@ -431,7 +444,9 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
             "independent_rerun": {"ok": bool((verify or {}).get("rerun_diffs") == 0),
                                   "n_diffs": (verify or {}).get("rerun_diffs")},
             "leak_scan": "CLEAN" if not leak else "HITS", "leak_hits": leak[:20],
-            "instrument_defects": ([hard_error] if hard_error else []),
+            "instrument_defects": inst,
+            "rules_sha256": lock_sha,
+            "lock_rev": lock_rev,
             "verification": verify,
             "proxy_log": str(proxy_log)}
     (root / "loop_result.json").write_text(

@@ -78,7 +78,8 @@ def _fake_install(monkeypatch, tmp_path: Path):
                                                    "band": 0.05}},
             "independent_rerun": {"ok": True, "n_diffs": 0}})
     monkeypatch.setattr(RB, "LOCK", type("L", (), {
-        "assert_before_paid_session": staticmethod(lambda: {}),
+        "assert_before_paid_session": staticmethod(lambda: {"rules_sha256": "x"}),
+        "rsi_r2_baseline_prereg_dir": staticmethod(lambda: tmp_path / "prereg"),
         "BASELINE_PROTOCOL": {"max_repairs": 2}}))
     monkeypatch.setattr(RB, "ensure_private_dir",
                         lambda p, mode=0o700: (Path(p).mkdir(parents=True, exist_ok=True),
