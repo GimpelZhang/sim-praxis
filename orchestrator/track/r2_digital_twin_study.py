@@ -166,10 +166,10 @@ def judge(study: dict, *, counts=COUNTS, reps: int = REPS) -> dict:
     }
 
 
-def independent_rerun(*, first: dict) -> dict:
+def independent_rerun(*, first: dict, steps: int = STEPS) -> dict:
     """独立复跑：同 seed 的单实例确定性量与 NC 逐值一致（计时量不参与）。"""
-    ref_a = _standalone(0)
-    ref_b = _standalone(0)
+    ref_a = _standalone(0, steps)
+    ref_b = _standalone(0, steps)
     diffs = 0 if (ref_a["qpos"] == ref_b["qpos"]
                   and ref_a["hash"] == ref_b["hash"]) else 1
     nc_b = _perturb_check(ref_b["qpos"])
@@ -183,7 +183,7 @@ def full_study(*, reps: int = REPS, counts=COUNTS, steps: int = STEPS) -> dict:
     out = judge(run_once(reps=reps, counts=counts, steps=steps), counts=counts,
                 reps=reps)
     out["independent_rerun"] = independent_rerun(first=out["studies"][
-        "study:sync_protocol_nc"])
+        "study:sync_protocol_nc"], steps=steps)
     return out
 
 

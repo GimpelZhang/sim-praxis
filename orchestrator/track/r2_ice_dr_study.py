@@ -200,13 +200,15 @@ def judge(study: dict) -> dict:
     }
 
 
-def independent_rerun(*, first: dict) -> dict:
+def independent_rerun(*, first: dict, params: "dict | None" = None) -> dict:
     """独立复跑：重跑 seed 0 的全部 μ，逐值比对 nominal/oil（1e-9）。"""
-    rows = {float(r["mu"]): r for r in _seed_rows(0)}
+    rows = {float(r["mu"]): r for r in _seed_rows(0, params)}
     conds = first["studies"]["study:dr_effect"]["conditions"]
+    p = params or {}
     diffs = 0
     checked = {}
-    for key, mu in (("nominal", MU_NOMINAL), ("oil", MU_OIL)):
+    for key, mu in (("nominal", p.get("mu_nominal", MU_NOMINAL)),
+                    ("oil", p.get("mu_oil", MU_OIL))):
         first_seed0 = next(r for r in conds[key]["rows"] if int(r["seed"]) == 0)
         a, b = float(rows[mu]["dist_m"]), float(first_seed0["dist_m"])
         checked[key] = {"rerun": a, "first": b}
@@ -217,7 +219,7 @@ def independent_rerun(*, first: dict) -> dict:
 
 def full_study(params: "dict | None" = None) -> dict:
     out = judge(run_once(params))
-    out["independent_rerun"] = independent_rerun(first=out)
+    out["independent_rerun"] = independent_rerun(first=out, params=params)
     return out
 
 

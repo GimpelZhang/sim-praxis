@@ -157,9 +157,10 @@ def judge(study: dict) -> dict:
     }
 
 
-def independent_rerun(*, first: dict) -> dict:
-    a = _run_block(height=H_LOW, seed=0)
-    b = _run_block(height=H_HIGH, seed=0)
+def independent_rerun(*, first: dict, plan: "tuple | None" = None) -> dict:
+    plan_map = dict(plan or _PLAN)
+    a = _run_block(height=plan_map["low"], seed=0)
+    b = _run_block(height=plan_map["high"], seed=0)
     fa = first["blocks"]["low"][0]
     fb = first["blocks"]["high"][0]
     diffs = 0
@@ -174,7 +175,7 @@ def full_study(*, nb: int = NB, plan: "tuple | None" = None) -> dict:
     raw = run_study(nb=nb, plan=plan)
     out = judge(raw)
     out["raw_blocks"] = raw["blocks"]
-    out["independent_rerun"] = independent_rerun(first=raw)
+    out["independent_rerun"] = independent_rerun(first=raw, plan=plan)
     return out
 
 

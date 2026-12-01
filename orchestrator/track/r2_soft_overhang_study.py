@@ -219,8 +219,8 @@ def judge(study: "dict[str, Any]") -> "dict[str, Any]":
 
 
 def independent_rerun(first: "dict[str, Any]", *, nb: int = NB,
-                      steps: int = STEPS) -> dict:
-    rerun = run_study(nb=nb, steps=steps)
+                      steps: int = STEPS, plan: "tuple | None" = None) -> dict:
+    rerun = run_study(nb=nb, steps=steps, plan=plan)
     diffs = compared = 0
     for key in CONDITIONS:
         for a, b in zip(first["blocks"][key], rerun["blocks"][key]):
@@ -237,7 +237,8 @@ def full_study(*, nb: int = NB, steps: int = STEPS, rerun: bool = True,
     out = judge(raw)
     out["raw_blocks"] = raw["blocks"]
     if rerun:
-        out["independent_rerun"] = independent_rerun(raw, nb=nb, steps=steps)
+        out["independent_rerun"] = independent_rerun(raw, nb=nb, steps=steps,
+                                                     plan=plan)
     return out
 
 
