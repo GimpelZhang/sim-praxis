@@ -56,7 +56,7 @@ class TrackContainer:
     def __init__(self, *, name: str, project_root: Path, image: str = IMAGE,
                  claude_bin: Path | None = None, network: str = "host",
                  extra_env: "Mapping[str, str] | None" = None,
-                 install_apt_proxy: bool = True) -> None:
+                 install_apt_proxy: bool = True, gpus: bool = False) -> None:
         self.name = name
         self.project_root = ensure_private_dir(Path(project_root), mode=0o700)
         os.chmod(self.project_root, 0o777)   # 容器 runner(1000) 需可写
@@ -64,16 +64,20 @@ class TrackContainer:
         self.network = network               # 隔离轮次用 "none"（依赖宿主预装）
         self.extra_env = dict(extra_env or {})   # 如白名单代理的 HTTPS_PROXY
         self.install_apt_proxy = bool(install_apt_proxy)
+        self.gpus = bool(gpus)               # R2 D1：ManiSkill/SAPIEN 需 Vulkan ← --gpus all
         self.claude_bin = Path(claude_bin or CLAUDE_BIN)
         self.started = False
 
     def up(self) -> "TrackContainer":
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
-        cmd = ["docker", "run", "-d", "--name", self.name, "--network", self.network,
+        cmd = ["docker", "run", "-d", "--name", self.name, "--network", self.network]
+        if self.gpus:
+            cmd.extend(["--gpus", "all"])
+        cmd.extend([
                "--entrypoint", "sleep", "--user", "1000:1000",
                "-v", f"{self.claude_bin.resolve()}:/opt/claude:ro",
                "-v", f"{self.project_root}:/work", "-w", "/work",
-               "-e", "HOME=/home/runner", "-e", "LANG=C.UTF-8"]
+               "-e", "HOME=/home/runner", "-e", "LANG=C.UTF-8"])
         for name in _ENV_KEEP:
             if os.environ.get(name):
                 cmd.extend(["-e", name])

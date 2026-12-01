@@ -64,7 +64,7 @@ TASK_POOL: "tuple[dict[str, Any], ...]" = (
     {"id": "D8", "name": "fluid_new_scene", "kind": "question",
      "engine": "genesis", "backup": True,
      "new_instance": "新场景；不继承 Task8/S2g 证据与目标",
-     "roles": ("fluid_dynamics", "rigid_fluid_coupling", "boundary")},
+     "roles": ("fluid_dynamics", "front_scaling", "boundary")},
 )
 
 #: 每个 Track 2 任务必须带亚阈阴性对照（S2d/S2f/S2g 口径）。

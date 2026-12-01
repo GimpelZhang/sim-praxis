@@ -47,6 +47,14 @@ FROZEN_MODULES = (
     "scripts/track/items/push/run_engineering_push.py",
     "scripts/track/run_fluid.py",
     "scripts/track/run_soft.py",
+    "scripts/track/r2/run_baseline.py",
+    "scripts/track/r2/run_baseline_d1.py",
+    "scripts/track/r2/review_baseline.py",
+    "scripts/track/r2/selftest_isolation.py",
+    "orchestrator/track/r2_digital_twin_study.py",
+    "orchestrator/track/r2_ice_dr_study.py",
+    "orchestrator/track/r2_soft_overhang_study.py",
+    "orchestrator/track/r2_fluid_scaling_study.py",
 )
 
 PROTECTED_KERNEL = (

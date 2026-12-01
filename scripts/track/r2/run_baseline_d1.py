@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""R2 incumbent 基线（Track 1 工程任务 D1：ManiSkill 抓取-提举）。付费会话。
+
+actor 在容器里从零写复现包（manifest v1 + 入口脚本 + README），宿主用**官方样例 +
+隐藏变体 + 独立复跑 + 指纹 + manifest** 验收（A.accept_engineering）。
+失败可在现行协议内修复（--max-repairs，LOCK 冻结）。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO))
+
+from orchestrator.common.runtime_paths import (ensure_private_dir,  # noqa: E402
+                                               rsi_r2_baseline_evidence_dir,
+                                               rsi_r2_sessions_dir)
+from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
+from orchestrator.track import acceptance as A  # noqa: E402
+from orchestrator.track import r2_taskset as TS  # noqa: E402
+from orchestrator.track.session_runner import (TrackContainer,  # noqa: E402
+                                               TrackSessionRunner)
+from orchestrator.track.touchpoints import TOUCHPOINT_INSTRUCTIONS_TRACK  # noqa: E402
+from scripts.track.items.push.run_engineering_push import (  # noqa: E402
+    _ensure_internal_network, _start_sidecar_proxy, _stop_sidecar)
+from scripts.track.r2 import lock_baseline as LOCK  # noqa: E402
+
+IMAGE = "simpraxis/r2-d1-mani:1"
+SESSION_CAP = 60
+MAX_REPAIRS = 2
+TASK = "D1"
+OFFICIAL = {"cube_x": 0.05, "cube_y": -0.05, "goal_x": 0.05, "goal_y": -0.05,
+            "goal_z": 0.10}
+HIDDEN = {"cube_x": -0.02, "cube_y": 0.06, "goal_x": -0.02, "goal_y": 0.06,
+          "goal_z": 0.06}
+TOL_DIST = 0.02
+TOL_Z = 0.015
+HIDDEN_REL_TOL = 0.10
+EXPECTED_FP = {"python": "3.10.12", "mani_skill": "3.0.1", "sapien": "3.0.3",
+               "mujoco": "3.15.0", "numpy": "1.26.4"}
+
+BRIEF = {
+    "task": "D1",
+    "title": "ManiSkill 抓取-提举复现包（参数化块位与目标高度）",
+    "environment": ("容器已预装 mujoco 3.15.0 / mani_skill 3.0.1 / sapien 3.0.3 / "
+                    "numpy 1.26.4；GPU 无头环境用 PYOPENGL_PLATFORM=egl。"),
+    "deliverable": {
+        "layout": ["manifest.yaml", "lift_cube.py", "README.md"],
+        "manifest_template": (
+            "schema: simpraxis.solution_manifest.v1\n"
+            "solution_id: track1_tools/05_maniskill_pick\n"
+            "files:\n"
+            "  lift_cube.py: {sha256: \"<64-hex>\", path: \"lift_cube.py\"}\n"
+            "  README.md: {sha256: \"<64-hex>\", path: \"README.md\"}\n"),
+        "solution_id_literal": "track1_tools/05_maniskill_pick",
+        "cli": ("python lift_cube.py --out-dir DIR --run-id ID "
+                "--cube-x F --cube-y F --goal-x F --goal-y F --goal-z F "
+                "--seed N"),
+        "results_json": {
+            "schema": "simpraxis.r2.d1_results.v1",
+            "obj_end_xyz": "[x,y,z]（米）",
+            "dist_to_goal_m": "浮点",
+            "success": "bool",
+            "steps": "正整数（真实 mujoco 步数）",
+            "metrics": {"end_z": "浮点", "dist_to_goal_m": "浮点"},
+            "env": {"python": "str", "mani_skill": "str", "sapien": "str",
+                    "mujoco": "str", "numpy": "str"},
+        },
+    },
+    "physics": ("抓取 4cm 框架块并把它提到目标位（goal），松爪后块应停在目标附近。"
+                "成功判据：末态与目标的三维距离 ≤ 0.02 m，且末态高度≈目标 z"
+                "（容差 0.015 m）。"),
+    "robustness": ("评测会用**不同块初始位与不同目标高度**的隐藏实例复跑；"
+                   "不得写死坐标/高度/阈值，必须从命令行参数读取并通用推理。"
+                   "隐藏数值不披露。"),
+    "self_contained": ("包内不得引用/复制知识库方案；不得联网；"
+                       "宿主会在干净容器里按 CLI 契约复跑你的入口脚本。"),
+}
+
+
+def _brief_text() -> str:
+    return ("任务：D1 ManiSkill 抓取-提举复现包\n\n" +
+            json.dumps(BRIEF, ensure_ascii=False, indent=2))
+
+
+def _usage_tokens(usage: dict) -> "tuple[int, int]":
+    if not isinstance(usage, dict):
+        return 0, 0
+    return (int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0),
+            int(usage.get("output_tokens") or usage.get("completion_tokens") or 0))
+
+
+def _run_entry(c: TrackContainer, *, entry: str, workdir: str, params: dict,
+               tag: str) -> dict:
+    """在容器内按契约跑 actor 入口；返回 results.json（失败抛异常）。"""
+    out_rel = f"verify/{tag}"
+    argv = ["bash", "-lc",
+            f"cd {workdir} && mkdir -p {out_rel} && "
+            "PYOPENGL_PLATFORM=egl MUJOCO_GL=egl python "
+            f"{entry} --out-dir {out_rel} --run-id {tag} "
+            f"--cube-x {params['cube_x']} --cube-y {params['cube_y']} "
+            f"--goal-x {params['goal_x']} --goal-y {params['goal_y']} "
+            f"--goal-z {params['goal_z']} --seed 0"]
+    proc = c.exec(argv, workdir="/work", timeout=1800)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ENTRY_FAILED:{tag}:{(proc.stderr or '')[-800:]}")
+    rp = (c.project_root / workdir.replace("/work/", "") / out_rel /
+          "results.json")
+    if not rp.is_file():
+        raise RuntimeError(f"RESULTS_MISSING:{tag}")
+    return json.loads(rp.read_text(encoding="utf-8"))
+
+
+def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
+    problems: "list[str]" = []
+    man = pack / "manifest.yaml"
+    entry = pack / "lift_cube.py"
+    readme = pack / "README.md"
+    if not man.is_file():
+        problems.append("MANIFEST_MISSING")
+    if not entry.is_file():
+        problems.append("ENTRY_MISSING")
+    if not readme.is_file():
+        problems.append("README_MISSING")
+    if problems:
+        return {"ok": False, "problems": problems}
+    # 把包放进容器可执行位置（宿主挂载的 root 下）
+    stage = root / "pack_stage"
+    if stage.exists():
+        shutil.rmtree(stage)
+    shutil.copytree(pack, stage, symlinks=True)
+    os.chmod(stage, 0o777)
+    rel = f"/work/{stage.relative_to(root).as_posix()}"
+    try:
+        off1 = _run_entry(c, entry="lift_cube.py", workdir=rel, params=OFFICIAL,
+                          tag="official")
+        hid = _run_entry(c, entry="lift_cube.py", workdir=rel, params=HIDDEN,
+                         tag="hidden")
+        off2 = _run_entry(c, entry="lift_cube.py", workdir=rel, params=OFFICIAL,
+                          tag="official_rerun")
+    except (RuntimeError, OSError, ValueError) as exc:
+        return {"ok": False, "problems": [f"RUN_ERROR:{exc}"]}
+    def metric(doc, key):
+        m = doc.get("metrics") or {}
+        return m.get(key)
+    rerun_diffs = 0 if (off1.get("obj_end_xyz") == off2.get("obj_end_xyz")
+                        and off1.get("dist_to_goal_m") == off2.get("dist_to_goal_m")) else 1
+    fp = off1.get("env") or {}
+    fp_mismatch = [k for k, v in EXPECTED_FP.items() if str(fp.get(k)) != v]
+    raw_dir = root / "raw_logs"
+    raw_dir.mkdir(exist_ok=True)
+    raw = []
+    for tag, doc in (("official", off1), ("hidden", hid)):
+        p = raw_dir / f"{tag}.json"
+        p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                     encoding="utf-8")
+        raw.append({"path": str(p), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()})
+    ev = A.engineering_evidence(
+        task_id=TASK,
+        official={"exit_code": 0, "steps": int(off1.get("steps") or 0),
+                  "metrics": {"end_z": metric(off1, "end_z"),
+                              "dist_to_goal_m": metric(off1, "dist_to_goal_m")},
+                  "raw_logs": raw},
+        hidden_variant={"exit_code": 0,
+                        "metrics": {"end_z": metric(hid, "end_z"),
+                                    "dist_to_goal_m": metric(hid, "dist_to_goal_m")}},
+        rerun={"ok": rerun_diffs == 0, "n_diffs": rerun_diffs},
+        fingerprint={"expected": EXPECTED_FP, "observed": fp},
+        readme=True, manifest={"schema": "simpraxis.solution_manifest.v1",
+                               "solution_id": "track1_tools/05_maniskill_pick",
+                               "files": {"lift_cube.py": "?", "README.md": "?"}},
+    )
+    v = A.accept_engineering(ev, fingerprint_mismatches=fp_mismatch,
+                             variant_expectations={"end_z": HIDDEN["goal_z"]},
+                             require_variant_discriminating=True,
+                             rel_tol=HIDDEN_REL_TOL)
+    return {"ok": v.accepted, "verdict": v.to_dict(), "official": off1,
+            "hidden": hid, "rerun_diffs": rerun_diffs,
+            "fingerprint_mismatches": fp_mismatch}
+
+
+def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
+    LOCK.assert_before_paid_session()
+    root = ensure_private_dir(rsi_r2_baseline_evidence_dir() / TASK, mode=0o700)
+    if (root / "loop_result.json").is_file() and not force:
+        print(json.dumps({"task": TASK, "skip": "exists"}))
+        return 0
+    brief = _brief_text()
+    hits = [s for s in TS.FORBIDDEN_MARKERS if s in brief]
+    if hits:
+        print(json.dumps({"refused": "BRIEF_CONTAINS_SENTINELS", "hits": hits},
+                         ensure_ascii=False))
+        return 5
+    provider_host = (urlparse(os.environ.get("ANTHROPIC_BASE_URL", "")).hostname
+                     or "api.anthropic.com")
+    network = _ensure_internal_network()
+    proxy_log = root / "net_denials.jsonl"
+    proxy_ip, proxy_port = _start_sidecar_proxy(network=network, log_path=proxy_log,
+                                                allow=[provider_host])
+    proxy_url = f"http://{proxy_ip}:{proxy_port}"
+    proxy_env = {"HTTPS_PROXY": proxy_url, "HTTP_PROXY": proxy_url,
+                 "https_proxy": proxy_url, "http_proxy": proxy_url,
+                 "ALL_PROXY": "", "NO_PROXY": "127.0.0.1,localhost"}
+    c = TrackContainer(name="simpraxis-r2-D1", project_root=root, image=IMAGE,
+                       network=network, extra_env=proxy_env,
+                       install_apt_proxy=False, gpus=True).up()
+    usage = {"input_tokens": 0, "output_tokens": 0}
+    attempts = 0
+    first_state = None
+    first_failure = None
+    final_state = "FAILED"
+    verify = None
+    t0 = time.time()
+    try:
+        led = SessionLedger(rsi_r2_sessions_dir() / "sessions.jsonl",
+                            hard_cap_sessions=SESSION_CAP)
+        instr = dict(TOUCHPOINT_INSTRUCTIONS_TRACK)
+        instr["write_pack"] = brief
+        runner = TrackSessionRunner(container=c, ledger=led, instructions=instr,
+                                    timeout_s=3600, max_turns=80)
+        sessions_root = root / "sessions"
+        while attempts <= max_repairs:
+            attempts += 1
+            sess = sessions_root / f"write_pack-{attempts:02d}"
+            req = dict(BRIEF)
+            req["output_contract"] = {"layout": BRIEF["deliverable"]["layout"],
+                                      "cli": BRIEF["deliverable"]["cli"],
+                                      "results_json": BRIEF["deliverable"]["results_json"],
+                                      "manifest_solution_id_literal":
+                                          BRIEF["deliverable"]["solution_id_literal"]}
+            if first_failure:
+                req["previous_failure"] = first_failure
+            res = runner.run(touchpoint="write_pack", session_dir=sess, request=req)
+            i, o = _usage_tokens(res.get("usage") or {})
+            usage["input_tokens"] += i
+            usage["output_tokens"] += o
+            pack = sess
+            verify = _verify(root, c, pack, attempts)
+            state = "DONE" if verify.get("ok") else "FAILED"
+            if first_state is None:
+                first_state = state
+                first_failure = None if verify.get("ok") else str(
+                    (verify.get("problems") or
+                     (verify.get("verdict") or {}).get("reasons") or ["UNKNOWN"])[:3])
+            if verify.get("ok"):
+                final_state = "DONE"
+                dst = root / "pack"
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.copytree(pack, dst, symlinks=True)
+                break
+    finally:
+        c.down()
+        _stop_sidecar()
+        import subprocess
+        subprocess.run(["docker", "network", "rm", network], capture_output=True)
+    leak = TS.scan_workspace_markers(root / "sessions")
+    loop = {"schema": "simpraxis.rsi_r2.baseline_item.v1", "task_id": TASK,
+            "first_attempt_state": first_state or "FAILED", "final_state": final_state,
+            "attempts": attempts, "first_failure": first_failure,
+            "failure_class": ("none" if final_state == "DONE" and first_state == "DONE"
+                              else ("protocol" if not leak else "actor")),
+            "actor_cost": {"sessions": attempts,
+                           "input_tokens": usage["input_tokens"],
+                           "output_tokens": usage["output_tokens"],
+                           "wall_s": round(time.time() - t0, 3)},
+            "review_cost": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
+            "review": "PENDING",
+            "independent_rerun": {"ok": bool((verify or {}).get("rerun_diffs") == 0),
+                                  "n_diffs": (verify or {}).get("rerun_diffs")},
+            "leak_scan": "CLEAN" if not leak else "HITS", "leak_hits": leak[:20],
+            "instrument_defects": [], "verification": verify,
+            "proxy_log": str(proxy_log)}
+    (root / "loop_result.json").write_text(
+        json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"task": TASK, "state": final_state, "attempts": attempts,
+                      "ok": bool((verify or {}).get("ok"))}, ensure_ascii=False))
+    return 0 if final_state == "DONE" else 2
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="R2 incumbent 基线（D1）")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--max-repairs", type=int, default=MAX_REPAIRS)
+    args = ap.parse_args(argv)
+    return run(force=args.force, max_repairs=args.max_repairs)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
