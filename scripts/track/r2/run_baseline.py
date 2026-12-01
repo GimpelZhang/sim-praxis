@@ -152,10 +152,28 @@ _DROP_KEYS = ("rows", "trials", "per_instance", "raw_blocks", "checks",
               "reference", "qpos")
 
 
+def _compact_rows(obj):
+    if isinstance(obj, list):
+        if obj and isinstance(obj[0], dict) and "instances" in obj[0]:
+            keep = ("instances", "reps", "steps_per_s_median", "steps_per_s_min",
+                    "steps_per_s_max", "range", "speedup_vs_1", "efficiency")
+            return [{k: r.get(k) for k in keep if k in r} for r in obj]
+        return [_compact(v) for v in obj[:50]]
+    return _compact(obj)
+
+
 def _compact(obj):
-    """去掉大数组（rows/trials/per_instance）只留判词与读数。"""
+    """去掉大数组；D5 scaling 的 rows 只保留每规模汇总读数。"""
     if isinstance(obj, dict):
-        return {k: _compact(v) for k, v in obj.items() if k not in _DROP_KEYS}
+        out = {}
+        for k, v in obj.items():
+            if k == "rows":
+                out[k] = _compact_rows(v)
+            elif k in _DROP_KEYS:
+                continue
+            else:
+                out[k] = _compact(v)
+        return out
     if isinstance(obj, list):
         return [_compact(v) for v in obj[:50]]
     return obj
