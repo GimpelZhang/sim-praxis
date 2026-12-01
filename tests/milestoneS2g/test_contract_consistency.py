@@ -123,3 +123,10 @@ def test_self_reported_claim_is_rejected():
     ev["claims"][0] = {**ev["claims"][0], "verdict_source": "actor"}
     v = _accept(ev)
     assert not v.accepted and A.Q_SELF_REPORTED in v.reasons
+
+
+def test_main_uses_shared_evidence_writer():
+    """I-29 回归：main 必须走 _write_review_evidence（否则 host_studies 不会进审查包）。"""
+    src = (REPO / "scripts" / "track" / "run_fluid.py").read_text(encoding="utf-8")
+    assert "_write_review_evidence(root, out, claims)" in src
+    assert src.count('"review_evidence.json"') == 1   # 只有 helper 里那一处写法
