@@ -107,3 +107,13 @@ def test_perturb_check_band():
     nc = TW._perturb_check(ref)
     assert nc["sub_accepted"] is True and nc["sens_rejected"] is True
     assert nc["non_degenerate"] is True
+
+
+def test_closure_check_empty_env_reports_lock_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMPRAXIS_RSI_R2_ROOT", str(tmp_path / "rsi_r2"))
+    import sys
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
+    from scripts.verification import check_r2_closure as C
+    rep = C.check()
+    assert "LOCK:LOCK_MISSING" in rep["problems"]
+    assert rep["baseline"]["n_valid"] == 0
