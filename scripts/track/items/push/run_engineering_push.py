@@ -35,8 +35,8 @@ from orchestrator.common.runtime_paths import (ensure_private_dir,  # noqa: E402
 from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
 from orchestrator.solutions.resolver import load_manifest  # noqa: E402
 from orchestrator.track import acceptance as A  # noqa: E402
-from orchestrator.track.session_runner import (TrackContainer,  # noqa: E402
-                                               TrackSessionRunner)
+from orchestrator.track.session_runner import (TOUCHPOINT_INSTRUCTIONS_TRACK,  # noqa: E402
+                                               TrackContainer, TrackSessionRunner)
 from scripts.track import lock_s2f as LOCK  # noqa: E402
 
 ITEM = "T1-2"
@@ -53,10 +53,13 @@ PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 def _ensure_prep_image() -> str:
     """宿主侧联网预装 mujoco/numpy 并 commit 成镜像；actor 运行时不再需要装包。"""
-    probe = subprocess.run(["docker", "image", "inspect", PREP_IMAGE],
+    probe = subprocess.run(["docker", "image", "inspect", PREP_IMAGE,
+                            "--format", "{{json .Config.Entrypoint}}"],
                            capture_output=True, text=True)
-    if probe.returncode == 0:
+    if probe.returncode == 0 and probe.stdout.strip() in ("null", "[]"):
         return PREP_IMAGE
+    if probe.returncode == 0:                 # 旧镜像入口点被 sleep 覆盖 → 重建
+        subprocess.run(["docker", "rmi", "-f", PREP_IMAGE], capture_output=True)
     name = "simpraxis-t12-prep"
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     up = subprocess.run(["docker", "run", "-d", "--name", name, "--network", "host",
@@ -77,7 +80,9 @@ def _ensure_prep_image() -> str:
             capture_output=True, text=True)
         if check.returncode != 0 or "3.15.0" not in check.stdout:
             raise RuntimeError(f"prep verify failed: {check.stdout} {check.stderr[-200:]}")
-        commit = subprocess.run(["docker", "commit", name, PREP_IMAGE],
+        commit = subprocess.run(["docker", "commit",
+                                 "--change", "ENTRYPOINT []",
+                                 "--change", 'CMD ["/bin/bash"]', name, PREP_IMAGE],
                                 capture_output=True, text=True)
         if commit.returncode != 0:
             raise RuntimeError(f"docker commit failed: {commit.stderr[-400:]}")
@@ -153,6 +158,21 @@ BRIEF = {
     "rules": ["不得联网获取任何现成方案代码；只能查阅 MuJoCo 官方文档与 pip 包",
               "不得在代码中引用任何既有仿真方案或知识库路径"],
 }
+
+
+def _brief_text() -> str:
+    """actor 实际拿到的任务书（不得含哨兵串；已由 BRIEF 自检保证）。"""
+    b = BRIEF
+    return "\n".join([
+        f"任务：{b['title']}",
+        f"目标：{b['objective']}",
+        "环境：" + json.dumps(b["environment"], ensure_ascii=False),
+        "交付物：" + json.dumps(b["deliverable"], ensure_ascii=False, indent=1),
+        "验收口径：" + json.dumps(b["acceptance"], ensure_ascii=False, indent=1),
+        "规则：- " + "\n- ".join(b["rules"]),
+        ("把复现包写在当前工作目录的 ./pack/ 下（入口脚本、README.md、manifest.yaml 都在其中），"
+         "并在工作目录写 response.json：{\"ok\": true, \"files\": [\"pack/…\"]}。"),
+    ])
 
 
 def _sha(p: Path) -> str:
@@ -232,7 +252,10 @@ def main(argv: "list[str] | None" = None) -> int:
     try:
         led = SessionLedger(rsi_s2f_sessions_dir() / "sessions.jsonl",
                             hard_cap_sessions=SESSION_CAP)
-        runner = TrackSessionRunner(container=c, ledger=led)
+        instr = dict(TOUCHPOINT_INSTRUCTIONS_TRACK)
+        instr["write_pack"] = _brief_text()
+        runner = TrackSessionRunner(container=c, ledger=led,
+                                    instructions=instr, timeout_s=3600, max_turns=80)
         sessions_root = root / "sessions"
         idx = 1
         while (sessions_root / f"write_pack-{idx:02d}").exists():

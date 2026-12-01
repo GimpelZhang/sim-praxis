@@ -68,7 +68,7 @@ class TrackContainer:
     def up(self) -> "TrackContainer":
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
         cmd = ["docker", "run", "-d", "--name", self.name, "--network", self.network,
-               "--user", "1000:1000",
+               "--entrypoint", "sleep", "--user", "1000:1000",
                "-v", f"{self.claude_bin.resolve()}:/opt/claude:ro",
                "-v", f"{self.project_root}:/work", "-w", "/work",
                "-e", "HOME=/home/runner", "-e", "LANG=C.UTF-8"]
@@ -77,7 +77,7 @@ class TrackContainer:
                 cmd.extend(["-e", name])
         for k, v in self.extra_env.items():
             cmd.extend(["-e", f"{k}={v}"])
-        cmd.extend([self.image, "sleep", "infinity"])
+        cmd.extend([self.image, "infinity"])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             raise TrackSessionError("CONTAINER_UP", (proc.stderr or "")[-800:])
