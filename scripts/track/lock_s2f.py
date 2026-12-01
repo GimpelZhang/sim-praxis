@@ -109,7 +109,7 @@ RULES = {
         "record_helper": "scripts/track/lock_s2f.py::record_module_anchors",
     },
     "per_task_negative_control": {"T2-6": True, "T2-3": True, "T2-4": True,
-                                  "T1-3": False, "T1-5": False},
+                                  "T1-3": False, "T1-5": False, "T1-2": False},
     "protected_kernel": list(PROTECTED_KERNEL),
     "frozen_module_anchors": {m: hashlib.sha256((REPO / m).read_bytes()).hexdigest()
                               for m in FROZEN_MODULES},
@@ -135,8 +135,13 @@ CAMPAIGN = {
         {"item": "T1-2", "kind": "engineering", "segment": 6,
          "required_roles": REQUIRED_ROLES["T1-2"],
          "deliverable": "MuJoCo 接触推动复现包（entrypoint + README + manifest v1）",
-         "isolation": ("actor 容器不挂 KB/仓内副本；只给任务书与环境；"
-                       "宿主自建隐藏变体不披露；transcript 特征串审计")},
+         "isolation": (
+             "actor 容器不挂 KB solutions/ 与仓内任何副本，只给任务书与环境；"
+             "**网络只放行包源与模型供应商端点**：依赖（mujoco/numpy）由宿主预装进镜像，"
+             "actor 运行时经宿主白名单 CONNECT 代理（只放行供应商主机，其余 403 并留痕）；"
+             "**transcript/产物特征串审计，命中泄漏即该次作废**，不计 R2 计数、不计复跑；"
+             "**隐藏变体由宿主自建且不披露，必须改变被测量并给出其自身物理期望与区分度**；"
+             "变体结果须与固定步数的真实步进证据、宿主独立复跑三者合读，单独不成立")},
     ],
     "existing": [{"item": "T1-3", "status": "实质完成（S2e，双审 PASS）"}],
     "budget": {"gateway_hard_cap": 48, "session_hard_cap": 128,
@@ -158,10 +163,15 @@ CAMPAIGN = {
         "需要账号/许可/大下载 → 暂停上报，actor 不自行注册或获取",
         "供应商失败 → 占分母、不补考；恢复后断点续跑",
         "出现 skip/xfail/TODO 占位 → 视为未完成，不得结案",
+        ("T1-2 fresh actor：泄漏特征串命中 → 该次作废（不计 R2 计数与复跑），"
+         "网络白名单代理只放行供应商端点；依赖由宿主预装，actor 不联网装包"),
     ],
     "r2_gate": {
         "conditions": [
-            "五项（T1-3/T2-6/T2-3/T1-5/T2-4）均有完成判词",
+            # rev5：R2 基线五项的**现行口径**（design 2026-12-01）：
+            # T1-3 / T2-6 / T2-3 / T1-2，加跨战役 S2g 的 T2-5；T2-4 完成但复审 FAIL 不计，
+            # T1-5 未完成不计。stop_rule「有效独立任务 <5」与本条同口径。
+            "五项（T1-3/T2-6/T2-3/T1-2 + S2g 的 T2-5）均有完成判词",
             "每项有独立复跑与双审，无未解决仪器诱发拒收，I-1…I-19 有处置",
             ("至少一个有余量主指标（首次双审通过率/修复次数/首失败点/墙钟/token）；"
              "会话数已常为 2–3，不得再单独拿它冒充有余量"),

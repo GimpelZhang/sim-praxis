@@ -22,7 +22,9 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO))
@@ -44,6 +46,71 @@ SENTINELS = ("min_jerk_x", "pair_force", "max_penetration_m",
              "solutions/track1_tools")
 VARIANT_DELTA = 0.05          # 挡块/目标盒 +5 cm
 VARIANT_MASS_FACTOR = 2.0
+PREP_IMAGE = "simpraxis/track-base:t12-mujoco315"
+BASE_IMAGE = "sim-praxis/track-base:1"
+PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+
+def _ensure_prep_image() -> str:
+    """宿主侧联网预装 mujoco/numpy 并 commit 成镜像；actor 运行时不再需要装包。"""
+    probe = subprocess.run(["docker", "image", "inspect", PREP_IMAGE],
+                           capture_output=True, text=True)
+    if probe.returncode == 0:
+        return PREP_IMAGE
+    name = "simpraxis-t12-prep"
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    up = subprocess.run(["docker", "run", "-d", "--name", name, "--network", "host",
+                         "--entrypoint", "sleep", BASE_IMAGE, "infinity"],
+                        capture_output=True, text=True)
+    if up.returncode != 0:
+        raise RuntimeError(f"prep container failed: {up.stderr[-400:]}")
+    try:
+        inst = subprocess.run(
+            ["docker", "exec", name, "bash", "-lc",
+             f"python3 -m pip install --quiet --no-input mujoco==3.15.0 numpy==1.26.4 "
+             f"-i {PIP_MIRROR}"], capture_output=True, text=True, timeout=900)
+        if inst.returncode != 0:
+            raise RuntimeError(f"pip install failed: {inst.stderr[-400:]}")
+        check = subprocess.run(
+            ["docker", "exec", name, "python3", "-c",
+             "import mujoco, numpy; print(mujoco.__version__, numpy.__version__)"],
+            capture_output=True, text=True)
+        if check.returncode != 0 or "3.15.0" not in check.stdout:
+            raise RuntimeError(f"prep verify failed: {check.stdout} {check.stderr[-200:]}")
+        commit = subprocess.run(["docker", "commit", name, PREP_IMAGE],
+                                capture_output=True, text=True)
+        if commit.returncode != 0:
+            raise RuntimeError(f"docker commit failed: {commit.stderr[-400:]}")
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    return PREP_IMAGE
+
+
+def _upstream_proxy() -> str:
+    """宿主既有代理（127.0.0.1:port）作为白名单代理的上游；没有则空串。"""
+    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        val = os.environ.get(key) or ""
+        if val.startswith("http://127.0.0.1:") or val.startswith("http://localhost:"):
+            hostport = val.split("//", 1)[1].rstrip("/")
+            return hostport
+    return ""
+
+
+def _start_proxy(*, log_path: Path, allow: "list[str]") -> "tuple[subprocess.Popen, int]":
+    """宿主白名单代理：只放行模型供应商端点，其余拒绝并留痕。"""
+    proc = subprocess.Popen(
+        [sys.executable, str(REPO / "scripts/track/net_whitelist_proxy.py"),
+         "--port", "0", "--print-port", "--log", str(log_path),
+         "--upstream", _upstream_proxy()]
+        + sum([["--allow", h] for h in allow], []),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        line = proc.stdout.readline().strip() if proc.stdout else ""
+        if line.isdigit():
+            return proc, int(line)
+    proc.kill()
+    raise RuntimeError("whitelist proxy failed to start")
 
 BRIEF = {
     "task_id": ITEM,
@@ -53,8 +120,8 @@ BRIEF = {
         "engine": "mujoco==3.15.0",
         "numpy": "1.26.4",
         "headless": "MUJOCO_GL=egl",
-        "install": ("容器内自行安装：pip install mujoco==3.15.0 numpy==1.26.4 "
-                    "-i https://pypi.tuna.tsinghua.edu.cn/simple"),
+        "install": ("环境**已预装** mujoco==3.15.0 与 numpy==1.26.4，直接使用；"
+                    "运行环境不提供对外网络（仅模型端点），不要尝试下载或安装依赖"),
     },
     "objective": ("在 MuJoCo 中搭一个平面场景：一块立方体（默认边长 5 cm、质量 0.1 kg）"
                   "被一个薄推板沿 +x 推动，直到贴住固定挡块；挡块位置由 --wall-x 决定，"
@@ -151,7 +218,17 @@ def main(argv: "list[str] | None" = None) -> int:
                          ensure_ascii=False))
         return 5
 
-    c = TrackContainer(name="simpraxis-s2f-T1-2", project_root=root).up()
+    provider_host = (urlparse(os.environ.get("ANTHROPIC_BASE_URL", "")).hostname
+                     or "api.anthropic.com")
+    image = _ensure_prep_image()
+    proxy_log = root / "net_denials.jsonl"
+    proxy, proxy_port = _start_proxy(log_path=proxy_log, allow=[provider_host])
+    proxy_url = f"http://127.0.0.1:{proxy_port}"
+    proxy_env = {"HTTPS_PROXY": proxy_url, "HTTP_PROXY": proxy_url,
+                 "https_proxy": proxy_url, "http_proxy": proxy_url,
+                 "ALL_PROXY": "", "NO_PROXY": "127.0.0.1,localhost"}
+    c = TrackContainer(name="simpraxis-s2f-T1-2", project_root=root,
+                       image=image, extra_env=proxy_env).up()
     try:
         led = SessionLedger(rsi_s2f_sessions_dir() / "sessions.jsonl",
                             hard_cap_sessions=SESSION_CAP)
@@ -276,7 +353,10 @@ def main(argv: "list[str] | None" = None) -> int:
                           "rerun": rerun_doc}, ensure_ascii=False))
         return 0 if verdict.accepted else 2
     finally:
-        c.down()
+        try:
+            c.down()
+        finally:
+            proxy.terminate()
 
 
 if __name__ == "__main__":

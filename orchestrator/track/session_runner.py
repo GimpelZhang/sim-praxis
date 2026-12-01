@@ -54,17 +54,20 @@ class TrackContainer:
     """长驻任务容器（一个 Track 条目一个）。"""
 
     def __init__(self, *, name: str, project_root: Path, image: str = IMAGE,
-                 claude_bin: Path | None = None) -> None:
+                 claude_bin: Path | None = None, network: str = "host",
+                 extra_env: "Mapping[str, str] | None" = None) -> None:
         self.name = name
         self.project_root = ensure_private_dir(Path(project_root), mode=0o700)
         os.chmod(self.project_root, 0o777)   # 容器 runner(1000) 需可写
         self.image = image
+        self.network = network               # 隔离轮次用 "none"（依赖宿主预装）
+        self.extra_env = dict(extra_env or {})   # 如白名单代理的 HTTPS_PROXY
         self.claude_bin = Path(claude_bin or CLAUDE_BIN)
         self.started = False
 
     def up(self) -> "TrackContainer":
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
-        cmd = ["docker", "run", "-d", "--name", self.name, "--network", "host",
+        cmd = ["docker", "run", "-d", "--name", self.name, "--network", self.network,
                "--user", "1000:1000",
                "-v", f"{self.claude_bin.resolve()}:/opt/claude:ro",
                "-v", f"{self.project_root}:/work", "-w", "/work",
@@ -72,6 +75,8 @@ class TrackContainer:
         for name in _ENV_KEEP:
             if os.environ.get(name):
                 cmd.extend(["-e", name])
+        for k, v in self.extra_env.items():
+            cmd.extend(["-e", f"{k}={v}"])
         cmd.extend([self.image, "sleep", "infinity"])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:

@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""最小白名单 CONNECT 代理：只放行给定主机，其余一律拒绝并留痕。
+
+用途（S2f rev5 / T1-2 fresh actor 隔离）：
+* actor 容器需要访问**模型供应商端点**才能工作，但不能访问 GitHub / KB 仓等来源；
+* 宿主机起本代理，容器设 ``HTTPS_PROXY=http://127.0.0.1:<port>``；
+* 白名单来自 ``--allow``（可多次）或环境变量 ``TRACK_NET_ALLOW``（逗号分隔）；
+* 每条拒绝写入 ``--log`` 文件（JSONL），作为"隔离生效"的证据（只记录主机名，
+  不记录任何请求内容/凭据）。
+
+仅处理 CONNECT（HTTPS 隧道）；明文 HTTP 一律拒绝。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import select
+import socket
+import socketserver
+import sys
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+class _State:
+    allow: "set[str]" = set()
+    log_path: "Path | None" = None
+    upstream: "tuple[str, int] | None" = None   # 例如宿主既有代理 127.0.0.1:10900
+    lock = threading.Lock()
+
+
+def _log(entry: dict) -> None:
+    if _State.log_path is None:
+        return
+    line = json.dumps({"ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       **entry}, ensure_ascii=False)
+    with _State.lock:
+        with open(_State.log_path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+
+class _Handler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:  # noqa: C901
+        data = b""
+        self.request.settimeout(20)
+        try:
+            while b"\r\n\r\n" not in data and len(data) < 8192:
+                chunk = self.request.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+        except OSError:
+            return
+        head = data.split(b"\r\n\r\n", 1)[0].decode("latin-1", "replace")
+        lines = head.split("\r\n")
+        method, target, _ = (lines[0].split(" ") + ["", "", ""])[:3]
+        if method != "CONNECT":
+            _log({"decision": "deny", "reason": "non_connect", "method": method})
+            self.request.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            return
+        host = target.rsplit(":", 1)[0].strip().lower()
+        if host not in _State.allow:
+            _log({"decision": "deny", "reason": "host_not_allowed", "host": host})
+            self.request.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            return
+        try:
+            if _State.upstream is not None:
+                upstream = socket.create_connection(_State.upstream, 20)
+                req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+                upstream.sendall(req.encode())
+                resp = b""
+                while b"\r\n\r\n" not in resp and len(resp) < 8192:
+                    chunk = upstream.recv(4096)
+                    if not chunk:
+                        raise OSError("upstream closed")
+                    resp += chunk
+                if b" 200 " not in resp.split(b"\r\n", 1)[0]:
+                    raise OSError("upstream refused: " + resp.split(b"\r\n", 1)[0][:80].decode("latin-1", "replace"))
+            else:
+                upstream = socket.create_connection(
+                    (host, int(target.rsplit(":", 1)[1])), 20)
+        except OSError:
+            _log({"decision": "deny", "reason": "upstream_unreachable", "host": host})
+            self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            return
+        _log({"decision": "allow", "host": host})
+        self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        try:
+            while True:
+                r, _, _ = select.select([self.request, upstream], [], [], 300)
+                if not r:
+                    break
+                for src in r:
+                    dst = upstream if src is self.request else self.request
+                    chunk = src.recv(65536)
+                    if not chunk:
+                        return
+                    dst.sendall(chunk)
+        finally:
+            upstream.close()
+
+
+class _Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def serve(*, port: int, allow: "set[str]", log_path: "Path | None") -> "_Server":
+    _State.allow = {a.lower() for a in allow}
+    _State.log_path = log_path
+    return _Server(("127.0.0.1", port), _Handler)
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="白名单 CONNECT 代理")
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--allow", action="append", default=[])
+    ap.add_argument("--log", default="")
+    ap.add_argument("--print-port", action="store_true")
+    ap.add_argument("--upstream", default="", help="上游代理 host:port（允许的主机经它转发）")
+    args = ap.parse_args(argv)
+    allow = set(args.allow) | {h for h in os.environ.get("TRACK_NET_ALLOW", "").split(",") if h}
+    if not allow:
+        print("需要至少一个 --allow 主机", file=sys.stderr)
+        return 2
+    log_path = Path(args.log) if args.log else None
+    if args.upstream:
+        uh, _, up = args.upstream.partition(":")
+        _State.upstream = (uh, int(up or "8080"))
+    srv = serve(port=args.port, allow=allow, log_path=log_path)
+    port = srv.server_address[1]
+    if args.print_port:
+        print(port, flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
