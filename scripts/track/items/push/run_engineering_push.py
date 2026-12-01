@@ -202,8 +202,8 @@ BRIEF = {
                             "只需替换三处占位：entrypoint、files[].relpath、files[].sha256；"
                             "其余字段照抄字面值"),
             "solution_id_literal": "track1_tools/05_pushcube_fresh",
-            "solution_id_note": ("必须形如 track{1,2}_{tools|questions}/NN_slug（NN 为两位数字）；"
-                                 "目录名由宿主按该 id 重建，你只需放在 ./pack/ 下"),
+            "solution_id_note": ("必须**等于**上面的 solution_id_literal 字面值"
+                                 "（宿主按该 id 重建目录，你只需放在 ./pack/ 下）"),
             "placeholders": {
                 "entrypoint": "替换为你实际入口文件名（默认 solution.py）",
                 "files[].relpath": "替换为 pack 内每个文件的相对路径",
@@ -268,6 +268,17 @@ def _brief_text() -> str:
         ("把复现包写在当前工作目录的 ./pack/ 下（入口脚本、README.md、manifest.yaml 都在其中），"
          "并在工作目录写 response.json：{\"ok\": true, \"files\": [\"pack/…\"]}。"),
     ])
+
+
+def _safe_rel(rel: str) -> "str | None":
+    """relpath 安全校验：拒绝绝对路径与任何 .. 段（路径穿越）。"""
+    r = str(rel or "").replace("\\", "/").strip()
+    if not r or r.startswith("/") or r.startswith("~"):
+        return None
+    parts = [x for x in r.split("/") if x not in ("", ".")]
+    if any(x == ".." for x in parts):
+        return None
+    return "/".join(parts)
 
 
 def _sha(p: Path) -> str:
@@ -420,29 +431,63 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
 
     # load_manifest 要求目录名 == solution_id 的末段；按 manifest 里的 id 建同名暂存目录
     import yaml as _yaml
+    import re as _re
     from orchestrator.solutions.resolver import SolutionError
-    raw_manifest = _yaml.safe_load((pack_src / "manifest.yaml").read_text(encoding="utf-8"))
-    _sid = str((raw_manifest or {}).get("solution_id", ""))
-    _group = _sid.split("/")[0] if "/" in _sid else "pack"
-    slug = _sid.split("/")[-1] or "pack"
+
+    def _failed(reason: str, extra: "dict | None" = None):
+        _loop = {"task_id": ITEM, "state": "FAILED", "first_failure": reason,
+                 "acceptance": {"verdict": "REJECT", "level": "A0",
+                                "reasons": [reason.split(":")[0]],
+                                "detail": extra or {}},
+                 "leak_scan": {"classification": classification, "hits": hits,
+                               "layout_fix": layout_fix},
+                 "note": "宿主 fail-closed；证据链不中断"}
+        (root / "loop_result.json").write_text(
+            json.dumps(_loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"state": "FAILED", "reason": reason}, ensure_ascii=False))
+        return 2, _loop
+
+    # H2：读 manifest / 解析 YAML 失败也必须落证据，不留半链
+    try:
+        raw_manifest = _yaml.safe_load(
+            (pack_src / "manifest.yaml").read_text(encoding="utf-8"))
+    except (OSError, _yaml.YAMLError) as exc:
+        return _failed(f"MANIFEST_UNREADABLE:{type(exc).__name__}:{exc}",
+                       {"error": str(exc)})
+    if not isinstance(raw_manifest, dict):
+        return _failed("MANIFEST_NOT_MAPPING")
+
+    # H4：用 id 构造路径之前先做格式校验，杜绝 .. 穿越
+    _sid_raw = str(raw_manifest.get("solution_id", "")).strip()
+    if not _re.match(r"^track[12]_(?:tools|questions)/[0-9]{2}_[a-z0-9_]+$", _sid_raw):
+        return _failed(f"MANIFEST_SOLUTION_ID_INVALID:{_sid_raw!r}",
+                       {"got": _sid_raw})
+    _group, slug = _sid_raw.split("/")
     stage_root = ensure_private_dir(root / "host" / "pack_stage" / _group, mode=0o700)
-    stage = ensure_private_dir(stage_root / slug, mode=0o700)
+    stage = stage_root / slug
+    if stage.exists():                      # H1：跨 session 清空，避免残留件
+        shutil.rmtree(stage)
+    stage = ensure_private_dir(stage, mode=0o700)
     for f in pack_src.rglob("*"):
         if f.is_file():
-            dst = stage / f.relative_to(pack_src)
+            rel = _safe_rel(str(f.relative_to(pack_src)))
+            if rel is None:
+                continue
+            dst = stage / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, dst)
-    _sid_raw = str((raw_manifest or {}).get("solution_id", "")).strip()
-    if _sid_raw != "track1_tools/05_pushcube_fresh":
+    # H3：单一真值源（任务书字面量），与校验器口径一致
+    _expected_sid = BRIEF["deliverable"]["manifest"]["solution_id_literal"]
+    if _sid_raw != _expected_sid:
         _loop = {"task_id": ITEM, "state": "FAILED",
                  "first_failure": f"MANIFEST_SOLUTION_ID_LITERAL_MISMATCH:{_sid_raw!r}",
                  "acceptance": {"verdict": "REJECT", "level": "A0",
                                 "reasons": ["MANIFEST_SOLUTION_ID_LITERAL_MISMATCH"],
-                                "detail": {"expected": "track1_tools/05_pushcube_fresh",
+                                "detail": {"expected": _expected_sid,
                                            "got": _sid_raw}},
                  "leak_scan": {"classification": classification, "hits": hits,
                                "layout_fix": layout_fix},
-                 "note": "宿主显式校验：solution_id 必须与任务书字面量一致"}
+                 "note": "宿主显式校验：solution_id 必须等于任务书 solution_id_literal"}
         (root / "loop_result.json").write_text(
             json.dumps(_loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"state": "FAILED",
@@ -791,10 +836,13 @@ def main(argv: "list[str] | None" = None) -> int:
             except Exception:                       # noqa: BLE001
                 continue
             for item in (doc.get("files") or []):
-                rel = str((item or {}).get("relpath") or "")
+                rel = _safe_rel(str((item or {}).get("relpath") or ""))
                 if not rel or (pack_src / rel).exists():
                     continue
-                src = top / rel
+                src = (top / rel).resolve()
+                if top.resolve() not in src.parents and src.parent != top.resolve():
+                    continue
+
                 if src.is_file():
                     dst = pack_src / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
