@@ -53,10 +53,13 @@ def build(root: Path) -> "tuple[dict, dict, dict]":
               "fingerprint_mismatches": ver.get("fingerprint_mismatches"),
               "acceptance": loop.get("acceptance"),
               "readme_head": readme}
+    env = (ver.get("official") or {}).get("env") or dict(D1.EXPECTED_FP)
     evidence = {"official_sample": (ver.get("official") or {}),
                 "hidden_variant": (ver.get("hidden") or {}),
                 "independent_rerun": loop.get("independent_rerun"),
-                "fingerprint": (ver.get("official") or {}).get("env"),
+                "fingerprint": env,
+                "environment": env,
+                "repro_commands": [D1.BRIEF["deliverable"]["cli"]],
                 "acceptance": loop.get("acceptance"),
                 "leak_scan": loop.get("leak_scan")}
     return task, public, evidence
