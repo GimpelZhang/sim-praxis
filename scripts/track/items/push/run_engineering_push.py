@@ -574,6 +574,27 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
             "network_audit": {"doc": audit_doc} if audit_doc else None,
             "isolation_note": loop_note,
             "acceptance": verdict.to_dict()}
+    # M7：审查摘要要用的清单哈希与文件表
+    (root / "pack_result.json").write_text(json.dumps({
+        "manifest_sha": _sha(stage / "manifest.yaml"),
+        "files": {f.relpath: f.sha256 for f in manifest.files},
+        "staged_dir": str(stage),
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # L2：把本次付费会话 id / usage 指回 ledger
+    try:
+        ledger_path = rsi_s2f_sessions_dir() / "sessions.jsonl"
+        rows = [json.loads(x) for x in ledger_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        starts = [r for r in rows if r.get("kind") == "session_start"
+                  and r.get("touchpoint") == "write_pack"]
+        if starts:
+            sid = starts[-1].get("session_id")
+            end = next((r for r in rows if r.get("kind") == "session_end"
+                        and r.get("session_id") == sid), None)
+            loop["session_id"] = sid
+            loop["usage"] = (end or {}).get("usage")
+            loop["ledger_path"] = str(ledger_path)
+    except Exception:                               # noqa: BLE001
+        pass
     (root / "loop_result.json").write_text(
         json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     # 审查包证据面：三角色 + 三方证据 + 泄漏审计 + 隔离说明（不写私有真值）
@@ -646,6 +667,9 @@ def _fake_actor() -> int:
     (pack / "manifest.yaml").write_text(filled, encoding="utf-8")
     rc, loop = _verify_and_record(pack, pack, root)
     if loop is not None:
+        loop.pop("session_id", None)     # 假 actor 不对应付费会话
+        loop.pop("usage", None)
+        loop.pop("ledger_path", None)
         loop["fake_actor"] = True
         loop["note"] = ("零付费接线探针：pack 由宿主按任务书模板生成，solution.py 不做真实仿真，"
                         "只验证『任务书→load_manifest→官方/变体/复跑→accept→审查包』整链可跑通；"
@@ -728,7 +752,6 @@ def main(argv: "list[str] | None" = None) -> int:
             from scripts.track.lock_s2f import record_module_anchors
             record_module_anchors(
                 [Path(REPO / "scripts/track/items/push/run_engineering_push.py"),
-                 Path(REPO / "scripts/track/items/push/verify_push_package.py"),
                  Path(REPO / "scripts/track/review_item.py"),
                  Path(REPO / "orchestrator/track/session_runner.py"),
                  Path(REPO / "scripts/track/net_whitelist_proxy.py")],
@@ -756,11 +779,28 @@ def main(argv: "list[str] | None" = None) -> int:
             src = session_dir / name
             if src.is_file():
                 shutil.copy2(src, pack_src / name)
-        # actor 也可能把 pack 写在 /work 根（容器 cwd）
-        for name in ("main.py", "README.md", "manifest.yaml"):
-            cand = root / name
-            if cand.is_file() and not (pack_src / name).exists():
-                shutil.copy2(cand, pack_src / name)
+        # actor 也可能把 pack 写在 session 根或 /work 根：按 manifest files[] 复制，
+        # 不假设入口叫 main.py（reviewer M6）
+        for top in (session_dir, root):
+            mf = top / "manifest.yaml"
+            if not mf.is_file():
+                continue
+            try:
+                import yaml as _yaml2
+                doc = _yaml2.safe_load(mf.read_text(encoding="utf-8")) or {}
+            except Exception:                       # noqa: BLE001
+                continue
+            for item in (doc.get("files") or []):
+                rel = str((item or {}).get("relpath") or "")
+                if not rel or (pack_src / rel).exists():
+                    continue
+                src = top / rel
+                if src.is_file():
+                    dst = pack_src / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            if not (pack_src / "manifest.yaml").exists():
+                shutil.copy2(mf, pack_src / "manifest.yaml")
         # actor 可能写到 session_dir/pack/ 下
         nested = session_dir / "pack"
         if nested.is_dir():
