@@ -22,7 +22,8 @@ def _precheck(task_id: str, kind: str, roles: list[str]) -> dict:
                  "rerun_n_diffs": 0, "fingerprint_ok": True}
                 if kind == "engineering" else
                 {"design_ready": True, "negative_control_non_degenerate": True,
-                 "roles_present": roles})
+                 "roles_present": roles,
+                 "independent_rerun": {"ok": True, "n_diffs": 0}})
     return {"schema": "simpraxis.rsi_r2.precheck.v1", "task_id": task_id,
             "kind": kind, "verdict": "PASS", "evidence": evidence,
             "instance_sha256": "0" * 64,

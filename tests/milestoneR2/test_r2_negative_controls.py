@@ -117,3 +117,27 @@ def test_skip_does_not_bypass_failed_previous(monkeypatch, tmp_path: Path):
     assert rc == 2
     doc = json.loads((root / "loop_result.json").read_text(encoding="utf-8"))
     assert doc["state"] == "FAILED" and doc["attempts"] == 1
+
+
+def test_shim_rejects_no_real_stepping():
+    results = {"obj_end_xyz": [0.05, -0.05, 0.094],
+               "metrics": {"end_z": 0.094}}
+    fake_shim = {"steps": 0, "cube_first": [0.05, -0.05, 0.02],
+                 "cube_last": [0.05, -0.05, 0.02]}
+    probs = D1._shim_problems(fake_shim, results, None, None)
+    assert "SHIM_NO_REAL_STEPS" in probs
+
+
+def test_shim_accepts_real_trajectory():
+    results = {"obj_end_xyz": [0.05, -0.05, 0.094]}
+    shim = {"steps": 1200, "cube_first": [0.05, -0.05, 0.02],
+            "cube_last": [0.0501, -0.0502, 0.0942]}
+    assert D1._shim_problems(shim, results, None, None) == []
+
+
+def test_shim_rejects_position_mismatch():
+    results = {"obj_end_xyz": [0.05, -0.05, 0.094]}
+    shim = {"steps": 1200, "cube_first": [0.05, -0.05, 0.02],
+            "cube_last": [0.30, -0.05, 0.30]}
+    probs = D1._shim_problems(shim, results, None, None)
+    assert any(p.startswith("SHIM_POSITION_MISMATCH") for p in probs)

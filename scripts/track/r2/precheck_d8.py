@@ -59,7 +59,8 @@ def main(argv: "list[str] | None" = None) -> int:
                              "substeps": S.SUBSTEPS, "dt": S.DT,
                              "ratio_min": S.RATIO_MIN,
                              "speed_band_rel": S.SPEED_BAND_REL},
-                  "expected": {"design_ready": True, "ratio": "sqrt2±30%",
+                  "expected": {"design_ready": True,
+                               "ratio_min": S.RATIO_MIN,
                                "neg_control": "SUPPORTED"}},
         reasons=reasons)
     print(json.dumps({"precheck": str(path), "verdict": verdict},

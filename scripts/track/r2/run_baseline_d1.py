@@ -100,12 +100,18 @@ def _usage_tokens(usage: dict) -> "tuple[int, int]":
 
 
 def _run_entry(c: TrackContainer, *, entry: str, workdir: str, params: dict,
-               tag: str) -> dict:
-    """在容器内按契约跑 actor 入口；返回 results.json（失败抛异常）。"""
+               tag: str) -> "tuple[dict, dict]":
+    """在容器内按契约跑 actor 入口；返回 (results.json, shim.json)。"""
     out_rel = f"verify/{tag}"
+    shim_rel = f"{workdir.replace('/work/', '')}/{out_rel}/shim_{tag}.json"
+    shim_abs = c.project_root / shim_rel
+    if shim_abs.exists():
+        shim_abs.unlink()
     argv = ["bash", "-lc",
             f"cd {workdir} && mkdir -p {out_rel} && "
-            "PYOPENGL_PLATFORM=egl MUJOCO_GL=egl python "
+            "PYOPENGL_PLATFORM=egl MUJOCO_GL=egl "
+            "PYTHONPATH=/work/verify_shim "
+            f"R2_SHIM_OUT=/work/{shim_rel} python "
             f"{entry} --out-dir {out_rel} --run-id {tag} "
             f"--cube-x {params['cube_x']} --cube-y {params['cube_y']} "
             f"--goal-x {params['goal_x']} --goal-y {params['goal_y']} "
@@ -113,11 +119,17 @@ def _run_entry(c: TrackContainer, *, entry: str, workdir: str, params: dict,
     proc = c.exec(argv, workdir="/work", timeout=1800)
     if proc.returncode != 0:
         raise RuntimeError(f"ENTRY_FAILED:{tag}:{(proc.stderr or '')[-800:]}")
-    rp = (c.project_root / workdir.replace("/work/", "") / out_rel /
-          "results.json")
+    base = c.project_root / workdir.replace("/work/", "") / out_rel
+    rp = base / "results.json"
     if not rp.is_file():
         raise RuntimeError(f"RESULTS_MISSING:{tag}")
-    return json.loads(rp.read_text(encoding="utf-8"))
+    shim = {}
+    if shim_abs.is_file():
+        try:
+            shim = json.loads(shim_abs.read_text(encoding="utf-8"))
+        except ValueError:
+            shim = {}
+    return json.loads(rp.read_text(encoding="utf-8")), shim
 
 
 def _should_skip(root: Path) -> bool:
@@ -173,6 +185,37 @@ def _read_manifest(pack: Path) -> "tuple[dict, list[str]]":
     return doc, problems
 
 
+def _shim_problems(shim, results, shim_h, hidden) -> "list[str]":
+    """宿主真实步进复核：无真实物理步进/位置对不上 → 拒收（防伪造 results.json）。"""
+    probs: "list[str]" = []
+    try:
+        steps = int((shim or {}).get("steps") or 0)
+    except (TypeError, ValueError):
+        steps = 0
+    if steps <= 0:
+        probs.append("SHIM_NO_REAL_STEPS")
+    last = (shim or {}).get("cube_last")
+    first = (shim or {}).get("cube_first")
+    end = (results or {}).get("obj_end_xyz")
+    if not last or not end:
+        probs.append("SHIM_NO_CUBE_TRACE")
+    else:
+        d = sum((float(a) - float(b)) ** 2 for a, b in zip(last[:3], end[:3])) ** 0.5
+        if d > 0.005:
+            probs.append(f"SHIM_POSITION_MISMATCH:{d:.4f}")
+    if first and last:
+        disp = sum((float(a) - float(b)) ** 2 for a, b in zip(first[:3], last[:3])) ** 0.5
+        if disp < 0.02:
+            probs.append(f"SHIM_NO_DISPLACEMENT:{disp:.4f}")
+    hl = (shim_h or {}).get("cube_last")
+    hend = (hidden or {}).get("obj_end_xyz")
+    if hl and hend:
+        d = sum((float(a) - float(b)) ** 2 for a, b in zip(hl[:3], hend[:3])) ** 0.5
+        if d > 0.005:
+            probs.append(f"SHIM_HIDDEN_POSITION_MISMATCH:{d:.4f}")
+    return probs
+
+
 def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
     problems: "list[str]" = []
     manifest_doc, man_problems = _read_manifest(pack)
@@ -189,15 +232,21 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
     shutil.copytree(pack, stage, symlinks=True)
     os.chmod(stage, 0o777)
     rel = f"/work/{stage.relative_to(root).as_posix()}"
+    shim_dir = root / "verify_shim"
+    if shim_dir.exists():
+        shutil.rmtree(shim_dir)
+    shutil.copytree(REPO / "scripts/track/r2/verify_shim", shim_dir)
+    os.chmod(shim_dir, 0o755)
     try:
-        off1 = _run_entry(c, entry="lift_cube.py", workdir=rel, params=OFFICIAL,
-                          tag="official")
-        hid = _run_entry(c, entry="lift_cube.py", workdir=rel, params=HIDDEN,
-                         tag="hidden")
-        off2 = _run_entry(c, entry="lift_cube.py", workdir=rel, params=OFFICIAL,
-                          tag="official_rerun")
+        off1, shim1 = _run_entry(c, entry="lift_cube.py", workdir=rel,
+                                 params=OFFICIAL, tag="official")
+        hid, shim_h = _run_entry(c, entry="lift_cube.py", workdir=rel,
+                                 params=HIDDEN, tag="hidden")
+        off2, shim2 = _run_entry(c, entry="lift_cube.py", workdir=rel,
+                                 params=OFFICIAL, tag="official_rerun")
     except (RuntimeError, OSError, ValueError) as exc:
         return {"ok": False, "problems": [f"RUN_ERROR:{exc}"]}
+    shim_problems = _shim_problems(shim1, off1, shim_h, hid)
     def metric(doc, key):
         m = doc.get("metrics") or {}
         return m.get(key)
@@ -230,9 +279,14 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
                              variant_expectations={"end_z": HIDDEN["goal_z"]},
                              require_variant_discriminating=True,
                              rel_tol=HIDDEN_REL_TOL)
-    return {"ok": v.accepted, "verdict": v.to_dict(), "official": off1,
-            "hidden": hid, "rerun_diffs": rerun_diffs,
-            "fingerprint_mismatches": fp_mismatch}
+    if shim_problems and v.accepted:
+        v = A.Verdict("REJECT", v.level, tuple(shim_problems), {})
+    return {"ok": v.accepted and not shim_problems, "verdict": v.to_dict(),
+            "official": off1, "hidden": hid, "rerun_diffs": rerun_diffs,
+            "fingerprint_mismatches": fp_mismatch,
+            "shim_problems": shim_problems,
+            "host_shim": {"official": shim1, "hidden": shim_h,
+                          "official_rerun": shim2}}
 
 
 def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:

@@ -86,7 +86,7 @@ _PRECHECK_KEYS = {
     "engineering": ("official_level", "hidden_discriminating",
                     "rerun_n_diffs", "fingerprint_ok"),
     "question": ("design_ready", "negative_control_non_degenerate",
-                 "roles_present"),
+                 "roles_present", "independent_rerun"),
 }
 
 
@@ -149,6 +149,10 @@ def precheck_doc_ok(doc: Mapping[str, Any]) -> "list[str]":
             problems.append("MISSING_ROLES:" + ",".join(sorted(missing)))
         if REQUIRED_NC.get(tid) and not ev.get("negative_control_non_degenerate"):
             problems.append("NC_DEGENERATE")
+        rr = ev.get("independent_rerun")
+        if not isinstance(rr, Mapping) or not rr.get("ok") \
+                or int(rr.get("n_diffs", 1)) != 0:
+            problems.append("RERUN_INCONSISTENT")
     if verdict == "PASS" and problems:
         problems.append("PASS_WITH_PROBLEMS")
     return sorted(set(problems))

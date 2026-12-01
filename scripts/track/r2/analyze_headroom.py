@@ -47,13 +47,21 @@ def main(argv: "list[str] | None" = None) -> int:
     precheck_complete = bool(dset.get("ok")) and all(
         (prechecks / f"{tid}.json").is_file() for tid in dset.get("d_ids") or [])
     items = _load_items()
+    observed = {str(it.get("task_id")) for it in items}
+    missing = sorted(set(dset.get("d_ids") or []) - observed)
+    if missing:
+        problems.append("D_SET_COVERAGE_MISSING:" + ",".join(missing))
     baseline = E.summarize_baseline(items)
     open_defects = sorted({d for it in baseline["items"]
                            for d in it.get("instrument_defects") or []})
     out = E.analyze_headroom(d_ids=dset.get("d_ids") or [], h_set=hset,
                              baseline=baseline, precheck_complete=precheck_complete,
                              open_instrument_defects=open_defects)
-    out["lock"] = {"ok": ver["ok"], "problems": problems,
+    if problems:
+        out["verdict"] = "BLOCKED"
+        out["blockers"] = out.get("blockers", []) + problems
+        out["primary_metric"] = None
+    out["lock"] = {"ok": ver["ok"], "problems": ver["problems"],
                    "rules_sha256": ver.get("rules_sha256")}
     out["baseline"] = {k: v for k, v in baseline.items() if k != "items"}
     out["items"] = baseline["items"]

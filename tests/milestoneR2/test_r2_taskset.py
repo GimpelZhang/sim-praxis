@@ -25,7 +25,8 @@ _ROLES = {"D3": ["dr_effect", "dr_extrapolation"],
 
 def _q_pass(task_id="D3", **ev):
     evidence = {"design_ready": True, "negative_control_non_degenerate": True,
-                "roles_present": _ROLES[task_id], **ev}
+                "roles_present": _ROLES[task_id],
+                "independent_rerun": {"ok": True, "n_diffs": 0}, **ev}
     return {"schema": TS.PRECHECK_SCHEMA, "task_id": task_id, "kind": "question",
             "verdict": "PASS", "evidence": evidence,
             "reference_derivation": {"kb_source": "kb/track2_questions/01",
