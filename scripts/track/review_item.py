@@ -148,8 +148,8 @@ def main(argv: "list[str] | None" = None) -> int:
                                     args.batch or "s2g-review", seg, 16)
             ledger = QuotaLedger.rsi_s2g()
         elif args.namespace == "s2f":
-            seg = {"T2-6": 1, "T2-3": 2, "T1-5": 3, "T2-4": 4}.get(args.item, 1)
-            caps = {1: 8, 2: 4, 3: 8, 4: 4}
+            seg = {"T2-6": 1, "T2-3": 2, "T1-5": 3, "T2-4": 4, "T1-2": 6}.get(args.item, 1)
+            caps = {1: 8, 2: 4, 3: 8, 4: 4, 6: 8}
             ns, batch, task, cap = (RSI_S2F_NAMESPACE,
                                     args.batch or f"s2f-review-task{seg}", seg,
                                     caps[seg])
