@@ -292,6 +292,8 @@ def _leak_scan(root: Path) -> "list[dict]":
     """返回 [{file, line, sentinel}]（逐行扫描，命中位置可复核）。"""
     hits: "list[dict]" = []
     for f in root.rglob("*"):
+        if f.is_symlink():
+            continue
         if not f.is_file() or f.stat().st_size >= 5_000_000:
             continue
         try:
@@ -765,7 +767,7 @@ def main(argv: "list[str] | None" = None) -> int:
         pack_src = root / "pack"
         if pack_src.exists():
             shutil.rmtree(pack_src)
-        shutil.copytree(src_pack, pack_src)
+        shutil.copytree(src_pack, pack_src, symlinks=True)
         rc, _ = _verify_and_record(pack_src, session_dir, root)
         return rc
 
