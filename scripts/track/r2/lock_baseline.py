@@ -47,6 +47,7 @@ FROZEN_MODULES = (
     "scripts/track/items/push/run_engineering_push.py",
     "scripts/track/run_fluid.py",
     "scripts/track/run_soft.py",
+    "scripts/track/r2/lock_baseline.py",
     "scripts/track/r2/run_baseline.py",
     "scripts/track/r2/run_baseline_d1.py",
     "scripts/track/r2/review_baseline.py",

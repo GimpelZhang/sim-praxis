@@ -240,8 +240,13 @@ def _answer_ref_problems(resp: dict, report_text: str) -> "list[str]":
         ref = str((s or {}).get("answer_ref") or "").strip()
         if not ref:
             continue
-        frag = ref.split("#", 1)[1].strip() if "#" in ref else ""
-        if frag and frag not in report_text:
+        if "#" not in ref:
+            probs.append(f"ANSWER_REF_NO_ANCHOR:{s.get('id')}")
+            continue
+        frag = ref.split("#", 1)[1].strip()
+        if not frag:
+            probs.append(f"ANSWER_REF_EMPTY_FRAGMENT:{s.get('id')}")
+        elif frag not in report_text:
             probs.append(f"ANSWER_REF_NOT_IN_REPORT:{s.get('id')}")
     return probs
 
