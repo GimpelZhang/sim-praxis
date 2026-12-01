@@ -215,9 +215,42 @@ def _run(entry: Path, work: Path, run_id: str, seed: int,
             "raw_logs": [{"path": str(log), "sha256": _sha(log)}]}
 
 
+def _selftest() -> int:
+    """零付费接线自检（design 2026-12-01 要求，沿用于每个新 runner）。"""
+    image = _ensure_prep_image()
+    probe = TrackContainer(name="simpraxis-t12-selftest",
+                           project_root="/tmp/t12-selftest", image=image)
+    checks = {"image": image}
+    try:
+        probe.up()
+        alive = probe.exec(["true"], workdir="/work", timeout=60)
+        checks["container_alive"] = alive.returncode == 0
+        muj = probe.exec(["bash", "-lc", 'python3 -c "import mujoco; print(mujoco.__version__)"'],
+                         workdir="/work", timeout=120)
+        checks["mujoco"] = (muj.stdout or "").strip()
+    finally:
+        probe.down()
+    instr = dict(TOUCHPOINT_INSTRUCTIONS_TRACK)
+    instr["write_pack"] = _brief_text()
+    text = instr["write_pack"]
+    checks["instructions_has_objective"] = "接触推动" in text
+    checks["instructions_has_robustness"] = "改变方块质量与挡块位置" in text
+    checks["instructions_has_contract"] = "stdout_contract" in json.dumps(BRIEF)
+    checks["sentinels_in_workspace"] = [s for s in SENTINELS
+                                        if s in text or s in json.dumps(BRIEF, ensure_ascii=False)]
+    ok = (checks["container_alive"] and checks["mujoco"].startswith("3.15")
+          and checks["instructions_has_objective"] and checks["instructions_has_robustness"]
+          and not checks["sentinels_in_workspace"])
+    print(json.dumps({"selftest": "PASS" if ok else "FAIL", **checks},
+                     ensure_ascii=False, indent=1))
+    return 0 if ok else 2
+
+
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="T1-2 fresh actor 复跑（S2f rev4 段 6）")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--selftest", action="store_true",
+                    help="零付费接线自检：容器存活 + 任务书注入 + 哨兵扫描")
     args = ap.parse_args(argv)
 
     lock = LOCK.verify()
@@ -226,16 +259,22 @@ def main(argv: "list[str] | None" = None) -> int:
                           "problems": lock["problems"]}, ensure_ascii=False))
         return 3
 
+    if args.selftest:
+        return _selftest()
+
     root = ensure_private_dir(rsi_s2f_evidence_root() / ITEM / "actor", mode=0o700)
     if (root / "loop_result.json").is_file() and not args.force:
         print(json.dumps({"skip": "exists"}))
         return 0
 
-    # 任务书/契约文本自身不得含哨兵串（否则 actor 照抄指标名会误触 LEAKAGE）
-    brief_hits = [s for s in SENTINELS if s in json.dumps(BRIEF, ensure_ascii=False)]
+    # 放进 actor 工作区的每个文本都不得含哨兵串（任务书、request、runner 提示）
+    workspace_texts = {"brief_json": json.dumps(BRIEF, ensure_ascii=False),
+                       "instructions": _brief_text()}
+    brief_hits = [f"{name}:{s}" for name, text in workspace_texts.items()
+                  for s in SENTINELS if s in text]
     if brief_hits:
-        print(json.dumps({"refused": "BRIEF_CONTAINS_SENTINELS", "hits": brief_hits},
-                         ensure_ascii=False))
+        print(json.dumps({"refused": "WORKSPACE_CONTAINS_SENTINELS",
+                          "hits": brief_hits}, ensure_ascii=False))
         return 5
 
     provider_host = (urlparse(os.environ.get("ANTHROPIC_BASE_URL", "")).hostname

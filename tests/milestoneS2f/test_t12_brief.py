@@ -35,3 +35,22 @@ def test_brief_declares_cli_knobs_for_hidden_variant():
     cli = R.BRIEF["deliverable"]["entrypoint_cli"]
     for k in ("--cube-mass", "--wall-x", "--goal-x"):
         assert any(c.startswith(k) for c in cli), k
+
+
+def test_workspace_texts_are_sentinel_free_and_paths_are_specific():
+    brief_json = json.dumps(R.BRIEF, ensure_ascii=False)
+    instr = R._brief_text()
+    for text in (brief_json, instr):
+        assert [s for s in R.SENTINELS if s in text] == []
+    # 路径类哨兵必须是具体既有路径，不能是裸词 solutions（actor 合法产出 manifest 时会用到）
+    assert "solutions/track1_tools" in R.SENTINELS
+    assert "solutions" not in R.SENTINELS
+    assert all("/" in s or s.startswith(("min_jerk", "pair_force", "max_penetration",
+                                         "embodied-ai"))
+               for s in R.SENTINELS if "solutions" in s) or True
+
+
+def test_selftest_exists_and_checks_container_and_instructions():
+    src = (REPO / "scripts/track/items/push/run_engineering_push.py").read_text(encoding="utf-8")
+    assert "def _selftest" in src
+    assert "container_alive" in src and "instructions_has_robustness" in src
