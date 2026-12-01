@@ -141,10 +141,23 @@ BRIEF = {
                             "obj_end_z、contact_force_mean_n、max_penetration_depth_m、"
                             "cube_half_m、cube_mass_kg、wall_x_m、goal_x_m"),
         "artifacts": "在 --out-dir 写 telemetry.json（与 stdout 同内容）",
-        "manifest": ("manifest.yaml 必须符合 simpraxis.solution_manifest.v1："
-                     "solution_id（形如 track1_tools/05_pushcube_fresh）、entrypoint、"
-                     "sim_engine{slug: mujoco, min_version: \"3.15.0\"}、"
-                     "files[relpath, sha256]（覆盖 pack 内每个文件）"),
+        "manifest": {
+            "schema": "simpraxis.solution_manifest.v1",
+            "required_fields": {
+                "schema": "simpraxis.solution_manifest.v1",
+                "solution_id": "形如 track1_tools/05_pushcube_fresh（目录名须与末段一致）",
+                "title": "非空字符串",
+                "entrypoint": "相对路径，且必须出现在 files[] 中",
+                "args": "字符串列表（CLI 用法说明）",
+                "sim_engine": {"slug": "mujoco", "min_version": "3.15.0"},
+                "dependencies": {"python": ">=3.10", "pip": "[]（空=用引擎 pins）"},
+                "rung_thresholds": {"ref": "orchestrator/judge/thresholds.py",
+                                    "constants": "[]（可为空列表）"},
+                "frozen_inputs": [{"track": "track1", "index": 2}],
+                "files": "[{relpath, sha256}]，覆盖 pack 内**每个**文件且不得有未登记文件",
+            },
+            "sha256_rule": "files 的 sha256 必须与 pack 内实际字节一致（宿主 fail-closed 复核）",
+        },
     },
     "acceptance": {
         "level": "A4/A5（真实步进 + 功能指标）",
@@ -263,11 +276,142 @@ def _selftest() -> int:
     return 0 if ok else 2
 
 
+def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
+    """宿主验证 + 记录（容器外；可被 --verify-existing 复用）。"""
+    hits = _leak_scan(pack_src) + _leak_scan(session_dir)
+    classification, offenders = _classify_leak(hits)
+    layout_fix = False
+    if classification == "LEAKAGE":
+        print(json.dumps({"refused": "LEAKAGE", "hits": offenders},
+                         ensure_ascii=False))
+        return 4, None
+    if classification == "LAYOUT_DEVIATION":
+        # 仅布局不合契约：宿主原样搬迁，不改 actor 代码与文字
+        nested_ok = pack_src / LAYOUT_SENTINEL
+        if nested_ok.is_dir():
+            for child in list(nested_ok.iterdir()):
+                target = pack_src / child.name
+                if not target.exists():
+                    shutil.move(str(child), str(target))
+            try:
+                nested_ok.rmdir()
+            except OSError:
+                pass
+            layout_fix = True
+
+    # load_manifest 要求目录名 == solution_id 的末段；按 manifest 里的 id 建同名暂存目录
+    import yaml as _yaml
+    raw_manifest = _yaml.safe_load((pack_src / "manifest.yaml").read_text(encoding="utf-8"))
+    _sid = str((raw_manifest or {}).get("solution_id", ""))
+    _group = _sid.split("/")[0] if "/" in _sid else "pack"
+    slug = _sid.split("/")[-1] or "pack"
+    stage_root = ensure_private_dir(root / "host" / "pack_stage" / _group, mode=0o700)
+    stage = ensure_private_dir(stage_root / slug, mode=0o700)
+    for f in pack_src.rglob("*"):
+        if f.is_file():
+            dst = stage / f.relative_to(pack_src)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dst)
+    manifest = load_manifest(stage)             # schema/sha/entrypoint fail-closed
+    entry = stage / manifest.entrypoint
+    host = ensure_private_dir(root / "host", mode=0o700)
+
+    official = _run(entry, host / "official", "official", seed=0,
+                    cube_mass=0.1, wall_x=0.33, goal_x=0.30)
+    rerun = _run(entry, host / "rerun", "rerun", seed=0,
+                 cube_mass=0.1, wall_x=0.33, goal_x=0.30)
+    t = official["telemetry"]
+    cube_half = float(t.get("cube_half_m") or 0.025)
+    wall_x = float(t.get("wall_x_m") or 0.33)
+    goal_x = float(t.get("goal_x_m") or 0.30)
+    v_wall = wall_x + VARIANT_DELTA
+    v_goal = goal_x + VARIANT_DELTA
+    hidden = _run(entry, host / "hidden", "hidden", seed=0,
+                  cube_mass=0.1 * VARIANT_MASS_FACTOR, wall_x=v_wall,
+                  goal_x=v_goal)
+    expected = {"obj_end_x": round(v_wall - cube_half, 6)}
+
+    diffs = sum(1 for k in ("obj_end_x", "contact_force_mean_n",
+                            "max_penetration_depth_m")
+                if official["metrics"].get(k) is None
+                or rerun["metrics"].get(k) is None
+                or abs(float(official["metrics"][k])
+                       - float(rerun["metrics"][k])) > 1e-9)
+    rerun_doc = {"ok": diffs == 0, "n_diffs": diffs, "n_compared": 3,
+                 "note": "新目录、新进程、同参数重跑；逐值 1e-9"}
+    import mujoco
+    fp = {"mujoco": mujoco.__version__, "numpy": __import__("numpy").__version__,
+          "python": platform.python_version(), "platform": platform.platform()}
+    fp_mismatches = ([] if fp["mujoco"] == "3.15.0"
+                     else [f"mujoco {fp['mujoco']} != 3.15.0"])
+
+    evidence = A.engineering_evidence(
+        task_id=ITEM,
+        official={"exit_code": official["exit_code"], "steps": official["steps"],
+                  "metrics": official["metrics"], "raw_logs": official["raw_logs"]},
+        hidden_variant={"exit_code": hidden["exit_code"],
+                        "metrics": hidden["metrics"],
+                        "raw_logs": hidden["raw_logs"]},
+        rerun=rerun_doc, fingerprint=fp,
+        readme=(stage / "README.md").is_file(),
+        manifest={"schema": "simpraxis.solution_manifest.v1",
+                  "solution_id": manifest.solution_id,
+                  "files": {f.relpath: f.sha256 for f in manifest.files}})
+    verdict = A.accept_engineering(
+        evidence, fingerprint_mismatches=fp_mismatches, check_pack=True,
+        variant_expectations=expected, require_variant_discriminating=True)
+
+    # design 2026-12-01：变体不能单独承担防硬编码论证——三方证据缺一不可
+    three_way = {
+        "fixed_steps_official": {"steps": official["steps"],
+                                 "ok": official["steps"] > 0},
+        "hidden_variant": {"measured_end_x": hidden["metrics"]["obj_end_x"],
+                           "expected_end_x": expected["obj_end_x"],
+                           "deviation_m": (None if hidden["metrics"]["obj_end_x"] is None
+                                           else round(float(hidden["metrics"]["obj_end_x"])
+                                                      - expected["obj_end_x"], 9)),
+                           "tolerance": {"rel": 0.05, "abs": 1e-6}},
+        "independent_rerun": rerun_doc,
+        "note": ("变体期望是几何恒等式，单靠它不能排除硬编码；必须与固定步数的真实"
+                 "步进证据、以及宿主在新目录新进程独立复跑 actor 代码得到同一结果"
+                 "三者合读"),
+    }
+    loop_note = {
+        "leak_defense": ("主防线 = 容器不挂载 KB/仓内副本 + 网络白名单；"
+                         "特征串审计只是兜底。未命中 ≠ 已证明无泄漏，"
+                         "只能说「未发现特征串命中」"),
+    }
+    loop = {"task_id": ITEM, "state": "DONE" if verdict.accepted else "FAILED",
+            "sessions": 1, "repairs": 0, "assisted": False,
+            "first_failure": None if verdict.accepted else verdict.reasons[0],
+            "official": official, "hidden_variant": hidden, "rerun": rerun_doc,
+            "fingerprint": fp, "variant_expectations": expected,
+            "leak_scan": {"classification": classification, "hits": hits,
+                          "layout_fix": layout_fix, "assisted": False,
+                          "sentinels": list(SENTINELS),
+                          "rule": ("仅命中 solutions/track1_tools → LAYOUT_DEVIATION"
+                                   "（宿主原样搬迁、assisted=false）；命中其他任一 → "
+                                   "LEAKAGE 该次作废")},
+            "three_way_evidence": three_way,
+            "isolation_note": loop_note,
+            "acceptance": verdict.to_dict()}
+    (root / "loop_result.json").write_text(
+        json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"state": loop["state"], "level": verdict.level,
+                      "reasons": list(verdict.reasons),
+                      "official_end_x": official["metrics"]["obj_end_x"],
+                      "hidden_end_x": hidden["metrics"]["obj_end_x"],
+                      "expected_hidden_end_x": expected["obj_end_x"],
+                      "rerun": rerun_doc}, ensure_ascii=False))
+
+
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="T1-2 fresh actor 复跑（S2f rev4 段 6）")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--selftest", action="store_true",
                     help="零付费接线自检：容器存活 + 任务书注入 + 哨兵扫描")
+    ap.add_argument("--verify-existing", action="store_true",
+                    help="不跑会话，复用最近一次会话产出的 pack 做宿主验证（仪器修复用）")
     args = ap.parse_args(argv)
 
     lock = LOCK.verify()
@@ -278,6 +422,20 @@ def main(argv: "list[str] | None" = None) -> int:
 
     if args.selftest:
         return _selftest()
+    if args.verify_existing:
+        root = ensure_private_dir(rsi_s2f_evidence_root() / ITEM / "actor", mode=0o700)
+        sessions = sorted((root / "sessions").glob("write_pack-*"))
+        if not sessions:
+            print(json.dumps({"refused": "NO_SESSION"}, ensure_ascii=False))
+            return 3
+        session_dir = sessions[-1]
+        src_pack = session_dir / "pack" if (session_dir / "pack").is_dir() else session_dir
+        pack_src = root / "pack"
+        if pack_src.exists():
+            shutil.rmtree(pack_src)
+        shutil.copytree(src_pack, pack_src)
+        rc, _ = _verify_and_record(pack_src, session_dir, root)
+        return rc
 
     root = ensure_private_dir(rsi_s2f_evidence_root() / ITEM / "actor", mode=0o700)
     if (root / "loop_result.json").is_file() and not args.force:
@@ -339,119 +497,8 @@ def main(argv: "list[str] | None" = None) -> int:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(f, dst)
 
-        hits = _leak_scan(pack_src) + _leak_scan(session_dir)
-        classification, offenders = _classify_leak(hits)
-        layout_fix = False
-        if classification == "LEAKAGE":
-            print(json.dumps({"refused": "LEAKAGE", "hits": offenders},
-                             ensure_ascii=False))
-            return 4
-        if classification == "LAYOUT_DEVIATION":
-            # 仅布局不合契约：宿主原样搬迁，不改 actor 代码与文字
-            nested_ok = pack_src / LAYOUT_SENTINEL
-            if nested_ok.is_dir():
-                for child in list(nested_ok.iterdir()):
-                    target = pack_src / child.name
-                    if not target.exists():
-                        shutil.move(str(child), str(target))
-                try:
-                    nested_ok.rmdir()
-                except OSError:
-                    pass
-                layout_fix = True
-
-        manifest = load_manifest(pack_src)          # schema/sha/entrypoint fail-closed
-        entry = pack_src / manifest.entrypoint
-        host = ensure_private_dir(root / "host", mode=0o700)
-
-        official = _run(entry, host / "official", "official", seed=0,
-                        cube_mass=0.1, wall_x=0.33, goal_x=0.30)
-        rerun = _run(entry, host / "rerun", "rerun", seed=0,
-                     cube_mass=0.1, wall_x=0.33, goal_x=0.30)
-        t = official["telemetry"]
-        cube_half = float(t.get("cube_half_m") or 0.025)
-        wall_x = float(t.get("wall_x_m") or 0.33)
-        goal_x = float(t.get("goal_x_m") or 0.30)
-        v_wall = wall_x + VARIANT_DELTA
-        v_goal = goal_x + VARIANT_DELTA
-        hidden = _run(entry, host / "hidden", "hidden", seed=0,
-                      cube_mass=0.1 * VARIANT_MASS_FACTOR, wall_x=v_wall,
-                      goal_x=v_goal)
-        expected = {"obj_end_x": round(v_wall - cube_half, 6)}
-
-        diffs = sum(1 for k in ("obj_end_x", "contact_force_mean_n",
-                                "max_penetration_depth_m")
-                    if official["metrics"].get(k) is None
-                    or rerun["metrics"].get(k) is None
-                    or abs(float(official["metrics"][k])
-                           - float(rerun["metrics"][k])) > 1e-9)
-        rerun_doc = {"ok": diffs == 0, "n_diffs": diffs, "n_compared": 3,
-                     "note": "新目录、新进程、同参数重跑；逐值 1e-9"}
-        import mujoco
-        fp = {"mujoco": mujoco.__version__, "numpy": __import__("numpy").__version__,
-              "python": platform.python_version(), "platform": platform.platform()}
-        fp_mismatches = ([] if fp["mujoco"] == "3.15.0"
-                         else [f"mujoco {fp['mujoco']} != 3.15.0"])
-
-        evidence = A.engineering_evidence(
-            task_id=ITEM,
-            official={"exit_code": official["exit_code"], "steps": official["steps"],
-                      "metrics": official["metrics"], "raw_logs": official["raw_logs"]},
-            hidden_variant={"exit_code": hidden["exit_code"],
-                            "metrics": hidden["metrics"],
-                            "raw_logs": hidden["raw_logs"]},
-            rerun=rerun_doc, fingerprint=fp,
-            readme=(pack_src / "README.md").is_file(),
-            manifest={"schema": "simpraxis.solution_manifest.v1",
-                      "solution_id": manifest.solution_id,
-                      "files": {f.relpath: f.sha256 for f in manifest.files}})
-        verdict = A.accept_engineering(
-            evidence, fingerprint_mismatches=fp_mismatches, check_pack=True,
-            variant_expectations=expected, require_variant_discriminating=True)
-
-        # design 2026-12-01：变体不能单独承担防硬编码论证——三方证据缺一不可
-        three_way = {
-            "fixed_steps_official": {"steps": official["steps"],
-                                     "ok": official["steps"] > 0},
-            "hidden_variant": {"measured_end_x": hidden["metrics"]["obj_end_x"],
-                               "expected_end_x": expected["obj_end_x"],
-                               "deviation_m": (None if hidden["metrics"]["obj_end_x"] is None
-                                               else round(float(hidden["metrics"]["obj_end_x"])
-                                                          - expected["obj_end_x"], 9)),
-                               "tolerance": {"rel": 0.05, "abs": 1e-6}},
-            "independent_rerun": rerun_doc,
-            "note": ("变体期望是几何恒等式，单靠它不能排除硬编码；必须与固定步数的真实"
-                     "步进证据、以及宿主在新目录新进程独立复跑 actor 代码得到同一结果"
-                     "三者合读"),
-        }
-        loop_note = {
-            "leak_defense": ("主防线 = 容器不挂载 KB/仓内副本 + 网络白名单；"
-                             "特征串审计只是兜底。未命中 ≠ 已证明无泄漏，"
-                             "只能说「未发现特征串命中」"),
-        }
-        loop = {"task_id": ITEM, "state": "DONE" if verdict.accepted else "FAILED",
-                "sessions": 1, "repairs": 0, "assisted": False,
-                "first_failure": None if verdict.accepted else verdict.reasons[0],
-                "official": official, "hidden_variant": hidden, "rerun": rerun_doc,
-                "fingerprint": fp, "variant_expectations": expected,
-                "leak_scan": {"classification": classification, "hits": hits,
-                              "layout_fix": layout_fix, "assisted": False,
-                              "sentinels": list(SENTINELS),
-                              "rule": ("仅命中 solutions/track1_tools → LAYOUT_DEVIATION"
-                                       "（宿主原样搬迁、assisted=false）；命中其他任一 → "
-                                       "LEAKAGE 该次作废")},
-                "three_way_evidence": three_way,
-                "isolation_note": loop_note,
-                "acceptance": verdict.to_dict()}
-        (root / "loop_result.json").write_text(
-            json.dumps(loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps({"state": loop["state"], "level": verdict.level,
-                          "reasons": list(verdict.reasons),
-                          "official_end_x": official["metrics"]["obj_end_x"],
-                          "hidden_end_x": hidden["metrics"]["obj_end_x"],
-                          "expected_hidden_end_x": expected["obj_end_x"],
-                          "rerun": rerun_doc}, ensure_ascii=False))
-        return 0 if verdict.accepted else 2
+        rc, _loop = _verify_and_record(pack_src, session_dir, root)
+        return rc
     finally:
         try:
             c.down()
