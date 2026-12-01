@@ -103,6 +103,9 @@ def judge(*, finalize: bool) -> dict:
                           for p in problems)
 
     # 2) 会话面
+    session_cap = ((campaign or {}).get("budget", {}).get("session_hard_cap"))
+    if session_cap is not None and sess["starts"] > int(session_cap):
+        problems.append(f"S2G_SESSION_CAP_EXCEEDED:{sess['starts']}>{session_cap}")
     if sess["unclosed"]:
         problems.append(f"S2G_SESSION_UNCLOSED:{len(sess['unclosed'])}")
     if sess["unknown_zero_filled"]:

@@ -248,6 +248,21 @@ def sign(*, signer: str, role: str) -> dict:
     return entry
 
 
+def check_frozen_anchors(anchors: "dict[str, str]",
+                         *, root: "Path | None" = None) -> "list[str]":
+    """重算冻结模块锚点：改件/缺件都必须被 verify 发现（reviewer L-INFO 项）。"""
+    base = Path(root) if root is not None else REPO
+    problems: "list[str]" = []
+    for rel, want in sorted((anchors or {}).items()):
+        path = base / rel
+        if not path.is_file():
+            problems.append(f"ANCHOR_MISSING:{rel}")
+            continue
+        if hashlib.sha256(path.read_bytes()).hexdigest() != want:
+            problems.append(f"ANCHOR_MISMATCH:{rel}")
+    return problems
+
+
 def verify(*, min_signers: int = 2) -> dict:
     rroot = rsi_s2g_rules_prereg_dir()
     croot = rsi_s2g_campaign_prereg_dir()
@@ -263,6 +278,8 @@ def verify(*, min_signers: int = 2) -> dict:
         problems.append("CAMPAIGN_CHANGED")
     if campaign.get("rules_sha256") != lock.get("rules_sha256"):
         problems.append("CAMPAIGN_RULES_MISMATCH")
+    # 冻结模块锚点逐件重算（LOCK 之后改冻结件必须报出来）
+    problems.extend(check_frozen_anchors(rules.get("frozen_module_anchors") or {}))
     sigs = lock.get("signatures") or []
     if len(sigs) < min_signers:
         problems.append(f"SIGNERS<{min_signers}")
