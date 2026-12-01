@@ -295,13 +295,22 @@ def _leak_scan(root: Path) -> "list[dict]":
     return hits
 
 
-def _classify_leak(hits: "list[dict]") -> "tuple[str, list[dict]]":
-    """LEAKAGE / LAYOUT_DEVIATION / CLEAN（裁定规则先于结果写死在台账）。"""
+def _classify_leak(hits: "list[dict]",
+                   pack_dir: "Path | None" = None) -> "tuple[str, list[dict]]":
+    """LEAKAGE / LAYOUT_DEVIATION / CLEAN（裁定规则先于结果写死在台账）。
+
+    收紧（reviewer MEDIUM）：仅当命中**来自 pack 文件树且该目录真实存在**时才算布局偏差；
+    transcript 里出现 solutions/ 一律按泄漏处理。
+    """
     if not hits:
         return "CLEAN", []
     non_layout = [h for h in hits if h["sentinel"] != LAYOUT_SENTINEL]
     if non_layout:
         return "LEAKAGE", non_layout
+    from_transcript = [h for h in hits if h.get("file", "").startswith("transcript")]
+    nested_exists = bool(pack_dir and (pack_dir / LAYOUT_SENTINEL).is_dir())
+    if from_transcript or not nested_exists:
+        return "LEAKAGE", from_transcript or hits
     return "LAYOUT_DEVIATION", hits
 
 
@@ -377,7 +386,7 @@ def _selftest() -> int:
     checks["sentinels_in_workspace"] = [s for s in SENTINELS
                                         if s in text or s in json.dumps(BRIEF, ensure_ascii=False)]
     ok = (checks["container_alive"] and checks["mujoco"].startswith("3.15")
-          and checks.get("net_provider_via_proxy") == "200"
+          and str(checks.get("net_provider_via_proxy", "")).startswith(("2", "3"))
           and checks.get("net_raw_socket") == "RAW_FAIL"
           and checks["instructions_has_objective"] and checks["instructions_has_robustness"]
           and not checks["sentinels_in_workspace"])
@@ -463,9 +472,24 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
     rerun = _run(entry, host / "rerun", "rerun", seed=0,
                  cube_mass=0.1, wall_x=0.33, goal_x=0.30)
     t = official["telemetry"]
-    cube_half = float(t.get("cube_half_m") or 0.025)
-    wall_x = float(t.get("wall_x_m") or 0.33)
-    goal_x = float(t.get("goal_x_m") or 0.30)
+    missing = [k for k in ("cube_half_m", "wall_x_m", "goal_x_m")
+               if t.get(k) is None]
+    if missing:
+        _loop = {"task_id": ITEM, "state": "FAILED",
+                 "first_failure": f"MISSING_TELEMETRY_FIELDS:{','.join(missing)}",
+                 "acceptance": {"verdict": "REJECT", "level": "A0",
+                                "reasons": ["MISSING_TELEMETRY_FIELDS"],
+                                "detail": {"missing": missing,
+                                           "telemetry_keys": sorted(t.keys())}},
+                 "note": "任务书要求遥测报告场景常量，缺失即失败（不静默回落默认值）"}
+        (root / "loop_result.json").write_text(
+            json.dumps(_loop, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"state": "FAILED", "reason": _loop["first_failure"]},
+                         ensure_ascii=False))
+        return 2, _loop
+    cube_half = float(t["cube_half_m"])
+    wall_x = float(t["wall_x_m"])
+    goal_x = float(t["goal_x_m"])
     v_wall = wall_x + VARIANT_DELTA
     v_goal = goal_x + VARIANT_DELTA
     hidden = _run(entry, host / "hidden", "hidden", seed=0,
@@ -518,6 +542,18 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
                  "步进证据、以及宿主在新目录新进程独立复跑 actor 代码得到同一结果"
                  "三者合读"),
     }
+    audit_doc = None
+    transcript = session_dir / "transcript.jsonl"
+    if transcript.is_file():
+        try:
+            import importlib
+            audit_mod = importlib.import_module("scripts.track.audit_network_usage")
+            audit_doc = audit_mod.audit(transcript, root / "net_denials.jsonl")
+            (root / "network_audit.json").write_text(
+                json.dumps(audit_doc, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+        except Exception as exc:                      # noqa: BLE001
+            audit_doc = {"error": str(exc)}
     loop_note = {
         "leak_defense": ("主防线 = 容器不挂载 KB/仓内副本 + 网络白名单；"
                          "特征串审计只是兜底。未命中 ≠ 已证明无泄漏，"
@@ -535,6 +571,7 @@ def _verify_and_record(pack_src: Path, session_dir: Path, root: Path):
                                    "（宿主原样搬迁、assisted=false）；命中其他任一 → "
                                    "LEAKAGE 该次作废")},
             "three_way_evidence": three_way,
+            "network_audit": {"doc": audit_doc} if audit_doc else None,
             "isolation_note": loop_note,
             "acceptance": verdict.to_dict()}
     (root / "loop_result.json").write_text(

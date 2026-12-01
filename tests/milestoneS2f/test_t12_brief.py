@@ -56,16 +56,26 @@ def test_selftest_exists_and_checks_container_and_instructions():
     assert "container_alive" in src and "instructions_has_robustness" in src
 
 
-def test_leak_classification_rules():
+def test_leak_classification_rules(tmp_path):
     only_layout = [{"file": "README.md", "line": 3,
                     "sentinel": "solutions/track1_tools"}]
     assert R._classify_leak([])[0] == "CLEAN"
-    assert R._classify_leak(only_layout)[0] == "LAYOUT_DEVIATION"
+    # 布局偏差仅当 pack 树里真实存在该目录
+    (tmp_path / "solutions" / "track1_tools").mkdir(parents=True)
+    assert R._classify_leak(only_layout, pack_dir=tmp_path)[0] == "LAYOUT_DEVIATION"
+    # 目录不存在 → 视为泄漏
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert R._classify_leak(only_layout, pack_dir=empty)[0] == "LEAKAGE"
+    # transcript 命中 → 一律泄漏
+    from_tx = [{"file": "transcript.jsonl", "line": 2,
+                "sentinel": "solutions/track1_tools"}]
+    assert R._classify_leak(from_tx, pack_dir=tmp_path)[0] == "LEAKAGE"
     mixed = only_layout + [{"file": "main.py", "line": 7, "sentinel": "pair_force"}]
-    assert R._classify_leak(mixed)[0] == "LEAKAGE"
+    assert R._classify_leak(mixed, pack_dir=tmp_path)[0] == "LEAKAGE"
     hard = [{"file": "README.md", "line": 1,
              "sentinel": "embodied-ai-sim-knowledge-base"}]
-    assert R._classify_leak(hard)[0] == "LEAKAGE"
+    assert R._classify_leak(hard, pack_dir=tmp_path)[0] == "LEAKAGE"
 
 
 def test_manifest_contract_is_literal_copyable():
