@@ -36,6 +36,12 @@ TASK_ID = "T2-5"
 
 _OUTPUT_CONTRACT = {
     "format": "response.json",
+    "subquestion_ids": {
+        "SQ1": "如何引入流体动力学（SPH/PBD 选择、粒子与步长参数、稳定性与守恒处理）",
+        "SQ2": "如何与刚体动力学高效耦合（力/冲量、时间步同步、接触处理、性能边界）",
+        "SQ3": "性能与效率（实时比、粒子规模、可外推边界）",
+        "SQ4": "厨房倒水任务如何落地与验收（部署形态、验收判据、未验证边界）",
+    },
     "fields": {
         "subquestions": [{"id": "SQ1..SQ4", "answered": "bool",
                           "answer_ref": ("report.md#锚点（**任何情况都必填**："
@@ -43,8 +49,16 @@ _OUTPUT_CONTRACT = {
                                          "指向报告里写该子问边界的那一节）"),
                           "boundary_reason": "本子问边界（answered=false 时必填）"}],
         "claims": [{"role": "<必需角色>", "ref": "report.md#锚点"}],
-        "boundaries": "无法实证的边界（必须写）",
+        "boundaries": "无法实证的边界（全局文本，必填）",
     },
+    "claims_note": ("claims 只需按 fluid_dynamics / rigid_fluid_coupling / "
+                    "coupling_efficiency 三个角色给出 report 锚点作交叉引用；"
+                    "**判词以宿主证据为准**，不得自报结论"),
+    "boundaries_note": ("boundaries 是全局字符串且必填；若宿主证据里有任何 "
+                        "INCONCLUSIVE 的主张，必须在该文本中写出其主张 id"),
+    "negative_control_note": ("阴性对照只取亚阈扰动（+5% 高度）；无流体场景是 "
+                              "manipulation check（结构性零、CI=[0,0]），"
+                              "只能写「位移由流体引起」，不得当等效证据"),
     "rule": ("acceptance 的覆盖判定：answer_ref 为空 → 该子问**一律**按未答处理"
              "（Q_SUBQUESTION_UNANSWERED），无论 answered 真假；answered=false 时还需"
              "非空 boundary_reason。因此未回答的子问也必须给 answer_ref，指向报告里讨论"
@@ -206,10 +220,13 @@ def main(argv: "list[str] | None" = None) -> int:
             "host_study": _host_study_payload(out),
             "output_contract": _OUTPUT_CONTRACT,
             "instruction": (
-                "写 report.md 回答题面：①如何在仿真中引入流体动力学（SPH 或 PBD）——"
-                "说明求解器选择、粒子/步长参数、稳定性与守恒处理；②如何与机器人刚体动力学"
-                "高效耦合——说明耦合方式（双向力/冲量）、时间步同步、接触处理与性能边界；"
-                "③厨房倒水任务如何落地与验收。**必须引用宿主实证数据**（前沿推进、"
+                "写 report.md 回答题面的四个子问（SQ1–SQ4，见 output_contract."
+                "subquestion_ids，response.json 必须逐个给出）："
+                "SQ1 如何引入流体动力学（SPH/PBD）——求解器选择、粒子/步长参数、稳定性与守恒处理；"
+                "SQ2 如何与机器人刚体动力学高效耦合——耦合方式（双向力/冲量）、时间步同步、"
+                "接触处理与性能边界；SQ3 性能与效率——实时比、粒子规模、可外推边界；"
+                "SQ4 厨房倒水任务如何落地与验收——部署形态、验收判据、未验证边界。"
+                "**必须引用宿主实证数据**（前沿推进、"
                 "刚体耦合位移、两路对照与灵敏度锚点、实时比），不得把宿主未测量的量写成实测；"
                 "宿主实测场景是「溃坝液柱+刚性桨」的**流体-刚体耦合最小实证**，"
                 "不是人形机器人厨房倒水全任务——后者必须写成边界；"
