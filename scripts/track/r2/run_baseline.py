@@ -134,6 +134,19 @@ def _host_claims(task: str, study: dict, sha: str) -> "tuple[list[dict], dict]":
     return claims, nc_ev
 
 
+_DROP_KEYS = ("rows", "trials", "per_instance", "raw_blocks", "checks",
+              "reference", "qpos")
+
+
+def _compact(obj):
+    """去掉大数组（rows/trials/per_instance）只留判词与读数。"""
+    if isinstance(obj, dict):
+        return {k: _compact(v) for k, v in obj.items() if k not in _DROP_KEYS}
+    if isinstance(obj, list):
+        return [_compact(v) for v in obj[:50]]
+    return obj
+
+
 def _brief_text(task: str, study: dict) -> str:
     spec = SPECS[task]
     keys = list(spec["subquestions"])
@@ -145,7 +158,7 @@ def _brief_text(task: str, study: dict) -> str:
         "2) response.json：按 output_contract 逐子问给 answer_ref（report.md#锚点）。",
         "",
         "## 宿主实证（唯一可信证据面）",
-        json.dumps(study.get("studies"), ensure_ascii=False, indent=2)[:12000],
+        json.dumps(_compact(study.get("studies")), ensure_ascii=False, indent=2),
         "",
         "## 子问",
     ]
@@ -243,6 +256,7 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
     attempts = 0
     first_state = None
     first_failure = None
+    first_class = "none"
     final_state = "FAILED"
     verdict = None
     t0 = time.time()
@@ -258,8 +272,9 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
             attempts += 1
             sess = sessions_root / f"write_answer-{attempts:02d}"
             req = {"task": {"task_id": task, "title": spec["title"]},
-                   "phase": "answer", "host_study": {"studies": study["studies"],
-                                                     "environment": study.get("environment")},
+                   "phase": "answer",
+                   "host_study": {"studies": _compact(study["studies"]),
+                                  "environment": study.get("environment")},
                    "output_contract": _output_contract(task),
                    "instruction": brief}
             if first_failure:
@@ -285,6 +300,12 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
                 first_state = state
                 first_failure = None if verdict.accepted else (
                     verdict.reasons[0] if verdict.reasons else "UNKNOWN")
+                if not verdict.accepted:
+                    # 交付件被拒 = actor 失败；会话本身没跑通 = instrument/supplier
+                    if not resp or int(res.get("rc", 0)) != 0:
+                        first_class = "instrument"
+                    else:
+                        first_class = "actor"
             if verdict.accepted:
                 final_state = "DONE"
                 pack = root / "pack"
@@ -310,8 +331,7 @@ def run_task(task: str, *, force: bool = False, max_repairs: int = MAX_REPAIRS) 
         "attempts": attempts,
         "first_failure": first_failure,
         "failure_class": ("none" if final_state == "DONE" and first_state == "DONE"
-                          else ("protocol" if first_state == "FAILED" and not leak
-                                else "actor")),
+                          else first_class),
         "actor_cost": {"sessions": attempts,
                        "input_tokens": usage["input_tokens"],
                        "output_tokens": usage["output_tokens"],

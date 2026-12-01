@@ -253,6 +253,7 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
     attempts = 0
     first_state = None
     first_failure = None
+    first_class = "none"
     final_state = "FAILED"
     verify = None
     t0 = time.time()
@@ -284,9 +285,13 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
             state = "DONE" if verify.get("ok") else "FAILED"
             if first_state is None:
                 first_state = state
-                first_failure = None if verify.get("ok") else str(
-                    (verify.get("problems") or
-                     (verify.get("verdict") or {}).get("reasons") or ["UNKNOWN"])[:3])
+                probs = (verify.get("problems") or
+                         (verify.get("verdict") or {}).get("reasons") or ["UNKNOWN"])
+                first_failure = None if verify.get("ok") else str(list(probs)[:3])
+                if not verify.get("ok"):
+                    first_class = ("instrument"
+                                   if any(str(p).startswith("RUN_ERROR")
+                                          for p in probs) else "actor")
             if verify.get("ok"):
                 final_state = "DONE"
                 dst = root / "pack"
@@ -304,7 +309,7 @@ def run(*, force: bool = False, max_repairs: int = MAX_REPAIRS) -> int:
             "first_attempt_state": first_state or "FAILED", "final_state": final_state,
             "attempts": attempts, "first_failure": first_failure,
             "failure_class": ("none" if final_state == "DONE" and first_state == "DONE"
-                              else ("protocol" if not leak else "actor")),
+                              else first_class),
             "actor_cost": {"sessions": attempts,
                            "input_tokens": usage["input_tokens"],
                            "output_tokens": usage["output_tokens"],

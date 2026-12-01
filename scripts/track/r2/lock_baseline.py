@@ -94,6 +94,14 @@ HEADROOM_RULE = {
     "frozen_before_results": True,
 }
 
+BASELINE_PROTOCOL = {
+    "max_repairs": 2,          # 首次 + 至多 2 次修复（3 会话/任务上限）
+    "session_cap": 60,         # 基线段会话帽（§6）
+    "first_attempt_must_be_recorded": True,
+    "failed_sessions_count_in_cost": True,
+    "review_calls_per_task": 2,
+}
+
 STOP_RULES = (
     "宿主参考预检失败 → 按固定顺序取后备；仍不足 5 项则停，不换题凑数",
     "H 集未封存或泄漏 → BLOCKED；不得开 proposer",
@@ -188,6 +196,7 @@ def build(*, rev: int = 1) -> "dict":
         "d_set": dset, "d_set_sha256": _sha(dset),
         "h_set_sha256": TS.h_set_sha256(hset), "h_set_count": hset.get("count"),
         "headroom_rule": HEADROOM_RULE, "stop_rules": list(STOP_RULES),
+        "baseline_protocol": BASELINE_PROTOCOL,
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
         "protected_kernel": list(PROTECTED_KERNEL),
