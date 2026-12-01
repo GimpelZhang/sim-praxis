@@ -43,7 +43,7 @@ def _write_prechecks(r2root: Path) -> Path:
                                                                     "new_verification_target": "x"}}),
                                encoding="utf-8")
     (d / "D3.json").write_text(json.dumps(_precheck("D3", "question",
-                                                    ["dr_effect", "gait_stability"])),
+                                                    ["dr_effect", "dr_extrapolation"])),
                                encoding="utf-8")
     (d / "D4.json").write_text(json.dumps(_precheck("D4", "question",
                                                     ["weather_attenuation",
@@ -55,6 +55,7 @@ def _write_prechecks(r2root: Path) -> Path:
                                encoding="utf-8")
     (d / "D7.json").write_text(json.dumps(_precheck("D7", "question",
                                                     ["deformation_validity",
+                                                     "overhang_effect",
                                                      "realtime_performance"])),
                                encoding="utf-8")
     return d

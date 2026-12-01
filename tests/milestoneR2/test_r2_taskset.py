@@ -16,10 +16,10 @@ def _eng_pass(task_id="D1", **ev):
                                      "new_verification_target": "corrective push"}}
 
 
-_ROLES = {"D3": ["dr_effect", "gait_stability"],
+_ROLES = {"D3": ["dr_effect", "dr_extrapolation"],
           "D4": ["weather_attenuation", "detection_degradation"],
           "D5": ["scaling_performance", "state_consistency"],
-          "D7": ["deformation_validity", "realtime_performance"],
+          "D7": ["deformation_validity", "overhang_effect", "realtime_performance"],
           "D8": ["fluid_dynamics", "rigid_fluid_coupling"]}
 
 
@@ -60,7 +60,7 @@ def test_question_precheck_rules():
     assert TS.precheck_doc_ok(_q_pass()) == []
     bad = _q_pass(roles_present=["dr_effect"], negative_control_non_degenerate=False)
     problems = TS.precheck_doc_ok(bad)
-    assert "MISSING_ROLES:gait_stability" in problems
+    assert "MISSING_ROLES:dr_extrapolation" in problems
     assert "NC_DEGENERATE" in problems
 
 
