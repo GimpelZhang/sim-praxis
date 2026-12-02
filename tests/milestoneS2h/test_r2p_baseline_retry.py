@@ -128,9 +128,10 @@ def test_rerun_status_missing_and_zero_and_ci_tolerance():
     st3 = RB._rerun_status(ok_body, zero_study)
     assert st3["ok"] is False and any(m.get("reason") == "zero_baseline"
                                       for m in st3["missing"])
-    # 无 CI → 回落 25% 且标注来源
-    t1 = {"variant": "T1", "measurements": {"heterogeneous": {"median": 100.0}}}
-    st4 = RB._rerun_status({"heterogeneous": {"median": 110.0}}, t1)
+    # 无 CI → 回落 25% 且标注来源（T2；T1 自 rev11 起比较 ratio）
+    t2 = {"variant": "T2",
+          "measurements": {"recovery_overhead_ratio": {"ratio": 1.5}}}
+    st4 = RB._rerun_status({"recovery_overhead_ratio": {"ratio": 1.6}}, t2)
     assert st4["details"][0]["tolerance_source"] == "fallback_25pct"
 
 
@@ -192,3 +193,63 @@ def test_noise_gate_refusals(tmp_path, monkeypatch):
     gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
                                 "d_set_sha256": "dsha"}))
     assert RB._require_noise_gate(lock)["ok"] is True
+
+
+def test_t5_tolerance_uses_relative_error_not_absolute_ci():
+    """T5 的容差不得取 actual_ci（绝对吞吐）——否则复跑检查恒过（仪器缺陷）。"""
+    study = {"variant": "T5",
+             "measurements": {"relative_error": 0.45,
+                              "actual_ci": {"lower": 32000.0, "upper": 33500.0}}}
+    st = RB._rerun_status({"relative_error": 0.60}, study)
+    assert st["details"][0]["tolerance_source"] == "fallback_25pct"
+    assert st["details"][0]["tolerance"] == RB._TOL_FALLBACK
+    assert st["ok"] is False and st["n_diffs"] == 1
+
+
+def test_t1_compare_key_is_ratio_not_absolute_median():
+    """rev11：T1 比 ratio（主张指标）；绝对 median 漂移不得触发 diff。"""
+    study = {"variant": "T1",
+             "measurements": {
+                 "heterogeneous": {"median": 26000.0},
+                 "throughput_ratio_het_over_hom": {
+                     "ratio": 0.78, "lower": 0.72, "upper": 0.84}}}
+    ok = {"heterogeneous": {"median": 21000.0},   # 绝对量大幅漂移
+          "throughput_ratio_het_over_hom": {"ratio": 0.79}}
+    assert RB._rerun_status(ok, study)["ok"] is True
+    bad = {"heterogeneous": {"median": 26000.0},
+           "throughput_ratio_het_over_hom": {"ratio": 0.95}}
+    assert RB._rerun_status(bad, study)["ok"] is False
+
+
+def test_t5_noise_floor_tolerance_source(monkeypatch):
+    """D'5 预授权：2×噪声底作为容差来源（值来自闸件）。"""
+    study = {"variant": "T5",
+             "measurements": {"relative_error": 0.45,
+                              "actual_ci": {"lower": 32000.0, "upper": 33500.0}}}
+    monkeypatch.setattr(RB, "_T5_NOISE_FLOOR", 0.05)
+    near = RB._rerun_status({"relative_error": 0.49}, study)
+    assert near["details"][0]["tolerance_source"] == "noise_floor_2x"
+    assert near["details"][0]["tolerance"] == pytest.approx(0.10)
+    assert near["ok"] is True
+    far = RB._rerun_status({"relative_error": 0.60}, study)
+    assert far["ok"] is False and far["n_diffs"] == 1
+
+
+def test_noise_gate_floor_cap(tmp_path, monkeypatch):
+    """闸件携带的 T5 噪声底：<50% 采信，≥50% 拒绝（无锚定资格）。"""
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_evidence_dir", lambda: tmp_path)
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
+                        lambda: tmp_path / "d_set.json")
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    gate = tmp_path / "noise_gate.json"
+    gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
+                                "d_set_sha256": "dsha",
+                                "t5_noise_floor_rel": 0.04}))
+    monkeypatch.setattr(RB, "_T5_NOISE_FLOOR", None)
+    RB._require_noise_gate({"rules_sha256": "abc"})
+    assert RB._T5_NOISE_FLOOR == pytest.approx(0.04)
+    gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
+                                "d_set_sha256": "dsha",
+                                "t5_noise_floor_rel": 0.6}))
+    with pytest.raises(SystemExit):
+        RB._require_noise_gate({"rules_sha256": "abc"})

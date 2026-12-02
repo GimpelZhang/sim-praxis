@@ -153,7 +153,8 @@ def _actor_request(item: dict, claims: "list[dict] | None" = None) -> dict:
 
 
 _COMPARE_KEY = {
-    "T1": ("heterogeneous", "median"),
+    # rev11：T1 比较**主张指标** ratio（绝对 median 随机器态漂移=伪影）
+    "T1": ("throughput_ratio_het_over_hom", "ratio"),
     "T2": ("recovery_overhead_ratio", "ratio"),
     "T3": ("degradation_ratio_loaded_over_clean", "ratio"),
     "T4": ("ratio_median",),
@@ -222,6 +223,14 @@ def _require_noise_gate(lock_rep: dict) -> dict:
                                      "lock": lock_rep.get("rules_sha256")}))
     if gate.get("d_set_sha256") != _sha(rsi_s2h_baseline_prereg_path()):
         raise SystemExit(json.dumps({"refused": "NOISE_GATE_D_SET_CHANGED"}))
+    global _T5_NOISE_FLOOR
+    floor = gate.get("t5_noise_floor_rel")
+    if floor is not None:
+        floor = float(floor)
+        if not (0.0 < floor < _NOISE_FLOOR_CAP):
+            raise SystemExit(json.dumps({"refused": "T5_NOISE_FLOOR_UNANCHORABLE",
+                                         "floor": floor}))
+        _T5_NOISE_FLOOR = floor
     return gate
 
 
@@ -365,6 +374,9 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
 
 
 _TOL_FALLBACK = 0.25
+#: D'5（T5）预授权：2×实测噪声底（design 2026-12-03；值来自 noise_gate.json）
+_T5_NOISE_FLOOR: "float | None" = None
+_NOISE_FLOOR_CAP = 0.5
 
 
 def _ci_for(variant: str, m: dict, path: "tuple[str, ...]") -> "dict | None":
@@ -381,7 +393,10 @@ def _ci_for(variant: str, m: dict, path: "tuple[str, ...]") -> "dict | None":
         if d.get("lower") is not None and d.get("upper") is not None:
             return d
     if variant == "T5":
-        d = m.get("actual_ci") or {}
+        # 比较键是 relative_error；actual_ci 是**绝对吞吐**的 CI，拿它做相对误差
+        # 容差会得到荒谬值（实测 2677×→复跑检查恒过）。无 relative_error 的 CI
+        # 时如实回落 25% 并标注（仪器缺陷修复，2026-12-03）。
+        d = m.get("relative_error_ci") or {}
         if d.get("lower") is not None and d.get("upper") is not None:
             return d
     return None
@@ -397,7 +412,7 @@ def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
     m, r = study.get("measurements") or {}, body
     v = study.get("variant")
     keys = {
-        "T1": [("heterogeneous", "median")],
+        "T1": [("throughput_ratio_het_over_hom", "ratio")],
         "T2": [("recovery_overhead_ratio", "ratio")],
         "T3": [("degradation_ratio_loaded_over_clean", "ratio")],
         "T4": [("ratio_median",)],
@@ -434,6 +449,9 @@ def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
             half = (float(ci["upper"]) - float(ci["lower"])) / 2.0
             ref = float(ci.get("ratio", a)) if v == "T1" else a
             tol, source = abs(2.0 * half / ref), "study_ci_x2"
+        elif v == "T5" and _T5_NOISE_FLOOR is not None:
+            # 预授权（design）：一致性检查分辨率 = 2×实测噪声底
+            tol, source = 2.0 * float(_T5_NOISE_FLOOR), "noise_floor_2x"
         else:
             tol, source = _TOL_FALLBACK, "fallback_25pct"
         ok = rel <= tol

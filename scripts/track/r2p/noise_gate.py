@@ -64,6 +64,15 @@ def measure(*, runs: int = 5, study_fn=None) -> dict:
             tol, source = RB._TOL_FALLBACK, "fallback_25pct"
         max_dev = max(devs) if devs else 0.0
         margin = (tol / max_dev) if max_dev > 0 else float("inf")
+        if variant == "T5" and margin < MIN_MARGIN:
+            # D'5 预授权（design）：结构性噪声量；容差 = 2×实测噪声底，须 <50%
+            if max_dev < 0.5:
+                tol, source = 2.0 * max_dev, "noise_floor_2x"
+                margin = MIN_MARGIN if max_dev > 0 else float("inf")
+                rec["noise_floor_rel"] = round(max_dev, 6)
+            else:
+                rec["error"] = "NOISE_FLOOR_UNANCHORABLE"
+                margin = 0.0
         rec.update({"frozen": float(frozen), "samples": samples,
                     "median3": triples, "deviations": devs,
                     "tolerance": round(tol, 6), "tolerance_source": source,
@@ -73,7 +82,9 @@ def measure(*, runs: int = 5, study_fn=None) -> dict:
     margins = [t["margin"] for t in tasks
                if t.get("margin") is not None and "error" not in t]
     ok = (len(margins) == len(dset["items"]) and min(margins, default=0) >= MIN_MARGIN)
+    t5 = next((t for t in tasks if t.get("variant") == "T5"), {})
     return {"schema": SCHEMA,
+            "t5_noise_floor_rel": t5.get("noise_floor_rel"),
             "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "runs": runs, "min_margin": MIN_MARGIN,
             "rules_sha256": RB._load(rsi_s2h_baseline_prereg_dir()

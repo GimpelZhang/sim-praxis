@@ -102,6 +102,15 @@ STALL_ACCOUNTING = {
                 "独立确认门；诊断 A/B 矩阵不替代它；PC 每轮须记录 egress 探测。"),
 }
 
+NOISE_FLOOR_POLICY = {
+    "scope": "D'5（T5）复跑容差（design 2026-12-03 预授权）",
+    "rule": ("精度提升后 D'5 的 margin<2 且实测相对噪声底<50% 时，其复跑容差取"
+             "2×噪声底（tolerance_source=noise_floor_2x）；噪声底值取 "
+             "noise_gate.json（绑定本 LOCK 的 rules_sha256）。"),
+    "cap": "噪声底相对值 ≥50% → D'5 无锚定资格：BLOCKED 并报 design（不得放宽容差）。",
+    "unchanged": "冻结 0.449/0.378 原值与双侧语义一律不动。",
+}
+
 BASELINE_PROTOCOL = {
     "max_repairs": 2,
     "session_cap": 60,
@@ -180,6 +189,7 @@ def build(*, rev: int = 1, root: "Path | None" = None) -> dict:
         "headroom_rule": HEADROOM_RULE, "stop_rules": list(STOP_RULES),
         "baseline_protocol": BASELINE_PROTOCOL,
         "stall_accounting": STALL_ACCOUNTING,
+        "noise_floor_policy": NOISE_FLOOR_POLICY,
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
         "required_roles": {k: list(v) for k, v in TS.ROLES.items()},
