@@ -88,6 +88,9 @@ def test_stall_retry_and_supplier_attribution(tmp_roots):
     assert loop["first_attempt_accepted"] is False
     assert loop["sessions"] == 2
     assert loop["state"] == "DONE"
+    # 出口证据已接线（评审 C2：loop/attempt 都记 egress）
+    assert loop["egress"]["chain_host_proxy"] is True
+    assert loop["attempts"][0]["egress"]["upstream"] == "unix:/relay/relay.sock"
 
 
 class _AlwaysStall:
