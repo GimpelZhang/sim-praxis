@@ -34,6 +34,7 @@ FROZEN_MODULES = (
     "orchestrator/track/r2p_twin_study.py",
     "scripts/track/review_track.py",
     "scripts/track/net_whitelist_proxy.py",
+    "scripts/track/net_relay.py",
     "scripts/track/items/push/run_engineering_push.py",
     "scripts/track/r2p/precheck.py",
     "scripts/track/r2p/lock_baseline.py",

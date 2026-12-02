@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import uuid
@@ -113,13 +114,49 @@ class TrackContainer:
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
         self.started = False
 
+    def _kill_exec(self, pidfile: str, argv0: str) -> None:
+        """timeout 后只杀**本次 exec** 的进程树（pidfile 定位；不做同名全域击杀）。
+
+        仪器缺陷（S2h 诊断轮，2026-12-02）：``subprocess.run(timeout=)`` 超时只杀
+        宿主侧 docker exec 客户端，容器内进程成孤儿继续存活。清理必须以本次
+        exec 的 PID 为锚；``pkill -x bash/python3`` 会陪杀容器内其它进程。
+        仅当 argv[0] 是绝对路径时用锚定正则兜底（``^<escape(argv0)>(\s|$)``），
+        否则不做名称匹配——宁可少杀，不可错杀。
+        """
+        script = (
+            'pid=$(cat {f} 2>/dev/null); '
+            'if [ -n "$pid" ]; then pkill -9 -P "$pid" 2>/dev/null; '
+            'kill -9 "$pid" 2>/dev/null; fi; rm -f {f}'
+        ).format(f=shlex.quote(pidfile))
+        try:
+            subprocess.run(["docker", "exec", self.name, "sh", "-c", script],
+                           capture_output=True, timeout=30)
+        except (subprocess.SubprocessError, OSError):
+            pass
+        if argv0.startswith("/"):
+            try:
+                subprocess.run(["docker", "exec", self.name, "pkill", "-9", "-f",
+                                f"^{re.escape(argv0)}( |$)"],
+                               capture_output=True, timeout=30)
+            except (subprocess.SubprocessError, OSError):
+                pass
+
     def exec(self, argv: "list[str]", *, workdir: str | None = None,
              timeout: int = 3600) -> subprocess.CompletedProcess:
         cmd = ["docker", "exec"]
         if workdir:
             cmd.extend(["-w", workdir])
-        cmd.extend([self.name, *argv])
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        # 包裹一层 sh：先把本次 exec 的 PID 写进独特 pidfile，再 exec 目标
+        # （同 PID），使超时清理可精确锚定本次会话的进程树。
+        pidfile = f"/tmp/.exec-{uuid.uuid4().hex[:12]}.pid"
+        cmd.extend([self.name, "sh", "-c",
+                    'echo $$ > "$1"; shift; exec "$@"', "sh", pidfile, *argv])
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_exec(pidfile, argv[0] if argv else "")
+            raise
 
 
 class TrackSessionRunner:

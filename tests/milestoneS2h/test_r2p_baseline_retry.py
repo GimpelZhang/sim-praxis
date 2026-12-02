@@ -63,8 +63,16 @@ def tmp_roots(tmp_path, monkeypatch):
     return tmp_path
 
 
+def _frozen_measurements() -> dict:
+    """用冻结 study 的 measurements 注入 rerun 缓存：单测不依赖活体计时研究（防
+    负载下的顺序敏感瞬态失败；判据/容差测在 test_rerun_status_*）。"""
+    path = rp.rsi_s2h_calibration_evidence_dir() / "precheck" / ITEM["study_file"]
+    return json.loads(path.read_text(encoding="utf-8"))["measurements"]
+
+
 def test_stall_retry_and_supplier_attribution(tmp_roots):
-    out = RB.run_one(ITEM, repairs_allowed=2, rerun_cache={})
+    out = RB.run_one(ITEM, repairs_allowed=2,
+                     rerun_cache={ITEM["variant"]: _frozen_measurements()})
     assert out["state"] == "DONE", out
     root = rp.rsi_s2h_baseline_evidence_dir() / ITEM["id"]
     loop = json.loads((root / "loop_result.json").read_text())
@@ -86,7 +94,8 @@ class _AlwaysStall:
 
 def test_three_stalls_blocked_supplier(tmp_roots, monkeypatch):
     monkeypatch.setattr(RB, "TrackSessionRunner", _AlwaysStall)
-    out = RB.run_one(ITEM, repairs_allowed=2, rerun_cache={})
+    out = RB.run_one(ITEM, repairs_allowed=2,
+                     rerun_cache={ITEM["variant"]: _frozen_measurements()})
     assert out["state"] == "BLOCKED_SUPPLIER", out
 
 

@@ -27,7 +27,9 @@ from pathlib import Path
 class _State:
     allow: "set[str]" = set()
     log_path: "Path | None" = None
-    upstream: "tuple[str, int] | None" = None   # 例如宿主既有代理 127.0.0.1:10900
+    #: ("tcp", host, port) | ("unix", path)；S2h 诊断修复起支持 Unix 套接字上游
+    #: （容器 → 宿主回环被防火墙丢弃，经 bind mount 的套接字借用宿主出口代理）。
+    upstream: "tuple | None" = None
     lock = threading.Lock()
 
 
@@ -70,7 +72,13 @@ class _Handler(socketserver.BaseRequestHandler):
             return
         try:
             if _State.upstream is not None:
-                upstream = socket.create_connection(_State.upstream, 20)
+                if _State.upstream[0] == "unix":
+                    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    upstream.settimeout(20)
+                    upstream.connect(_State.upstream[1])
+                else:
+                    upstream = socket.create_connection(
+                        (_State.upstream[1], _State.upstream[2]), 20)
                 req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
                 upstream.sendall(req.encode())
                 resp = b""
@@ -88,7 +96,8 @@ class _Handler(socketserver.BaseRequestHandler):
             _log({"decision": "deny", "reason": "upstream_unreachable", "host": host})
             self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             return
-        _log({"decision": "allow", "host": host})
+        _log({"decision": "allow", "host": host,
+              "upstream": _State.upstream[0] if _State.upstream else "direct"})
         self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         try:
             while True:
@@ -133,8 +142,11 @@ def main(argv: "list[str] | None" = None) -> int:
         return 2
     log_path = Path(args.log) if args.log else None
     if args.upstream:
-        uh, _, up = args.upstream.partition(":")
-        _State.upstream = (uh, int(up or "8080"))
+        if args.upstream.startswith("unix:"):
+            _State.upstream = ("unix", args.upstream[len("unix:"):])
+        else:
+            uh, _, up = args.upstream.partition(":")
+            _State.upstream = ("tcp", uh, int(up or "8080"))
     srv = serve(port=args.port, allow=allow, log_path=log_path, bind=args.bind)
     port = srv.server_address[1]
     if args.print_port:

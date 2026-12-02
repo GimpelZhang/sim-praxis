@@ -103,6 +103,8 @@ def _upstream_proxy() -> str:
 
 INT_NET = "simpraxis-t12-int"
 PROXY_NAME = "simpraxis-t12-proxy"
+_HOST_RELAY: "subprocess.Popen | None" = None
+_RELAY_DIR = ""
 
 
 def _ensure_internal_network() -> str:
@@ -120,19 +122,57 @@ def _ensure_internal_network() -> str:
 
 
 def _start_sidecar_proxy(*, network: str, log_path: Path,
-                         allow: "list[str]") -> "tuple[str, int]":
-    """在内部网络 + 默认 bridge 上起旁路代理容器；返回 (容器内可达 IP, 端口)。"""
+                         allow: "list[str]",
+                         chain_host_proxy: bool = False) -> "tuple[str, int]":
+    """在内部网络 + 默认 bridge 上起旁路代理容器；返回 (容器内可达 IP, 端口)。
+
+    ``chain_host_proxy=True``（S2h 诊断修复，2026-12-02）：旁路代理的出口改为
+    宿主机既有出口代理（经 Unix 套接字 bind mount 进容器，见 ``net_relay.py``）。
+    实测容器直连 opencode.ai 的路径大幅降级（125 KB 页 40 s 收不完、LLM 流每
+    15–60 s 空档），宿主代理路径 <3 s；容器→宿主 TCP 被防火墙丢弃，故用套接字。
+    无宿主代理时保持原直连行为。
+    """
+    global _HOST_RELAY, _RELAY_DIR
+    hostport = ""
+    if chain_host_proxy:
+        hostport = _upstream_proxy()
+        if not hostport:
+            # fail-closed：链式出口是本仪器修复的必要条件；静默回退直连会把
+            # 降级路径的停顿误归因为供应商（→ BLOCKED_SUPPLIER 假阳性）。
+            raise RuntimeError(
+                "chain_host_proxy requested but no loopback host proxy "
+                "(http://127.0.0.1:<port> or http://localhost:<port>) configured")
     subprocess.run(["docker", "rm", "-f", PROXY_NAME], capture_output=True)
     # 日志路径必须是容器内可见的：把宿主日志目录挂进去（I-37：宿主路径直传导致代理写日志失败→ECONNRESET）
     log_dir = log_path.parent
+    upstream_arg = ""
+    relay_mount: "list[str]" = []
+    if hostport:
+        import tempfile
+        _RELAY_DIR = tempfile.mkdtemp(prefix="s2h-relay-")
+        os.chmod(_RELAY_DIR, 0o755)
+        sock = Path(_RELAY_DIR) / "relay.sock"
+        _HOST_RELAY = subprocess.Popen(
+            [sys.executable, str(REPO / "scripts/track/net_relay.py"),
+             "--unix", str(sock), "--tcp", hostport],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 15
+        while not sock.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        if not sock.exists():
+            _stop_sidecar()
+            raise RuntimeError("host relay socket did not appear")
+        relay_mount = ["-v", f"{_RELAY_DIR}:/relay:ro"]
+        upstream_arg = "unix:/relay/relay.sock"
     up = subprocess.run(
         ["docker", "run", "-d", "--name", PROXY_NAME, "--network", network,
          "--entrypoint", "sleep",
          "-v", f"{REPO / 'scripts/track'}:/opt/track:ro",
-         "-v", f"{log_dir}:/evidence:rw",
+         "-v", f"{log_dir}:/evidence:rw", *relay_mount,
          "sim-praxis/track-base:1", "infinity"],
         capture_output=True, text=True)
     if up.returncode != 0:
+        _stop_sidecar()
         raise RuntimeError(f"sidecar up failed: {up.stderr[-300:]}")
     subprocess.run(["docker", "network", "connect", "bridge", PROXY_NAME],
                    capture_output=True)
@@ -141,9 +181,11 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
         ["docker", "exec", "-d", PROXY_NAME, "python3", "/opt/track/net_whitelist_proxy.py",
          "--port", str(port), "--bind", "0.0.0.0",
          "--log", f"/evidence/{log_path.name}"]
+        + (["--upstream", upstream_arg] if upstream_arg else [])
         + sum([["--allow", h] for h in allow], []),
         capture_output=True, text=True)
     if ex.returncode != 0:
+        _stop_sidecar()
         raise RuntimeError(f"sidecar proxy failed: {ex.stderr[-300:]}")
     time.sleep(2)
     ips = subprocess.run(
@@ -153,12 +195,25 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
     # 取内部网络地址（由 network 指定段 172.31.242.x）
     internal = [ip for ip in ips if ip.startswith("172.31.242.")]
     if not internal:
+        _stop_sidecar()
         raise RuntimeError(f"sidecar has no internal-network IP: {ips}")
     return internal[0], port
 
 
 def _stop_sidecar() -> None:
+    global _HOST_RELAY, _RELAY_DIR
     subprocess.run(["docker", "rm", "-f", PROXY_NAME], capture_output=True)
+    if _HOST_RELAY is not None:
+        _HOST_RELAY.terminate()
+        try:
+            _HOST_RELAY.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _HOST_RELAY.kill()
+        _HOST_RELAY = None
+    if _RELAY_DIR:
+        import shutil
+        shutil.rmtree(_RELAY_DIR, ignore_errors=True)
+        _RELAY_DIR = ""
 
 
 def _start_proxy(*, log_path: Path, allow: "list[str]") -> "tuple[subprocess.Popen, int]":

@@ -175,7 +175,8 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
     log = root / "net" / "actor_proxy.jsonl"
     ensure_private_dir(log.parent, mode=0o700)
     ip, port = _start_sidecar_proxy(network=net, log_path=log,
-                                    allow=[provider_host, "api.anthropic.com"])
+                                    allow=[provider_host, "api.anthropic.com"],
+                                    chain_host_proxy=True)
     try:
         led = SessionLedger(rsi_s2h_sessions_dir() / "sessions.jsonl",
                             hard_cap_sessions=SESSION_CAP)
