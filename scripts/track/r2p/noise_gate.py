@@ -70,8 +70,12 @@ def measure(*, runs: int = MIN_RUNS, study_fn=None) -> dict:
         study = RB._load(pre / item["study_file"])
         variant = item["variant"]
         path = RB._COMPARE_KEY.get(variant, ())
-        frozen = _value(study["measurements"], list(path))
         rec = {"id": item["id"], "variant": variant, "key": ".".join(path)}
+        if not path:
+            rec.update({"error": "NO_COMPARE_KEY", "decision": "fail"})
+            tasks.append(rec)
+            continue
+        frozen = _value(study["measurements"], list(path))
         if frozen is None:
             rec.update({"error": "NO_COMPARE_KEY", "decision": "fail"})
             tasks.append(rec)

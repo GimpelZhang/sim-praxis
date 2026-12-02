@@ -312,3 +312,58 @@ def test_normal_loop_records_host_rerun(tmp_roots):
     loop = json.loads((rp.rsi_s2h_baseline_evidence_dir() / ITEM["id"]
                        / "loop_result.json").read_text(encoding="utf-8"))
     assert loop["host_rerun"]["ok"] is True
+
+
+def _run_gate_decision(tmp_path, monkeypatch, samples):
+    """合成样本驱动闸 v2 判定（recalibrate / pass / pass_noise_floor / improve）。"""
+    from scripts.track.r2p import noise_gate as NG
+
+    dset = {"items": [{"id": "D'1", "variant": "T1", "study_file": "s1.json"}]}
+    study = {"variant": "T1", "measurements": {
+        "throughput_ratio_het_over_hom": {"ratio": 1.0, "lower": 0.95, "upper": 1.05}}}
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
+                        lambda: tmp_path / "d_set.json")
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+
+    def _load(p):
+        s = str(p)
+        if s.endswith("d_set.json"):
+            return dset
+        if s.endswith("lock.json"):
+            return {"rules_sha256": "abc"}
+        return study
+
+    monkeypatch.setattr(RB, "_load", _load)
+    seq = iter(samples)
+    return NG.measure(runs=len(samples), study_fn=lambda _v: {
+        "throughput_ratio_het_over_hom": {"ratio": next(seq)}})
+
+
+def test_gate_decision_bias_driven_recalibrates(tmp_path, monkeypatch):
+    rep = _run_gate_decision(tmp_path, monkeypatch,
+                             [1.24, 1.25, 1.26, 1.25, 1.24, 1.25, 1.26, 1.25,
+                              1.24, 1.25])
+    assert rep["tasks"][0]["decision"] == "recalibrate"
+    assert rep["ok"] is False
+
+
+def test_gate_decision_stable_passes(tmp_path, monkeypatch):
+    rep = _run_gate_decision(tmp_path, monkeypatch,
+                             [1.00, 1.01, 0.995, 1.005, 1.0, 0.999, 1.002,
+                              0.998, 1.001, 1.0])
+    assert rep["tasks"][0]["decision"] == "pass"
+    assert rep["ok"] is True
+
+
+def test_gate_decision_noise_floor_override(tmp_path, monkeypatch):
+    rep = _run_gate_decision(tmp_path, monkeypatch,
+                             [0.90, 1.10] * 5)
+    assert rep["tasks"][0]["decision"] == "pass_noise_floor"
+    assert rep["tolerance_overrides"]["T1"]["source"] == "noise_floor_2x"
+    assert rep["ok"] is True
+
+
+def test_gate_decision_unanchorable_improve_precision(tmp_path, monkeypatch):
+    rep = _run_gate_decision(tmp_path, monkeypatch, [0.5, 1.5] * 5)
+    assert rep["tasks"][0]["decision"] == "improve_precision"
+    assert rep["ok"] is False

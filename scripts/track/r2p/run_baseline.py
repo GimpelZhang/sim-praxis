@@ -490,9 +490,11 @@ def main(argv: "list[str] | None" = None) -> int:
     gate_path = rsi_s2h_baseline_evidence_dir() / _NOISE_GATE
     head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
                           capture_output=True, text=True).stdout.strip()
+    dirty = bool(subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"],
+                                capture_output=True, text=True).stdout.strip())
     _write(rsi_s2h_baseline_evidence_dir() / "run_manifest.json", {
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "git_head": head, "lock": rep,
+        "git_head": head, "git_dirty": dirty, "lock": rep,
         "noise_gate": {
             "path": str(gate_path), "sha256": _sha(gate_path),
             "rules_sha256": gate.get("rules_sha256"),
@@ -501,9 +503,12 @@ def main(argv: "list[str] | None" = None) -> int:
             "runs": gate.get("runs"), "min_margin": gate.get("min_margin"),
             "tolerance_overrides": gate.get("tolerance_overrides"),
             "tasks": [{k: t.get(k) for k in
-                       ("id", "key", "samples", "median3", "deviations",
-                        "tolerance", "tolerance_source", "max_deviation",
-                        "margin", "noise_floor_rel", "error")}
+                       ("id", "key", "samples", "frozen", "median",
+                        "bias_rel", "dispersion_mad_rel", "iqr_rel",
+                        "tolerance", "tolerance_source",
+                        "fp_rate_single", "fp_rate_triples",
+                        "max_median3_dev", "margin", "noise_floor_rel",
+                        "decision", "error")}
                       for t in gate.get("tasks") or []]},
     })
     dset = _load(rsi_s2h_baseline_prereg_path())

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -35,7 +36,49 @@ def _key_value(m: dict, path: "tuple[str, ...]"):
     return cur
 
 
+def _apply_variant(m: dict, variant: str, med: float, ci: dict) -> None:
+    """按 variant 写回新参照与派生字段（评审 A-2：不得只对 T4 正确）。"""
+    if variant == "T4":
+        m["ratio_median"] = med
+        m["ratio_ci"] = ci
+        contains = bool(ci["lower"] <= 1.0 <= ci["upper"])
+        m["ci_contains_1"] = contains
+        m["verdict"] = ("INCONCLUSIVE" if contains else
+                        ("SUPPORTED" if ci["upper"] < 1.0 else "REFUTED"))
+        if not contains:
+            raise SystemExit(json.dumps({"refused":
+                                         "RECALIBRATION_WOULD_FLIP_VERDICT",
+                                         "new": med, "ci": ci}))
+        return
+    if variant in ("T1", "T2", "T3"):
+        key = {"T1": "throughput_ratio_het_over_hom",
+               "T2": "recovery_overhead_ratio",
+               "T3": "degradation_ratio_loaded_over_clean"}[variant]
+        obj = m.setdefault(key, {})
+        obj.update({"ratio": med, "lower": ci["lower"], "upper": ci["upper"],
+                    "level": ci["level"], "n_blocks": ci["n_blocks"],
+                    "non_degenerate": bool(ci["upper"] > ci["lower"])})
+        return
+    if variant == "T5":
+        old_within = m.get("within_band")
+        m["relative_error"] = med
+        m["relative_error_ci"] = ci
+        band = m.get("predicted_band") or []
+        actual = m.get("actual")
+        if len(band) == 2 and actual is not None:
+            new_within = bool(band[0] <= actual <= band[1])
+            if old_within is False and new_within:
+                raise SystemExit(json.dumps(
+                    {"refused": "RECALIBRATION_WOULD_FLIP_WITHIN_BAND"}))
+            m["within_band"] = new_within
+        return
+    raise SystemExit(json.dumps({"refused": "VARIANT_UNSUPPORTED",
+                                 "variant": variant}))
+
+
 def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
+    if runs < 10:
+        raise SystemExit(json.dumps({"refused": "RUNS_TOO_FEW", "runs": runs}))
     pre = rsi_s2h_calibration_evidence_dir() / "precheck"
     d_path = RB.rsi_s2h_baseline_prereg_path()
     dset = RB._load(d_path)
@@ -50,7 +93,7 @@ def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
         m = S.full_study(variant)["measurements"]
         samples.append(m)  # 保留完整 measurements（含其它字段）
     vals = [float(_key_value(m, path)) for m in samples]
-    med = sorted(vals)[len(vals) // 2]
+    med = statistics.median(vals)
     best = min(samples, key=lambda m: abs(float(_key_value(m, path)) - med))
     new_measurements = json.loads(json.dumps(best))
     # 写入新的比较键值与 CI（T4: ratio_median/ratio_ci/ci_contains_1/verdict）
@@ -59,16 +102,7 @@ def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
         cur = cur.setdefault(k, {})
     cur[path[-1]] = med
     ci = S._ci(vals)  # 同一统计模块（bootstrap，固定 seed）
-    if variant == "T4":
-        new_measurements["ratio_median"] = med
-        new_measurements["ratio_ci"] = ci
-        contains = bool(ci["lower"] <= 1.0 <= ci["upper"])
-        new_measurements["ci_contains_1"] = contains
-        new_measurements["verdict"] = ("INCONCLUSIVE" if contains else
-                                       ("SUPPORTED" if ci["upper"] < 1.0 else "REFUTED"))
-        if not contains:
-            raise SystemExit(json.dumps({"refused": "RECALIBRATION_WOULD_FLIP_VERDICT",
-                                         "old": old_value, "new": med, "ci": ci}))
+    _apply_variant(new_measurements, variant, med, ci)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     archive = pre / "archive"
     archive.mkdir(parents=True, exist_ok=True)
