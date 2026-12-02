@@ -132,3 +132,63 @@ def test_rerun_status_missing_and_zero_and_ci_tolerance():
     t1 = {"variant": "T1", "measurements": {"heterogeneous": {"median": 100.0}}}
     st4 = RB._rerun_status({"heterogeneous": {"median": 110.0}}, t1)
     assert st4["details"][0]["tolerance_source"] == "fallback_25pct"
+
+
+def test_stable_rerun_median_suppresses_single_outlier():
+    """B1：median-of-3 压噪声，容差公式不动（单次离群会被判 diff）。"""
+    study = {"variant": "T2",
+             "measurements": {"recovery_overhead_ratio": {
+                 "ratio": 1.75, "lower": 1.6875, "upper": 1.8125}}}
+    seq = iter([{"recovery_overhead_ratio": {"ratio": 1.75}},
+                {"recovery_overhead_ratio": {"ratio": 1.70}},
+                {"recovery_overhead_ratio": {"ratio": 1.95}}])
+    _, st = RB._stable_rerun("T2", study, runs=3,
+                             study_fn=lambda _v: next(seq))
+    assert st["ok"] is True and st["n_diffs"] == 0
+    assert st["estimator"]["median"] == 1.75
+    single = RB._rerun_status({"recovery_overhead_ratio": {"ratio": 1.95}},
+                              study)
+    assert single["ok"] is False and single["n_diffs"] == 1
+
+
+def test_instrument_halt_before_actor_sessions(tmp_roots, monkeypatch):
+    """A：host claim 未审计 → 先停，不建侧车/不烧 actor 会话。"""
+    study = json.loads((rp.rsi_s2h_calibration_evidence_dir() / "precheck"
+                        / ITEM["study_file"]).read_text(encoding="utf-8"))
+    bad = {"ok": False, "n_diffs": 1, "missing": [], "details": []}
+    monkeypatch.setattr(RB, "_stable_rerun",
+                        lambda v, s, **k: (study["measurements"], bad))
+
+    def _boom(**k):
+        raise AssertionError("sidecar must not start on instrument halt")
+
+    monkeypatch.setattr(RB, "_start_sidecar_proxy", _boom)
+    out = RB.run_one(ITEM, repairs_allowed=2, rerun_cache={})
+    assert out["state"] == "BLOCKED_INSTRUMENT_HOST_RERUN"
+    assert out["sessions"] == 0
+    loop = json.loads((rp.rsi_s2h_baseline_evidence_dir() / ITEM["id"]
+                       / "loop_result.json").read_text(encoding="utf-8"))
+    assert loop["attempts"] == [] and loop["host_rerun"]["n_diffs"] == 1
+
+
+def test_noise_gate_refusals(tmp_path, monkeypatch):
+    """预检闸：缺失/未过/锁过期/d_set 变更都拒绝启动基线。"""
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_evidence_dir", lambda: tmp_path)
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
+                        lambda: tmp_path / "d_set.json")
+    lock = {"rules_sha256": "abc"}
+    gate = tmp_path / "noise_gate.json"
+    with pytest.raises(SystemExit):
+        RB._require_noise_gate(lock)
+    gate.write_text(json.dumps({"ok": False, "min_margin": 2.0,
+                                "tasks": [{"id": "D'1", "margin": 1.0}]}))
+    with pytest.raises(SystemExit):
+        RB._require_noise_gate(lock)
+    gate.write_text(json.dumps({"ok": True, "rules_sha256": "zzz",
+                                "d_set_sha256": "dsha"}))
+    with pytest.raises(SystemExit):
+        RB._require_noise_gate(lock)
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
+                                "d_set_sha256": "dsha"}))
+    assert RB._require_noise_gate(lock)["ok"] is True

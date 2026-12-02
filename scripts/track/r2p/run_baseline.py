@@ -152,6 +152,79 @@ def _actor_request(item: dict, claims: "list[dict] | None" = None) -> dict:
             "required_roles": ROLES[item["variant"]]}
 
 
+_COMPARE_KEY = {
+    "T1": ("heterogeneous", "median"),
+    "T2": ("recovery_overhead_ratio", "ratio"),
+    "T3": ("degradation_ratio_loaded_over_clean", "ratio"),
+    "T4": ("ratio_median",),
+    "T5": ("relative_error",),
+}
+
+
+def _stable_rerun(variant: str, study: dict, *, cache: "dict | None" = None,
+                  runs: int = 3,
+                  study_fn=None) -> "tuple[dict, dict]":
+    """宿主独立复跑：median-of-3 估计量（design 裁 B1，容差公式逐字不动）。
+
+    单次计时的噪声（空闲实测范围≈容差）会让检查在噪声边缘随机开火；三次取中位
+    只压估计量方差、不放大容差——对系统性真漂移检出力不变。cache 注入时保持
+    单次判定（单测确定性路径）。
+    """
+    if cache is not None:
+        return cache, _rerun_status(cache, study)
+    fn = study_fn or (lambda v: S.full_study(v)["measurements"])
+    samples = [fn(variant) for _ in range(runs)]
+    path = _COMPARE_KEY.get(variant, ())
+    vals: "list[float]" = []
+    for m in samples:
+        cur = m
+        for k in path:
+            cur = cur.get(k) if isinstance(cur, dict) else None
+        if cur is not None:
+            vals.append(float(cur))
+    out = samples[0]
+    median = None
+    if vals:
+        vals_sorted = sorted(vals)
+        median = vals_sorted[len(vals_sorted) // 2]
+        out = json.loads(json.dumps(samples[0]))
+        cur = out
+        for k in path[:-1]:
+            cur = cur.setdefault(k, {})
+        if path:
+            cur[path[-1]] = median
+    status = _rerun_status(out, study)
+    status["estimator"] = {"kind": "median_of_3", "samples": vals,
+                           "median": median, "runs": runs}
+    return out, status
+
+
+_NOISE_GATE = "noise_gate.json"
+
+
+def _require_noise_gate(lock_rep: dict) -> dict:
+    """基线前预检闸（design 2026-12-03 裁定）：噪声表征门必须存在、通过、
+    且绑定当前 LOCK 与 d_set——防止在噪声边缘启动付费基线。"""
+    path = rsi_s2h_baseline_evidence_dir() / _NOISE_GATE
+    if not path.is_file():
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_MISSING",
+                                     "path": str(path)}))
+    gate = _load(path)
+    if not gate.get("ok"):
+        bad = [t.get("id") for t in gate.get("tasks") or []
+               if t.get("margin") is None or
+               (t.get("margin") is not None and t["margin"] < gate.get("min_margin", 2.0))]
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_FAILED",
+                                     "tasks": bad}, ensure_ascii=False))
+    if gate.get("rules_sha256") != lock_rep.get("rules_sha256"):
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_STALE_LOCK",
+                                     "gate": gate.get("rules_sha256"),
+                                     "lock": lock_rep.get("rules_sha256")}))
+    if gate.get("d_set_sha256") != _sha(rsi_s2h_baseline_prereg_path()):
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_D_SET_CHANGED"}))
+    return gate
+
+
 def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
     root = ensure_private_dir(rsi_s2h_baseline_evidence_dir() / item["id"], mode=0o700)
     if _should_skip(root):
@@ -160,12 +233,26 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
     if not study_path.is_file():
         raise SystemExit(json.dumps({"refused": "HOST_STUDY_MISSING",
                                      "path": str(study_path)}))
-    # 宿主独立复跑（零 LLM；该变体再跑一次，比较关键指标容差）
-    rerun = rerun_cache.get(item["variant"])
-    if rerun is None:
-        body = S.full_study(item["variant"])["measurements"]
-        rerun_cache[item["variant"]] = body
-        rerun = body
+    # 宿主独立复跑（零 LLM）：median-of-3（design 裁 B1；容差公式不动）
+    rerun, rerun_status = _stable_rerun(item["variant"], _load(study_path),
+                                        cache=rerun_cache.get(item["variant"]))
+    rerun_cache[item["variant"]] = rerun
+    claims = [_host_claim(item, study_path, rerun_status)]
+    # 预审（design 裁 A）：host claim 未审计 = 仪器故障 → 在消耗 actor 会话前停。
+    if not (rerun_status.get("ok") and int(rerun_status.get("n_diffs", 1)) == 0):
+        loop = {"task_id": item["id"], "name": item["name"],
+                "variant": item["variant"],
+                "state": "BLOCKED_INSTRUMENT_HOST_RERUN",
+                "host_rerun": rerun_status, "claims": claims,
+                "sessions": 0, "repairs": 0, "attempts": [], "tokens": 0,
+                "supplier_stalls": 0, "first_attempt_accepted": False,
+                "first_attempt_stalled": False,
+                "first_failure": "INSTRUMENT_HOST_RERUN",
+                "acceptance": {}, "negative_control": None}
+        _write(root / "loop_result.json", loop)
+        return {"state": "BLOCKED_INSTRUMENT_HOST_RERUN", "sessions": 0,
+                "tokens": 0, "reasons": ["INSTRUMENT_HOST_RERUN"],
+                "host_rerun": rerun_status}
     # 记录 sessions/cost
     sess_root = root / "sessions"
     sessions = 0
@@ -182,8 +269,6 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
     try:
         led = SessionLedger(rsi_s2h_sessions_dir() / "sessions.jsonl",
                             hard_cap_sessions=SESSION_CAP)
-        claims = [_host_claim(item, study_path,
-                              _rerun_status(rerun, _load(study_path)))]
         attempt_no = 0
         repairs_used = 0
         stalls = 0
@@ -241,7 +326,6 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
             repairs_used += 1
     finally:
         _stop_sidecar()
-    claims = [_host_claim(item, study_path, _rerun_status(rerun, _load(study_path)))]
     tokens = sum((a["usage"].get("input_tokens", 0) or 0)
                  + (a["usage"].get("output_tokens", 0) or 0) for a in attempts)
     blocked_supplier = v is None
@@ -369,6 +453,7 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
     rep = LOCK.assert_before_paid_session()
+    _require_noise_gate(rep)
     dset = _load(rsi_s2h_baseline_prereg_path())
     items = dset["items"]
     if args.task:
@@ -379,6 +464,8 @@ def main(argv: "list[str] | None" = None) -> int:
     for item in items:
         out[item["id"]] = run_one(item, repairs_allowed=args.max_repairs,
                                   rerun_cache=rerun_cache)
+        if out[item["id"]].get("state") == "BLOCKED_INSTRUMENT_HOST_RERUN":
+            break       # 仪器故障（host 复跑未审计）：立即停基线，不烧后续会话
         if out[item["id"]].get("state") == "BLOCKED_SUPPLIER":
             blocked += 1
             if blocked >= 2:
