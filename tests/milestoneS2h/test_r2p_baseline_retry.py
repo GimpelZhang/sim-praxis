@@ -360,8 +360,9 @@ def test_gate_decision_stable_passes(tmp_path, monkeypatch):
 
 
 def test_gate_decision_noise_floor_override(tmp_path, monkeypatch):
+    # 离群宽度 > 容差 → fp>α；噪声底<50% 且 2×噪声底≥maxdev → pass_noise_floor
     rep = _run_gate_decision(tmp_path, monkeypatch,
-                             [0.90, 1.10] * 5)
+                             [0.85, 1.15] * 5)
     assert rep["tasks"][0]["decision"] == "pass_noise_floor"
     assert rep["tolerance_overrides"]["T1"]["source"] == "noise_floor_2x"
     assert rep["ok"] is True
@@ -442,3 +443,13 @@ def test_gate_sign_test_catches_small_one_sided_bias(tmp_path, monkeypatch):
     rec = rep["tasks"][0]
     assert rec["same_side"] is True and rec["sign_p"] <= 0.01
     assert rec["decision"] == "recalibrate"
+
+
+def test_gate_fp_primary_margin_descriptive(tmp_path, monkeypatch):
+    """裁 X：fp≤α 即 pass，margin<2 仅描述（不参与 pass/fail）。"""
+    samples = [0.91, 0.93, 0.95] + [1.0] * 7
+    rep = _run_gate_decision(tmp_path, monkeypatch, samples)
+    rec = rep["tasks"][0]
+    assert rec["fp_rate_triples"] <= 0.05
+    assert rec["margin"] < 2.0
+    assert rec["decision"] == "pass" and rep["ok"] is True

@@ -109,7 +109,7 @@ NOISE_FLOOR_POLICY = {
              "（C(N,3) 个 median-of-3 三元组越容差比例）。"),
     "decisions": {
         "recalibrate": "单侧偏置主导（同侧且 |bias|>max(2*dispersion, tol/2)）→ 重标定参照",
-        "pass": "FP 率<=alpha 且 margin=tol/max|median3-frozen| >= 2",
+        "pass": "fp_triples<=alpha=0.05（主判据；margin=tol/max|median3-frozen| 仅安全性描述，不参与 pass/fail——design 裁 X）",
         "pass_noise_floor": "噪声底<50% 且 2*噪声底 >= max|偏差| → 该任务容差=2*噪声底（tolerance_source=noise_floor_2x）",
         "improve_precision": "其余（提精度或 BLOCKED）",
     },

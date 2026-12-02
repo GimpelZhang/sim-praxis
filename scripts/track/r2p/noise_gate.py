@@ -8,11 +8,11 @@
     **dispersion=1.4826·MAD/|frozen|**（另报 IQR）；
   * **预注册假阳性目标** ALPHA=0.05：所有 C(N,3) 个 median-of-3 三元组中超出
     容差的比例必须 ≤ ALPHA；
-  * 判定：单侧偏置主导（同侧且 |bias| > max(2·dispersion, tol/2)）→ `recalibrate`
-    （重定标 remedy，不得重跑到过）；否则若 FP 率达标且 margin≥2 → `pass`；
-    否则若噪声底<50% 且 2×噪声底≥max|偏差|（一致性检查分辨率=量的噪声底）→
-    `pass_noise_floor`（tolerance_source=noise_floor_2x，逐任务进 LOCK）；
-    否则 `improve_precision`。
+  * 判定（design 2026-12-03 裁 X）：**fp_triples ≤ alpha=0.05 是唯一 pass 主判据**，
+    margin=tol/max|median3-frozen| 仅作安全性描述、不参与 pass/fail；单侧偏置
+    （符号检验 p≤0.01 或幅度判据）→ `recalibrate`；FP 不达标且噪声底<50% 且
+    2×噪声底≥max|偏差| → `pass_noise_floor`（tolerance_source=noise_floor_2x，
+    逐任务进 LOCK）；否则 `improve_precision`。
   * 容差公式本身不动（CI×2 / 25% 回落）；噪声底规则只替换**该任务**的复跑容差。
 """
 from __future__ import annotations
@@ -111,7 +111,8 @@ def _evaluate(item: dict, study: dict, variant: str,
     override = None
     if bias_driven:
         rec["decision"] = "recalibrate"
-    elif fp_triples <= ALPHA and margin >= MIN_MARGIN:
+    elif fp_triples <= ALPHA:
+        # 裁 X：FP 主判据；margin 仅描述（不再作为 AND 条件）
         rec["decision"] = "pass"
     elif floor < NOISE_FLOOR_CAP and 2.0 * floor >= max_dev:
         rec["decision"] = "pass_noise_floor"
