@@ -45,6 +45,7 @@ def main(argv: "list[str] | None" = None) -> int:
             "first_attempt_accepted": bool(loop.get("first_attempt_accepted")),
             "sessions": loop.get("sessions"), "repairs": loop.get("repairs"),
             "tokens": loop.get("tokens"),
+            "repair_failure_classes": loop.get("repair_failure_classes") or [],
             "review": (review.get("merged") or {}).get("verdict"),
             "acceptance": (loop.get("acceptance") or {}).get("level"),
         })
@@ -55,7 +56,12 @@ def main(argv: "list[str] | None" = None) -> int:
         n = len(rows)
         first_pass = sum(1 for r in rows if r["first_attempt_accepted"])
         first_rate = first_pass / n if n else 0.0
-        retries = [r["id"] for r in rows if (r.get("repairs") or 0) > 0]
+        from orchestrator.track.r2p_taskset import AVOIDABLE_FAILURE_CLASSES
+        retries = []
+        for r in rows:
+            classes = r.get("repair_failure_classes") or []
+            if any(c in AVOIDABLE_FAILURE_CLASSES for c in classes):
+                retries.append(r["id"])
         toks = [r["tokens"] or 0 for r in rows]
         med = statistics.median(toks) if toks else 0
         anomalies = [r["id"] for r in rows if med and (r["tokens"] or 0) > 1.5 * med]

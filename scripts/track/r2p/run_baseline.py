@@ -33,26 +33,14 @@ from orchestrator.track.session_runner import (TrackContainer,  # noqa: E402
 from scripts.track.items.push.run_engineering_push import (  # noqa: E402
     _ensure_internal_network, _start_sidecar_proxy, _stop_sidecar)
 from scripts.track.r2p import lock_baseline as LOCK  # noqa: E402
+from orchestrator.track.r2p_taskset import (AVOIDABLE_FAILURE_CLASSES,  # noqa: E402
+                                            NC_NOTE, ROLES)
 
 SESSION_CAP = 60
 MAX_REPAIRS = 2
 CONTAINER = "simpraxis-s2h-baseline"
 
-#: 每个 D' 变体的宿主角色与 NC 说明（判词来自 study measurements）。
-ROLES = {
-    "T1": ["load_imbalance_effect"],
-    "T2": ["fault_recovery"],
-    "T3": ["contention_degradation"],
-    "T4": ["coldstart_bias"],
-    "T5": ["holdout_extrapolation"],
-}
-NC_NOTE = {
-    "T1": "同规模同预算（homogeneous）作为对照曲线",
-    "T2": "无故障批作为对照；其余实例终态必须与干净批逐一相同",
-    "T3": "无占用者的干净批作为对照",
-    "T4": "稳态批（后续 4 批）作为对照",
-    "T5": "拟合残差带作为预测不确定度对照",
-}
+#: 角色/NC 单一真值见 orchestrator/track/r2p_taskset.py（LOCK 同源引用）。
 
 
 def _sha(path: Path) -> str:
@@ -239,6 +227,8 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
                                   require_negative_control=True)
             if v.accepted and (ev["negative_control"] or {}).get("verdict") != "SUPPORTED":
                 v = A.Verdict("REJECT", "A2", ("NEGATIVE_CONTROL_REFUTED",), {})
+            if not v.accepted:
+                attempts[-1]["failure_class"] = "actor"
             if v.accepted or repairs_used >= repairs_allowed:
                 break
             repairs_used += 1
@@ -256,6 +246,9 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
                                            and len(attempts) == 1 and v and v.accepted),
             "first_attempt_stalled": bool(attempts and attempts[0].get("stall")),
             "sessions": sessions, "repairs": max(0, sessions - 1),
+            "repair_failure_classes": [
+                a.get("failure_class") for a in attempts
+                if a.get("failure_class") and a["attempt"] > 1],
             "tokens": tokens, "attempts": attempts,
             "claims": claims,
             "acceptance": (v.to_dict() if v is not None else {}),
@@ -291,6 +284,14 @@ def _ci_for(variant: str, m: dict, path: "tuple[str, ...]") -> "dict | None":
             return d
     if variant == "T4":
         return m.get("ratio_ci")
+    if variant == "T1":
+        d = m.get("throughput_ratio_het_over_hom") or {}
+        if d.get("lower") is not None and d.get("upper") is not None:
+            return d
+    if variant == "T5":
+        d = m.get("actual_ci") or {}
+        if d.get("lower") is not None and d.get("upper") is not None:
+            return d
     return None
 
 
@@ -339,7 +340,8 @@ def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
         ci = _ci_for(v, m, path)
         if ci is not None:
             half = (float(ci["upper"]) - float(ci["lower"])) / 2.0
-            tol, source = abs(2.0 * half / a), "study_ci_x2"
+            ref = float(ci.get("ratio", a)) if v == "T1" else a
+            tol, source = abs(2.0 * half / ref), "study_ci_x2"
         else:
             tol, source = _TOL_FALLBACK, "fallback_25pct"
         ok = rel <= tol

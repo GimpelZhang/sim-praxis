@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO))
 from orchestrator.common.runtime_paths import rsi_s2h_baseline_prereg_dir  # noqa: E402
 from orchestrator.gateway import quota_ledger as QL  # noqa: E402
 from scripts.track import review_track as RT  # noqa: E402
+from orchestrator.track import r2p_taskset as TS  # noqa: E402
 
 LOCK_SCHEMA = "simpraxis.rsi_s2h.baseline_lock.v1"
 RULES_SCHEMA = "simpraxis.rsi_s2h.baseline_rules.v1"
@@ -39,6 +40,9 @@ FROZEN_MODULES = (
     "scripts/track/r2p/run_baseline.py",
     "scripts/track/r2p/review_baseline.py",
     "scripts/track/r2p/analyze_headroom.py",
+    "orchestrator/track/r2p_taskset.py",
+    "orchestrator/rsi_bridge/session_ledger.py",
+    "orchestrator/gateway/quota_ledger.py",
 )
 
 PROTECTED_KERNEL = (
@@ -160,6 +164,8 @@ def build(*, rev: int = 1, root: "Path | None" = None) -> dict:
         "baseline_protocol": BASELINE_PROTOCOL,
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
+        "required_roles": {k: list(v) for k, v in TS.ROLES.items()},
+        "required_nc": dict(TS.NC_NOTE),
         "protected_kernel": list(PROTECTED_KERNEL),
         "new_instance_policy": {
             "kb_technical_reference_allowed_for_host_only": True,
