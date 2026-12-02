@@ -110,7 +110,9 @@ STOP_RULES = (
 )
 
 ISOLATION_REQUIRED = {
-    "actor_network": "Docker --internal 用户网络 + 旁路代理容器（双接）",
+    "actor_network": ("Docker --internal 用户网络 + 旁路代理容器（双接）；"
+                      "出口经宿主回环代理（Unix 套接字中继，bind mount），"
+                      "白名单仍在容器内强制（allow 日志记录 upstream）"),
     "selftest": ["container_alive", "provider_via_proxy=2xx",
                  "raw_socket=RAW_FAIL", "no_sentinel", "network_residue=0"],
     "workspace": "不得挂载 KB solutions/ 或任何方案副本；哨兵扫描先行",
