@@ -68,6 +68,25 @@ TRACK2 = {
                   "不入包；原始验收证据存闭源证据根。"),
     },
 }
+#: 阶段 1 T2-4 新答案（双审 PASS 后写；编号只增不覆旧包）。证据根由 CLI 注入，
+#: 因此单独构造（不在 TRACK2 常量里写死时间戳路径）。
+T24_NAME = "track2_questions/06_digital_twin_scaled"
+
+
+def t24_spec(evidence_dir: "Path") -> dict:
+    ev = Path(evidence_dir)
+    return {
+        "title": "数字孪生规模扩展（本地最大可行档实证 + 千台外推边界，T2-4）",
+        "report": ev / "pack/report.md",
+        "script": REPO_ROOT / "orchestrator/track/scaled_twin_study.py",
+        "study": ev / "host/host_scaled_study.json",
+        "sim_slug": "mujoco", "min_version": "3.15.0",
+        "frozen": ["track2:4"],
+        "notes": ("numpy；mujoco==3.15.0；预注册判据（EFF_FLOOR/MARGINAL_GAIN/REPS）"
+                  "内置于脚本（公开）；千台仅 log-log 外推（extrapolated=true, "
+                  "n_executed=0），不冒充实测；宿主隐藏变体参数不入包。"),
+    }
+
 VENDOR = ("lanes", "rubric", "statistics")
 #: fail-closed 的隐藏真值标记（参数泄漏面）。
 HIDDEN_PAT = re.compile(r"hidden[_\- ]?variant|ground[_\- ]?truth|secret", re.I)
@@ -162,6 +181,29 @@ def _manifest_for(name: str, root: Path, **kw: Any) -> dict:
     return doc
 
 
+def build_one(name: str, spec: dict, out_root: Path) -> dict:
+    """构造单个 Track-2 包（report + study 脚本 + study JSON + _vendor + manifest）。"""
+    dst = out_root / name
+    dst.mkdir(parents=True)
+    shutil.copyfile(spec["report"], dst / "report.md")
+    script_name = spec["script"].name
+    (dst / script_name).write_text(
+        _rewrite(spec["script"].read_text(encoding="utf-8")), encoding="utf-8")
+    shutil.copyfile(spec["study"], dst / spec["study"].name)
+    vdir = dst / "_vendor"
+    vdir.mkdir()
+    (vdir / "__init__.py").write_text(
+        '"""Vendored pure-stdlib helpers for this solution package (RSI-S2h D-02)."""\n',
+        encoding="utf-8")
+    for mod in VENDOR:
+        src = REPO_ROOT / f"orchestrator/rsi_r1/{mod}.py"
+        (vdir / f"{mod}.py").write_text(
+            _rewrite(src.read_text(encoding="utf-8")), encoding="utf-8")
+    return _manifest_for(name, dst, title=spec["title"], entrypoint=script_name,
+                         sim_slug=spec["sim_slug"], min_version=spec["min_version"],
+                         frozen_inputs=spec["frozen"], notes=spec["notes"])
+
+
 def build_all(out_root: Path) -> "dict[str, Any]":
     if out_root.exists():
         raise BuildError(f"staging 已存在，拒绝复用：{out_root}")
@@ -237,10 +279,39 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--staging", required=True, help="staging 根（须不存在）")
     ap.add_argument("--kb-root", default=str(DEFAULT_KB_ROOT))
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--only", default="", help="只构建指定 solution_id（如 T2-4 新答案）")
+    ap.add_argument("--evidence-dir", default="", help="--only 用的证据根")
     ap.add_argument("--apply-only", action="store_true",
                     help="复用已建 staging，仅落 KB（先跑哨兵复扫）")
     args = ap.parse_args(argv)
     try:
+        if args.only:
+            spec = t24_spec(Path(args.evidence_dir)) if args.only == T24_NAME else None
+            if spec is None:
+                raise BuildError(f"--only 仅支持 {T24_NAME}，收到 {args.only}")
+            out_root = Path(args.staging)
+            if out_root.exists():
+                raise BuildError(f"staging 已存在，拒绝复用：{out_root}")
+            out_root.mkdir(parents=True)
+            doc = build_one(args.only, spec, out_root)
+            hits, warns = sentinel_scan(out_root / args.only)
+            if hits:
+                raise BuildError(f"隐藏面哨兵命中 {args.only}: {hits[:5]}")
+            result: "dict[str, Any]" = {"ok": True, "packages": {args.only: len(doc["files"])},
+                                        "staging": str(out_root)}
+            if warns:
+                result["warnings"] = {args.only: warns}
+            if args.apply:
+                track, slug = args.only.split("/")
+                target = Path(args.kb_root) / "solutions" / track / slug
+                if target.exists():
+                    raise BuildError(f"KB 目标已存在：{target}")
+                shutil.copytree(out_root / args.only, target,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                load_manifest(target)
+                result["applied"] = [str(target)]
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.apply_only:
             report: "dict[str, Any]" = {"packages": {}, "stripped": {},
                                         "warnings": {}}

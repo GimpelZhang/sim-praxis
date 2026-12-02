@@ -88,7 +88,7 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
         "T2-5": "厨房倒水：流体动力学（SPH/PBD）引入与刚体耦合",
     }
     task = {"task_id": item, "title": titles.get(item, item)}
-    summary = {"deliverable": "答案报告 report.md + 宿主实证 tactile_study.json",
+    summary = {"deliverable": "答案报告 report.md + 宿主实证 study JSON",
                "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
                "acc_detail": acc.get("detail"),
                "audited_claims": [{k: c.get(k) for k in ("id", "role", "metric", "verdict")}
@@ -116,7 +116,8 @@ def main(argv: "list[str] | None" = None) -> int:
                     choices=("T1-3", "T1-2", "T2-6", "T2-3", "T1-5", "T2-4", "T2-5"))
     ap.add_argument("--fake", action="store_true", help="零付费（确定性假 reviewer）")
     ap.add_argument("--root", default="", help="证据根覆盖（S2f 用 rsi_s2f/evidence/<item>）")
-    ap.add_argument("--namespace", default="s2e", choices=("s2e", "s2f", "s2g"))
+    ap.add_argument("--namespace", default="s2e",
+                    choices=("s2e", "s2f", "s2g", "s2h"))
     ap.add_argument("--batch", default="", help="覆盖批次 id（如仪器修复补审批次）")
     args = ap.parse_args(argv)
     wr = Path(args.root) if args.root else (rsi_s2e_first_batch_dir() / args.item)
@@ -146,7 +147,13 @@ def main(argv: "list[str] | None" = None) -> int:
         from orchestrator.gateway.quota_ledger import (RSI_S2F_NAMESPACE,
                                                        RSI_S2G_NAMESPACE,
                                                        billing_context as _bc)
-        if args.namespace == "s2g":
+        if args.namespace == "s2h":
+            # RSI-S2h：阶段 1 T2-4 双审（段 2 = s2h_twin，帽 8）
+            from orchestrator.gateway.quota_ledger import RSI_S2H_NAMESPACE
+            ns, batch, task, cap = (RSI_S2H_NAMESPACE,
+                                    args.batch or "s2h-twin-review", 2, 8)
+            ledger = QuotaLedger.rsi_s2h()
+        elif args.namespace == "s2g":
             seg = 2                     # S2g 段 2 = s2g_review（帽 16）
             ns, batch, task, cap = (RSI_S2G_NAMESPACE,
                                     args.batch or "s2g-review", seg, 16)

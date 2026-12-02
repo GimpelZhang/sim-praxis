@@ -100,6 +100,8 @@ EXPECTED_SOLUTION_IDS: tuple[str, ...] = (
     "track2_questions/03_tactile_sensor",
     "track2_questions/04_soft_body",
     "track2_questions/05_fluid_scale",
+    # 阶段 1 T2-4 降档重设计新答案（双审 PASS 后写；旧 FAIL 版答案不写，编号只增）。
+    "track2_questions/06_digital_twin_scaled",
 )
 
 
