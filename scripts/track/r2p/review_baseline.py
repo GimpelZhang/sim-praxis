@@ -38,7 +38,10 @@ def main(argv: "list[str] | None" = None) -> int:
                "audited_claims": [{k: c.get(k) for k in ("id", "role", "verdict")}
                                   for c in loop.get("claims") or []],
                "sessions": loop.get("sessions"), "repairs": loop.get("repairs"),
-               "tokens": loop.get("tokens")}
+               "tokens": loop.get("tokens"),
+               # 裁 (d)：repro/env 显式入 pack 顶层（评审「顶层为空」缺陷）
+               "environment": ev.get("environment"),
+               "repro_commands": ev.get("repro_commands")}
     packs = {ch: RT.build_pack(instance_id=f"{args.task}-review", kind="question",
                                channel=ch, task=task, public_summary=summary,
                                evidence=ev,

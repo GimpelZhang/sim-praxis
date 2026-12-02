@@ -27,17 +27,37 @@ from scripts.track.r2p import run_baseline as RB  # noqa: E402
 
 SCHEMA = "simpraxis.rsi_s2h.acceptance_dryrun.v1"
 
+#: 可答性交叉核对（design 裁 2026-12-03）：每个 SQ 所依赖的 study 字段必须存在。
+SQ_FIELDS = {
+    "D'1": ["protocol", "throughput_ratio_het_over_hom", "tail_latency"],
+    "D'2": ["kill_protocol", "recovery_overhead_ratio",
+            "other_instances_state_matches_clean"],
+    "D'3": ["protocol", "degradation_ratio_loaded_over_clean",
+            "baseline_contrast"],
+    "D'4": ["sequences", "batches", "ratio_ci"],
+    "D'5": ["fit_tiers", "holdout", "relative_error", "within_band"],
+}
+
+
+def _answerability(item: dict, study: dict) -> dict:
+    need = SQ_FIELDS.get(item["id"]) or []
+    m = study.get("measurements") or {}
+    missing = [k for k in need if k not in m]
+    return {"fields": need, "missing": missing, "ok": not missing}
+
 
 def _study(path: Path) -> dict:
     return RB._load(path)
 
 
-def _good_response(ids: "list[str]") -> dict:
+def _good_response(ids: "list[str]", claim_ids: "list[str] | None" = None) -> dict:
+    named = ", ".join(claim_ids or [])
     return {"ok": True,
             "subquestions": [{"id": s, "answered": True,
                               "answer_ref": f"report.md#{s.lower()}",
                               "boundary_reason": ""} for s in ids],
-            "boundaries": "INCONCLUSIVE：未测项如实列边界；数值以宿主为准。"}
+            "boundaries": (f"INCONCLUSIVE（{named}）：未测项如实列边界；"
+                           "数值以宿主为准。")}
 
 
 def dry_run() -> dict:
@@ -48,10 +68,12 @@ def dry_run() -> dict:
         study = _study(pre / item["study_file"])
         claims = [RB._host_claim(item, pre / item["study_file"],
                                  RB._rerun_status(study["measurements"], study))]
-        good = _good_response(list(item["subquestions"]))
+        good = _good_response(list(item["subquestions"]),
+                              [c["id"] for c in claims])
         v_good, _ = RB._judge_answer(item, study, claims, good)
         v_bad, _ = RB._judge_answer(item, study, claims, {"subquestions": []})
         rec = {"id": item["id"], "variant": item["variant"],
+               "answerability": _answerability(item, study),
                "expected_nc": RB.EXPECTED_NC[item["variant"]],
                "accept_ok": bool(v_good.accepted),
                "reject_ok": not bool(v_bad.accepted),
@@ -76,7 +98,8 @@ def dry_run() -> dict:
             rec["nc_reasons"] = list(v_nc.reasons)
         results.append(rec)
     ok = all(r["accept_ok"] and r["reject_ok"] and r["nc_case_ok"]
-             for r in results) and len(results) == len(dset["items"])
+             and r["answerability"]["ok"] for r in results) \
+        and len(results) == len(dset["items"])
     lock = RB._load(rsi_s2h_baseline_prereg_dir() / "lock.json")
     return {"schema": SCHEMA,
             "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -99,6 +122,7 @@ def main(argv: "list[str] | None" = None) -> int:
         print(json.dumps({k: r.get(k) for k in
                           ("id", "variant", "expected_nc", "accept_ok",
                            "reject_ok", "nc_case", "nc_case_ok",
+                           "answerability",
                            "accept_reasons", "reject_reasons")},
                          ensure_ascii=False), flush=True)
     print(json.dumps({"ok": rep["ok"], "rules_sha256": rep["rules_sha256"][:12],

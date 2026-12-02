@@ -63,19 +63,25 @@ def main(argv: "list[str] | None" = None) -> int:
             if any(c in AVOIDABLE_FAILURE_CLASSES for c in classes):
                 retries.append(r["id"])
         toks = [r["tokens"] or 0 for r in rows]
-        med = statistics.median(toks) if toks else 0
-        anomalies = [r["id"] for r in rows if med and (r["tokens"] or 0) > 1.5 * med]
+        # 裁 (e)：text 模式无 usage → 成本轴 UNKNOWN，禁把 0 当数值用
+        cost_known = any(t > 0 for t in toks)
+        med = statistics.median(toks) if (toks and cost_known) else None
+        anomalies = ([r["id"] for r in rows if med and (r["tokens"] or 0) > 1.5 * med]
+                     if cost_known else [])
         review_fail = [r["id"] for r in rows if r["review"] != "PASS"]
         detail = {"first_pass_rate": first_rate, "cost_median": med,
+                  "cost_axis": "MEASURED" if cost_known else "UNKNOWN",
                   "avoidable_retries": retries, "cost_anomalies": anomalies,
                   "review_fail": review_fail, "rows": rows}
+        if not cost_known:
+            detail["qualifiers"] = ["text 模式会话无 usage：成本轴 UNKNOWN，仅首过率轴可判"]
         if review_fail:
             verdict = "BLOCKED"
             detail["problems"] = [f"REVIEW_NOT_PASS:{i}" for i in review_fail]
         elif first_rate < 1.0:
             verdict = "HEADROOM_AVAILABLE"
             detail["primary_metric"] = "first_pass_rate"
-        elif len(retries) >= 2 or len(anomalies) >= 2:
+        elif cost_known and (len(retries) >= 2 or len(anomalies) >= 2):
             verdict = "HEADROOM_AVAILABLE"
             detail["primary_metric"] = "cost_per_delivery"
         else:

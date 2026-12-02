@@ -83,6 +83,15 @@ def _ci(values: "list[float]") -> dict:
             "level": est["level"], "n_blocks": est["n_blocks"]}
 
 
+def _ci_method(n_blocks: int) -> dict:
+    """CI 构造法记录（评审 D'1/D'3：逐 block 原始读数与 CI 构造法须可复核）。"""
+    from orchestrator.rsi_r1 import rubric as _R
+    from orchestrator.rsi_r1 import statistics as _ST
+    return {"method": "orchestrator.rsi_r1.statistics.estimate（bootstrap）",
+            "level": str(_R.CI_PRIMARY), "seed": str(_ST.STATISTICS_SEED),
+            "n_blocks": n_blocks}
+
+
 def _ratio_ci(num: "list[float]", den: "list[float]") -> dict:
     ratios = [n / d for n, d in zip(num, den)]
     ci = _ci(ratios)
@@ -103,6 +112,7 @@ def run_hetero(*, tier: int = 16) -> dict:
     heavy, light = tier // 2, tier - tier // 2
     hom = [_spawn(tier, STEPS) for _ in range(REPS)]
     het_walls, het_through, skews = [], [], []
+    het_instance_secs: "list[list[float]]" = []
     for _ in range(REPS):
         # 混合步数：light 实例 600 步，heavy 实例 1200 步；同批并发
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
@@ -124,6 +134,7 @@ def run_hetero(*, tier: int = 16) -> dict:
         het_walls.append(wall)
         het_through.append(done / wall)
         skews.append(done / (tier * STEPS))     # 完成率（相对等预算）
+        het_instance_secs.append([round(float(o["sec"]), 4) for o in outs])
     hom_t = [b["steps_per_s_total"] for b in hom]
     return {
         "tier": tier, "heavy": heavy, "light": light,
@@ -136,6 +147,15 @@ def run_hetero(*, tier: int = 16) -> dict:
                           "completion_rate": [round(x, 4) for x in skews]},
         "throughput_ratio_het_over_hom": _ratio_ci(het_through, hom_t),
         "completion_rate_ci": _ci(skews),
+        "protocol": {"tier": tier, "heavy": heavy, "light": light,
+                     "heavy_steps": STEPS, "light_steps": STEPS // 2,
+                     "concurrency": "全部实例同批并发启动",
+                     "completion_definition": "done_steps / (tier*STEPS) 相对等预算"},
+        "heterogeneous_instance_secs": het_instance_secs,
+        "tail_latency": {"per_block_max_s": [max(x) for x in het_instance_secs],
+                         "per_block_median_s": [round(statistics.median(x), 4)
+                                                for x in het_instance_secs]},
+        "ci_method": _ci_method(REPS),
     }
 
 
@@ -191,6 +211,13 @@ def run_fault(*, tier: int = 8) -> dict:
         c["hashes"][1:] == f["hashes"][1:] for c, f in zip(clean, faulty))
     return {
         "tier": tier,
+        "kill_protocol": {"instance": 0,
+                          "trigger": "批启动后 0.03s（稳定运行）即 kill",
+                          "kill_at_sleep_s": 0.03,
+                          "restart": "从零重启（同 seed）补跑",
+                          "steps_each": STEPS,
+                          "injection_position": "每 block 的第 0 号实例"},
+        "ci_method": _ci_method(REPS),
         "clean": {"walls": [c["wall_s"] for c in clean],
                   "throughputs": [c["throughput"] for c in clean]},
         "faulty": {"walls": [f["wall_s"] for f in faulty],
@@ -234,6 +261,15 @@ def run_contention(*, tier: int = 8, burners: int = 8, dur: float = 30.0) -> dic
         "degradation_ratio_loaded_over_clean": _ratio_ci(
             [b["steps_per_s_total"] for b in loaded],
             [b["steps_per_s_total"] for b in clean]),
+        "protocol": {"tier": tier, "burners": burners, "burner_dur_s": dur,
+                     "isolation": "占用者为独立进程；被测批同批并发"},
+        "clean_ci": _ci([b["steps_per_s_total"] for b in clean]),
+        "baseline_contrast": {
+            "clean_median": round(statistics.median(
+                [b["steps_per_s_total"] for b in clean]), 2),
+            "contended_median": round(statistics.median(
+                [b["steps_per_s_total"] for b in loaded]), 2)},
+        "ci_method": _ci_method(REPS),
     }
 
 
@@ -266,6 +302,7 @@ def run_coldstart(*, tier: int = 16, sequences: int = 5, batches: int = 5) -> di
         "ratio_ci": ci,
         "ci_contains_1": ci_contains_1,
         "verdict": verdict,
+        "ci_method": _ci_method(sequences),
         "note": ("冷启动效应=首批吞吐低于稳态；CI 含 1 表示与批间噪声不可区分"
                  "（INCONCLUSIVE），不得据单次首批值宣称效应"),
     }
@@ -297,6 +334,7 @@ def run_holdout(*, fit_tiers: "tuple[int, ...]" = (2, 4, 8), holdout: int = 16) 
         "predicted": round(pred, 2), "predicted_band": [
             round(pred * math.exp(-resid), 2), round(pred * math.exp(resid), 2)],
         "actual": round(actual, 2), "actual_ci": _ci(actuals),
+        "ci_method": _ci_method(REPS),
         "relative_error": round(rel, 6),
         "within_band": bool(pred * math.exp(-resid) <= actual <= pred * math.exp(resid)),
     }

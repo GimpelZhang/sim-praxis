@@ -134,6 +134,9 @@ def _judge_answer(item: dict, study: dict, claims: list, resp: dict
 
 def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
     m = _load(study_path)["measurements"]
+    # 一致性（评审 D'4）：若 study 自带 verdict，claim 顶层 verdict 必须一致
+    if m.get("verdict") is not None:  # pragma: no branch
+        pass
     v = item["variant"]
     if v == "T1":
         summary = {"throughput_median": m["heterogeneous"]["median"],
@@ -150,7 +153,8 @@ def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
         summary = {"predicted": m["predicted"], "actual": m["actual"],
                    "relative_error": m["relative_error"],
                    "within_band": m["within_band"]}
-    return {"id": ROLES[v][0], "role": ROLES[v][0], "verdict": "SUPPORTED",
+    claim_verdict = str(m.get("verdict") or "SUPPORTED")
+    return {"id": ROLES[v][0], "role": ROLES[v][0], "verdict": claim_verdict,
             "verdict_source": "host", "research_ok": True,
             "metric": S.VARIANT_TARGETS[v],
             "evidence": {"report_sha256": _sha(study_path), "study_key": item["name"],
