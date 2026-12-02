@@ -59,10 +59,21 @@ def _tolerance(variant: str, m: dict, path: "tuple[str, ...]",
     return RB._TOL_FALLBACK, "fallback_25pct"
 
 
+def _git_head() -> str:
+    import subprocess
+    try:
+        return subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
 def _evaluate(item: dict, study: dict, variant: str,
-              samples: "list[float]") -> "tuple[dict, dict | None]":
+              samples: "list[float]", reps: "int | None" = None
+              ) -> "tuple[dict, dict | None]":
     path = RB._COMPARE_KEY.get(variant, ())
-    rec = {"id": item["id"], "variant": variant, "key": ".".join(path)}
+    rec = {"id": item["id"], "variant": variant, "key": ".".join(path),
+           "reps": (int(reps) if reps is not None else int(S.REPS))}
     if not path:
         rec.update({"error": "NO_COMPARE_KEY", "decision": "fail"})
         return rec, None
@@ -138,14 +149,16 @@ def _evaluate(item: dict, study: dict, variant: str,
     return rec, override
 
 
-def _evaluate_all(samples_by_id: "dict[str, list[float]]") -> dict:
+def _evaluate_all(samples_by_id: "dict[str, list[float]]",
+                  reps_by_id: "dict[str, int] | None" = None) -> dict:
     dset = RB._load(RB.rsi_s2h_baseline_prereg_path())
     pre = rsi_s2h_calibration_evidence_dir() / "precheck"
     tasks, overrides = [], {}
     for item in dset["items"]:
         study = RB._load(pre / item["study_file"])
         rec, ov = _evaluate(item, study, item["variant"],
-                            samples_by_id[item["id"]])
+                            samples_by_id[item["id"]],
+                            (reps_by_id or {}).get(item["id"]))
         tasks.append(rec)
         if ov:
             overrides[item["variant"]] = ov
@@ -156,6 +169,7 @@ def _evaluate_all(samples_by_id: "dict[str, list[float]]") -> dict:
             "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "runs": min((t.get("n_runs", 0) for t in tasks), default=0),
             "min_runs": MIN_RUNS, "alpha": ALPHA, "min_margin": MIN_MARGIN,
+            "git_head": _git_head(),
             "rules_sha256": RB._load(rsi_s2h_baseline_prereg_dir()
                                      / "lock.json")["rules_sha256"],
             "d_set_sha256": RB._sha(RB.rsi_s2h_baseline_prereg_path()),
@@ -177,7 +191,8 @@ def measure(*, runs: int = MIN_RUNS, study_fn=None) -> dict:
                 v = _value(m, list(path))
                 samples.append(float(v) if v is not None else float("nan"))
         samples_by_id[item["id"]] = samples
-    return _evaluate_all(samples_by_id)
+    return _evaluate_all(samples_by_id,
+                         {i: int(S.REPS) for i in samples_by_id})
 
 
 def restamp(src: Path) -> dict:
@@ -195,7 +210,9 @@ def restamp(src: Path) -> dict:
     arch.write_bytes(raw)
     samples_by_id = {t["id"]: [float(x) for x in t.get("samples") or []]
                      for t in old.get("tasks") or []}
-    rep = _evaluate_all(samples_by_id)
+    reps_by_id = {t["id"]: int(t.get("reps") or S.REPS)
+                  for t in old.get("tasks") or []}
+    rep = _evaluate_all(samples_by_id, reps_by_id)
     rep["restamp"] = {
         "source_path": str(arch),
         "pre_restamp_original_path": str(src),
@@ -222,6 +239,9 @@ def main(argv: "list[str] | None" = None) -> int:
     out = Path(args.out) if args.out else (rsi_s2h_baseline_evidence_dir()
                                            / "noise_gate.json")
     out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():   # 每次写前归档旧件（不可变链，评审 A/B）
+        out.with_name(out.stem + "." + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                      + ".prev.json").write_bytes(out.read_bytes())
     out.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n",
                    encoding="utf-8")
     # B1：具体 override 落预注册文件，由 LOCK build 冻结进 rules_bundle
