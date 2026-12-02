@@ -65,9 +65,14 @@ def check() -> dict:
         if doc:
             items.append(doc)
     baseline = E.summarize_baseline(items)
+    # R2 入口：宿主验收 + 独立复跑 + 双审 PASS 同时成立；review FAIL 是基线有效性缺口
+    for r in baseline["items"]:
+        if r.get("review") and r["review"] != "PASS":
+            problems.append(f"REVIEW_NOT_PASS:{r.get('task_id')}:{r.get('review')}")
     if baseline["problems"]:
         problems.extend(f"BASELINE:{p}" for p in baseline["problems"][:20])
-    closeout = _load(rsi_r2_closeout_dir() / "r2_baseline_clean.json") or \
+    closeout = _load(rsi_r2_closeout_dir() / "r2_baseline_rev11.json") or \
+        _load(rsi_r2_closeout_dir() / "r2_baseline_clean.json") or \
         _load(rsi_r2_closeout_dir() / "r2_baseline.json") or {}
     if not closeout:
         gaps.append("R2_BASELINE_NOT_ANALYZED")
