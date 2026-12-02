@@ -56,7 +56,8 @@ class TrackContainer:
     def __init__(self, *, name: str, project_root: Path, image: str = IMAGE,
                  claude_bin: Path | None = None, network: str = "host",
                  extra_env: "Mapping[str, str] | None" = None,
-                 install_apt_proxy: bool = True, gpus: bool = False) -> None:
+                 install_apt_proxy: bool = True, gpus: bool = False,
+                 volumes: "list[str] | None" = None) -> None:
         self.name = name
         self.project_root = ensure_private_dir(Path(project_root), mode=0o700)
         os.chmod(self.project_root, 0o777)   # 容器 runner(1000) 需可写
@@ -65,6 +66,9 @@ class TrackContainer:
         self.extra_env = dict(extra_env or {})   # 如白名单代理的 HTTPS_PROXY
         self.install_apt_proxy = bool(install_apt_proxy)
         self.gpus = bool(gpus)               # R2 D1：ManiSkill/SAPIEN 需 Vulkan ← --gpus all
+        # S2h T1-5：把宿主等价环境（隔离 venv / 上游仓库）只读挂进容器，
+        # 避免每轮重建 GB 级镜像；条目形如 "/host/path:/container/path:ro"。
+        self.volumes = list(volumes or [])
         self.claude_bin = Path(claude_bin or CLAUDE_BIN)
         self.started = False
 
@@ -78,6 +82,8 @@ class TrackContainer:
                "-v", f"{self.claude_bin.resolve()}:/opt/claude:ro",
                "-v", f"{self.project_root}:/work", "-w", "/work",
                "-e", "HOME=/home/runner", "-e", "LANG=C.UTF-8"])
+        for vol in self.volumes:
+            cmd.extend(["-v", vol])
         for name in _ENV_KEEP:
             if os.environ.get(name):
                 cmd.extend(["-e", name])

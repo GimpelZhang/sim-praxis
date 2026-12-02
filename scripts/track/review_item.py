@@ -56,12 +56,14 @@ def _pack_digest(wr: Path) -> dict:
 
 
 def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
-    if item in ("T1-3", "T1-2"):
+    if item in ("T1-3", "T1-2", "T1-5"):
         loop = _load(wr / "loop_result.json") or {}
         pack = _load(wr / "pack_result.json") or {}
         acc = loop.get("acceptance") or {}
         title = ("Gazebo Harmonic 官方入门样例复现包" if item == "T1-3"
-                 else "MuJoCo 接触推动复现包（fresh actor，宿主隐藏变体）")
+                 else ("MuJoCo 接触推动复现包（fresh actor，宿主隐藏变体）"
+                       if item == "T1-2" else
+                       "RoboCasa 官方厨房任务复现包（fresh actor，宿主隐藏变体）"))
         task = {"task_id": item, "title": title}
         summary = {"deliverable": "复现包（README + 入口 + manifest v1）",
                    "acc_level": acc.get("level"), "acc_verdict": acc.get("verdict"),
@@ -72,9 +74,13 @@ def build_public(item: str, wr: Path) -> "tuple[dict, dict, str]":
                        ("隐藏变体由宿主自建（块 2.0 m/1.5 kg + 球，x 偏移 5 cm，异世界）；"
                         "按契约只比对 box_z_final（同义物理量）")
                        if item == "T1-3" else
-                       ("隐藏变体由宿主自建且不披露：立方体质量 ×2、挡块与目标盒各 +5 cm；"
-                        "期望 obj_end_x = wall_x' − cube_half，容差 rel 5%；"
-                        "须与固定步数真实步进、宿主独立复跑三者合读")),
+                       (("隐藏变体由宿主自建且不披露：立方体质量 ×2、挡块与目标盒各 +5 cm；"
+                         "期望 obj_end_x = wall_x' − cube_half，容差 rel 5%；"
+                         "须与固定步数真实步进、宿主独立复跑三者合读")
+                        if item == "T1-2" else
+                        ("隐藏变体由宿主自建且不披露：split=target（不同厨房场景分布），"
+                         "seed=7；期望仍真实步进（sim_time 前进、步数完整），"
+                         "须与官方样例、宿主独立复跑三者合读"))),
                    "loop": {k: loop.get(k) for k in
                             ("sessions", "repairs", "assisted", "first_failure")}}
         return task, summary, "engineering"
