@@ -525,6 +525,7 @@ def main(argv: "list[str] | None" = None) -> int:
             "tolerance_overrides": gate.get("tolerance_overrides"),
             "tasks": [{k: t.get(k) for k in
                        ("id", "key", "samples", "frozen", "median",
+                        "n_runs", "same_side", "bias_driven",
                         "bias_rel", "dispersion_mad_rel", "iqr_rel",
                         "tolerance", "tolerance_source",
                         "fp_rate_single", "fp_rate_triples",

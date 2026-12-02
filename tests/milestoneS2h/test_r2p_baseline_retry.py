@@ -393,3 +393,52 @@ def test_gate_rejects_alpha_drift_and_override_without_decision(tmp_path, monkey
         "T5": {"source": "noise_floor_2x", "tolerance": 0.08}}}))
     with pytest.raises(SystemExit):
         RB._require_noise_gate({"rules_sha256": "abc"})
+
+
+def test_recalibrate_apply_variant_guards():
+    """重标定写回与语义守卫（T1–T5；评审 A-1/A-3）。"""
+    from scripts.track.r2p import recalibrate_study as RS
+
+    ci = {"lower": 0.98, "upper": 1.01, "level": "0.95", "n_blocks": 10}
+    m = {"ratio_median": 0.855, "ratio_ci": {"lower": 0.8, "upper": 0.9}}
+    RS._apply_variant(m, "T4", 0.99, ci)
+    assert m["ratio_median"] == 0.99 and m["ci_contains_1"] is True
+    assert m["verdict"] == "INCONCLUSIVE"
+    with pytest.raises(SystemExit):   # CI 不含 1 → 翻转任务真值
+        RS._apply_variant({"ratio_median": 1.0}, "T4", 1.03,
+                          {"lower": 1.02, "upper": 1.05, "level": "0.95",
+                           "n_blocks": 10})
+
+    m1 = {"throughput_ratio_het_over_hom": {"ratio": 0.78}}
+    RS._apply_variant(m1, "T1", 0.80, ci)
+    assert m1["throughput_ratio_het_over_hom"]["ratio"] == 0.80
+    with pytest.raises(SystemExit):   # T1 语义=负载损失(<1)
+        RS._apply_variant({}, "T1", 1.10, ci)
+    m2 = {"recovery_overhead_ratio": {"ratio": 1.75}}
+    RS._apply_variant(m2, "T2", 1.70, ci)
+    with pytest.raises(SystemExit):   # T2 语义=恢复开销(>1)
+        RS._apply_variant({}, "T2", 0.90, ci)
+    m3 = {"degradation_ratio_loaded_over_clean": {"ratio": 0.62}}
+    RS._apply_variant(m3, "T3", 0.60, ci)
+    with pytest.raises(SystemExit):   # T3 语义=退化(<1)
+        RS._apply_variant({}, "T3", 1.20, ci)
+
+    m5 = {"within_band": False, "predicted_band": [10.0, 20.0], "actual": 30.0}
+    RS._apply_variant(m5, "T5", 0.5, ci)
+    assert m5["relative_error"] == 0.5 and m5["within_band"] is False
+    with pytest.raises(SystemExit):   # false→true 翻转
+        RS._apply_variant({"within_band": False, "predicted_band": [10.0, 20.0],
+                           "actual": 15.0}, "T5", 0.5, ci)
+    with pytest.raises(SystemExit):   # true→false 同样翻转
+        RS._apply_variant({"within_band": True, "predicted_band": [10.0, 20.0],
+                           "actual": 30.0}, "T5", 0.5, ci)
+
+
+def test_gate_sign_test_catches_small_one_sided_bias(tmp_path, monkeypatch):
+    """全同侧即使幅度小（disp 抬高会掩盖）也判 recalibrate（通道 B 符号检验）。"""
+    rep = _run_gate_decision(tmp_path, monkeypatch,
+                             [1.005, 1.006, 1.004, 1.005, 1.006, 1.005,
+                              1.004, 1.006, 1.005, 1.005])
+    rec = rep["tasks"][0]
+    assert rec["same_side"] is True and rec["sign_p"] <= 0.01
+    assert rec["decision"] == "recalibrate"

@@ -89,7 +89,12 @@ def _evaluate(item: dict, study: dict, variant: str,
     max_dev = max(tdevs)
     margin = (tol / max_dev) if max_dev > 0 else 1e9
     same_side = all(x > frozen for x in samples) or all(x < frozen for x in samples)
-    bias_driven = bool(same_side and abs(bias) > max(2.0 * disp, 0.5 * tol))
+    # 符号检验（通道 B）：N 个样本全同侧的概率 p=2·(1/2)^N；p<=0.01 即判单侧偏置，
+    # 不做 2×disp 幅度阈值（重尾离群会抬高 disp 掩盖偏置）。N=10 → p=0.00195。
+    sign_p = 2.0 * (0.5 ** len(samples)) if same_side else 1.0
+    bias_driven = bool(same_side and (
+        sign_p <= 0.01 or abs(bias) > max(2.0 * disp, 0.5 * tol)))
+    rec_sign = round(sign_p, 6)
     floor = disp
     rec.update({
         "frozen": frozen, "samples": samples, "n_runs": len(samples),
@@ -99,7 +104,8 @@ def _evaluate(item: dict, study: dict, variant: str,
         "fp_rate_single": round(fp_single, 4),
         "fp_rate_triples": round(fp_triples, 4),
         "max_median3_dev": round(max_dev, 6), "margin": round(margin, 3),
-        "same_side": same_side, "bias_driven": bias_driven,
+        "same_side": same_side, "sign_p": rec_sign,
+        "bias_driven": bias_driven,
         "noise_floor_rel": round(floor, 6),
     })
     override = None

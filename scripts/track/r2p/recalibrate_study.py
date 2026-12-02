@@ -73,9 +73,11 @@ def _apply_variant(m: dict, variant: str, med: float, ci: dict) -> None:
         actual = m.get("actual")
         if len(band) == 2 and actual is not None:
             new_within = bool(band[0] <= actual <= band[1])
-            if old_within is False and new_within:
+            if old_within is not None and new_within != old_within:
+                # 任何方向的翻转都是任务真值变更 → 拒绝并报 design（评审 A-3）
                 raise SystemExit(json.dumps(
-                    {"refused": "RECALIBRATION_WOULD_FLIP_WITHIN_BAND"}))
+                    {"refused": "RECALIBRATION_WOULD_FLIP_WITHIN_BAND",
+                     "old": old_within, "new": new_within}))
             m["within_band"] = new_within
         return
     raise SystemExit(json.dumps({"refused": "VARIANT_UNSUPPORTED",
