@@ -544,3 +544,17 @@ def test_judge_answer_static_nc_mismatch_t1_t3(monkeypatch):
         v, _ = RB._judge_answer(item, _study_for(variant if variant != "T3" else "T1"),
                                 [c], good)
         assert not v.accepted and "NEGATIVE_CONTROL_REFUTED" in v.reasons
+
+
+def test_answerability_gate_flags_missing_fields():
+    """可答性交叉核对：SQ 依赖字段缺失即 fail（design 裁）。"""
+    from scripts.track.r2p import acceptance_dryrun as AD
+
+    item = {"id": "D'1"}
+    good = {"measurements": {"protocol": {}, "throughput_ratio_het_over_hom": {},
+                             "tail_latency": {}}}
+    assert AD._answerability(item, good)["ok"] is True
+    bad = {"measurements": {"protocol": {}}}
+    r = AD._answerability(item, bad)
+    assert r["ok"] is False
+    assert "tail_latency" in r["missing"]
