@@ -42,6 +42,7 @@ FROZEN_MODULES = (
     "scripts/track/r2p/review_baseline.py",
     "scripts/track/r2p/analyze_headroom.py",
     "orchestrator/track/r2p_taskset.py",
+    "orchestrator/track/touchpoints.py",
     "orchestrator/rsi_bridge/session_ledger.py",
     "orchestrator/gateway/quota_ledger.py",
 )
@@ -86,6 +87,18 @@ HEADROOM_RULE = {
     "min_avoidable_retries": 2,
     "cost_unit": "input_tokens+output_tokens+review_tokens（失败会话不剔除）",
     "frozen_before_results": True,
+}
+
+STALL_ACCOUNTING = {
+    "scope": "in-baseline supplier/proxy stalls（rc=124 或 egress 探测失败）",
+    "recording": ("每 attempt 记 stall 与零 LLM egress 探测；loop_result 记 chain/"
+                  "upstream。停顿时可区分 chain 失效/宿主代理抖动/供应商。"),
+    "metric_treatment": ("判据算数不变：停滞的首 attempt 不计 first_attempt_accepted，"
+                         "stall 不从 first_pass_rate 自动剔除。"),
+    "interpretation": ("任一任务出现停滞/探测失败，读 headroom 前须人工复核归因；"
+                       "仪器故障不得记 actor 失败（STOP_RULES）。"),
+    "pc_gate": ("N=2 runner 级全形正控（rev9 签后、生产 TrackSessionRunner.run）是"
+                "独立确认门；诊断 A/B 矩阵不替代它；PC 每轮须记录 egress 探测。"),
 }
 
 BASELINE_PROTOCOL = {
@@ -165,6 +178,7 @@ def build(*, rev: int = 1, root: "Path | None" = None) -> dict:
         "h_set_sha256": _sha(hset), "h_set_count": len(hset["items"]),
         "headroom_rule": HEADROOM_RULE, "stop_rules": list(STOP_RULES),
         "baseline_protocol": BASELINE_PROTOCOL,
+        "stall_accounting": STALL_ACCOUNTING,
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
         "required_roles": {k: list(v) for k, v in TS.ROLES.items()},
