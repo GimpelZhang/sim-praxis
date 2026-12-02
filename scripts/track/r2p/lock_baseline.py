@@ -40,6 +40,7 @@ FROZEN_MODULES = (
     "scripts/track/r2p/lock_baseline.py",
     "scripts/track/r2p/noise_gate.py",
     "scripts/track/r2p/recalibrate_study.py",
+    "scripts/track/r2p/acceptance_dryrun.py",
     "scripts/track/r2p/run_baseline.py",
     "scripts/track/r2p/review_baseline.py",
     "scripts/track/r2p/analyze_headroom.py",

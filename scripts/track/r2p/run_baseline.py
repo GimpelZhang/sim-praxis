@@ -109,6 +109,29 @@ def _nc(study: dict) -> dict:
                    "n_blocks": ci["n_blocks"]}, "detail": NC_NOTE[v]}
 
 
+#: 期望负控结果（design 2026-12-03 裁）：正结果任务期望 SUPPORTED（REFUTED 即拒），
+#: 负结果任务（D'4 零效应 / D'5 within_band=false）期望 REFUTED——那是宿主真值的
+#: 忠实体现；NC≠期望值才 fail-closed。
+EXPECTED_NC = {"T1": "SUPPORTED", "T2": "SUPPORTED", "T3": "SUPPORTED",
+               "T4": "REFUTED", "T5": "REFUTED"}
+
+
+def _judge_answer(item: dict, study: dict, claims: list, resp: dict
+                  ) -> "tuple[object, dict]":
+    """验收单一代码路径（run_one 与零 LLM 验收干跑共用）。"""
+    ev = A.question_evidence(task_id=item["id"],
+                             subquestions=resp.get("subquestions") or [],
+                             claims=claims,
+                             boundaries=str(resp.get("boundaries") or ""))
+    ev["negative_control"] = _nc(study)
+    v = A.accept_question(ev, required_claim_roles=ROLES[item["variant"]],
+                          require_negative_control=True)
+    if v.accepted and (ev["negative_control"] or {}).get("verdict") != \
+            EXPECTED_NC[item["variant"]]:
+        v = A.Verdict("REJECT", "A2", ("NEGATIVE_CONTROL_REFUTED",), {})
+    return v, ev
+
+
 def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
     m = _load(study_path)["measurements"]
     v = item["variant"]
@@ -266,6 +289,30 @@ def _require_noise_gate(lock_rep: dict) -> dict:
     return gate
 
 
+_ACCEPTANCE_DRYRUN = "acceptance_dryrun.json"
+
+
+def _require_acceptance_dryrun(lock_rep: dict) -> dict:
+    """验收路径正/负控干跑闸（design 2026-12-03）：基线前必须通过并与 LOCK 绑定。"""
+    path = rsi_s2h_baseline_evidence_dir() / _ACCEPTANCE_DRYRUN
+    if not path.is_file():
+        raise SystemExit(json.dumps({"refused": "ACCEPTANCE_DRYRUN_MISSING",
+                                     "path": str(path)}))
+    rep = _load(path)
+    if not rep.get("ok"):
+        raise SystemExit(json.dumps({"refused": "ACCEPTANCE_DRYRUN_FAILED",
+                                     "tasks": [t.get("id") for t in
+                                               rep.get("tasks") or []
+                                               if not (t.get("accept_ok") and
+                                                       t.get("reject_ok") and
+                                                       t.get("nc_case_ok"))]}))
+    if rep.get("rules_sha256") != lock_rep.get("rules_sha256"):
+        raise SystemExit(json.dumps({"refused": "ACCEPTANCE_DRYRUN_STALE_LOCK"}))
+    if rep.get("d_set_sha256") != _sha(rsi_s2h_baseline_prereg_path()):
+        raise SystemExit(json.dumps({"refused": "ACCEPTANCE_DRYRUN_D_SET_CHANGED"}))
+    return rep
+
+
 def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict,
             force: bool = False) -> dict:
     root = ensure_private_dir(rsi_s2h_baseline_evidence_dir() / item["id"], mode=0o700)
@@ -352,15 +399,7 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict,
                     break
                 continue
             resp = res.get("response") or {}
-            ev = A.question_evidence(task_id=item["id"],
-                                     subquestions=resp.get("subquestions") or [],
-                                     claims=claims,
-                                     boundaries=str(resp.get("boundaries") or ""))
-            ev["negative_control"] = _nc(_load(study_path))
-            v = A.accept_question(ev, required_claim_roles=ROLES[item["variant"]],
-                                  require_negative_control=True)
-            if v.accepted and (ev["negative_control"] or {}).get("verdict") != "SUPPORTED":
-                v = A.Verdict("REJECT", "A2", ("NEGATIVE_CONTROL_REFUTED",), {})
+            v, ev = _judge_answer(item, _load(study_path), claims, resp)
             if not v.accepted:
                 attempts[-1]["failure_class"] = "actor"
             if v.accepted or repairs_used >= repairs_allowed:
@@ -508,6 +547,7 @@ def main(argv: "list[str] | None" = None) -> int:
     args = ap.parse_args(argv)
     rep = LOCK.assert_before_paid_session()
     gate = _require_noise_gate(rep)
+    dryrun = _require_acceptance_dryrun(rep)
     gate_path = rsi_s2h_baseline_evidence_dir() / _NOISE_GATE
     head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
                           capture_output=True, text=True).stdout.strip()
@@ -523,6 +563,11 @@ def main(argv: "list[str] | None" = None) -> int:
             "generated_at_utc": gate.get("generated_at_utc"),
             "runs": gate.get("runs"), "min_margin": gate.get("min_margin"),
             "tolerance_overrides": gate.get("tolerance_overrides"),
+            "acceptance_dryrun": {"path": str(rsi_s2h_baseline_evidence_dir()
+                                              / _ACCEPTANCE_DRYRUN),
+                                  "sha256": _sha(rsi_s2h_baseline_evidence_dir()
+                                                 / _ACCEPTANCE_DRYRUN),
+                                  "ok": dryrun.get("ok")},
             "tasks": [{k: t.get(k) for k in
                        ("id", "key", "samples", "frozen", "median",
                         "n_runs", "same_side", "bias_driven",

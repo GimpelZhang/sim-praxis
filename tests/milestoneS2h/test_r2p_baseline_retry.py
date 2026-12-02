@@ -456,3 +456,68 @@ def test_gate_fp_primary_margin_descriptive(tmp_path, monkeypatch):
     assert rec["fp_rate_triples"] <= 0.05
     assert rec["margin"] < 2.0
     assert rec["decision"] == "pass" and rep["ok"] is True
+
+
+def _study_for(variant, **over):
+    base = {
+        "T1": {"variant": "T1", "measurements": {
+            "heterogeneous": {"median": 26000.0},
+            "throughput_ratio_het_over_hom": {"ratio": 0.78, "lower": 0.72,
+                                              "upper": 0.84, "level": "0.95",
+                                              "n_blocks": 10},
+            "negative_control": "x"}},
+        "T4": {"variant": "T4", "measurements": {
+            "ratio_median": 0.99,
+            "ratio_ci": {"lower": 0.98, "upper": 1.01, "level": "0.95",
+                         "n_blocks": 10},
+            "ci_contains_1": True, "verdict": "INCONCLUSIVE"}},
+        "T5": {"variant": "T5", "measurements": {
+            "relative_error": 0.45, "within_band": False,
+            "actual_ci": {"lower": 1.0, "upper": 2.0, "level": "0.95",
+                          "n_blocks": 10}}},
+    }[variant]
+    base["measurements"].update(over)
+    return base
+
+
+def test_judge_answer_expected_nc_mapping():
+    """期望 NC：T1 期望 SUPPORTED、T4/T5 期望 REFUTED；偏离即拒。"""
+    good = {"subquestions": [{"id": s, "answered": True,
+                              "answer_ref": f"r#{s}"} for s in ("SQ1", "SQ2", "SQ3")],
+            "boundaries": "INCONCLUSIVE：边界"}
+    item4 = {"id": "D'4", "name": "x", "variant": "T4",
+             "subquestions": ["SQ1", "SQ2", "SQ3"]}
+    s4 = _study_for("T4")
+    claims = [RB._host_claim(item4, None, {"ok": True, "n_diffs": 0})] if False else None
+    # 直接用 study 自产 claims（_host_claim 需要 study_path；这里构造等价 claim）
+    claim = {"id": "coldstart_bias", "role": "coldstart_bias", "verdict": "SUPPORTED",
+             "verdict_source": "host", "research_ok": True, "metric": "m",
+             "evidence": {"report_sha256": "x", "study_key": "k", "summary": {},
+                          "independent_rerun": {"ok": True, "n_diffs": 0}}}
+    v, _ = RB._judge_answer(item4, s4, [claim], good)
+    assert v.accepted is True                     # NC=REFUTED 且是期望值
+    s4_bad = _study_for("T4", ci_contains_1=False)
+    v2, _ = RB._judge_answer(item4, s4_bad, [claim], good)
+    assert not v2.accepted and "NEGATIVE_CONTROL_REFUTED" in v2.reasons
+
+
+def test_acceptance_dryrun_gate_refusals(tmp_path, monkeypatch):
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_evidence_dir", lambda: tmp_path)
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
+                        lambda: tmp_path / "d_set.json")
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    lock = {"rules_sha256": "abc"}
+    p = tmp_path / "acceptance_dryrun.json"
+    with pytest.raises(SystemExit):
+        RB._require_acceptance_dryrun(lock)
+    p.write_text(json.dumps({"ok": False, "tasks": [{"id": "D'1",
+                                                    "accept_ok": False}]}))
+    with pytest.raises(SystemExit):
+        RB._require_acceptance_dryrun(lock)
+    p.write_text(json.dumps({"ok": True, "rules_sha256": "zzz",
+                             "d_set_sha256": "dsha"}))
+    with pytest.raises(SystemExit):
+        RB._require_acceptance_dryrun(lock)
+    p.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
+                             "d_set_sha256": "dsha"}))
+    assert RB._require_acceptance_dryrun(lock)["ok"] is True
