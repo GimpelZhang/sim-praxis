@@ -1368,9 +1368,11 @@ LEDGER_RSI_R2 = 2917
 RSI_R2_HARD_CAP = 72
 RSI_R2_NORMAL_BUDGET = 72
 RSI_R2_TASK_CAPS = types.MappingProxyType({
-    1: 24,   # r2_baseline：D 集首次尝试、当前协议内修复、复跑、基线双审
-    2: 8,    # r2_propose：fresh proposer 轨迹阅读、候选生成与机检
-    3: 40,   # r2_confirm：H 集两臂、双审、独立复跑
+    # 2026-12-02 用户裁决：仪器修复后需 rev9 全量复审，从尚未使用的 proposer/confirm
+    # 额度划拨 10 次到基线复审（硬帽 72 不变）：34 + 0 + 38 = 72。
+    1: 34,   # r2_baseline：D 集首次尝试、当前协议内修复、复跑、基线双审（含复审）
+    2: 0,    # r2_propose：本轮未使用（若开出 HEADROOM 需另行裁决）
+    3: 38,   # r2_confirm：H 集两臂、双审、独立复跑（划出 2 次）
 })
 
 RSI_R2_NAMESPACE = _LedgerNamespace(

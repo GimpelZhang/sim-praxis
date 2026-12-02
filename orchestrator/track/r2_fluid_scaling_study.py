@@ -112,34 +112,77 @@ def _mean(vals: "list[float]") -> float:
     return statistics.fmean(vals)
 
 
+def _mean_ci(vals: "list[float]") -> "tuple[float, float]":
+    """块间变差：mean 与 1.96*sd/sqrt(n) 半宽（n≥8 时由设计保证）。"""
+    n = len(vals)
+    if n < 2:
+        return (_mean(vals), 0.0)
+    sd = statistics.stdev(vals)
+    return (_mean(vals), 1.96 * sd / (n ** 0.5))
+
+
+def _ratio_ci(low_v: "list[float]", high_v: "list[float]",
+              draws: int = 2000, seed: int = 12345) -> "tuple[float, float]":
+    """配对 bootstrap：同一 block 索引重采样，ratio=mean(high)/mean(low) 的 95% CI。"""
+    import random
+    rng = random.Random(seed)
+    n = min(len(low_v), len(high_v))
+    ratios = []
+    for _ in range(draws):
+        idx = [rng.randrange(n) for _ in range(n)]
+        lo = sum(low_v[i] for i in idx) / n
+        hi = sum(high_v[i] for i in idx) / n
+        if lo > 0:
+            ratios.append(hi / lo)
+    ratios.sort()
+    if not ratios:
+        return (0.0, 0.0)
+    return (ratios[int(0.025 * (len(ratios) - 1))],
+            ratios[int(0.975 * (len(ratios) - 1))])
+
+
 def judge(study: dict) -> dict:
     b = study["blocks"]
     low_v = [r["speed_m_s"] for r in b["low"]]
     high_v = [r["speed_m_s"] for r in b["high"]]
     sub_v = [r["speed_m_s"] for r in b["subthreshold"]]
     sens_v = [r["speed_m_s"] for r in b["sensitivity"]]
-    m_low, m_high = _mean(low_v), _mean(high_v)
+    n_min = min(len(low_v), len(high_v), len(sub_v), len(sens_v))
+    enough = n_min >= NB
+    lo_mean, lo_half = _mean_ci(low_v)
+    hi_mean, hi_half = _mean_ci(high_v)
     m_sub, m_sens = _mean(sub_v), _mean(sens_v)
-    ratio = m_high / m_low if m_low > 0 else 0.0
-    scaling_ok = ratio >= RATIO_MIN
-    nc_rel = abs(m_sub - m_low) / max(abs(m_low), 1e-12)
-    sens_rel = abs(m_sens - m_low) / max(abs(m_low), 1e-12)
+    ratio = hi_mean / lo_mean if lo_mean > 0 else 0.0
+    r_lo, r_hi = _ratio_ci(low_v, high_v)
+    ci_non_degenerate = r_hi > r_lo
+    scaling_ok = enough and r_lo > RATIO_MIN and ci_non_degenerate
+    nc_rel = abs(m_sub - lo_mean) / max(abs(lo_mean), 1e-12)
+    sens_rel = abs(m_sens - lo_mean) / max(abs(lo_mean), 1e-12)
     nc_ok = nc_rel <= SPEED_BAND_REL
-    sens_ok = sens_rel > SPEED_BAND_REL and m_sens > m_low
+    sens_ok = sens_rel > SPEED_BAND_REL and m_sens > lo_mean
     non_degenerate = bool(nc_ok and sens_ok)
     front_ok = all(r["front_advance"] > 0.02 for r in b["low"] + b["high"])
-    design_ready = bool(scaling_ok and nc_ok and sens_ok and front_ok)
+    design_ready = bool(enough and scaling_ok and nc_ok and sens_ok and front_ok)
     return {
         "schema": SCHEMA, "design_ready": design_ready,
         "studies": {
             "study:fluid_dynamics": {
                 "verdict": "SUPPORTED" if front_ok else "REFUTED",
-                "low_speed_mean_m_s": round(m_low, 6),
-                "high_speed_mean_m_s": round(m_high, 6),
-                "n_blocks": len(low_v)},
+                "low_speed_mean_m_s": round(lo_mean, 6),
+                "low_speed_ci95_m_s": [round(lo_mean - lo_half, 6),
+                                       round(lo_mean + lo_half, 6)],
+                "high_speed_mean_m_s": round(hi_mean, 6),
+                "high_speed_ci95_m_s": [round(hi_mean - hi_half, 6),
+                                        round(hi_mean + hi_half, 6)],
+                "n_blocks": len(low_v), "min_blocks": NB,
+                "blocks_variance": "per-block speeds; CI=1.96*sd/sqrt(n)"},
             "study:front_scaling": {
                 "verdict": "SUPPORTED" if scaling_ok else "REFUTED",
+                "n_blocks_each": n_min, "enough_blocks": enough,
+                "ci_non_degenerate": ci_non_degenerate,
                 "ratio_high_over_low": round(ratio, 6),
+                "ratio_ci95": [round(r_lo, 6), round(r_hi, 6)],
+                "ratio_ci_lower": round(r_lo, 6),
                 "ratio_min": RATIO_MIN,
                 "note": ("预注册判别下限（非 Ritter 等式）：有限液柱在薄层摩擦区"
                          "呈超线性；仪器探针 ratio≈8.5")},

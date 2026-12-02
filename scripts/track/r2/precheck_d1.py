@@ -73,10 +73,10 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--cache", default="/mnt/artifacts/simpraxis/rsi_r2/evidence/calibration/sapien_cache")
     args = ap.parse_args(argv)
     out = Path(args.out_dir)
-    official_args = ["--cube-x", "0.05", "--cube-y", "-0.05",
-                     "--goal-x", "0.05", "--goal-y", "-0.05", "--goal-z", "0.10"]
-    hidden_args = ["--cube-x", "-0.02", "--cube-y", "0.06",
-                   "--goal-x", "-0.02", "--goal-y", "0.06", "--goal-z", "0.06"]
+    official_args = ["--cube-x", "0.02", "--cube-y", "0.0",
+                     "--goal-x", "0.06", "--goal-y", "-0.05", "--goal-z", "0.02"]
+    hidden_args = ["--cube-x", "-0.03", "--cube-y", "0.02",
+                   "--goal-x", "0.0", "--goal-y", "0.08", "--goal-z", "0.02"]
     Path(args.cache).mkdir(parents=True, exist_ok=True)
     off1 = _run(out=out / "official_1.json", args=official_args, mode=args.mode,
                 cache=args.cache)
@@ -89,11 +89,13 @@ def main(argv: "list[str] | None" = None) -> int:
     rerun_diffs = 0 if (off1["obj_end_xyz"] == off2["obj_end_xyz"]
                         and off1["dist_to_goal_m"] == off2["dist_to_goal_m"]) else 1
     off_ok = (off1["dist_to_goal_m"] <= TOL_DIST
-              and abs(off1["obj_end_xyz"][2] - 0.10) <= TOL_Z
-              and off1.get("lift_m", 0.0) >= 0.05)
+              and abs(off1["obj_end_xyz"][2] - 0.02) <= TOL_Z
+              and bool(off1.get("released")) and float(off1.get("free_drift_m", 9)) <= 0.002)
     hid_ok = (hid["dist_to_goal_m"] <= TOL_DIST
-              and abs(hid["obj_end_xyz"][2] - 0.06) <= TOL_Z)
-    discriminating = abs(off1["obj_end_xyz"][2] - hid["obj_end_xyz"][2]) >= MIN_DISCRIM
+              and abs(hid["obj_end_xyz"][2] - 0.02) <= TOL_Z
+              and bool(hid.get("released")) and float(hid.get("free_drift_m", 9)) <= 0.002)
+    discriminating = (abs(off1["obj_end_xyz"][0] - hid["obj_end_xyz"][0])
+                      + abs(off1["obj_end_xyz"][1] - hid["obj_end_xyz"][1])) >= 0.02
     fp_ok = all(fp.get(k) == v for k, v in EXPECTED_FP.items())
     level = "A5" if off1.get("lift_m", 0) > 0 and off1.get("dist_to_goal_m") is not None \
         else "A4"
@@ -121,8 +123,9 @@ def main(argv: "list[str] | None" = None) -> int:
                                                 "无法通过，隐藏变体改变被测量")},
         instance={"id": "D1", "kind": "engineering",
                   "params": {"official": official_args, "hidden": hidden_args},
-                  "expected": {"official_z": 0.10, "hidden_z": 0.06,
-                               "min_discrimination_m": MIN_DISCRIM}},
+                  "expected": {"placement_z": 0.02,
+                               "min_discrimination_m": MIN_DISCRIM,
+                               "release": "released=true, free_drift<=0.002"}},
         reasons=reasons)
     print(json.dumps({"precheck": str(path), "verdict": verdict,
                       "reasons": reasons, "fingerprint": fp},

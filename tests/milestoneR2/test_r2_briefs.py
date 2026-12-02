@@ -34,8 +34,11 @@ def test_d1_brief_contract():
 
 
 def test_d1_official_hidden_discriminate():
-    assert abs(D1.OFFICIAL["goal_z"] - D1.HIDDEN["goal_z"]) >= 0.01
+    # 放置任务：目标 z 相同（桌面），区分度来自目标 xy 与块初始位
+    assert (abs(D1.OFFICIAL["goal_x"] - D1.HIDDEN["goal_x"]) >= 0.02
+            or abs(D1.OFFICIAL["goal_y"] - D1.HIDDEN["goal_y"]) >= 0.02)
     assert D1.OFFICIAL["cube_x"] != D1.HIDDEN["cube_x"]
+    assert D1.BRIEF["deliverable"]["results_json"]["released"]
 
 
 def test_review_pack_carries_host_evidence(tmp_path, monkeypatch):

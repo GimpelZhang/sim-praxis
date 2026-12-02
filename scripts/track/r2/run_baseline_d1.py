@@ -38,10 +38,10 @@ IMAGE = "simpraxis/r2-d1-mani:1"
 SESSION_CAP = 60
 MAX_REPAIRS = 2
 TASK = "D1"
-OFFICIAL = {"cube_x": 0.05, "cube_y": -0.05, "goal_x": 0.05, "goal_y": -0.05,
-            "goal_z": 0.10}
-HIDDEN = {"cube_x": -0.02, "cube_y": 0.06, "goal_x": -0.02, "goal_y": 0.06,
-          "goal_z": 0.06}
+OFFICIAL = {"cube_x": 0.02, "cube_y": 0.00, "goal_x": 0.06, "goal_y": -0.05,
+            "goal_z": 0.02}
+HIDDEN = {"cube_x": -0.03, "cube_y": 0.02, "goal_x": 0.00, "goal_y": 0.08,
+          "goal_z": 0.02}
 TOL_DIST = 0.02
 TOL_Z = 0.015
 HIDDEN_REL_TOL = 0.10
@@ -71,16 +71,21 @@ BRIEF = {
             "obj_end_xyz": "[x,y,z]（米）",
             "dist_to_goal_m": "浮点",
             "success": "bool",
+            "released": "bool（必须为 true：到达目标位后松爪）",
+            "settle_steps": "整数（松爪后静置步数，必须 ≥50）",
+            "free_drift_m": "浮点（松爪后块漂移，必须 ≤0.002）",
             "steps": "正整数（真实 mujoco 步数）",
-            "metrics": {"end_z": "浮点", "dist_to_goal_m": "浮点"},
+            "metrics": {"end_x": "浮点", "end_y": "浮点", "end_z": "浮点",
+                        "free_drift_m": "浮点", "dist_to_goal_m": "浮点"},
             "env": {"python": "str", "mani_skill": "str", "sapien": "str",
                     "mujoco": "str", "numpy": "str"},
         },
     },
-    "physics": ("抓取 4cm 框架块并把它提到目标位（goal），松爪后块应停在目标附近。"
-                "成功判据：末态与目标的三维距离 ≤ 0.02 m，且末态高度≈目标 z"
-                "（容差 0.015 m）。"),
-    "robustness": ("评测会用**不同块初始位与不同目标高度**的隐藏实例复跑；"
+    "physics": ("抓取 4cm 方块并把它**放到桌面目标位**（goal，z 为桌面放置高度）；"
+                "到达目标位后必须**松爪并静置 ≥50 步**，方块应停在目标附近。"
+                "成功判据：末态 xy 与目标距离 ≤ 0.02 m，z≈目标 z（容差 0.015 m），"
+                "松爪后漂移 ≤ 0.002 m。"),
+    "robustness": ("评测会用**不同块初始位与不同目标 xy** 的隐藏实例复跑；"
                    "不得写死坐标/高度/阈值，必须从命令行参数读取并通用推理。"
                    "隐藏数值不披露。"),
     "self_contained": ("包内不得引用/复制知识库方案；不得联网；"
@@ -194,6 +199,24 @@ def _read_manifest(pack: Path) -> "tuple[dict, list[str]]":
     return doc, problems
 
 
+def _release_problems(doc, tag: str) -> "list[str]":
+    probs: "list[str]" = []
+    if doc.get("released") is not True:
+        probs.append(f"D1_NOT_RELEASED:{tag}")
+    try:
+        if int(doc.get("settle_steps") or 0) < 50:
+            probs.append(f"D1_SETTLE_MISSING:{tag}")
+    except (TypeError, ValueError):
+        probs.append(f"D1_SETTLE_MISSING:{tag}")
+    try:
+        if float(doc.get("free_drift_m") if doc.get("free_drift_m") is not None
+                 else 9.9) > 0.002:
+            probs.append(f"D1_FREE_DRIFT_EXCEEDED:{tag}")
+    except (TypeError, ValueError):
+        probs.append(f"D1_FREE_DRIFT_EXCEEDED:{tag}")
+    return probs
+
+
 def _shim_problems(shim, results, shim_h, hidden) -> "list[str]":
     """宿主真实步进复核：无真实物理步进/位置对不上 → 拒收（防伪造 results.json）。"""
     probs: "list[str]" = []
@@ -269,6 +292,8 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
         return m.get(key)
     rerun_diffs = 0 if (off1.get("obj_end_xyz") == off2.get("obj_end_xyz")
                         and off1.get("dist_to_goal_m") == off2.get("dist_to_goal_m")) else 1
+    release_problems = _release_problems(off1, "official") + \
+        _release_problems(hid, "hidden")
     fp = off1.get("env") or {}
     fp_mismatch = [k for k, v in EXPECTED_FP.items() if str(fp.get(k)) != v]
     raw_dir = root / "raw_logs"
@@ -292,22 +317,27 @@ def _verify(root: Path, c: TrackContainer, pack: Path, attempt: int) -> dict:
                               "dist_to_goal_m": metric(off1, "dist_to_goal_m")},
                   "raw_logs": raw},
         hidden_variant={"exit_code": 0,
-                        "metrics": {"end_z": metric(hid, "end_z"),
-                                    "dist_to_goal_m": metric(hid, "dist_to_goal_m")}},
+                        "metrics": {"end_x": metric(hid, "end_x"),
+                                    "end_y": metric(hid, "end_y"),
+                                    "end_z": metric(hid, "end_z"),
+                                    "free_drift_m": metric(hid, "free_drift_m")}},
         rerun={"ok": rerun_diffs == 0, "n_diffs": rerun_diffs},
         fingerprint={"expected": EXPECTED_FP, "observed": fp},
         readme=True, manifest=manifest_doc or {},
     )
     v = A.accept_engineering(ev, fingerprint_mismatches=fp_mismatch,
-                             variant_expectations={"end_z": HIDDEN["goal_z"]},
+                             variant_expectations={"end_x": HIDDEN["goal_x"],
+                                                   "end_y": HIDDEN["goal_y"]},
                              require_variant_discriminating=True,
-                             rel_tol=HIDDEN_REL_TOL)
-    if shim_problems and v.accepted:
-        v = A.Verdict("REJECT", v.level, tuple(shim_problems), {})
+                             rel_tol=0.0, abs_tol=0.01)
+    all_problems = shim_problems + release_problems
+    if all_problems and v.accepted:
+        v = A.Verdict("REJECT", v.level, tuple(all_problems), {})
     shim_sha = hashlib.sha256(
         (REPO / "scripts/track/r2/verify_shim/sitecustomize.py").read_bytes()
     ).hexdigest()
-    return {"ok": v.accepted and not shim_problems, "verdict": v.to_dict(),
+    return {"ok": v.accepted and not all_problems, "verdict": v.to_dict(),
+            "release_problems": release_problems,
             "shim_sha256": shim_sha,
             "official": off1, "hidden": hid, "rerun_diffs": rerun_diffs,
             "fingerprint_mismatches": fp_mismatch,

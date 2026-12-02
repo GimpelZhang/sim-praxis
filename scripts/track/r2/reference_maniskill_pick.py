@@ -64,9 +64,16 @@ def run(*, seed: int, cube_xy: "tuple[float, float]", goal_xyz: "tuple[float, fl
     goal_pose = sapien.Pose(p=[float(goal_xyz[0]), float(goal_xyz[1]),
                                float(goal_xyz[2])], q=grasp_pose.q)
     res = planner.move_to_pose_with_screw(goal_pose)
-    planner.close()
+    planner.open_gripper()
+    at_release = p(base.cube.pose.sp.p)
+    settle_steps = 120
+    zero = base.action_space.sample() * 0
+    for _ in range(settle_steps):
+        base.step(zero)
     wall = time.perf_counter() - t0
     end = p(base.cube.pose.sp.p)
+    free_drift = float(np.linalg.norm(end - at_release))
+    planner.close()
     dist = float(np.linalg.norm(end[:3] - np.asarray(goal_xyz, dtype=float)))
     return {"seed": seed,
             "cube_init_xyz": [float(cube_xy[0]), float(cube_xy[1]), float(cube_z)],
@@ -74,7 +81,13 @@ def run(*, seed: int, cube_xy: "tuple[float, float]", goal_xyz: "tuple[float, fl
             "obj_end_xyz": [float(end[0]), float(end[1]), float(end[2])],
             "dist_to_goal_m": round(dist, 6),
             "lift_m": round(float(end[2]) - float(cube_z), 6),
-            "success": bool(float(end[2]) > float(cube_z) + 0.02),
+            "success": bool(float(np.linalg.norm(end[:2] - np.asarray(goal_xyz)[:2]))
+                            <= 0.02 and abs(float(end[2]) - float(goal_xyz[2])) <= 0.01),
+            "released": True, "settle_steps": settle_steps,
+            "free_drift_m": round(free_drift, 6),
+            "metrics": {"end_x": float(end[0]), "end_y": float(end[1]),
+                        "end_z": float(end[2]),
+                        "free_drift_m": round(free_drift, 6)},
             "wall_s": round(wall, 3)}
 
 

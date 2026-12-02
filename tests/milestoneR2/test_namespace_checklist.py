@@ -15,7 +15,8 @@ def test_ledger_phase_and_caps():
     assert RSI_R2_HARD_CAP == 72
     assert RSI_R2_NAMESPACE.hard_cap == 72
     assert RSI_R2_NAMESPACE.normal_budget == 72
-    assert dict(RSI_R2_TASK_CAPS) == {1: 24, 2: 8, 3: 40}
+    # 2026-12-02 用户裁决：从 proposer/confirm 划拨 10 次到基线复审（硬帽 72 不变）
+    assert dict(RSI_R2_TASK_CAPS) == {1: 34, 2: 0, 3: 38}
     assert sum(dict(RSI_R2_TASK_CAPS).values()) == RSI_R2_HARD_CAP
 
 

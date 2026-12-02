@@ -59,16 +59,26 @@ planner.move_to_pose_with_screw(grasp)
 planner.close_gripper()
 planner.move_to_pose_with_screw(
     sapien.Pose(p=[a.goal_x, a.goal_y, a.goal_z], q=grasp.q))
-planner.close()
+planner.open_gripper()
+at_release = np.asarray(base.cube.pose.sp.p).reshape(-1).copy()
+settle = 120
+zero = base.action_space.sample() * 0
+for _ in range(settle):
+    base.step(zero)
 end = np.asarray(base.cube.pose.sp.p).reshape(-1)
+drift = float(np.linalg.norm(end - at_release))
+planner.close()
 goal = np.array([a.goal_x, a.goal_y, a.goal_z])
 dist = float(np.linalg.norm(end - goal))
 os.makedirs(a.out_dir, exist_ok=True)
 doc = {"schema": "simpraxis.r2.d1_results.v1",
        "obj_end_xyz": [float(end[0]), float(end[1]), float(end[2])],
        "dist_to_goal_m": dist, "success": bool(dist <= 0.02),
+       "released": True, "settle_steps": settle, "free_drift_m": drift,
        "steps": int(getattr(base, "_elapsed_steps", 0) or 0),
-       "metrics": {"end_z": float(end[2]), "dist_to_goal_m": dist},
+       "metrics": {"end_x": float(end[0]), "end_y": float(end[1]),
+                   "end_z": float(end[2]), "free_drift_m": drift,
+                   "dist_to_goal_m": dist},
        "env": {"python": sys.version.split()[0],
                "mani_skill": md.version("mani_skill"),
                "sapien": md.version("sapien"),

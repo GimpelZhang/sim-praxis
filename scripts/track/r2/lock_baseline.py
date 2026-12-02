@@ -48,6 +48,7 @@ FROZEN_MODULES = (
     "scripts/track/run_fluid.py",
     "scripts/track/run_soft.py",
     "scripts/track/r2/lock_baseline.py",
+    "scripts/track/r2/analyze_headroom.py",
     "scripts/track/r2/run_baseline.py",
     "scripts/track/r2/run_baseline_d1.py",
     "scripts/track/r2/verify_shim/sitecustomize.py",
@@ -73,9 +74,10 @@ BUDGET = {
     "gateway_hard_cap": QL.RSI_R2_HARD_CAP,
     "session_hard_cap": 168,
     "per_segment": {
-        "1": {"name": "r2_baseline", "gateway": 24, "sessions": 60},
-        "2": {"name": "r2_propose", "gateway": 8, "sessions": 12},
-        "3": {"name": "r2_confirm", "gateway": 40, "sessions": 96},
+        # 2026-12-02 用户裁决：仪器修复后全量复审，从 proposer/confirm 划拨 10 次
+        "1": {"name": "r2_baseline", "gateway": 34, "sessions": 60},
+        "2": {"name": "r2_propose", "gateway": 0, "sessions": 12},
+        "3": {"name": "r2_confirm", "gateway": 38, "sessions": 96},
     },
     "raise_policy": "战役中不上调；未用额度不挪用；公共校准/LOCK/预检不摊入单任务",
 }

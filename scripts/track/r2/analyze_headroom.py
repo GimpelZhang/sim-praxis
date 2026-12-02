@@ -47,6 +47,10 @@ def main(argv: "list[str] | None" = None) -> int:
     precheck_complete = bool(dset.get("ok")) and all(
         (prechecks / f"{tid}.json").is_file() for tid in dset.get("d_ids") or [])
     items = _load_items()
+    current_sha = ver.get("rules_sha256")
+    for it in items:
+        if str(it.get("rules_sha256") or "") != str(current_sha or ""):
+            problems.append(f"RULES_SHA_MISMATCH:{it.get('task_id')}")
     observed = {str(it.get("task_id")) for it in items}
     missing = sorted(set(dset.get("d_ids") or []) - observed)
     if missing:
