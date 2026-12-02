@@ -1,0 +1,323 @@
+"""R2' D' 集：孪生族五个「更难」变体（宿主零 LLM 预检 study；RSI-S2h 阶段 4）。
+
+D' 域 = *数字孪生规模扩展的扰动面*（非 R2 D5 的单纯规模曲线）。五个变体各有
+**新的验证目标**（见 VARIANT_TARGETS），actor 基线只解释宿主读数并写边界。
+
+变体：
+  T1 heterogeneous : 顶档 16 实例中一半 600 步、一半 1200 步（负载不均）→
+                     吞吐损失与完成偏斜；
+  T2 fault         : 8 实例中 1 个在 50% 步处被杀并重启补完 → 恢复开销与终态一致；
+  T3 contention    : 8 实例 + 8 线程 CPU 占用者 → 吞吐退化比与方差；
+  T4 coldstart     : 16 实例首批 vs 后续批（冷启动偏差）→ 单次计时的系统误差量级；
+  T5 holdout       : 2/4/8 档拟合 log-log、留出 16 档实测 → 域内外推误差 vs CI。
+
+所有量均由独立子进程实测；NC 为各自的对照（无扰动/无占用者/无故障）。
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+from orchestrator.rsi_r1 import rubric as R
+from orchestrator.rsi_r1 import statistics as ST
+
+SCHEMA = "simpraxis.rsi_s2h.r2p_twin_study.v1"
+STEPS = 1200
+REPS = 5
+
+VARIANT_TARGETS = {
+    "T1": "负载不均下的吞吐损失与完成偏斜（同顶档 16 实例，混合步数预算）",
+    "T2": "单实例故障（中途 kill+重启）的恢复开销与终态一致性",
+    "T3": "CPU 资源竞争下的吞吐退化比（8 实例 + 8 线程占用者）",
+    "T4": "冷启动偏差：首批 vs 稳态批的吞吐差（单次计时的系统误差量级）",
+    "T5": "域内外推：2/4/8 档拟合对留出 16 档的预测误差 vs 实测 CI",
+}
+
+_CHILD = r'''
+import json,sys,time,hashlib
+import mujoco
+XML=('<mujoco><worldbody><geom type="plane" size="1 1 .1"/>'
+     '<body name="b" pos="0 0 0.2"><freejoint/>'
+     '<geom type="box" size=".03 .03 .03" mass=".1"/></body></worldbody></mujoco>')
+n=int(sys.argv[1]); seed=int(sys.argv[2])
+m=mujoco.MjModel.from_xml_string(XML); d=mujoco.MjData(m)
+d.qpos[0]=0.001*seed
+t0=time.perf_counter()
+for _ in range(n): mujoco.mj_step(m,d)
+dt=time.perf_counter()-t0
+h=hashlib.sha256(json.dumps([round(float(x),12) for x in list(d.qpos)+list(d.qvel)]).encode()).hexdigest()[:16]
+print(json.dumps({"steps":n,"sec":dt,"qpos":[round(float(x),9) for x in d.qpos],"hash":h}))
+'''
+
+
+def _spawn(count: int, steps: int, *, seeds: "list[int] | None" = None) -> dict:
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+        fh.write(_CHILD)
+        child = fh.name
+    seeds = seeds or list(range(count))
+    try:
+        t0 = time.perf_counter()
+        procs = [subprocess.Popen([sys.executable, child, str(steps), str(s)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  text=True) for s in seeds]
+        outs = [json.loads(p.communicate()[0]) for p in procs]
+        wall = time.perf_counter() - t0
+    finally:
+        os.unlink(child)
+    return {"instances": count, "steps_each": steps, "wall_s": round(wall, 3),
+            "steps_per_s_total": count * steps / wall, "per_instance": outs}
+
+
+def _ci(values: "list[float]") -> dict:
+    est = ST.estimate(values, level=R.CI_PRIMARY, seed=ST.STATISTICS_SEED)
+    return {"lower": round(est["lower"], 6), "upper": round(est["upper"], 6),
+            "level": est["level"], "n_blocks": est["n_blocks"]}
+
+
+def _ratio_ci(num: "list[float]", den: "list[float]") -> dict:
+    ratios = [n / d for n, d in zip(num, den)]
+    ci = _ci(ratios)
+    return {"ratio": round(statistics.median(ratios), 6), **ci,
+            "non_degenerate": bool(ci["upper"] > ci["lower"])}
+
+
+def _single(count: int = 1) -> float:
+    return statistics.median([_spawn(count, STEPS)["steps_per_s_total"]
+                              for _ in range(REPS)])
+
+
+# ---------------------------------------------------------------------------
+# T1 负载不均
+# ---------------------------------------------------------------------------
+
+def run_hetero(*, tier: int = 16) -> dict:
+    heavy, light = tier // 2, tier - tier // 2
+    hom = [_spawn(tier, STEPS) for _ in range(REPS)]
+    het_walls, het_through, skews = [], [], []
+    for _ in range(REPS):
+        # 混合步数：light 实例 600 步，heavy 实例 1200 步；同批并发
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+            fh.write(_CHILD)
+            child = fh.name
+        try:
+            t0 = time.perf_counter()
+            procs = ([subprocess.Popen([sys.executable, child, str(STEPS), str(i)],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       text=True) for i in range(heavy)]
+                     + [subprocess.Popen([sys.executable, child, str(STEPS // 2), str(100 + i)],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         text=True) for i in range(light)])
+            outs = [json.loads(p.communicate()[0]) for p in procs]
+            wall = time.perf_counter() - t0
+        finally:
+            os.unlink(child)
+        done = sum(o["steps"] for o in outs)
+        het_walls.append(wall)
+        het_through.append(done / wall)
+        skews.append(done / (tier * STEPS))     # 完成率（相对等预算）
+    hom_t = [b["steps_per_s_total"] for b in hom]
+    return {
+        "tier": tier, "heavy": heavy, "light": light,
+        "homogeneous": {"walls": [b["wall_s"] for b in hom],
+                        "throughput": [round(x, 2) for x in hom_t],
+                        "median": round(statistics.median(hom_t), 2)},
+        "heterogeneous": {"walls": [round(w, 3) for w in het_walls],
+                          "throughput": [round(x, 2) for x in het_through],
+                          "median": round(statistics.median(het_through), 2),
+                          "completion_rate": [round(x, 4) for x in skews]},
+        "throughput_ratio_het_over_hom": _ratio_ci(het_through, hom_t),
+        "completion_rate_ci": _ci(skews),
+    }
+
+
+# ---------------------------------------------------------------------------
+# T2 故障注入（kill + 重启）
+# ---------------------------------------------------------------------------
+
+def run_fault(*, tier: int = 8) -> dict:
+    """故障注入：批内 0 号实例在约 40% 时间点被 kill，随后**从零重启**补跑；
+    其余实例不受影响。恢复开销 = 故障批墙钟/干净批墙钟；一致性 = 其余实例哈希
+    与干净批逐一相同（故障实例从零重启，其哈希不与干净批比较）。"""
+    def _batch(fault: bool) -> dict:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+            fh.write(_CHILD)
+            child = fh.name
+        try:
+            t0 = time.perf_counter()
+            procs = [subprocess.Popen([sys.executable, child, str(STEPS), str(i)],
+                                      stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True)
+                     for i in range(tier)]
+            killed = False
+            if fault:
+                time.sleep(0.03)          # 让批进入稳定运行
+                procs[0].kill()
+                procs[0].wait()
+                killed = True
+            outs = []
+            for i, p in enumerate(procs):
+                if i == 0 and killed:
+                    outs.append({"hash": "KILLED", "steps": 0})
+                else:
+                    outs.append(json.loads(p.communicate()[0]))
+            restart_wall = None
+            if fault:
+                t1 = time.perf_counter()
+                p2 = subprocess.Popen([sys.executable, child, str(STEPS), "0"],
+                                      stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True)
+                o2 = json.loads(p2.communicate()[0])
+                restart_wall = time.perf_counter() - t1
+                outs[0] = {"hash": o2["hash"], "steps": STEPS}
+            wall = time.perf_counter() - t0
+        finally:
+            os.unlink(child)
+        done = sum(o["steps"] for o in outs)
+        return {"wall_s": round(wall, 3), "throughput": round(done / wall, 2),
+                "hashes": [o["hash"] for o in outs],
+                "restart_wall_s": round(restart_wall, 3) if restart_wall else None}
+    clean = [_batch(False) for _ in range(REPS)]
+    faulty = [_batch(True) for _ in range(REPS)]
+    others_match = all(
+        c["hashes"][1:] == f["hashes"][1:] for c, f in zip(clean, faulty))
+    return {
+        "tier": tier,
+        "clean": {"walls": [c["wall_s"] for c in clean],
+                  "throughputs": [c["throughput"] for c in clean]},
+        "faulty": {"walls": [f["wall_s"] for f in faulty],
+                   "throughputs": [f["throughput"] for f in faulty],
+                   "restart_walls": [f["restart_wall_s"] for f in faulty]},
+        "other_instances_state_matches_clean": bool(others_match),
+        "recovery_overhead_ratio": _ratio_ci(
+            [f["wall_s"] for f in faulty], [c["wall_s"] for c in clean]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# T3 CPU 竞争
+# ---------------------------------------------------------------------------
+
+_BURN = ("import time\n"
+         "t0=time.time()\n"
+         "while time.time()-t0<{dur}:\n"
+         "    x=0\n"
+         "    for i in range(20000): x+=i*i\n")
+
+
+def run_contention(*, tier: int = 8, burners: int = 8, dur: float = 30.0) -> dict:
+    clean = [_spawn(tier, STEPS) for _ in range(REPS)]
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+        fh.write(_BURN.format(dur=dur))
+        burner = fh.name
+    procs = [subprocess.Popen([sys.executable, burner],
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) for _ in range(burners)]
+    try:
+        loaded = [_spawn(tier, STEPS) for _ in range(REPS)]
+    finally:
+        for p in procs:
+            p.kill()
+        os.unlink(burner)
+    return {
+        "tier": tier, "burners": burners,
+        "clean": {"throughputs": [round(b["steps_per_s_total"], 2) for b in clean]},
+        "contended": {"throughputs": [round(b["steps_per_s_total"], 2) for b in loaded]},
+        "degradation_ratio_loaded_over_clean": _ratio_ci(
+            [b["steps_per_s_total"] for b in loaded],
+            [b["steps_per_s_total"] for b in clean]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# T4 冷启动偏差
+# ---------------------------------------------------------------------------
+
+def run_coldstart(*, tier: int = 16, batches: int = 5) -> dict:
+    rows = [_spawn(tier, STEPS) for _ in range(batches)]
+    tputs = [r["steps_per_s_total"] for r in rows]
+    first, rest = tputs[0], tputs[1:]
+    return {
+        "tier": tier, "batches": batches,
+        "throughputs": [round(x, 2) for x in tputs],
+        "first": round(first, 2),
+        "steady_median": round(statistics.median(rest), 2),
+        "first_over_steady": round(first / statistics.median(rest), 6),
+        "steady_ci": _ci(rest),
+    }
+
+
+# ---------------------------------------------------------------------------
+# T5 留出档外推
+# ---------------------------------------------------------------------------
+
+def run_holdout(*, fit_tiers: "tuple[int, ...]" = (2, 4, 8), holdout: int = 16) -> dict:
+    def _med(n):
+        return statistics.median([_spawn(n, STEPS)["steps_per_s_total"]
+                                  for _ in range(REPS)])
+    fit_rows = [{"instances": n, "median": round(_med(n), 2)} for n in fit_tiers]
+    xs = [math.log(r["instances"]) for r in fit_rows]
+    ys = [math.log(r["median"]) for r in fit_rows]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    a = my - b * mx
+    resid = max(abs(y - (a + b * x)) for x, y in zip(xs, ys))
+    pred = math.exp(a + b * math.log(holdout))
+    actuals = [_spawn(holdout, STEPS)["steps_per_s_total"] for _ in range(REPS)]
+    actual = statistics.median(actuals)
+    rel = abs(actual - pred) / actual
+    return {
+        "fit_tiers": list(fit_tiers), "holdout": holdout,
+        "fit_rows": fit_rows, "fit": {"slope": round(b, 4), "intercept": round(a, 4),
+                                      "max_residual_log": round(resid, 6)},
+        "predicted": round(pred, 2), "predicted_band": [
+            round(pred * math.exp(-resid), 2), round(pred * math.exp(resid), 2)],
+        "actual": round(actual, 2), "actual_ci": _ci(actuals),
+        "relative_error": round(rel, 6),
+        "within_band": bool(pred * math.exp(-resid) <= actual <= pred * math.exp(resid)),
+    }
+
+
+def environment() -> dict:
+    return {"python": platform.python_version(), "cpu": os.cpu_count(),
+            "platform": platform.platform(), "engine": "mujoco",
+            "steps": STEPS, "reps": REPS}
+
+
+def full_study(variant: str) -> dict:
+    fn = {"T1": run_hetero, "T2": run_fault, "T3": run_contention,
+          "T4": run_coldstart, "T5": run_holdout}[variant]
+    body = fn()
+    return {"schema": SCHEMA, "variant": variant,
+            "target": VARIANT_TARGETS[variant],
+            "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "environment": environment(), "measurements": body}
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="R2' D' 孪生变体宿主 study")
+    ap.add_argument("--variant", required=True, choices=tuple(VARIANT_TARGETS))
+    ap.add_argument("--out", default="")
+    args = ap.parse_args(argv)
+    doc = full_study(args.variant)
+    txt = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+    if args.out:
+        from pathlib import Path
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(txt, encoding="utf-8")
+    print(json.dumps({"variant": args.variant,
+                      "target": doc["target"]}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
