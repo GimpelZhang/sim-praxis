@@ -126,9 +126,9 @@ def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
         "archived_old": str(archived),
     }
     new_measurements["recalibration"] = provenance
-    env = new_measurements.get("environment")
+    env = study.get("environment")
     if isinstance(env, dict):
-        env["reps"] = S.REPS   # 更正环境重复数（评审 B-3）
+        env["reps"] = S.REPS   # 更正 study 级环境重复数（评审 B-3）
     study["measurements"] = new_measurements
     study["recalibrated_at_utc"] = stamp
     tmp = study_path.with_suffix(".json.tmp")
