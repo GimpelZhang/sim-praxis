@@ -167,6 +167,7 @@ def main(argv: "list[str] | None" = None) -> int:
              "items": ds}
     h_doc = {"schema": "simpraxis.rsi_s2h.h_set.v1",
              "sealed": True,
+             "sealed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
              "frozen_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
              "note": "封存：仅候选冻结后的最终确认使用；不向 proposer/actor 开放",
              "items": hi}

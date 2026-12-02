@@ -279,12 +279,28 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
             "reasons": (list(v.reasons) if v is not None else ["BLOCKED_SUPPLIER"])}
 
 
+_TOL_FALLBACK = 0.25
+
+
+def _ci_for(variant: str, m: dict, path: "tuple[str, ...]") -> "dict | None":
+    """复跑容差的来源：优先用 study 自身 CI 的相对半宽×2，无 CI 才回落。"""
+    if path and path[0] in ("recovery_overhead_ratio",
+                            "degradation_ratio_loaded_over_clean"):
+        d = m.get(path[0]) or {}
+        if d.get("lower") is not None and d.get("upper") is not None:
+            return d
+    if variant == "T4":
+        return m.get("ratio_ci")
+    return None
+
+
 def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
-    """独立复跑一致性：比较关键指标相对差（≤25% 视为一致），任何超差计 n_diffs。"""
+    """独立复跑一致性（P0-3 全量）：缺值/零基线显式计 diff 且 fail；
+    容差优先取 study CI 相对半宽×2，否则回落 25% 并显式标注来源。"""
     if not body:
-        return {"ok": False, "n_diffs": 1}
+        return {"ok": False, "n_diffs": 1, "missing": ["<rerun>"], "details": []}
     if study is None:
-        return {"ok": True, "n_diffs": 0}
+        return {"ok": True, "n_diffs": 0, "missing": [], "details": []}
     m, r = study.get("measurements") or {}, body
     v = study.get("variant")
     keys = {
@@ -294,6 +310,7 @@ def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
         "T4": [("ratio_median",)],
         "T5": [("relative_error",)],
     }.get(v, [])
+
     def _get(d, path):
         cur = d
         for k in path:
@@ -301,14 +318,38 @@ def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
                 return None
             cur = cur[k]
         return cur
+
     diffs = 0
+    missing: "list[dict]" = []
+    details: "list[dict]" = []
     for path in keys:
+        name = ".".join(path)
         a, b = _get(m, list(path)), _get(r, list(path))
-        if a is None or b is None or abs(float(a)) < 1e-12:
-            continue
-        if abs(float(b) - float(a)) / abs(float(a)) > 0.25:
+        if a is None or b is None:
+            missing.append({"key": name, "study": a, "rerun": b})
             diffs += 1
-    return {"ok": diffs == 0, "n_diffs": diffs}
+            continue
+        a, b = float(a), float(b)
+        if abs(a) < 1e-12:
+            missing.append({"key": name, "study": a, "rerun": b,
+                            "reason": "zero_baseline"})
+            diffs += 1
+            continue
+        rel = abs(b - a) / abs(a)
+        ci = _ci_for(v, m, path)
+        if ci is not None:
+            half = (float(ci["upper"]) - float(ci["lower"])) / 2.0
+            tol, source = abs(2.0 * half / a), "study_ci_x2"
+        else:
+            tol, source = _TOL_FALLBACK, "fallback_25pct"
+        ok = rel <= tol
+        details.append({"key": name, "study": a, "rerun": b,
+                        "rel_diff": round(rel, 6), "tolerance": round(tol, 6),
+                        "tolerance_source": source, "ok": ok})
+        if not ok:
+            diffs += 1
+    return {"ok": diffs == 0, "n_diffs": diffs, "missing": missing,
+            "details": details}
 
 
 def main(argv: "list[str] | None" = None) -> int:

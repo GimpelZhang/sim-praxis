@@ -88,3 +88,28 @@ def test_three_stalls_blocked_supplier(tmp_roots, monkeypatch):
     monkeypatch.setattr(RB, "TrackSessionRunner", _AlwaysStall)
     out = RB.run_one(ITEM, repairs_allowed=2, rerun_cache={})
     assert out["state"] == "BLOCKED_SUPPLIER", out
+
+
+def test_rerun_status_missing_and_zero_and_ci_tolerance():
+    import copy
+    study = {"variant": "T2",
+             "measurements": {"recovery_overhead_ratio":
+                              {"ratio": 1.5, "lower": 1.4, "upper": 1.6}}}
+    # 正常：落在 CI 推导容差内，来源标注 study_ci_x2
+    ok_body = {"recovery_overhead_ratio": {"ratio": 1.52},
+               "other_instances_state_matches_clean": True}
+    st = RB._rerun_status(ok_body, study)
+    assert st["ok"] is True and st["details"][0]["tolerance_source"] == "study_ci_x2"
+    # 缺值 → 显式 missing + fail
+    st2 = RB._rerun_status({}, study)
+    assert st2["ok"] is False and st2["missing"], st2
+    # 零基线 → missing(zero_baseline) + fail
+    zero_study = copy.deepcopy(study)
+    zero_study["measurements"]["recovery_overhead_ratio"]["ratio"] = 0.0
+    st3 = RB._rerun_status(ok_body, zero_study)
+    assert st3["ok"] is False and any(m.get("reason") == "zero_baseline"
+                                      for m in st3["missing"])
+    # 无 CI → 回落 25% 且标注来源
+    t1 = {"variant": "T1", "measurements": {"heterogeneous": {"median": 100.0}}}
+    st4 = RB._rerun_status({"heterogeneous": {"median": 110.0}}, t1)
+    assert st4["details"][0]["tolerance_source"] == "fallback_25pct"
