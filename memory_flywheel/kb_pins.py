@@ -91,8 +91,15 @@ EXPECTED_SOLUTION_IDS: tuple[str, ...] = (
     # Phase 2.7 Task 6 回收（2026-11-04，Gate2 三卡 approve 后）：LIBERO +
     # OpenVLA-7B 策略臂，诚实负结果（主策略 0/10、对照臂缺失，逐条降级披露）。
     "track1_tools/04_libero_vla",
+    # RSI-S2h KB 写回（2026-12-02，design 裁决；零 LLM 拷贝 + 隐藏面哨兵）：
+    # Gazebo 整包 03→05 重编号；三个 Track-2 包 = report.md + 验收 study 脚本
+    # + study JSON + 自含 _vendor（rubric/statistics/lanes）；response.json 不入包。
+    "track1_tools/05_gazebo",
     "track2_questions/01_ice_floor_humanoid_dr",
     "track2_questions/02_lidar_weather",
+    "track2_questions/03_tactile_sensor",
+    "track2_questions/04_soft_body",
+    "track2_questions/05_fluid_scale",
 )
 
 

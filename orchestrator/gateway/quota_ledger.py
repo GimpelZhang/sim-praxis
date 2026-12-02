@@ -218,6 +218,13 @@ from orchestrator.common.runtime_paths import (
     rsi_r2_gateway_state_path,
     rsi_r2_ledger_path,
     rsi_r2_quota_dir,
+    assert_rsi_s2h_roots_isolated,  # RSI-S2h：Track 硬项 + R2' 重开（新账 2918）
+    rsi_s2h_approvals_dir,
+    rsi_s2h_counters_path,
+    rsi_s2h_gateway_state_dir,
+    rsi_s2h_gateway_state_path,
+    rsi_s2h_ledger_path,
+    rsi_s2h_quota_dir,
 )
 from orchestrator.common.validators import validate_batch_id
 from orchestrator.gateway.router import (
@@ -922,7 +929,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
                               LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
-                              LEDGER_RSI_R2)
+                              LEDGER_RSI_R2, LEDGER_RSI_S2H)
 
     def uses_batch_occupancy(self) -> bool:
         """blocked 行是否占批次（2.5 起签收口径：含 seq=null 行）。"""
@@ -933,7 +940,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
                               LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
-                              LEDGER_RSI_R2)
+                              LEDGER_RSI_R2, LEDGER_RSI_S2H)
 
     def in_sealed_set_for_read(self) -> bool:
         """读侧严格校验 + 放行开账 selfcheck 行（2.5/2.6/2.7 新账口径）。"""
@@ -944,7 +951,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
                               LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
-                              LEDGER_RSI_R2)
+                              LEDGER_RSI_R2, LEDGER_RSI_S2H)
 
 
 PHASE2_NAMESPACE = _LedgerNamespace(
@@ -1388,6 +1395,40 @@ RSI_R2_NAMESPACE = _LedgerNamespace(
     normal_budget=RSI_R2_NORMAL_BUDGET,
 )
 
+#: RSI-S2h：S2 阶段收尾轮——Track 硬项战役 + R2' 更难域重开（2026-12-02，
+#: RSI_S2h_Plan_detailed.md §5）。与 S2e/S2f/S2g/R2 四本 Track 账**互不继承**：
+#: 新任务域、新 D' 集、新预注册、新预算、新停止条件；未用额度不挪用，
+#: 战役中不上调硬帽。段帽（网关 92 / 会话 210）见计划 §5：
+#: 阶段 0 0/2、T2-4 8/16、RoboCasa 8/16、IsaacLab 10/24、D'+预注册 2/4、
+#: R2' 基线 24/60、5b proposer 8/12、5b 确认 32/76。
+#: 会话面（SessionLedger，非本账）：210。
+LEDGER_RSI_S2H = 2918
+RSI_S2H_HARD_CAP = 92
+RSI_S2H_NORMAL_BUDGET = 92
+RSI_S2H_TASK_CAPS = types.MappingProxyType({
+    1: 0,    # s2h_prep：阶段 0 前置与 KB 写回（零 LLM，不给网关额度）
+    2: 8,    # s2h_twin：阶段 1 T2-4 孪生降档重设计（actor + 双审）
+    3: 8,    # s2h_robocasa：阶段 2 T1-5 RoboCasa（安装攻关 + 任务 + 双审）
+    4: 10,   # s2h_isaaclab：阶段 3 T1-6 IsaacLab（磁盘门后）
+    5: 2,    # s2h_dprime：阶段 4 D' 集构造 + R2' 预注册（宿主侧为主）
+    6: 24,   # s2h_baseline：阶段 5 R2' 基线（5 项，沿 R2 轮 24/60 实测口径）
+    7: 8,    # s2h_propose：阶段 5b proposer 预留（有余量才用）
+    8: 32,   # s2h_confirm：阶段 5b 配对确认预留（有余量才用）
+})
+
+RSI_S2H_NAMESPACE = _LedgerNamespace(
+    phase=LEDGER_RSI_S2H,
+    quota_dir_fn=rsi_s2h_quota_dir,
+    ledger_path_fn=rsi_s2h_ledger_path,
+    counters_path_fn=rsi_s2h_counters_path,
+    approvals_dir_fn=rsi_s2h_approvals_dir,
+    pause_dir_fn=rsi_s2h_gateway_state_dir,
+    pause_path_fn=rsi_s2h_gateway_state_path,
+    task_caps=RSI_S2H_TASK_CAPS,
+    hard_cap=RSI_S2H_HARD_CAP,
+    normal_budget=RSI_S2H_NORMAL_BUDGET,
+)
+
 
 RSI_S2E_NAMESPACE = _LedgerNamespace(
     phase=LEDGER_RSI_S2E,
@@ -1458,6 +1499,8 @@ def _assert_namespace_roots_isolated(ns: "_LedgerNamespace") -> None:
         assert_rsi_s2g_roots_isolated()
     elif ns.phase == LEDGER_RSI_R2:
         assert_rsi_r2_roots_isolated()
+    elif ns.phase == LEDGER_RSI_S2H:
+        assert_rsi_s2h_roots_isolated()
     elif ns.phase == LEDGER_PHASE:
         # 历史 Phase 2 缺省命名空间自 2.5 起就不参与根隔离检查——此处显式列名，
         # 只为让「未知期号」fail-fast 能区分「已知但豁免」与「真未知」。
@@ -1795,6 +1838,11 @@ class QuotaLedger:
     def rsi_r2(cls) -> "QuotaLedger":
         """RSI-R2 账（2917；硬帽 72 网关实呼 + 168 会话面）。"""
         return cls(RSI_R2_NAMESPACE)
+
+    @classmethod
+    def rsi_s2h(cls) -> "QuotaLedger":
+        """RSI-S2h 账（2918；硬帽 92 网关实呼 + 210 会话面）。"""
+        return cls(RSI_S2H_NAMESPACE)
 
     @classmethod
     def rsi_track(cls) -> "QuotaLedger":

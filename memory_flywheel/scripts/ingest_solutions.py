@@ -48,6 +48,13 @@ TABLE_NAME = "solution_chunks"
 HEADER_README = "【方案章节】"
 HEADER_MANIFEST = "【方案清单】"
 HEADER_CODE = "【方案代码】"
+#: 按「代码」窗口切块的文本扩展名（RSI-S2h 锁内适配 D-03：T1-3 Gazebo 包
+#: 自带 SDF 世界/CC 插件/sh/json 资产，Task0b 的 md/yaml/py 白名单会拒收整包；
+#: 这里只扩**文本**类型，二进制/未知格式仍 fail-closed）。
+_CODE_EXTENSIONS = (
+    ".py", ".json", ".sdf", ".world", ".urdf", ".xml", ".sh", ".cc", ".cpp",
+    ".h", ".hpp", ".txt", ".csv", ".yaml", ".yml", ".md", ".cfg", ".ini",
+)
 
 
 class SolutionIngestError(RuntimeError):
@@ -76,7 +83,7 @@ def _chunks_for_file(rel: str, raw: bytes) -> list[tuple[int, str, str]]:
             raise SolutionIngestError(f"{rel} README 原子切块异常：{len(pieces)} 块")
         body = pieces[0].split("\n", 1)[1]  # 丢掉 chunk_section 自带的【章节】头
         return [(0, "readme", f"{HEADER_README}{rel}\n{body}")]
-    if name.endswith(".py"):
+    if name.endswith(_CODE_EXTENSIONS):
         lines = raw.decode("utf-8").splitlines()
         windows: list[str] = []
         cur: list[str] = []
@@ -91,7 +98,7 @@ def _chunks_for_file(rel: str, raw: bytes) -> list[tuple[int, str, str]]:
             windows.append("\n".join(cur))
         return [(i, "code", f"{HEADER_CODE}{rel}#L窗{i + 1}\n{w}")
                 for i, w in enumerate(windows)]
-    return []  # manifest 落件集只含 md/yaml/py；其余类型出现即说明清单越界
+    return []  # 其余类型出现即说明清单越界（二进制/未知格式一律拒绝）
 
 
 class SolutionIngester:

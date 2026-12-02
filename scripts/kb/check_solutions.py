@@ -7,8 +7,8 @@
 校验项（任一失败 exit 1）：
   1. knowledge/ 32-md sha256 集 == aac53313 基线（只增不改）且当前 HEAD 是
      Task0b 迁移提交（c5712e9f，solutions/ 首次写入）的后代（memory_flywheel.kb_pins）；
-  2. solutions/ 恰好 6 个规范方案（Task0b 迁移 4 + Task7 攒批86 回收 03_libero
-     + Phase 2.7 Task6 回收 04_libero_vla），
+  2. solutions/ 方案集恰为 kb_pins.EXPECTED_SOLUTION_IDS（现 10 个：Task0b 4 +
+     Task7/Phase2.7 回收 2 + RSI-S2h KB 写回 4），
      每个 manifest 经解析器全量校验（schema/solution_id/C4/逐件 sha256），
      方案内全部 *.py 通过 py_compile；
   3. data/ 永不入库：git ls-files data 为空且 git check-ignore 命中 data/lancedb。
