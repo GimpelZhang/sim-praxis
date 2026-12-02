@@ -521,3 +521,26 @@ def test_acceptance_dryrun_gate_refusals(tmp_path, monkeypatch):
     p.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
                              "d_set_sha256": "dsha"}))
     assert RB._require_acceptance_dryrun(lock)["ok"] is True
+
+
+def test_judge_answer_static_nc_mismatch_t1_t3(monkeypatch):
+    """T1/T3 静态 NC：monkeypatch _nc 为 REFUTED 时 mismatch 分支必须拒。"""
+    good = {"subquestions": [{"id": s, "answered": True,
+                              "answer_ref": f"r#{s}"} for s in ("SQ1", "SQ2", "SQ3")],
+            "boundaries": "INCONCLUSIVE：边界"}
+    claim = {"id": "role", "role": "role", "verdict": "SUPPORTED",
+             "verdict_source": "host", "research_ok": True, "metric": "m",
+             "evidence": {"report_sha256": "x", "study_key": "k", "summary": {},
+                          "independent_rerun": {"ok": True, "n_diffs": 0}}}
+    monkeypatch.setattr(RB, "_nc", lambda _s: {
+        "verdict": "REFUTED",
+        "ci": {"lower": 0.0, "upper": 1.0, "level": "0.95", "n_blocks": 10},
+        "detail": "x"})
+    for variant, role in (("T1", "load_imbalance_effect"),
+                          ("T3", "contention_degradation")):
+        item = {"id": f"r-{variant}", "variant": variant,
+                "subquestions": ["SQ1", "SQ2", "SQ3"]}
+        c = dict(claim, role=role, id=role)
+        v, _ = RB._judge_answer(item, _study_for(variant if variant != "T3" else "T1"),
+                                [c], good)
+        assert not v.accepted and "NEGATIVE_CONTROL_REFUTED" in v.reasons
