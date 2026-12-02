@@ -166,6 +166,8 @@ def _evaluate(item: dict, study: dict, variant: str,
                     "tolerance": round(2.0 * floor, 6)}
     else:
         rec["decision"] = "improve_precision"
+    rec.setdefault("fp_rate_single_effective", rec["fp_rate_single_ci"])
+    rec.setdefault("fp_rate_triples_effective", rec["fp_rate_triples_ci"])
     return rec, override
 
 
