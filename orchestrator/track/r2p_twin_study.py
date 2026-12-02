@@ -241,17 +241,33 @@ def run_contention(*, tier: int = 8, burners: int = 8, dur: float = 30.0) -> dic
 # T4 冷启动偏差
 # ---------------------------------------------------------------------------
 
-def run_coldstart(*, tier: int = 16, batches: int = 5) -> dict:
-    rows = [_spawn(tier, STEPS) for _ in range(batches)]
-    tputs = [r["steps_per_s_total"] for r in rows]
-    first, rest = tputs[0], tputs[1:]
+def run_coldstart(*, tier: int = 16, sequences: int = 5, batches: int = 5) -> dict:
+    """冷启动偏差：**每条独立序列**取 1 次首批 + 后续 (batches-1) 次稳态，
+    序列间给首/稳比值与 CI（n=sequences≥5）；CI 含 1 即判「不可区分」，
+    以 INCONCLUSIVE 如实报告，不得宣称冷启动效应存在。
+    """
+    ratios, firsts, steadies = [], [], []
+    for _ in range(sequences):
+        rows = [_spawn(tier, STEPS) for _ in range(batches)]
+        tputs = [r["steps_per_s_total"] for r in rows]
+        first, steady = tputs[0], statistics.median(tputs[1:])
+        firsts.append(first)
+        steadies.append(steady)
+        ratios.append(first / steady)
+    ci = _ci(ratios)
+    ci_contains_1 = bool(ci["lower"] <= 1.0 <= ci["upper"])
+    verdict = "INCONCLUSIVE" if ci_contains_1 else (
+        "SUPPORTED" if ci["upper"] < 1.0 else "REFUTED")
     return {
-        "tier": tier, "batches": batches,
-        "throughputs": [round(x, 2) for x in tputs],
-        "first": round(first, 2),
-        "steady_median": round(statistics.median(rest), 2),
-        "first_over_steady": round(first / statistics.median(rest), 6),
-        "steady_ci": _ci(rest),
+        "tier": tier, "sequences": sequences, "batches": batches,
+        "firsts": [round(x, 2) for x in firsts],
+        "steadies": [round(x, 2) for x in steadies],
+        "ratio_median": round(statistics.median(ratios), 6),
+        "ratio_ci": ci,
+        "ci_contains_1": ci_contains_1,
+        "verdict": verdict,
+        "note": ("冷启动效应=首批吞吐低于稳态；CI 含 1 表示与批间噪声不可区分"
+                 "（INCONCLUSIVE），不得据单次首批值宣称效应"),
     }
 
 

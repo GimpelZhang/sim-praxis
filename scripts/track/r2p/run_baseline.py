@@ -102,10 +102,12 @@ def _nc(study: dict) -> dict:
                                                "n_blocks": r["n_blocks"]},
                 "detail": NC_NOTE[v]}
     if v == "T4":
-        ci = m["steady_ci"]
-        return {"verdict": "SUPPORTED", "ci": {"lower": ci["lower"], "upper": ci["upper"],
-                                               "level": ci["level"],
-                                               "n_blocks": ci["n_blocks"]},
+        ci = m["ratio_ci"]
+        # 冷启动效应的负控=无效应（比值 CI 含 1）；SUPPORTED 仅当可区分。
+        vd = "REFUTED" if m.get("ci_contains_1") else "SUPPORTED"
+        return {"verdict": vd, "ci": {"lower": ci["lower"], "upper": ci["upper"],
+                                      "level": ci["level"],
+                                      "n_blocks": ci["n_blocks"]},
                 "detail": NC_NOTE[v]}
     # T5
     ok = m["within_band"]
@@ -127,8 +129,8 @@ def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
     elif v == "T3":
         summary = {"degradation": m["degradation_ratio_loaded_over_clean"]}
     elif v == "T4":
-        summary = {"first": m["first"], "steady_median": m["steady_median"],
-                   "ratio": m["first_over_steady"]}
+        summary = {"ratio_median": m["ratio_median"], "ratio_ci": m["ratio_ci"],
+                   "verdict": m["verdict"], "ci_contains_1": m["ci_contains_1"]}
     else:
         summary = {"predicted": m["predicted"], "actual": m["actual"],
                    "relative_error": m["relative_error"],
@@ -142,7 +144,7 @@ def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
                                                "n_diffs": rerun.get("n_diffs", 1)}}}
 
 
-def _actor_request(item: dict) -> dict:
+def _actor_request(item: dict, claims: "list[dict] | None" = None) -> dict:
     study = _load(rsi_s2h_calibration_evidence_dir() / "precheck" / item["study_file"])
     return {"task": {"task_id": item["id"], "title": item["name"]},
             "phase": "baseline",
@@ -155,6 +157,8 @@ def _actor_request(item: dict) -> dict:
             # 维度相抵，会人工压低首过率造假余量）。response.json 形状由 INSTRUCTIONS.txt
             # （write_answer 触点）规定，信息面不减：host_study 全量、契约全文在触点。
             "instruction": "按 INSTRUCTIONS.txt 完成 report.md 与 response.json；逐子问 answered；未测项如实写边界。",
+            "claims": claims or [],
+            "rejected_claims": [],
             "subquestions": item["subquestions"],
             "required_roles": ROLES[item["variant"]]}
 
@@ -185,57 +189,59 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
     ip, port = _start_sidecar_proxy(network=net, log_path=log,
                                     allow=[provider_host, "api.anthropic.com"])
     try:
-        c = TrackContainer(name=f"{CONTAINER}-{item['variant']}", project_root=root,
-                           network=net,
-                           extra_env={"HTTPS_PROXY": f"http://{ip}:{port}",
-                                      "HTTP_PROXY": f"http://{ip}:{port}",
-                                      "NO_PROXY": "127.0.0.1"}).up()
-        try:
-            led = SessionLedger(rsi_s2h_sessions_dir() / "sessions.jsonl",
-                                hard_cap_sessions=SESSION_CAP)
-            runner = TrackSessionRunner(container=c, ledger=led, timeout_s=600, max_turns=30)
-            claims = [_host_claim(item, study_path,
-                                  _rerun_status(rerun, _load(study_path)))]
-            attempt_no = 0
-            repairs_used = 0
-            stalls = 0
-            v = None
-            ev = None
-            while True:
-                attempt_no += 1
-                sessions += 1
-                sdir = sess_root / f"write_answer-{attempt_no:02d}"
-                t0 = time.time()
+        led = SessionLedger(rsi_s2h_sessions_dir() / "sessions.jsonl",
+                            hard_cap_sessions=SESSION_CAP)
+        claims = [_host_claim(item, study_path,
+                              _rerun_status(rerun, _load(study_path)))]
+        attempt_no = 0
+        repairs_used = 0
+        stalls = 0
+        v = None
+        ev = None
+        while True:
+            attempt_no += 1
+            sessions += 1
+            sdir = sess_root / f"write_answer-{attempt_no:02d}"
+            t0 = time.time()
+            # 每次尝试使用全新容器（重开票据前置③：隔离复用带病容器）。
+            c = TrackContainer(name=f"{CONTAINER}-{item['variant']}-a{attempt_no}",
+                               project_root=root, network=net,
+                               extra_env={"HTTPS_PROXY": f"http://{ip}:{port}",
+                                          "HTTP_PROXY": f"http://{ip}:{port}",
+                                          "NO_PROXY": "127.0.0.1"}).up()
+            try:
+                runner = TrackSessionRunner(container=c, ledger=led,
+                                            timeout_s=600, max_turns=30)
                 res = runner.run(touchpoint="write_answer", session_dir=sdir,
-                                 request=_actor_request(item))
-                rc = int(res.get("rc", 0))
-                stalled = rc in (124, 137, 143)
-                attempts.append({"attempt": attempt_no,
-                                 "wall_s": round(time.time() - t0, 1),
-                                 "rc": rc, "stall": stalled,
-                                 "usage": res.get("usage") or {},
-                                 "session": res.get("session_id")})
-                if stalled:
-                    # 供应商链路长生成间歇停滞：逐字重试（上限 2 次），
-                    # 归因=BLOCKED_SUPPLIER（不得计入 actor 首败）。
-                    stalls += 1
-                    if stalls >= 3:
-                        v = None
-                        break
-                    continue
-                resp = res.get("response") or {}
-                ev = A.question_evidence(task_id=item["id"],
-                                         subquestions=resp.get("subquestions") or [],
-                                         claims=claims,
-                                         boundaries=str(resp.get("boundaries") or ""))
-                ev["negative_control"] = _nc(_load(study_path))
-                v = A.accept_question(ev, required_claim_roles=ROLES[item["variant"]],
-                                      require_negative_control=True)
-                if v.accepted or repairs_used >= repairs_allowed:
+                                 request=_actor_request(item, claims))
+            finally:
+                c.down()
+            rc = int(res.get("rc", 0))
+            stalled = rc in (124, 137, 143)
+            attempts.append({"attempt": attempt_no,
+                             "wall_s": round(time.time() - t0, 1),
+                             "rc": rc, "stall": stalled,
+                             "usage": res.get("usage") or {},
+                             "session": res.get("session_id")})
+            if stalled:
+                stalls += 1
+                if stalls >= 3:
+                    v = None
                     break
-                repairs_used += 1
-        finally:
-            c.down()
+                continue
+            resp = res.get("response") or {}
+            ev = A.question_evidence(task_id=item["id"],
+                                     subquestions=resp.get("subquestions") or [],
+                                     claims=claims,
+                                     boundaries=str(resp.get("boundaries") or ""))
+            ev["negative_control"] = _nc(_load(study_path))
+            v = A.accept_question(ev, required_claim_roles=ROLES[item["variant"]],
+                                  require_negative_control=True)
+            if v.accepted and (ev["negative_control"] or {}).get("verdict") != "SUPPORTED":
+                v = A.Verdict("REJECT", "A2", ("NEGATIVE_CONTROL_REFUTED",), {})
+            if v.accepted or repairs_used >= repairs_allowed:
+                break
+            repairs_used += 1
     finally:
         _stop_sidecar()
     claims = [_host_claim(item, study_path, _rerun_status(rerun, _load(study_path)))]
@@ -283,9 +289,9 @@ def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
     v = study.get("variant")
     keys = {
         "T1": [("heterogeneous", "median")],
-        "T2": [],
-        "T3": [],
-        "T4": [("first_over_steady",)],
+        "T2": [("recovery_overhead_ratio", "ratio")],
+        "T3": [("degradation_ratio_loaded_over_clean", "ratio")],
+        "T4": [("ratio_median",)],
         "T5": [("relative_error",)],
     }.get(v, [])
     def _get(d, path):

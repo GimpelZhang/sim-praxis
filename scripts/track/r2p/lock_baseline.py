@@ -232,8 +232,12 @@ def verify(*, min_signers: int = 2, root: "Path | None" = None) -> dict:
         problems.append("D_SET_CHANGED")
     if not h_path.is_file():
         problems.append("H_SET_MISSING")
-    elif _sha(json.loads(h_path.read_text(encoding="utf-8"))) != rules.get("h_set_sha256"):
-        problems.append("H_SET_CHANGED")
+    else:
+        hset = json.loads(h_path.read_text(encoding="utf-8"))
+        if _sha(hset) != rules.get("h_set_sha256"):
+            problems.append("H_SET_CHANGED")
+        if hset.get("sealed") is not True:
+            problems.append("H_SET_NOT_SEALED")
     problems.extend(check_frozen_anchors(rules.get("frozen_module_anchors") or {}))
     sigs = lock.get("signatures") or []
     if len(sigs) < min_signers:

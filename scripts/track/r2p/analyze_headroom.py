@@ -26,7 +26,8 @@ def main(argv: "list[str] | None" = None) -> int:
     problems: "list[str]" = []
     if len(dset.get("items") or []) < 5:
         problems.append("D_SET_LT_5")
-    if not hset_p.is_file() or len(json.loads(hset_p.read_text(encoding="utf-8")).get("items") or []) < 5:
+    _h = (json.loads(hset_p.read_text(encoding="utf-8")) if hset_p.is_file() else {})
+    if not hset_p.is_file() or _h.get("sealed") is not True or len(_h.get("items") or []) < 5:
         problems.append("H_SET_NOT_SEALED")
     rows = []
     for item in dset["items"]:

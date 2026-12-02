@@ -30,8 +30,9 @@ def test_fault_and_contention(monkeypatch):
 
 def test_coldstart_and_holdout(monkeypatch):
     monkeypatch.setattr(S, "_spawn", _fake)
-    c = S.run_coldstart(tier=4, batches=3)
-    assert c["first"] > 0 and c["steady_median"] > 0
+    c = S.run_coldstart(tier=4, sequences=2, batches=3)
+    assert c["ratio_median"] > 0 and "ratio_ci" in c
+    assert c["verdict"] in ("SUPPORTED", "REFUTED", "INCONCLUSIVE")
     h = S.run_holdout(fit_tiers=(2, 4), holdout=8)
     assert h["predicted"] > 0 and h["actual"] > 0
     assert "within_band" in h

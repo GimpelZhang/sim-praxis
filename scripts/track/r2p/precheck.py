@@ -68,7 +68,8 @@ SUBQS = {
            "SQ2 首批/稳态吞吐比与稳态 CI（宿主读数）",
            "SQ3 对单次计时误差量级的推论与适用边界"],
     "T5": ["SQ1 留出外推协议（拟合档、留出档、误差口径）",
-           "SQ2 预测 vs 实测误差与残差带是否覆盖（宿主读数）",
+           "SQ2 判定域内留出外推是否可靠：预测误差是否落在残差带内，"
+           "给出结论、依据与边界（双侧：可靠/不可靠均为合法结论）",
            "SQ3 边界：仅域内留出；更远档（1000）仍属外推不可实测"],
 }
 
@@ -77,13 +78,45 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _design_ready(variant: str, doc: dict) -> "tuple[bool, str]":
+    """预检闸：问题可答可辨识（非「目标方向必须为真」）。"""
+    m = doc.get("measurements") or {}
+    if variant == "T1":
+        ci = (m.get("throughput_ratio_het_over_hom") or {})
+        return (ci.get("non_degenerate") is True,
+                "T1 ratio CI 非退化（信号可辨识）")
+    if variant == "T2":
+        r = (m.get("recovery_overhead_ratio") or {})
+        return (bool(r) and m.get("other_instances_state_matches_clean") is True,
+                "T2 recovery 读数 + 其余实例一致性在场")
+    if variant == "T3":
+        r = (m.get("degradation_ratio_loaded_over_clean") or {})
+        return (r.get("non_degenerate") is True, "T3 退化比 CI 非退化")
+    if variant == "T4":
+        ci = (m.get("ratio_ci") or {})
+        return (int(m.get("sequences") or 0) >= 5 and bool(ci)
+                and m.get("verdict") in ("SUPPORTED", "REFUTED", "INCONCLUSIVE"),
+                "T4 冷启动 n>=5 且给出比值 CI/判词（INCONCLUSIVE 合法）")
+    # T5：双侧语义——within_band 真假均合法，只要求读数与 CI 在场
+    return (isinstance(m.get("within_band"), bool)
+            and isinstance(m.get("actual_ci"), dict),
+            "T5 可靠性判定读数 + 实测 CI 在场（双侧合法）")
+
+
 def run_d(slot: str, spec: dict, out_dir: Path) -> dict:
     doc = S.full_study(spec["variant"])
     path = out_dir / f"{spec['name']}_study.json"
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")
+    ready, why = _design_ready(spec["variant"], doc)
+    if not ready:
+        raise SystemExit(json.dumps({"refused": "PRECHECK_NOT_DESIGN_READY",
+                                     "item": slot, "why": why}, ensure_ascii=False))
     return {
         "id": slot, "name": spec["name"], "kind": "question", "engine": "mujoco",
+        "design_ready": True,
+        "review_note": ("双侧可接受：within_band 真/假 verdict 均合法，判证据对齐；"
+                        "REFUTED 型结论照常要求 NC" if spec["variant"] == "T5" else ""),
         "variant": spec["variant"], "study_file": path.name,
         "study_sha256": _sha(path),
         "target": S.VARIANT_TARGETS[spec["variant"]],
@@ -128,6 +161,7 @@ def main(argv: "list[str] | None" = None) -> int:
              "domain": "digital-twin scaling under perturbations (twin family)",
              "items": ds}
     h_doc = {"schema": "simpraxis.rsi_s2h.h_set.v1",
+             "sealed": True,
              "frozen_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
              "note": "封存：仅候选冻结后的最终确认使用；不向 proposer/actor 开放",
              "items": hi}
