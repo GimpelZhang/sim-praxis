@@ -31,7 +31,8 @@ from orchestrator.track import r2p_twin_study as S  # noqa: E402
 from orchestrator.track.session_runner import (TrackContainer,  # noqa: E402
                                                TrackSessionRunner)
 from scripts.track.items.push.run_engineering_push import (  # noqa: E402
-    _ensure_internal_network, _start_sidecar_proxy, _stop_sidecar)
+    _ensure_internal_network, _start_sidecar_proxy, _stop_sidecar,
+    probe_sidecar_egress, sidecar_egress)
 from scripts.track.r2p import lock_baseline as LOCK  # noqa: E402
 from orchestrator.track.r2p_taskset import (AVOIDABLE_FAILURE_CLASSES,  # noqa: E402
                                             NC_NOTE, ROLES)
@@ -177,6 +178,7 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
     ip, port = _start_sidecar_proxy(network=net, log_path=log,
                                     allow=[provider_host, "api.anthropic.com"],
                                     chain_host_proxy=True)
+    egress_path = sidecar_egress()
     try:
         led = SessionLedger(rsi_s2h_sessions_dir() / "sessions.jsonl",
                             hard_cap_sessions=SESSION_CAP)
@@ -192,6 +194,8 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
             sessions += 1
             sdir = sess_root / f"write_answer-{attempt_no:02d}"
             t0 = time.time()
+            # 零 LLM 出口探测：链式是否生效 + 上游健康（停顿归因证据）。
+            egress_probe = probe_sidecar_egress(provider_host)
             # 每次尝试使用全新容器（重开票据前置③：隔离复用带病容器）。
             c = TrackContainer(name=f"{CONTAINER}-{item['variant']}-a{attempt_no}",
                                project_root=root, network=net,
@@ -211,6 +215,7 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
                              "wall_s": round(time.time() - t0, 1),
                              "rc": rc, "stall": stalled,
                              "usage": res.get("usage") or {},
+                             "egress": egress_probe,
                              "session": res.get("session_id")})
             if stalled:
                 stalls += 1
@@ -240,6 +245,7 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
                  + (a["usage"].get("output_tokens", 0) or 0) for a in attempts)
     blocked_supplier = v is None
     loop = {"task_id": item["id"], "name": item["name"], "variant": item["variant"],
+            "egress": egress_path,
             "state": ("BLOCKED_SUPPLIER" if blocked_supplier
                       else ("DONE" if v.accepted else "FAILED")),
             "supplier_stalls": stalls,

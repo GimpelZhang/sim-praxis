@@ -115,21 +115,27 @@ class TrackContainer:
         self.started = False
 
     def _kill_exec(self, pidfile: str, argv0: str) -> None:
-        """timeout 后只杀**本次 exec** 的进程树（pidfile 定位；不做同名全域击杀）。
+        """timeout 后只杀**本次 exec** 的本进程与直接子进程（pidfile 定位）。
 
         仪器缺陷（S2h 诊断轮，2026-12-02）：``subprocess.run(timeout=)`` 超时只杀
         宿主侧 docker exec 客户端，容器内进程成孤儿继续存活。清理必须以本次
         exec 的 PID 为锚；``pkill -x bash/python3`` 会陪杀容器内其它进程。
+        防 PID 复用误杀：kill 前校验 ``/proc/<pid>/cmdline`` 含 argv[0]（评审 N1）。
         仅当 argv[0] 是绝对路径时用锚定正则兜底（``^<escape(argv0)>(\s|$)``），
-        否则不做名称匹配——宁可少杀，不可错杀。
+        且该兜底只对原生二进制有效（解释器/shebang 进程 cmdline 以解释器开头，
+        评审 N5）；相对名不做名称匹配——宁可少杀，不可错杀。孙进程不在直接
+        子进程之列，随容器销毁回收（评审 N6；依赖基础镜像自带 procps，已实测）。
         """
         script = (
-            'pid=$(cat {f} 2>/dev/null); '
-            'if [ -n "$pid" ]; then pkill -9 -P "$pid" 2>/dev/null; '
-            'kill -9 "$pid" 2>/dev/null; fi; rm -f {f}'
+            'pid=$(cat {f} 2>/dev/null); rm -f {f}; '
+            '[ -n "$pid" ] || exit 0; '
+            '[ -r /proc/$pid/cmdline ] || exit 0; '
+            'grep -aqF -- "$2" /proc/$pid/cmdline || exit 0; '
+            'pkill -9 -P "$pid" 2>/dev/null; kill -9 "$pid" 2>/dev/null'
         ).format(f=shlex.quote(pidfile))
         try:
-            subprocess.run(["docker", "exec", self.name, "sh", "-c", script],
+            subprocess.run(["docker", "exec", self.name, "sh", "-c", script,
+                            "sh", pidfile, argv0],
                            capture_output=True, timeout=30)
         except (subprocess.SubprocessError, OSError):
             pass
@@ -152,11 +158,21 @@ class TrackContainer:
         cmd.extend([self.name, "sh", "-c",
                     'echo $$ > "$1"; shift; exec "$@"', "sh", pidfile, *argv])
         try:
-            return subprocess.run(cmd, capture_output=True, text=True,
+            proc = subprocess.run(cmd, capture_output=True, text=True,
                                   timeout=timeout)
         except subprocess.TimeoutExpired:
             self._kill_exec(pidfile, argv[0] if argv else "")
             raise
+        self._cleanup_pidfile(pidfile)
+        return proc
+
+    def _cleanup_pidfile(self, pidfile: str) -> None:
+        """正常返回后清掉本次 exec 的 pidfile（长驻容器不积累残留）。"""
+        try:
+            subprocess.run(["docker", "exec", self.name, "rm", "-f", pidfile],
+                           capture_output=True, timeout=10)
+        except (subprocess.SubprocessError, OSError):
+            pass
 
 
 class TrackSessionRunner:

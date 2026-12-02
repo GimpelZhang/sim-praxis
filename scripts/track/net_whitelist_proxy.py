@@ -70,6 +70,7 @@ class _Handler(socketserver.BaseRequestHandler):
             _log({"decision": "deny", "reason": "host_not_allowed", "host": host})
             self.request.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             return
+        upstream = None
         try:
             if _State.upstream is not None:
                 if _State.upstream[0] == "unix":
@@ -87,12 +88,24 @@ class _Handler(socketserver.BaseRequestHandler):
                     if not chunk:
                         raise OSError("upstream closed")
                     resp += chunk
-                if b" 200 " not in resp.split(b"\r\n", 1)[0]:
-                    raise OSError("upstream refused: " + resp.split(b"\r\n", 1)[0][:80].decode("latin-1", "replace"))
+                status = resp.split(b"\r\n", 1)[0]
+                if b" 200 " not in status:
+                    # 上游策略拒绝与网络不可达分开留痕（隔离证据判读用）。
+                    _log({"decision": "deny", "reason": "upstream_refused",
+                          "host": host,
+                          "status": status[:80].decode("latin-1", "replace")})
+                    upstream.close()
+                    self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    return
             else:
                 upstream = socket.create_connection(
                     (host, int(target.rsplit(":", 1)[1])), 20)
         except OSError:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
             _log({"decision": "deny", "reason": "upstream_unreachable", "host": host})
             self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             return
@@ -143,7 +156,11 @@ def main(argv: "list[str] | None" = None) -> int:
     log_path = Path(args.log) if args.log else None
     if args.upstream:
         if args.upstream.startswith("unix:"):
-            _State.upstream = ("unix", args.upstream[len("unix:"):])
+            path = args.upstream[len("unix:"):]
+            if not path:
+                print("--upstream unix:<path> 需要非空路径", file=sys.stderr)
+                return 2
+            _State.upstream = ("unix", path)
         else:
             uh, _, up = args.upstream.partition(":")
             _State.upstream = ("tcp", uh, int(up or "8080"))

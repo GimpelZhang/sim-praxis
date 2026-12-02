@@ -49,7 +49,10 @@ async def _handle(unix_reader: asyncio.StreamReader,
 async def _serve(sock_path: Path, host: str, port: int) -> None:
     server = await asyncio.start_unix_server(
         lambda r, w: _handle(r, w, host, port), path=str(sock_path))
-    os.chmod(sock_path, 0o666)   # 容器内非 root 用户也要能连
+    # 0666：容器内旁路代理（root）与可能的非 root 用户都要能连。上游是宿主
+    # **回环**出口代理，本机用户本就可直连 127.0.0.1:<port>，故不扩大暴露面；
+    # 若未来把上游改为非回环地址，须同步重估此权限。
+    os.chmod(sock_path, 0o666)
     async with server:
         await server.serve_forever()
 

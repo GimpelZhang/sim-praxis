@@ -105,6 +105,7 @@ INT_NET = "simpraxis-t12-int"
 PROXY_NAME = "simpraxis-t12-proxy"
 _HOST_RELAY: "subprocess.Popen | None" = None
 _RELAY_DIR = ""
+_CHAIN_ACTIVE = False
 
 
 def _ensure_internal_network() -> str:
@@ -130,9 +131,10 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
     宿主机既有出口代理（经 Unix 套接字 bind mount 进容器，见 ``net_relay.py``）。
     实测容器直连 opencode.ai 的路径大幅降级（125 KB 页 40 s 收不完、LLM 流每
     15–60 s 空档），宿主代理路径 <3 s；容器→宿主 TCP 被防火墙丢弃，故用套接字。
-    无宿主代理时保持原直连行为。
+    chain 请求但无可识别的宿主回环代理时 **fail-closed**（不静默直连）。
     """
-    global _HOST_RELAY, _RELAY_DIR
+    global _HOST_RELAY, _RELAY_DIR, _CHAIN_ACTIVE
+    _CHAIN_ACTIVE = False
     hostport = ""
     if chain_host_proxy:
         hostport = _upstream_proxy()
@@ -142,28 +144,39 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
             raise RuntimeError(
                 "chain_host_proxy requested but no loopback host proxy "
                 "(http://127.0.0.1:<port> or http://localhost:<port>) configured")
-    subprocess.run(["docker", "rm", "-f", PROXY_NAME], capture_output=True)
+    _stop_sidecar()   # 幂等：回收上一次残留的侧车/中继/临时目录
     # 日志路径必须是容器内可见的：把宿主日志目录挂进去（I-37：宿主路径直传导致代理写日志失败→ECONNRESET）
     log_dir = log_path.parent
     upstream_arg = ""
     relay_mount: "list[str]" = []
     if hostport:
         import tempfile
-        _RELAY_DIR = tempfile.mkdtemp(prefix="s2h-relay-")
-        os.chmod(_RELAY_DIR, 0o755)
-        sock = Path(_RELAY_DIR) / "relay.sock"
-        _HOST_RELAY = subprocess.Popen(
-            [sys.executable, str(REPO / "scripts/track/net_relay.py"),
-             "--unix", str(sock), "--tcp", hostport],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 15
-        while not sock.exists() and time.time() < deadline:
-            time.sleep(0.1)
-        if not sock.exists():
+        try:
+            _RELAY_DIR = tempfile.mkdtemp(prefix="s2h-relay-")
+            os.chmod(_RELAY_DIR, 0o755)
+            sock = Path(_RELAY_DIR) / "relay.sock"
+            relay_err = log_dir / "relay.stderr"
+            with open(relay_err, "wb") as err_fh:
+                _HOST_RELAY = subprocess.Popen(
+                    [sys.executable, str(REPO / "scripts/track/net_relay.py"),
+                     "--unix", str(sock), "--tcp", hostport],
+                    stdout=subprocess.DEVNULL, stderr=err_fh)
+            deadline = time.time() + 15
+            while not sock.exists() and time.time() < deadline:
+                if _HOST_RELAY.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if not sock.exists():
+                try:
+                    tail = relay_err.read_text()[-300:]
+                except OSError:
+                    tail = ""
+                raise RuntimeError(f"host relay socket did not appear: {tail}")
+            relay_mount = ["-v", f"{_RELAY_DIR}:/relay:ro"]
+            upstream_arg = "unix:/relay/relay.sock"
+        except Exception:
             _stop_sidecar()
-            raise RuntimeError("host relay socket did not appear")
-        relay_mount = ["-v", f"{_RELAY_DIR}:/relay:ro"]
-        upstream_arg = "unix:/relay/relay.sock"
+            raise
     up = subprocess.run(
         ["docker", "run", "-d", "--name", PROXY_NAME, "--network", network,
          "--entrypoint", "sleep",
@@ -197,11 +210,13 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
     if not internal:
         _stop_sidecar()
         raise RuntimeError(f"sidecar has no internal-network IP: {ips}")
+    _CHAIN_ACTIVE = bool(upstream_arg)
     return internal[0], port
 
 
 def _stop_sidecar() -> None:
-    global _HOST_RELAY, _RELAY_DIR
+    global _HOST_RELAY, _RELAY_DIR, _CHAIN_ACTIVE
+    _CHAIN_ACTIVE = False
     subprocess.run(["docker", "rm", "-f", PROXY_NAME], capture_output=True)
     if _HOST_RELAY is not None:
         _HOST_RELAY.terminate()
@@ -211,9 +226,32 @@ def _stop_sidecar() -> None:
             _HOST_RELAY.kill()
         _HOST_RELAY = None
     if _RELAY_DIR:
-        import shutil
         shutil.rmtree(_RELAY_DIR, ignore_errors=True)
         _RELAY_DIR = ""
+
+
+def sidecar_egress() -> dict:
+    """当前侧车出口形态（证据用；chain 是否真的启用可事后判别）。"""
+    return {"chain_host_proxy": bool(_CHAIN_ACTIVE),
+            "upstream": "unix:/relay/relay.sock" if _CHAIN_ACTIVE else "direct"}
+
+
+def probe_sidecar_egress(host: str, *, timeout: int = 20) -> dict:
+    """经侧车代理做一次零 LLM 的 HTTPS 探测（CONNECT 通路 + 上游健康）。"""
+    t0 = time.time()
+    try:
+        p = subprocess.run(
+            ["docker", "exec", PROXY_NAME, "curl", "-sS", "-o", "/dev/null",
+             "-w", "%{http_code}", "--max-time", str(timeout),
+             "-x", "http://127.0.0.1:18999", f"https://{host}/"],
+            capture_output=True, text=True, timeout=timeout + 10)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {"ok": False, "http": "", "seconds": round(time.time() - t0, 2),
+                "stderr": str(exc)[-200:], **sidecar_egress()}
+    code = (p.stdout or "").strip()
+    return {"ok": p.returncode == 0 and code[:1] in ("2", "3", "4"),
+            "http": code, "seconds": round(time.time() - t0, 2),
+            "stderr": (p.stderr or "")[-200:], **sidecar_egress()}
 
 
 def _start_proxy(*, log_path: Path, allow: "list[str]") -> "tuple[subprocess.Popen, int]":

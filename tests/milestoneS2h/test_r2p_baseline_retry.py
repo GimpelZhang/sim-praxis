@@ -60,6 +60,13 @@ def tmp_roots(tmp_path, monkeypatch):
     monkeypatch.setattr(RB, "_start_sidecar_proxy",
                         lambda **k: ("127.0.0.1", 1))
     monkeypatch.setattr(RB, "_stop_sidecar", lambda: None)
+    monkeypatch.setattr(RB, "sidecar_egress",
+                        lambda: {"chain_host_proxy": True,
+                                 "upstream": "unix:/relay/relay.sock"})
+    monkeypatch.setattr(RB, "probe_sidecar_egress",
+                        lambda host, **k: {"ok": True, "http": "200",
+                                           "chain_host_proxy": True,
+                                           "upstream": "unix:/relay/relay.sock"})
     return tmp_path
 
 

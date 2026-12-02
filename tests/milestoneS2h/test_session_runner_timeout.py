@@ -48,10 +48,13 @@ def test_timeout_kills_only_this_exec_pid(container, monkeypatch):
     assert "sh" in first and "/opt/claude" in first
     pidfile = _pidfile(first)
     assert pidfile.endswith(".pid")
-    # 清理命令只按 pidfile 杀本次进程树，不含 -x 全域击杀
+    # 清理命令只按 pidfile 杀本次进程，且 kill 前校验 /proc/<pid>/cmdline（N1）
     kill_cmd = calls[1]
     assert kill_cmd[:3] == ["docker", "exec", "t-probe"]
-    assert pidfile in kill_cmd[-1] and "pkill -9 -P" in kill_cmd[-1]
+    script = kill_cmd[5]
+    assert pidfile in script and "pkill -9 -P" in script
+    assert "/proc/$pid/cmdline" in script
+    assert kill_cmd[-3:] == ["sh", pidfile, "/opt/claude"]
     assert "-x" not in " ".join(kill_cmd)
     # 绝对 argv[0] 才用锚定正则兜底
     fallback = calls[2]
@@ -76,9 +79,41 @@ def test_timeout_not_masked_when_kill_fails(container, monkeypatch):
 
 
 def test_non_timeout_result_untouched(container, monkeypatch):
+    calls = []
+
     def fake_run(cmd, **kw):
+        calls.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, "out", "")
 
     monkeypatch.setattr(SR.subprocess, "run", fake_run)
     proc = container.exec(["/opt/claude", "--version"], timeout=10)
     assert proc.returncode == 0 and proc.stdout == "out"
+    # 正常返回后清理 pidfile（不积累残留）
+    assert len(calls) == 2 and calls[1][:5] == ["docker", "exec", "t-probe",
+                                                "rm", "-f"]
+    assert calls[1][-1] == _pidfile(calls[0])
+
+
+def test_runner_timeout_returns_rc124_and_closes_ledger(tmp_path):
+    """TrackSessionRunner 捕获 TimeoutExpired → rc=124 且写 session_end（评审 M1）。"""
+    import json
+
+    from orchestrator.rsi_bridge.session_ledger import SessionLedger
+    from orchestrator.track.session_runner import TrackSessionRunner
+
+    class _C:
+        project_root = tmp_path
+
+        def exec(self, argv, *, workdir=None, timeout=3600):
+            raise subprocess.TimeoutExpired(argv, timeout, output="partial")
+
+    led = SessionLedger(tmp_path / "ledger.jsonl", hard_cap_sessions=10)
+    runner = TrackSessionRunner(container=_C(), ledger=led, timeout_s=5)
+    res = runner.run(touchpoint="write_answer",
+                     session_dir=tmp_path / "sessions" / "w",
+                     request={"x": 1})
+    assert res["rc"] == 124
+    rows = [json.loads(x) for x in
+            (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    ends = [r for r in rows if r.get("kind") == "session_end"]
+    assert ends and ends[-1]["exit_status"] == "RC=124"

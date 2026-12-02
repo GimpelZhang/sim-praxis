@@ -45,30 +45,40 @@ def chain(tmp_path):
     up_port = upstream.server_address[1]
 
     sock = tmp_path / "relay.sock"
-    relay = subprocess.Popen(
-        [sys.executable, str(REPO / "scripts/track/net_relay.py"),
-         "--unix", str(sock), "--tcp", f"127.0.0.1:{up_port}"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    deadline = time.time() + 15
-    while not sock.exists() and time.time() < deadline:
-        time.sleep(0.05)
-    assert sock.exists(), "relay socket not created"
+    relay = None
+    srv = None
+    try:
+        relay = subprocess.Popen(
+            [sys.executable, str(REPO / "scripts/track/net_relay.py"),
+             "--unix", str(sock), "--tcp", f"127.0.0.1:{up_port}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 15
+        while not sock.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert sock.exists(), "relay socket not created"
 
-    spec = importlib.util.spec_from_file_location(
-        "net_whitelist_proxy", REPO / "scripts/track/net_whitelist_proxy.py")
-    proxy_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(proxy_mod)
-    proxy_mod._State.upstream = ("unix", str(sock))
-    log = tmp_path / "proxy.jsonl"
-    srv = proxy_mod.serve(port=0, allow={"test.local"}, log_path=log,
-                          bind="127.0.0.1")
-    t2 = threading.Thread(target=srv.serve_forever, daemon=True)
-    t2.start()
-    yield {"port": srv.server_address[1], "log": log}
-    srv.shutdown()
-    upstream.shutdown()
-    relay.terminate()
-    relay.wait(timeout=10)
+        spec = importlib.util.spec_from_file_location(
+            "net_whitelist_proxy", REPO / "scripts/track/net_whitelist_proxy.py")
+        proxy_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(proxy_mod)
+        proxy_mod._State.upstream = ("unix", str(sock))
+        log = tmp_path / "proxy.jsonl"
+        srv = proxy_mod.serve(port=0, allow={"test.local"}, log_path=log,
+                              bind="127.0.0.1")
+        t2 = threading.Thread(target=srv.serve_forever, daemon=True)
+        t2.start()
+        yield {"port": srv.server_address[1], "log": log, "sock": str(sock),
+               "upstream_port": up_port}
+    finally:
+        if srv is not None:
+            srv.shutdown()
+        upstream.shutdown()
+        if relay is not None:
+            relay.terminate()
+            try:
+                relay.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                relay.kill()
 
 
 def _connect(port: int, host: str) -> "tuple[object, bytes]":
@@ -119,3 +129,28 @@ def test_chain_requires_host_proxy(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="no loopback host proxy"):
         EP._start_sidecar_proxy(network="unused", log_path=tmp_path / "p.jsonl",
                                 allow=["a.example"], chain_host_proxy=True)
+
+
+def test_cli_upstream_unix_end_to_end(chain, tmp_path):
+    """生产 CLI 路径 `--upstream unix:<sock>`（评审 M1：不绕过 main() 解析）。"""
+    import socket
+    log = tmp_path / "cli.jsonl"
+    proc = subprocess.Popen(
+        [sys.executable, str(REPO / "scripts/track/net_whitelist_proxy.py"),
+         "--port", "0", "--print-port", "--bind", "127.0.0.1",
+         "--upstream", f"unix:{chain['sock']}", "--allow", "test.local",
+         "--log", str(log)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        port = int(proc.stdout.readline().strip())
+        s = socket.create_connection(("127.0.0.1", port), 10)
+        s.settimeout(10)
+        s.sendall(b"CONNECT test.local:443 HTTP/1.1\r\nHost: test.local:443\r\n\r\n")
+        assert b" 200 " in s.recv(4096)
+        s.sendall(b"cli-path")
+        assert s.recv(4096) == b"cli-path"
+        s.close()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    assert b'"upstream": "unix"' in log.read_bytes()
