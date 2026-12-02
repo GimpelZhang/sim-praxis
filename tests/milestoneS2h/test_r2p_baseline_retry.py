@@ -194,7 +194,8 @@ def test_noise_gate_refusals(tmp_path, monkeypatch):
     gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
                                 "d_set_sha256": "dsha",
                                 "schema": "simpraxis.rsi_s2h.noise_gate.v2",
-                                "runs": 10, "min_runs": 10,
+                                "runs": 10, "min_runs": 10, "alpha": 0.05,
+                                "min_margin": 2.0,
                                 "generated_at_utc": "2026-12-03T00:00:00Z"}))
     assert RB._require_noise_gate(lock)["ok"] is True
 
@@ -245,15 +246,18 @@ def test_noise_gate_floor_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(RB, "rsi_s2h_baseline_evidence_dir", lambda: tmp_path)
     monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
                         lambda: tmp_path / "d_set.json")
-    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_dir", lambda: tmp_path)
     monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
     gate = tmp_path / "noise_gate.json"
     base = {"ok": True, "rules_sha256": "abc", "d_set_sha256": "dsha",
             "schema": "simpraxis.rsi_s2h.noise_gate.v2",
-            "runs": 10, "min_runs": 10,
-            "generated_at_utc": "2026-12-03T00:00:00Z"}
-    gate.write_text(json.dumps({**base, "tolerance_overrides": {
-        "T5": {"source": "noise_floor_2x", "tolerance": 0.08}}}))
+            "runs": 10, "min_runs": 10, "alpha": 0.05, "min_margin": 2.0,
+            "generated_at_utc": "2026-12-03T00:00:00Z",
+            "tasks": [{"variant": "T5", "decision": "pass_noise_floor"}]}
+    ov = {"T5": {"source": "noise_floor_2x", "tolerance": 0.08}}
+    (tmp_path / "rules_bundle.json").write_text(json.dumps(
+        {"tolerance_overrides": ov}))
+    gate.write_text(json.dumps({**base, "tolerance_overrides": ov}))
     monkeypatch.setattr(RB, "_TOLERANCE_OVERRIDES", {})
     RB._require_noise_gate({"rules_sha256": "abc"})
     assert RB._TOLERANCE_OVERRIDES["T5"]["tolerance"] == pytest.approx(0.08)
@@ -367,3 +371,25 @@ def test_gate_decision_unanchorable_improve_precision(tmp_path, monkeypatch):
     rep = _run_gate_decision(tmp_path, monkeypatch, [0.5, 1.5] * 5)
     assert rep["tasks"][0]["decision"] == "improve_precision"
     assert rep["ok"] is False
+
+
+def test_gate_rejects_alpha_drift_and_override_without_decision(tmp_path, monkeypatch):
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_evidence_dir", lambda: tmp_path)
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
+                        lambda: tmp_path / "d_set.json")
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_dir", lambda: tmp_path)
+    (tmp_path / "rules_bundle.json").write_text(json.dumps(
+        {"tolerance_overrides": {}}))
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    base = {"ok": True, "rules_sha256": "abc", "d_set_sha256": "dsha",
+            "schema": "simpraxis.rsi_s2h.noise_gate.v2",
+            "runs": 10, "min_runs": 10, "alpha": 0.05, "min_margin": 2.0,
+            "generated_at_utc": "2026-12-03T00:00:00Z", "tasks": []}
+    gate = tmp_path / "noise_gate.json"
+    gate.write_text(json.dumps({**base, "alpha": 0.10}))
+    with pytest.raises(SystemExit):
+        RB._require_noise_gate({"rules_sha256": "abc"})
+    gate.write_text(json.dumps({**base, "tolerance_overrides": {
+        "T5": {"source": "noise_floor_2x", "tolerance": 0.08}}}))
+    with pytest.raises(SystemExit):
+        RB._require_noise_gate({"rules_sha256": "abc"})

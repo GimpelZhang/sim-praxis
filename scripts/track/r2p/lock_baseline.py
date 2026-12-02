@@ -200,6 +200,9 @@ def build(*, rev: int = 1, root: "Path | None" = None) -> dict:
         "baseline_protocol": BASELINE_PROTOCOL,
         "stall_accounting": STALL_ACCOUNTING,
         "noise_floor_policy": NOISE_FLOOR_POLICY,
+        "tolerance_overrides": (json.loads(ov_path.read_text(encoding="utf-8"))
+                                if (ov_path := (rroot / "tolerance_overrides.json")).is_file()
+                                else {}),
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
         "required_roles": {k: list(v) for k, v in TS.ROLES.items()},

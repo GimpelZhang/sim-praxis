@@ -24,7 +24,7 @@ sys.path.insert(0, str(REPO))
 
 from orchestrator.common.runtime_paths import (ensure_private_dir,  # noqa: E402
                                                rsi_s2h_baseline_evidence_dir,
-                                               rsi_s2h_calibration_evidence_dir,
+                                               rsi_s2h_baseline_prereg_dir, rsi_s2h_calibration_evidence_dir,
                                                rsi_s2h_sessions_dir)
 from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
 from orchestrator.track import acceptance as A  # noqa: E402
@@ -233,14 +233,35 @@ def _require_noise_gate(lock_rep: dict) -> dict:
                                      "runs": gate.get("runs")}))
     if not gate.get("generated_at_utc"):
         raise SystemExit(json.dumps({"refused": "NOISE_GATE_NO_TIMESTAMP"}))
-    global _TOLERANCE_OVERRIDES
+    # 预注册参数必须与 LOCK 声明一致（评审 A/B：防旧/异版闸件混入）
+    if float(gate.get("alpha", -1)) != 0.05:
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_ALPHA_MISMATCH"}))
+    if float(gate.get("min_margin", -1)) != 2.0:
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_MARGIN_MISMATCH"}))
+    if int(gate.get("min_runs", -1)) != 10:
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_MIN_RUNS_MISMATCH"}))
     overrides = gate.get("tolerance_overrides") or {}
+    decisions = {t.get("variant"): t.get("decision")
+                 for t in gate.get("tasks") or []}
     for variant, ov in overrides.items():
         tol = float(ov.get("tolerance"))
         if not (0.0 < tol < 2.0 * _NOISE_FLOOR_CAP):
             raise SystemExit(json.dumps(
                 {"refused": "TOLERANCE_OVERRIDE_INVALID",
                  "variant": variant, "tolerance": tol}))
+        if decisions.get(variant) != "pass_noise_floor":
+            raise SystemExit(json.dumps(
+                {"refused": "TOLERANCE_OVERRIDE_WITHOUT_DECISION",
+                 "variant": variant}))
+    rules_path = rsi_s2h_baseline_prereg_dir() / "rules_bundle.json"
+    lock_overrides = ({k: dict(v) for k, v in
+                       (_load(rules_path).get("tolerance_overrides") or {}).items()}
+                      if rules_path.is_file() else {})
+    if {k: dict(v) for k, v in overrides.items()} != lock_overrides:
+        raise SystemExit(json.dumps(
+            {"refused": "OVERRIDES_NOT_IN_LOCK",
+             "gate": overrides, "lock": lock_overrides}, ensure_ascii=False))
+    global _TOLERANCE_OVERRIDES
     _TOLERANCE_OVERRIDES = {k: dict(v) for k, v in overrides.items()}
     return gate
 

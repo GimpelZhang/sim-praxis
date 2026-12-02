@@ -38,6 +38,12 @@ def _key_value(m: dict, path: "tuple[str, ...]"):
 
 def _apply_variant(m: dict, variant: str, med: float, ci: dict) -> None:
     """按 variant 写回新参照与派生字段（评审 A-2：不得只对 T4 正确）。"""
+    if variant in ("T1", "T2", "T3") and not (
+            (variant == "T1" and med < 1.0) or (variant == "T2" and med > 1.0)
+            or (variant == "T3" and med < 1.0)):
+        # 重标定不得翻转任务语义（T1 负载损失<1 / T2 恢复开销>1 / T3 退化<1）
+        raise SystemExit(json.dumps({"refused": "RECALIBRATION_WOULD_FLIP_SEMANTICS",
+                                     "variant": variant, "median": med}))
     if variant == "T4":
         m["ratio_median"] = med
         m["ratio_ci"] = ci
@@ -118,6 +124,9 @@ def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
         "archived_old": str(archived),
     }
     new_measurements["recalibration"] = provenance
+    env = new_measurements.get("environment")
+    if isinstance(env, dict):
+        env["reps"] = S.REPS   # 更正环境重复数（评审 B-3）
     study["measurements"] = new_measurements
     study["recalibrated_at_utc"] = stamp
     tmp = study_path.with_suffix(".json.tmp")

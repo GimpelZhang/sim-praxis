@@ -58,103 +58,141 @@ def _tolerance(variant: str, m: dict, path: "tuple[str, ...]",
     return RB._TOL_FALLBACK, "fallback_25pct"
 
 
-def measure(*, runs: int = MIN_RUNS, study_fn=None) -> dict:
-    if runs < MIN_RUNS:
-        raise SystemExit(json.dumps({"refused": "RUNS_TOO_FEW", "runs": runs}))
+def _evaluate(item: dict, study: dict, variant: str,
+              samples: "list[float]") -> "tuple[dict, dict | None]":
+    path = RB._COMPARE_KEY.get(variant, ())
+    rec = {"id": item["id"], "variant": variant, "key": ".".join(path)}
+    if not path:
+        rec.update({"error": "NO_COMPARE_KEY", "decision": "fail"})
+        return rec, None
+    frozen = _value(study["measurements"], list(path))
+    if frozen is None:
+        rec.update({"error": "NO_COMPARE_KEY", "decision": "fail"})
+        return rec, None
+    frozen = float(frozen)
+    if abs(frozen) < 1e-12:
+        rec.update({"error": "ZERO_BASELINE", "decision": "fail"})
+        return rec, None
+    samples = [float(x) for x in samples]
+    med = statistics.median(samples)
+    bias = (med - frozen) / frozen
+    mad = 1.4826 * statistics.median([abs(x - med) for x in samples])
+    disp = mad / abs(frozen)
+    q = statistics.quantiles(samples, n=4)
+    iqr = (q[2] - q[0]) / abs(frozen)
+    tol, source = _tolerance(variant, study["measurements"], path, frozen)
+    devs = [abs(x - frozen) / abs(frozen) for x in samples]
+    fp_single = sum(1 for d in devs if d > tol) / len(devs)
+    triples = [statistics.median(t) for t in itertools.combinations(samples, 3)]
+    tdevs = [abs(t - frozen) / abs(frozen) for t in triples]
+    fp_triples = sum(1 for d in tdevs if d > tol) / len(tdevs)
+    max_dev = max(tdevs)
+    margin = (tol / max_dev) if max_dev > 0 else 1e9
+    same_side = all(x > frozen for x in samples) or all(x < frozen for x in samples)
+    bias_driven = bool(same_side and abs(bias) > max(2.0 * disp, 0.5 * tol))
+    floor = disp
+    rec.update({
+        "frozen": frozen, "samples": samples, "n_runs": len(samples),
+        "median": round(med, 6), "bias_rel": round(bias, 6),
+        "dispersion_mad_rel": round(disp, 6), "iqr_rel": round(iqr, 6),
+        "tolerance": round(tol, 6), "tolerance_source": source,
+        "fp_rate_single": round(fp_single, 4),
+        "fp_rate_triples": round(fp_triples, 4),
+        "max_median3_dev": round(max_dev, 6), "margin": round(margin, 3),
+        "same_side": same_side, "bias_driven": bias_driven,
+        "noise_floor_rel": round(floor, 6),
+    })
+    override = None
+    if bias_driven:
+        rec["decision"] = "recalibrate"
+    elif fp_triples <= ALPHA and margin >= MIN_MARGIN:
+        rec["decision"] = "pass"
+    elif floor < NOISE_FLOOR_CAP and 2.0 * floor >= max_dev:
+        rec["decision"] = "pass_noise_floor"
+        rec["tolerance"] = round(2.0 * floor, 6)
+        rec["tolerance_source"] = "noise_floor_2x"
+        rec["margin"] = round(rec["tolerance"] / max_dev, 3) if max_dev else 1e9
+        override = {"source": "noise_floor_2x",
+                    "tolerance": round(2.0 * floor, 6)}
+    else:
+        rec["decision"] = "improve_precision"
+    return rec, override
+
+
+def _evaluate_all(samples_by_id: "dict[str, list[float]]") -> dict:
     dset = RB._load(RB.rsi_s2h_baseline_prereg_path())
     pre = rsi_s2h_calibration_evidence_dir() / "precheck"
-    fn = study_fn or (lambda v: S.full_study(v)["measurements"])
-    tasks = []
-    overrides: dict = {}
+    tasks, overrides = [], {}
     for item in dset["items"]:
         study = RB._load(pre / item["study_file"])
-        variant = item["variant"]
-        path = RB._COMPARE_KEY.get(variant, ())
-        rec = {"id": item["id"], "variant": variant, "key": ".".join(path)}
-        if not path:
-            rec.update({"error": "NO_COMPARE_KEY", "decision": "fail"})
-            tasks.append(rec)
-            continue
-        frozen = _value(study["measurements"], list(path))
-        if frozen is None:
-            rec.update({"error": "NO_COMPARE_KEY", "decision": "fail"})
-            tasks.append(rec)
-            continue
-        frozen = float(frozen)
-        if abs(frozen) < 1e-12:
-            rec.update({"error": "ZERO_BASELINE", "decision": "fail"})
-            tasks.append(rec)
-            continue
-        samples = [float(_value(fn(variant), list(path))) for _ in range(runs)]
-        med = statistics.median(samples)
-        bias = (med - frozen) / frozen
-        mad = 1.4826 * statistics.median([abs(x - med) for x in samples])
-        disp = mad / abs(frozen)
-        q = statistics.quantiles(samples, n=4)
-        iqr = (q[2] - q[0]) / abs(frozen)
-        tol, source = _tolerance(variant, study["measurements"], path, frozen)
-        devs = [abs(x - frozen) / abs(frozen) for x in samples]
-        fp_single = sum(1 for d in devs if d > tol) / len(devs)
-        triples = [statistics.median(t) for t in itertools.combinations(samples, 3)]
-        tdevs = [abs(t - frozen) / abs(frozen) for t in triples]
-        fp_triples = sum(1 for d in tdevs if d > tol) / len(tdevs)
-        max_dev = max(tdevs)
-        margin = (tol / max_dev) if max_dev > 0 else 1e9
-        same_side = all(x > frozen for x in samples) or all(x < frozen for x in samples)
-        bias_driven = bool(same_side and abs(bias) > max(2.0 * disp, 0.5 * tol))
-        floor = disp
-        rec.update({
-            "frozen": frozen, "samples": samples, "n_runs": len(samples),
-            "median": round(med, 6), "bias_rel": round(bias, 6),
-            "dispersion_mad_rel": round(disp, 6), "iqr_rel": round(iqr, 6),
-            "tolerance": round(tol, 6), "tolerance_source": source,
-            "fp_rate_single": round(fp_single, 4),
-            "fp_rate_triples": round(fp_triples, 4),
-            "max_median3_dev": round(max_dev, 6), "margin": round(margin, 3),
-            "same_side": same_side, "bias_driven": bias_driven,
-            "noise_floor_rel": round(floor, 6),
-        })
-        if bias_driven:
-            rec["decision"] = "recalibrate"
-        elif fp_triples <= ALPHA and margin >= MIN_MARGIN:
-            rec["decision"] = "pass"
-        elif floor < NOISE_FLOOR_CAP and 2.0 * floor >= max_dev:
-            rec["decision"] = "pass_noise_floor"
-            rec["tolerance"] = round(2.0 * floor, 6)
-            rec["tolerance_source"] = "noise_floor_2x"
-            rec["margin"] = round(rec["tolerance"] / max_dev, 3) if max_dev else 1e9
-            overrides[variant] = {"source": "noise_floor_2x",
-                                  "tolerance": round(2.0 * floor, 6)}
-        else:
-            rec["decision"] = "improve_precision"
+        rec, ov = _evaluate(item, study, item["variant"],
+                            samples_by_id[item["id"]])
         tasks.append(rec)
+        if ov:
+            overrides[item["variant"]] = ov
     decisions = [t.get("decision") for t in tasks]
     ok = (all(d in ("pass", "pass_noise_floor") for d in decisions)
           and len(tasks) == len(dset["items"]))
     return {"schema": SCHEMA,
             "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "runs": runs, "min_runs": MIN_RUNS, "alpha": ALPHA,
-            "min_margin": MIN_MARGIN,
+            "runs": min((t.get("n_runs", 0) for t in tasks), default=0),
+            "min_runs": MIN_RUNS, "alpha": ALPHA, "min_margin": MIN_MARGIN,
             "rules_sha256": RB._load(rsi_s2h_baseline_prereg_dir()
                                      / "lock.json")["rules_sha256"],
             "d_set_sha256": RB._sha(RB.rsi_s2h_baseline_prereg_path()),
-            "tolerance_overrides": overrides,
-            "tasks": tasks, "ok": ok}
+            "tolerance_overrides": overrides, "tasks": tasks, "ok": ok}
+
+
+def measure(*, runs: int = MIN_RUNS, study_fn=None) -> dict:
+    if runs < MIN_RUNS:
+        raise SystemExit(json.dumps({"refused": "RUNS_TOO_FEW", "runs": runs}))
+    dset = RB._load(RB.rsi_s2h_baseline_prereg_path())
+    fn = study_fn or (lambda v: S.full_study(v)["measurements"])
+    samples_by_id = {}
+    for item in dset["items"]:
+        path = RB._COMPARE_KEY.get(item["variant"], ())
+        samples = []
+        for _ in range(runs):
+            m = fn(item["variant"])
+            if path:
+                v = _value(m, list(path))
+                samples.append(float(v) if v is not None else float("nan"))
+        samples_by_id[item["id"]] = samples
+    return _evaluate_all(samples_by_id)
+
+
+def restamp(src: Path) -> dict:
+    """用既有样本按**当前**（冻结后）策略重算判定并重绑 rules/d_set（零测量）。"""
+    old = json.loads(Path(src).read_text(encoding="utf-8"))
+    samples_by_id = {t["id"]: [float(x) for x in t.get("samples") or []]
+                     for t in old.get("tasks") or []}
+    return _evaluate_all(samples_by_id)
 
 
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="R2' host 研究噪声/偏置表征门（零 LLM）")
     ap.add_argument("--runs", type=int, default=MIN_RUNS)
     ap.add_argument("--out", default="")
+    ap.add_argument("--restamp", default="",
+                    help="用既有闸件的样本按当前策略重算判定（零测量）")
     args = ap.parse_args(argv)
-    if args.runs < MIN_RUNS:
-        ap.error(f"--runs 必须 >= {MIN_RUNS}")
-    rep = measure(runs=args.runs)
+    if args.restamp:
+        rep = restamp(Path(args.restamp))
+    else:
+        if args.runs < MIN_RUNS:
+            ap.error(f"--runs 必须 >= {MIN_RUNS}")
+        rep = measure(runs=args.runs)
     out = Path(args.out) if args.out else (rsi_s2h_baseline_evidence_dir()
                                            / "noise_gate.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n",
                    encoding="utf-8")
+    # B1：具体 override 落预注册文件，由 LOCK build 冻结进 rules_bundle
+    ov_path = rsi_s2h_baseline_prereg_dir() / "tolerance_overrides.json"
+    ov_path.write_text(json.dumps(rep.get("tolerance_overrides") or {},
+                                  ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8")
+    ov_path.chmod(0o600)
     for t in rep["tasks"]:
         print(json.dumps({k: t.get(k) for k in
                           ("id", "key", "frozen", "median", "bias_rel",
