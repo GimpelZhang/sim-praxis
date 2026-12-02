@@ -138,8 +138,11 @@ def stage_actor(root: Path) -> dict:
                     "README.md 写：环境指纹、复现命令、指标定义、已知边界。"
                     "不得访问 /mnt 下证据目录；不得声称做过未做的实验。"),
             }
-            res = runner.run(touchpoint="write_pack",
-                             session_dir=root / "sessions" / "write_pack-01",
+            sess_root = root / "sessions"
+            idx = len([d for d in sess_root.glob("write_pack-*")
+                       if d.is_dir()]) + 1 if sess_root.is_dir() else 1
+            sess_dir = sess_root / f"write_pack-{idx:02d}"
+            res = runner.run(touchpoint="write_pack", session_dir=sess_dir,
                              request=req)
         finally:
             c.down()
@@ -147,7 +150,7 @@ def stage_actor(root: Path) -> dict:
         _stop_sidecar()
     pack = root / "pack"
     pack.mkdir(exist_ok=True)
-    src = root / "sessions" / "write_pack-01"
+    src = sess_dir
     for n in ("run_sample.py", "README.md", "pack_result.json"):
         if (src / n).is_file():
             shutil.copy2(src / n, pack / n)
@@ -161,11 +164,11 @@ def stage_actor(root: Path) -> dict:
 def _assemble(root: Path) -> dict:
     pack = root / "pack"
     doc = assemble_pack.build_manifest(
-        pack, solution_id="track1_tools/07_robocasa",  # 占位 id；KB 写回前定稿
+        pack, solution_id="track1_tools/06_robocasa",  # 占位 id；KB 写回前定稿
         title="RoboCasa 官方厨房任务复现包（T1-5）",
         entrypoint="run_sample.py", sim_slug="mujoco", min_version="3.3.1",
         frozen_inputs=["track1:5"],
-        notes="隔离 venv pins：robocasa v1.0 + robosuite 1.5.2 + mujoco 3.3.1 + numpy 2.2.5")
+        notes="隔离 venv pins：robocasa v1.0 + robosuite master + mujoco 3.3.1 + numpy 2.2.5")
     (pack / "manifest.yaml").write_text(assemble_pack._yaml_dump(doc), encoding="utf-8")
     try:
         load_manifest(pack)
@@ -176,6 +179,8 @@ def _assemble(root: Path) -> dict:
 
 def _run_pack(root: Path, name: str, *, split: str, seed: int, steps: int,
               outdir: str) -> dict:
+    (root / outdir).mkdir(parents=True, exist_ok=True)
+    os.chmod(root / outdir, 0o777)
     args = [f"/work/pack/run_sample.py", "--task", TASK, "--split", split,
             "--seed", str(seed), "--steps", str(steps),
             "--out", f"/work/{outdir}/report.json"]
@@ -223,7 +228,7 @@ def stage_accept(root: Path, *, force: bool = False) -> dict:
     verify = _load(root / "verify" / "verify_result.json")
     probe = _load(root / "host" / "probe.json")
     manifest_doc = assemble_pack.build_manifest(
-        root / "pack", solution_id="track1_tools/07_robocasa",
+        root / "pack", solution_id="track1_tools/06_robocasa",
         title="RoboCasa 官方厨房任务复现包（T1-5）", entrypoint="run_sample.py",
         sim_slug="mujoco", min_version="3.3.1", frozen_inputs=["track1:5"],
         notes="隔离 venv pins：robocasa v1.0 + robosuite 1.5.2 + mujoco 3.3.1")

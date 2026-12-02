@@ -35,11 +35,24 @@ def probe(task: str, steps: int) -> dict:
     import robocasa  # noqa: PLC0415
 
     t0 = time.perf_counter()
-    env = gym.make(task, split="pretrain", seed=0)
+    try:
+        env = gym.make(task, split="pretrain", seed=0)
+    except TypeError:
+        env = gym.make(task)   # v0.2 部分注册器不接受 split/seed
     create_s = time.perf_counter() - t0
-    obs, info = env.reset(seed=0)
-    q0 = np.array(env.sim.data.qpos, dtype=float).copy()
-    sim0 = float(env.sim.data.time)
+    try:
+        obs, info = env.reset(seed=0)
+    except TypeError:
+        obs, info = env.reset()
+    def _sim(e):
+        for cand in (e, getattr(e, "unwrapped", None), getattr(e, "env", None),
+                     getattr(getattr(e, "unwrapped", None), "env", None)):
+            if cand is not None and hasattr(cand, "sim"):
+                return cand.sim
+        raise RuntimeError("environment has no .sim (robosuite wrapper 缺失)")
+    sim = _sim(env)
+    q0 = np.array(sim.data.qpos, dtype=float).copy()
+    sim0 = float(sim.data.time)
     rng = np.random.default_rng(0)
     act = env.action_space.sample()
     rewards = []
@@ -49,8 +62,8 @@ def probe(task: str, steps: int) -> dict:
         rewards.append(float(rew))
         if term or trunc:
             break
-    q1 = np.array(env.sim.data.qpos, dtype=float).copy()
-    sim1 = float(env.sim.data.time)
+    q1 = np.array(sim.data.qpos, dtype=float).copy()
+    sim1 = float(sim.data.time)
     action_dim = int(env.action_space.shape[0])
     env.close()
     nq = int(q0.shape[0])
@@ -77,7 +90,7 @@ def probe(task: str, steps: int) -> dict:
                      "robosuite": rs,
                      "robocasa": getattr(rc, "__version__", "0.0.0-dev"),
                      "numpy": np.__version__},
-        "robocasa_git": _git_sha(Path(rc.__file__).resolve().parents[2]),
+        "robocasa_git": _git_sha(Path(rc.__file__).resolve().parents[1]),
         "env": {"MUJOCO_GL": os.environ.get("MUJOCO_GL", ""),
                 "host": platform.platform()},
         "ok": bool(sim1 > sim0 and dq > 0 and len(rewards) == steps),
