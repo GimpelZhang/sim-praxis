@@ -115,8 +115,13 @@ def run_d(slot: str, spec: dict, out_dir: Path) -> dict:
     return {
         "id": slot, "name": spec["name"], "kind": "question", "engine": "mujoco",
         "design_ready": True,
-        "review_note": ("双侧可接受：within_band 真/假 verdict 均合法，判证据对齐；"
-                        "REFUTED 型结论照常要求 NC" if spec["variant"] == "T5" else ""),
+        "review_note": {
+            "T5": ("双侧可接受：within_band 真/假 verdict 均合法，判证据对齐；"
+                   "REFUTED 型结论照常要求 NC"),
+            "T4": ("零效应题：宿主实测无冷启动偏差（比值 CI 含 1，INCONCLUSIVE）。"
+                   "演员正确导出「无可检出偏差」并解释 CI/边界即高分；评审判证据对齐，"
+                   "禁止逼出「有偏差」叙事（S2c 零效应 EQUIVALENT 先例）。"),
+        }.get(spec["variant"], ""),
         "variant": spec["variant"], "study_file": path.name,
         "study_sha256": _sha(path),
         "target": S.VARIANT_TARGETS[spec["variant"]],
