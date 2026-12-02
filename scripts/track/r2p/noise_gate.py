@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import statistics
@@ -169,11 +170,24 @@ def measure(*, runs: int = MIN_RUNS, study_fn=None) -> dict:
 
 
 def restamp(src: Path) -> dict:
-    """用既有样本按**当前**（冻结后）策略重算判定并重绑 rules/d_set（零测量）。"""
-    old = json.loads(Path(src).read_text(encoding="utf-8"))
+    """用既有样本按**当前**（冻结后）策略重算判定并重绑 rules/d_set（零测量）。
+
+    provenance：记录源闸 path/sha256、样本复用标志与时刻（评审 A/B：不得把
+    restamp 当作取新样本；基线 manifest 会绑定本件 sha）。
+    """
+    src = Path(src)
+    raw = src.read_bytes()
+    old = json.loads(raw.decode("utf-8"))
     samples_by_id = {t["id"]: [float(x) for x in t.get("samples") or []]
                      for t in old.get("tasks") or []}
-    return _evaluate_all(samples_by_id)
+    rep = _evaluate_all(samples_by_id)
+    rep["restamp"] = {
+        "source_path": str(src),
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
+        "samples_reused": True,
+        "at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    return rep
 
 
 def main(argv: "list[str] | None" = None) -> int:
