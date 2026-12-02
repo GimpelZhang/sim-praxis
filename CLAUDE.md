@@ -466,3 +466,28 @@ Q1 冰面 DR 与 Task8 负结果保持只读。IsaacLab-Arena 本轮只探针登
   `LOCK_SIGNERS<2`（verifier 未签）、`T1-3:LOOP_RESULT_MISSING`、`T2-6:REVIEW_FAIL`。
 - 偏差 D-01…D-04 与仪器缺陷账 I-1…I-9 见 `~/文档/RSI_S2e_Plan_Complete.md`。
 - **Gate1/Gate2 本轮为自批**（用户 2026-11-29 总授权），真实飞书卡未行使。
+
+## RSI-R2（2026-12-02 结案；Track 任务域首次受控自改）
+
+计划 `~/文档/RSI_R2_Track_Plan_detailed.md` v1.0，执行台账 `~/文档/RSI_R2_Track_Plan_Complete.md`
+（与计划冲突以 Complete 为准）。分支 `rsi-r2`；账套 **2917**（`QuotaLedger.rsi_r2()`）。
+**判词：`SATURATED_NO_HEADROOM`** —— 五项 D 集（D1 ManiSkill 放置 / D3 冰面 DR /
+D5 数字孪生 / D7 软体悬挑 / D8 流体标度）在最终 LOCK **rev11**（`fcacf95e…`）下
+全部首次 DONE/ACCEPT、五项双审 PASS；成本中位 90,584 tokens、1.5×=135,876、最高
+D1=123,407 未超阈；可避免重试 0 → 无独立余量，**proposer 未开**。
+
+- 累计成本：actor+review tokens 480,824（会话 5）；网关 2917 共 34/34（用户批准
+  从未用的 proposer/confirm 划拨 10 次到基线复审；propose 预算最终为 **0 未使用**）。
+- 仪器修复（复审后 PASS）：D8 NB=8 + block CI + bootstrap ratio CI；D1 放置任务 +
+  松爪静置/漂移判据；`analyze_headroom` 每项 `rules_sha256==当前 LOCK` 覆盖门并冻结。
+- Gate1 真人飞书卡批准记录保留但**未用作余量证明**；campaign rev2 因 baseline/closeout
+  更新失效、未执行。
+- 历史 superseded（原样保留）：`closeout/r2.json`（rev8 SATURATED，D1/D8 review FAIL）、
+  `r2_baseline_clean.json`（rev8）、`r2_readiness_adjudication.json`（BLOCKED_SUPPLIER）、
+  `r2_readiness_adjudication_instrument.json`（BLOCKED_INSTRUMENT）；旧基线归档
+  `evidence/baseline_round1_supplier/`、`evidence/baseline_round2_clean_rev8/`。
+- 终态判件：`closeout/r2_rev11.json`、`r2_readiness_final_rev11.json`、
+  `closure_check_rev11.json`（problems=[] gaps=[]）、`r2_signs.json`（executor/reviewer/
+  verifier 三签绑 rev11 HEAD + closure report sha）。
+- **封存**：不在本 D 集上继续自改尝试；未来重开须更难任务域 + 新预注册 + 新 Gate。
+  本段不构成 R2 重开许可。
