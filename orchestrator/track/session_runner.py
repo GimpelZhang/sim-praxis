@@ -9,8 +9,9 @@
 E2 的安装与 E3 的样例在**同一容器**里累计，会话用 ``docker exec`` 进入；收尾
 ``track_container_down()``。每个会话在项目根下的独立子目录里工作（``/work/<sess>``）。
 
-记账：每次会话在 ``SessionLedger`` 起止各写一行（session 面），usage 来自
-``--output-format stream-json`` 的 result 事件；缺 usage 记 UNKNOWN 不补零。
+记账：每次会话在 ``SessionLedger`` 起止各写一行（session 面）。**2026-12-02 重开
+修复起** output-format=text（stream-json/json 长任务静默无产物），无 result 事件
+usage → 记 UNKNOWN 不补零；token 成本以 review 网关侧调用为准。
 """
 from __future__ import annotations
 
@@ -180,8 +181,12 @@ class TrackSessionRunner:
         model = os.environ.get("ANTHROPIC_MODEL", "UNKNOWN")
         self.ledger.start(session_id=session_id, model=model, task=touchpoint,
                           touchpoint=touchpoint)
-        argv = ["/opt/claude", "-p", brief, "--output-format", "stream-json",
-                "--verbose", "--max-turns", str(self.max_turns),
+        # 重开修复（2026-12-02）：stream-json/json 在当前 CLI+供应商组合下对
+        # 长任务静默无产物（text 模式同一任务稳定成功）→ 改 text；此时无 usage
+        # result 事件，SessionLedger 记 UNKNOWN（不补零），成本以 review 网关侧为准。
+        argv = ["/opt/claude", "-p", brief,
+                "--model", os.environ.get("ANTHROPIC_MODEL", "deepseek-v4.1-flash"),
+                "--output-format", "text", "--max-turns", str(self.max_turns),
                 "--allowedTools", "Bash,Read,Write,Edit",
                 "--permission-mode", "acceptEdits"]
         try:

@@ -24,13 +24,15 @@ class _DummyC:
 
 
 class _FakeRunner:
+    calls = 0            # 跨实例共享（重开起每次尝试新建 runner/容器）
+
     def __init__(self, *a, **k):
-        self.calls = 0
+        pass
 
     def run(self, *, touchpoint, session_dir, request):
-        self.calls += 1
+        type(self).calls += 1
         Path(session_dir).mkdir(parents=True, exist_ok=True)
-        if self.calls == 1:
+        if type(self).calls == 1:
             return {"ok": False, "rc": 124, "response": {}, "usage": {}}
         resp = {"ok": True,
                 "subquestions": [{"id": s, "answered": True,
