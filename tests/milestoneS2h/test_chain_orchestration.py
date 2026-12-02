@@ -152,3 +152,24 @@ def test_relay_early_exit_reports_stderr(monkeypatch, tmp_path):
                                 chain_host_proxy=True)
     assert "relay exploded" in (log.parent / "relay.stderr").read_text()
     assert EP._RELAY_DIR == "" and EP._HOST_RELAY is None
+
+
+def test_chain_no_internal_ip_cleans_up(monkeypatch, tmp_path):
+    """无内部网络 IP 的失败分支也清理中继/临时目录（评审 LOW-6）。"""
+    calls: "list[list[str]]" = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        if "inspect" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout="172.17.0.2 ",
+                                         stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(EP.subprocess, "run", fake_run)
+    log = tmp_path / "net" / "actor_proxy.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(RuntimeError, match="no internal-network IP"):
+        EP._start_sidecar_proxy(network="n", log_path=log, allow=["a.example"],
+                                chain_host_proxy=True)
+    assert EP._RELAY_DIR == "" and EP._HOST_RELAY is None
+    assert _FakePopen.instances and _FakePopen.instances[0].terminated is True

@@ -193,9 +193,10 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
             attempt_no += 1
             sessions += 1
             sdir = sess_root / f"write_answer-{attempt_no:02d}"
-            t0 = time.time()
             # 零 LLM 出口探测：链式是否生效 + 上游健康（停顿归因证据）。
+            # 放在 t0 之前——wall_s 不含探测耗时（评审 LOW-1）。
             egress_probe = probe_sidecar_egress(provider_host)
+            t0 = time.time()
             # 每次尝试使用全新容器（重开票据前置③：隔离复用带病容器）。
             c = TrackContainer(name=f"{CONTAINER}-{item['variant']}-a{attempt_no}",
                                project_root=root, network=net,

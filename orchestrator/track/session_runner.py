@@ -123,6 +123,8 @@ class TrackContainer:
         防 PID 复用误杀：kill 前校验 ``/proc/<pid>/cmdline`` 含 argv[0]（评审 N1）。
         仅当 argv[0] 是绝对路径时用锚定正则兜底（``^<escape(argv0)>(\s|$)``），
         且该兜底只对原生二进制有效（解释器/shebang 进程 cmdline 以解释器开头，
+        且它是容器级匹配——仅当容器内没有并发同 argv0 会话时才用（本仪器每次尝试
+        全新容器，满足；共享容器多会话并发时以 pidfile 路径为准），
         评审 N5）；相对名不做名称匹配——宁可少杀，不可错杀。孙进程不在直接
         子进程之列，随容器销毁回收（评审 N6；依赖基础镜像自带 procps，已实测）。
         """
@@ -158,13 +160,15 @@ class TrackContainer:
         cmd.extend([self.name, "sh", "-c",
                     'echo $$ > "$1"; shift; exec "$@"', "sh", pidfile, *argv])
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True,
+            return subprocess.run(cmd, capture_output=True, text=True,
                                   timeout=timeout)
         except subprocess.TimeoutExpired:
             self._kill_exec(pidfile, argv[0] if argv else "")
             raise
-        self._cleanup_pidfile(pidfile)
-        return proc
+        finally:
+            # 成功与非超时异常路径都清 pidfile（timeout 路径 _kill_exec 已清，
+            # 这里是幂等的第二保险；best-effort 不掩盖原异常）。
+            self._cleanup_pidfile(pidfile)
 
     def _cleanup_pidfile(self, pidfile: str) -> None:
         """正常返回后清掉本次 exec 的 pidfile（长驻容器不积累残留）。"""

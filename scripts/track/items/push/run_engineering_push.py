@@ -177,13 +177,17 @@ def _start_sidecar_proxy(*, network: str, log_path: Path,
         except Exception:
             _stop_sidecar()
             raise
-    up = subprocess.run(
-        ["docker", "run", "-d", "--name", PROXY_NAME, "--network", network,
-         "--entrypoint", "sleep",
-         "-v", f"{REPO / 'scripts/track'}:/opt/track:ro",
-         "-v", f"{log_dir}:/evidence:rw", *relay_mount,
-         "sim-praxis/track-base:1", "infinity"],
-        capture_output=True, text=True)
+    try:
+        up = subprocess.run(
+            ["docker", "run", "-d", "--name", PROXY_NAME, "--network", network,
+             "--entrypoint", "sleep",
+             "-v", f"{REPO / 'scripts/track'}:/opt/track:ro",
+             "-v", f"{log_dir}:/evidence:rw", *relay_mount,
+             "sim-praxis/track-base:1", "infinity"],
+            capture_output=True, text=True)
+    except (subprocess.SubprocessError, OSError):
+        _stop_sidecar()
+        raise
     if up.returncode != 0:
         _stop_sidecar()
         raise RuntimeError(f"sidecar up failed: {up.stderr[-300:]}")
