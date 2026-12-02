@@ -67,14 +67,18 @@ def check() -> dict:
     baseline = E.summarize_baseline(items)
     if baseline["problems"]:
         problems.extend(f"BASELINE:{p}" for p in baseline["problems"][:20])
-    closeout = _load(rsi_r2_closeout_dir() / "r2_baseline.json") or {}
+    closeout = _load(rsi_r2_closeout_dir() / "r2_baseline_clean.json") or \
+        _load(rsi_r2_closeout_dir() / "r2_baseline.json") or {}
     if not closeout:
         gaps.append("R2_BASELINE_NOT_ANALYZED")
     else:
         if closeout.get("first_pass_rate") is not None and \
                 abs(float(closeout["first_pass_rate"]) - baseline["first_pass_rate"]) > 1e-9:
             problems.append("BASELINE_FIRST_PASS_RATE_CHANGED")
-        if int(closeout.get("accepted", -1)) != baseline["accepted_count"]:
+        accepted = closeout.get("accepted")
+        if accepted is None:
+            accepted = (closeout.get("baseline") or {}).get("accepted_count")
+        if accepted is None or int(accepted) != baseline["accepted_count"]:
             problems.append("BASELINE_ACCEPTED_CHANGED")
     if baseline["n_valid"] != len(dset.get("d_ids") or []):
         gaps.append(f"BASELINE_COVERAGE={baseline['n_valid']}/{len(dset.get('d_ids') or [])}")
