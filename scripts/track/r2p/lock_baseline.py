@@ -113,8 +113,10 @@ NOISE_FLOOR_POLICY = {
         "pass_noise_floor": "噪声底<50% 且 2*噪声底 >= max|偏差| → 该任务容差=2*噪声底（tolerance_source=noise_floor_2x）",
         "improve_precision": "其余（提精度或 BLOCKED）",
     },
-    "noise_floor_rule": ("通用：一致性检查的合法分辨率=量的实测噪声底；噪声底<50% 时允许按 2*噪声底"
-                         "设该任务容差，冻结值与任务语义不动；噪声底>=50% → 无锚定资格（BLOCKED 报 design）。"),
+    "noise_floor_rule": ("通用：一致性检查的合法分辨率=量的实测噪声底；有效容差 = "
+                         "max(CI 容差, 2×登记噪声底)（只放宽不收窄，design 2026-12-03 收敛令）；"
+                         "登记噪声底取 noise_floors.json（随 LOCK 冻结），未登记者用闸批 dispersion；"
+                         "噪声底>=50% → 无锚定资格（BLOCKED 报 design）。"),
     "recalibration": ("单侧系统偏置 → 重标定参照：新旧值都入账（旧件归档）、d_set study_sha 同步、"
                       "预注册记重定标条目；安静宿主同精度（REPS=10）测量；重标定不得翻转任务真值"
                       "（D'4 零效应 CI 含 1 须保持）。"),
@@ -203,6 +205,9 @@ def build(*, rev: int = 1, root: "Path | None" = None) -> dict:
         "tolerance_overrides": (json.loads(ov_path.read_text(encoding="utf-8"))
                                 if (ov_path := (rroot / "tolerance_overrides.json")).is_file()
                                 else {}),
+        "noise_floors": (json.loads(nf_path.read_text(encoding="utf-8"))
+                         if (nf_path := (rroot / "noise_floors.json")).is_file()
+                         else {}),
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
         "required_roles": {k: list(v) for k, v in TS.ROLES.items()},

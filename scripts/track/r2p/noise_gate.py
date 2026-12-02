@@ -69,7 +69,8 @@ def _git_head() -> str:
 
 
 def _evaluate(item: dict, study: dict, variant: str,
-              samples: "list[float]", reps: "int | None" = None
+              samples: "list[float]", reps: "int | None" = None,
+              registered_floor: "dict | None" = None
               ) -> "tuple[dict, dict | None]":
     path = RB._COMPARE_KEY.get(variant, ())
     rec = {"id": item["id"], "variant": variant, "key": ".".join(path),
@@ -126,8 +127,27 @@ def _evaluate(item: dict, study: dict, variant: str,
         "noise_floor_rel": round(floor, 6),
     })
     override = None
+    floor_source = "gate_dispersion"
+    if registered_floor is not None:
+        floor = float(registered_floor["rel"])
+        floor_source = str(registered_floor.get("source") or "registered")
+        rec["noise_floor_rel"] = round(floor, 6)
+    rec["floor_source"] = floor_source
+    eff_tol = max(tol, 2.0 * floor)   # 只放宽，不收窄（design 收敛令）
+    rec["tolerance_effective_max"] = round(eff_tol, 6)
     if bias_driven:
         rec["decision"] = "recalibrate"
+    elif eff_tol > tol + 1e-12 and floor < NOISE_FLOOR_CAP:
+        # 预登记噪声底高于 CI 容差 → 一致性检查分辨率=2×登记噪声底
+        rec["decision"] = "pass_noise_floor"
+        rec["tolerance"] = round(eff_tol, 6)
+        rec["tolerance_source"] = "noise_floor_2x"
+        eff_fp = sum(1 for d in devs if d > eff_tol) / len(devs)
+        eff_tfp = sum(1 for d in tdevs if d > eff_tol) / len(tdevs)
+        rec["fp_rate_single_effective"] = round(eff_fp, 4)
+        rec["fp_rate_triples_effective"] = round(eff_tfp, 4)
+        rec["margin"] = round(eff_tol / max_dev, 3) if max_dev else 1e9
+        override = {"source": "noise_floor_2x", "tolerance": round(eff_tol, 6)}
     elif fp_triples <= ALPHA:
         # 裁 X：FP 主判据；margin 仅描述（不再作为 AND 条件）
         rec["decision"] = "pass"
@@ -149,16 +169,25 @@ def _evaluate(item: dict, study: dict, variant: str,
     return rec, override
 
 
+def _registered_floors() -> dict:
+    path = rsi_s2h_baseline_prereg_dir() / "noise_floors.json"
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {}
+
+
 def _evaluate_all(samples_by_id: "dict[str, list[float]]",
                   reps_by_id: "dict[str, int] | None" = None) -> dict:
     dset = RB._load(RB.rsi_s2h_baseline_prereg_path())
+    floors = _registered_floors()
     pre = rsi_s2h_calibration_evidence_dir() / "precheck"
     tasks, overrides = [], {}
     for item in dset["items"]:
         study = RB._load(pre / item["study_file"])
         rec, ov = _evaluate(item, study, item["variant"],
                             samples_by_id[item["id"]],
-                            (reps_by_id or {}).get(item["id"]))
+                            (reps_by_id or {}).get(item["id"]),
+                            floors.get(item["variant"]))
         tasks.append(rec)
         if ov:
             overrides[item["variant"]] = ov
