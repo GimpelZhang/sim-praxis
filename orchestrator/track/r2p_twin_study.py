@@ -32,7 +32,7 @@ from orchestrator.rsi_r1 import statistics as ST
 
 SCHEMA = "simpraxis.rsi_s2h.r2p_twin_study.v1"
 STEPS = 1200
-REPS = 7   # rev11（2026-12-03）：blocks 5→7 提高估计精度（闸定量化后）
+REPS = 10  # rev12（2026-12-03）：blocks 5→10（design 裁：提精度）
 
 VARIANT_TARGETS = {
     "T1": "负载不均下的吞吐损失与完成偏斜（同顶档 16 实例，混合步数预算）",

@@ -39,6 +39,7 @@ FROZEN_MODULES = (
     "scripts/track/r2p/precheck.py",
     "scripts/track/r2p/lock_baseline.py",
     "scripts/track/r2p/noise_gate.py",
+    "scripts/track/r2p/recalibrate_study.py",
     "scripts/track/r2p/run_baseline.py",
     "scripts/track/r2p/review_baseline.py",
     "scripts/track/r2p/analyze_headroom.py",
@@ -103,12 +104,21 @@ STALL_ACCOUNTING = {
 }
 
 NOISE_FLOOR_POLICY = {
-    "scope": "D'5（T5）复跑容差（design 2026-12-03 预授权）",
-    "rule": ("精度提升后 D'5 的 margin<2 且实测相对噪声底<50% 时，其复跑容差取"
-             "2×噪声底（tolerance_source=noise_floor_2x）；噪声底值取 "
-             "noise_gate.json（绑定本 LOCK 的 rules_sha256）。"),
-    "cap": "噪声底相对值 ≥50% → D'5 无锚定资格：BLOCKED 并报 design（不得放宽容差）。",
-    "unchanged": "冻结 0.449/0.378 原值与双侧语义一律不动。",
+    "gate": ("noise_gate.v2（design 2026-12-03 裁定）：N>=10；bias=(median-frozen)/frozen；"
+             "dispersion=1.4826*MAD/|frozen|（另报 IQR）；预注册假阳性目标 alpha=0.05"
+             "（C(N,3) 个 median-of-3 三元组越容差比例）。"),
+    "decisions": {
+        "recalibrate": "单侧偏置主导（同侧且 |bias|>max(2*dispersion, tol/2)）→ 重标定参照",
+        "pass": "FP 率<=alpha 且 margin=tol/max|median3-frozen| >= 2",
+        "pass_noise_floor": "噪声底<50% 且 2*噪声底 >= max|偏差| → 该任务容差=2*噪声底（tolerance_source=noise_floor_2x）",
+        "improve_precision": "其余（提精度或 BLOCKED）",
+    },
+    "noise_floor_rule": ("通用：一致性检查的合法分辨率=量的实测噪声底；噪声底<50% 时允许按 2*噪声底"
+                         "设该任务容差，冻结值与任务语义不动；噪声底>=50% → 无锚定资格（BLOCKED 报 design）。"),
+    "recalibration": ("单侧系统偏置 → 重标定参照：新旧值都入账（旧件归档）、d_set study_sha 同步、"
+                      "预注册记重定标条目；安静宿主同精度（REPS=10）测量；重标定不得翻转任务真值"
+                      "（D'4 零效应 CI 含 1 须保持）。"),
+    "forbidden": "重跑到过；任意放宽容差（B4 已拒）；调闸阈值（选项 4 已拒）。",
 }
 
 BASELINE_PROTOCOL = {

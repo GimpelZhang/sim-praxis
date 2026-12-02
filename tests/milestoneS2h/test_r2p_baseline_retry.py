@@ -177,6 +177,7 @@ def test_noise_gate_refusals(tmp_path, monkeypatch):
     monkeypatch.setattr(RB, "rsi_s2h_baseline_evidence_dir", lambda: tmp_path)
     monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
                         lambda: tmp_path / "d_set.json")
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
     lock = {"rules_sha256": "abc"}
     gate = tmp_path / "noise_gate.json"
     with pytest.raises(SystemExit):
@@ -191,7 +192,10 @@ def test_noise_gate_refusals(tmp_path, monkeypatch):
         RB._require_noise_gate(lock)
     monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
     gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
-                                "d_set_sha256": "dsha"}))
+                                "d_set_sha256": "dsha",
+                                "schema": "simpraxis.rsi_s2h.noise_gate.v2",
+                                "runs": 10, "min_runs": 10,
+                                "generated_at_utc": "2026-12-03T00:00:00Z"}))
     assert RB._require_noise_gate(lock)["ok"] is True
 
 
@@ -226,7 +230,8 @@ def test_t5_noise_floor_tolerance_source(monkeypatch):
     study = {"variant": "T5",
              "measurements": {"relative_error": 0.45,
                               "actual_ci": {"lower": 32000.0, "upper": 33500.0}}}
-    monkeypatch.setattr(RB, "_T5_NOISE_FLOOR", 0.05)
+    monkeypatch.setattr(RB, "_TOLERANCE_OVERRIDES",
+                        {"T5": {"source": "noise_floor_2x", "tolerance": 0.10}})
     near = RB._rerun_status({"relative_error": 0.49}, study)
     assert near["details"][0]["tolerance_source"] == "noise_floor_2x"
     assert near["details"][0]["tolerance"] == pytest.approx(0.10)
@@ -241,15 +246,69 @@ def test_noise_gate_floor_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
                         lambda: tmp_path / "d_set.json")
     monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
     gate = tmp_path / "noise_gate.json"
-    gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
-                                "d_set_sha256": "dsha",
-                                "t5_noise_floor_rel": 0.04}))
-    monkeypatch.setattr(RB, "_T5_NOISE_FLOOR", None)
+    base = {"ok": True, "rules_sha256": "abc", "d_set_sha256": "dsha",
+            "schema": "simpraxis.rsi_s2h.noise_gate.v2",
+            "runs": 10, "min_runs": 10,
+            "generated_at_utc": "2026-12-03T00:00:00Z"}
+    gate.write_text(json.dumps({**base, "tolerance_overrides": {
+        "T5": {"source": "noise_floor_2x", "tolerance": 0.08}}}))
+    monkeypatch.setattr(RB, "_TOLERANCE_OVERRIDES", {})
     RB._require_noise_gate({"rules_sha256": "abc"})
-    assert RB._T5_NOISE_FLOOR == pytest.approx(0.04)
-    gate.write_text(json.dumps({"ok": True, "rules_sha256": "abc",
-                                "d_set_sha256": "dsha",
-                                "t5_noise_floor_rel": 0.6}))
+    assert RB._TOLERANCE_OVERRIDES["T5"]["tolerance"] == pytest.approx(0.08)
+    gate.write_text(json.dumps({**base, "tolerance_overrides": {
+        "T5": {"source": "noise_floor_2x", "tolerance": 1.2}}}))
     with pytest.raises(SystemExit):
         RB._require_noise_gate({"rules_sha256": "abc"})
+
+
+def test_noise_gate_zero_deviation_and_zero_baseline(tmp_path, monkeypatch):
+    """零偏差=完美稳定（通过，不得记 None 假拒）；零基值=显式 error。"""
+    from scripts.track.r2p import noise_gate as NG
+
+    dset = {"items": [{"id": "D'1", "variant": "T1",
+                       "study_file": "s1.json"}]}
+    good = {"variant": "T1", "measurements": {
+        "throughput_ratio_het_over_hom": {"ratio": 0.78, "lower": 0.72,
+                                          "upper": 0.84}}}
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
+                        lambda: tmp_path / "d_set.json")
+    monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    def _fake_load(p):
+        s = str(p)
+        if s.endswith("d_set.json"):
+            return dset
+        if s.endswith("lock.json"):
+            return {"rules_sha256": "abc"}
+        return good
+
+    monkeypatch.setattr(RB, "_load", _fake_load)
+    rep = NG.measure(runs=10, study_fn=lambda _v: good["measurements"])
+    assert rep["tasks"][0]["margin"] >= NG.MIN_MARGIN
+    assert rep["ok"] is True
+    zero = {"variant": "T1", "measurements": {
+        "throughput_ratio_het_over_hom": {"ratio": 0.0, "lower": -0.1,
+                                          "upper": 0.1}}}
+    def _fake_load_zero(p):
+        s = str(p)
+        if s.endswith("d_set.json"):
+            return dset
+        if s.endswith("lock.json"):
+            return {"rules_sha256": "abc"}
+        return zero
+
+    monkeypatch.setattr(RB, "_load", _fake_load_zero)
+    rep2 = NG.measure(runs=10, study_fn=lambda _v: zero["measurements"])
+    assert rep2["tasks"][0].get("error") == "ZERO_BASELINE"
+    assert rep2["ok"] is False
+
+
+def test_normal_loop_records_host_rerun(tmp_roots):
+    study = json.loads((rp.rsi_s2h_calibration_evidence_dir() / "precheck"
+                        / ITEM["study_file"]).read_text(encoding="utf-8"))
+    RB.run_one(ITEM, repairs_allowed=0,
+               rerun_cache={ITEM["variant"]: study["measurements"]})
+    loop = json.loads((rp.rsi_s2h_baseline_evidence_dir() / ITEM["id"]
+                       / "loop_result.json").read_text(encoding="utf-8"))
+    assert loop["host_rerun"]["ok"] is True

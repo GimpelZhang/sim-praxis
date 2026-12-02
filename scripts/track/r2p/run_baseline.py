@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -58,7 +59,9 @@ def _write(p: Path, doc: dict) -> None:
                  encoding="utf-8")
 
 
-def _should_skip(root: Path) -> bool:
+def _should_skip(root: Path, *, force: bool = False) -> bool:
+    if force:
+        return False
     p = root / "loop_result.json"
     if not p.is_file():
         return False
@@ -223,20 +226,29 @@ def _require_noise_gate(lock_rep: dict) -> dict:
                                      "lock": lock_rep.get("rules_sha256")}))
     if gate.get("d_set_sha256") != _sha(rsi_s2h_baseline_prereg_path()):
         raise SystemExit(json.dumps({"refused": "NOISE_GATE_D_SET_CHANGED"}))
-    global _T5_NOISE_FLOOR
-    floor = gate.get("t5_noise_floor_rel")
-    if floor is not None:
-        floor = float(floor)
-        if not (0.0 < floor < _NOISE_FLOOR_CAP):
-            raise SystemExit(json.dumps({"refused": "T5_NOISE_FLOOR_UNANCHORABLE",
-                                         "floor": floor}))
-        _T5_NOISE_FLOOR = floor
+    if gate.get("schema") != "simpraxis.rsi_s2h.noise_gate.v2":
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_SCHEMA"}))
+    if int(gate.get("runs", 0)) < int(gate.get("min_runs", 10)):
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_RUNS_TOO_FEW",
+                                     "runs": gate.get("runs")}))
+    if not gate.get("generated_at_utc"):
+        raise SystemExit(json.dumps({"refused": "NOISE_GATE_NO_TIMESTAMP"}))
+    global _TOLERANCE_OVERRIDES
+    overrides = gate.get("tolerance_overrides") or {}
+    for variant, ov in overrides.items():
+        tol = float(ov.get("tolerance"))
+        if not (0.0 < tol < 2.0 * _NOISE_FLOOR_CAP):
+            raise SystemExit(json.dumps(
+                {"refused": "TOLERANCE_OVERRIDE_INVALID",
+                 "variant": variant, "tolerance": tol}))
+    _TOLERANCE_OVERRIDES = {k: dict(v) for k, v in overrides.items()}
     return gate
 
 
-def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
+def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict,
+            force: bool = False) -> dict:
     root = ensure_private_dir(rsi_s2h_baseline_evidence_dir() / item["id"], mode=0o700)
-    if _should_skip(root):
+    if _should_skip(root, force=force):
         return {"skip": "DONE"}
     study_path = rsi_s2h_calibration_evidence_dir() / "precheck" / item["study_file"]
     if not study_path.is_file():
@@ -339,7 +351,7 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
                  + (a["usage"].get("output_tokens", 0) or 0) for a in attempts)
     blocked_supplier = v is None
     loop = {"task_id": item["id"], "name": item["name"], "variant": item["variant"],
-            "egress": egress_path,
+            "egress": egress_path, "host_rerun": rerun_status,
             "state": ("BLOCKED_SUPPLIER" if blocked_supplier
                       else ("DONE" if v.accepted else "FAILED")),
             "supplier_stalls": stalls,
@@ -374,8 +386,9 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict) -> dict:
 
 
 _TOL_FALLBACK = 0.25
-#: D'5（T5）预授权：2×实测噪声底（design 2026-12-03；值来自 noise_gate.json）
-_T5_NOISE_FLOOR: "float | None" = None
+#: 逐任务复跑容差覆盖（design 2026-12-03 正式化）：{variant: {source, tolerance}}
+#: 来自 noise_gate.json 的 tolerance_overrides（噪声底规则，噪声底须 <50%）。
+_TOLERANCE_OVERRIDES: "dict[str, dict]" = {}
 _NOISE_FLOOR_CAP = 0.5
 
 
@@ -444,16 +457,18 @@ def _rerun_status(body: dict, study: "dict | None" = None) -> dict:
             diffs += 1
             continue
         rel = abs(b - a) / abs(a)
-        ci = _ci_for(v, m, path)
-        if ci is not None:
-            half = (float(ci["upper"]) - float(ci["lower"])) / 2.0
-            ref = float(ci.get("ratio", a)) if v == "T1" else a
-            tol, source = abs(2.0 * half / ref), "study_ci_x2"
-        elif v == "T5" and _T5_NOISE_FLOOR is not None:
-            # 预授权（design）：一致性检查分辨率 = 2×实测噪声底
-            tol, source = 2.0 * float(_T5_NOISE_FLOOR), "noise_floor_2x"
+        override = _TOLERANCE_OVERRIDES.get(v)
+        if override is not None:
+            # 噪声底规则（design 正式化）：一致性检查分辨率 = 2×实测噪声底
+            tol, source = float(override["tolerance"]), str(override["source"])
         else:
-            tol, source = _TOL_FALLBACK, "fallback_25pct"
+            ci = _ci_for(v, m, path)
+            if ci is not None:
+                half = (float(ci["upper"]) - float(ci["lower"])) / 2.0
+                ref = float(ci.get("ratio", a)) if v == "T1" else a
+                tol, source = abs(2.0 * half / ref), "study_ci_x2"
+            else:
+                tol, source = _TOL_FALLBACK, "fallback_25pct"
         ok = rel <= tol
         details.append({"key": name, "study": a, "rerun": b,
                         "rel_diff": round(rel, 6), "tolerance": round(tol, 6),
@@ -471,7 +486,26 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
     rep = LOCK.assert_before_paid_session()
-    _require_noise_gate(rep)
+    gate = _require_noise_gate(rep)
+    gate_path = rsi_s2h_baseline_evidence_dir() / _NOISE_GATE
+    head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    _write(rsi_s2h_baseline_evidence_dir() / "run_manifest.json", {
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git_head": head, "lock": rep,
+        "noise_gate": {
+            "path": str(gate_path), "sha256": _sha(gate_path),
+            "rules_sha256": gate.get("rules_sha256"),
+            "d_set_sha256": gate.get("d_set_sha256"),
+            "generated_at_utc": gate.get("generated_at_utc"),
+            "runs": gate.get("runs"), "min_margin": gate.get("min_margin"),
+            "tolerance_overrides": gate.get("tolerance_overrides"),
+            "tasks": [{k: t.get(k) for k in
+                       ("id", "key", "samples", "median3", "deviations",
+                        "tolerance", "tolerance_source", "max_deviation",
+                        "margin", "noise_floor_rel", "error")}
+                      for t in gate.get("tasks") or []]},
+    })
     dset = _load(rsi_s2h_baseline_prereg_path())
     items = dset["items"]
     if args.task:
@@ -481,7 +515,7 @@ def main(argv: "list[str] | None" = None) -> int:
     blocked = 0
     for item in items:
         out[item["id"]] = run_one(item, repairs_allowed=args.max_repairs,
-                                  rerun_cache=rerun_cache)
+                                  rerun_cache=rerun_cache, force=args.force)
         if out[item["id"]].get("state") == "BLOCKED_INSTRUMENT_HOST_RERUN":
             break       # 仪器故障（host 复跑未审计）：立即停基线，不烧后续会话
         if out[item["id"]].get("state") == "BLOCKED_SUPPLIER":
