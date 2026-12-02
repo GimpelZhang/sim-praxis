@@ -37,7 +37,7 @@ def _key_value(m: dict, path: "tuple[str, ...]"):
 
 def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
     pre = rsi_s2h_calibration_evidence_dir() / "precheck"
-    d_path = rsi_s2h_baseline_prereg_path()
+    d_path = RB.rsi_s2h_baseline_prereg_path()
     dset = RB._load(d_path)
     item = next(i for i in dset["items"] if i["id"] == task_id)
     study_path = pre / item["study_file"]
