@@ -177,6 +177,9 @@ def test_noise_gate_refusals(tmp_path, monkeypatch):
     monkeypatch.setattr(RB, "rsi_s2h_baseline_evidence_dir", lambda: tmp_path)
     monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
                         lambda: tmp_path / "d_set.json")
+    monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_dir", lambda: tmp_path)
+    (tmp_path / "rules_bundle.json").write_text(json.dumps(
+        {"tolerance_overrides": {}}))
     monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
     lock = {"rules_sha256": "abc"}
     gate = tmp_path / "noise_gate.json"
