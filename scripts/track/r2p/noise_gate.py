@@ -101,10 +101,15 @@ def _evaluate(item: dict, study: dict, variant: str,
         "frozen": frozen, "samples": samples, "n_runs": len(samples),
         "median": round(med, 6), "bias_rel": round(bias, 6),
         "dispersion_mad_rel": round(disp, 6), "iqr_rel": round(iqr, 6),
+        # 评审 A：判据容差与有效容差分开记录（pass_noise_floor 时两者不同）
+        "tolerance_ci": round(tol, 6), "tolerance_ci_source": source,
+        "fp_rate_single_ci": round(fp_single, 4),
+        "fp_rate_triples_ci": round(fp_triples, 4),
+        "max_median3_dev": round(max_dev, 6),
         "tolerance": round(tol, 6), "tolerance_source": source,
         "fp_rate_single": round(fp_single, 4),
         "fp_rate_triples": round(fp_triples, 4),
-        "max_median3_dev": round(max_dev, 6), "margin": round(margin, 3),
+        "margin": round(margin, 3),
         "same_side": same_side, "sign_p": rec_sign,
         "bias_driven": bias_driven,
         "noise_floor_rel": round(floor, 6),
@@ -117,8 +122,14 @@ def _evaluate(item: dict, study: dict, variant: str,
         rec["decision"] = "pass"
     elif floor < NOISE_FLOOR_CAP and 2.0 * floor >= max_dev:
         rec["decision"] = "pass_noise_floor"
-        rec["tolerance"] = round(2.0 * floor, 6)
+        rec["tolerance"] = round(2.0 * floor, 6)   # 有效容差
         rec["tolerance_source"] = "noise_floor_2x"
+        eff_tol = rec["tolerance"]
+        eff_devs = [abs(x - frozen) / abs(frozen) for x in samples]
+        eff_fp = sum(1 for d in eff_devs if d > eff_tol) / len(eff_devs)
+        eff_tfp = sum(1 for d in tdevs if d > eff_tol) / len(tdevs)
+        rec["fp_rate_single_effective"] = round(eff_fp, 4)
+        rec["fp_rate_triples_effective"] = round(eff_tfp, 4)
         rec["margin"] = round(rec["tolerance"] / max_dev, 3) if max_dev else 1e9
         override = {"source": "noise_floor_2x",
                     "tolerance": round(2.0 * floor, 6)}
@@ -178,11 +189,16 @@ def restamp(src: Path) -> dict:
     src = Path(src)
     raw = src.read_bytes()
     old = json.loads(raw.decode("utf-8"))
+    # 归档覆盖前的闸件，保住不可变链（评审 A）
+    arch = src.with_name(src.stem + "." + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                         + ".pre-restamp.json")
+    arch.write_bytes(raw)
     samples_by_id = {t["id"]: [float(x) for x in t.get("samples") or []]
                      for t in old.get("tasks") or []}
     rep = _evaluate_all(samples_by_id)
     rep["restamp"] = {
-        "source_path": str(src),
+        "source_path": str(arch),
+        "pre_restamp_original_path": str(src),
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "samples_reused": True,
         "at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
