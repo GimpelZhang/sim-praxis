@@ -76,22 +76,21 @@ def _nc(study: dict) -> dict:
     m = study["measurements"]
     v = study["variant"]
     if v == "T1":
-        r = m["throughput_ratio_het_over_hom"]
-        return {"verdict": "SUPPORTED", "ci": {"lower": r["lower"], "upper": r["upper"],
-                                               "level": r["level"],
-                                               "n_blocks": r["n_blocks"]},
-                "detail": NC_NOTE[v]}
+        # rev17（评审 D'3）：负控 CI 用**对照臂自身**（homogeneous throughput）的独立 CI，
+        # 不复用处理比值 CI（否则负控与主区间相同、无区分力）。
+        return {"verdict": "SUPPORTED",
+                "ci": S._ci(m["homogeneous"]["throughput"]), "detail": NC_NOTE[v]}
     if v == "T2":
-        r = m["recovery_overhead_ratio"]
+        # rev17：负控 CI 用干净批 throughput 的独立 CI。
         return {"verdict": "SUPPORTED" if m["other_instances_state_matches_clean"]
                 else "REFUTED",
-                "ci": {"lower": r["lower"], "upper": r["upper"], "level": r["level"],
-                       "n_blocks": r["n_blocks"]}, "detail": NC_NOTE[v]}
+                "ci": S._ci(m["clean"]["throughputs"]), "detail": NC_NOTE[v]}
     if v == "T3":
-        r = m["degradation_ratio_loaded_over_clean"]
-        return {"verdict": "SUPPORTED", "ci": {"lower": r["lower"], "upper": r["upper"],
-                                               "level": r["level"],
-                                               "n_blocks": r["n_blocks"]},
+        # rev17：负控 CI 用干净批 clean_ci（对照臂独立 CI）。
+        cc = m["clean_ci"]
+        return {"verdict": "SUPPORTED",
+                "ci": {"lower": cc["lower"], "upper": cc["upper"],
+                       "level": cc["level"], "n_blocks": cc["n_blocks"]},
                 "detail": NC_NOTE[v]}
     if v == "T4":
         ci = m["ratio_ci"]
@@ -132,18 +131,33 @@ def _judge_answer(item: dict, study: dict, claims: list, resp: dict
     return v, ev
 
 
-def _claim_verdict(variant: str, m: dict) -> str:
-    """claim 顶层判词由宿主真值派生（rev16，评审 B1/B2）。
+#: 效应题的方向与 CI 键（rev17：claim 判词由 CI 与假设侧派生）
+_EFFECT_CI = {"T1": ("throughput_ratio_het_over_hom", "<1"),
+              "T2": ("recovery_overhead_ratio", ">1"),
+              "T3": ("degradation_ratio_loaded_over_clean", "<1")}
 
-    T4 零效应题：study 自带 verdict（INCONCLUSIVE 合法，不得伪造 SUPPORTED）；
-    T5 负结果设计：within_band=false 即 claim 判 REFUTED（与 NC 同向）；
-    其余正结果任务：SUPPORTED。
+
+def _claim_verdict(variant: str, m: dict) -> str:
+    """claim 顶层判词由宿主真值派生（rev16 B1/B2；rev17 扩至 T1/T2/T3）。
+
+    T1/T2/T3：假设侧 SUPPORTED iff CI 完全落在假设侧；CI 完全落在反侧 → REFUTED；
+    CI 含 1 → INCONCLUSIVE（「不可区分」，不得宣称效应）。
+    T4 零效应题：study 自带 verdict；T5 负结果设计：within_band 决定。
     """
     if variant == "T4":
         return str(m.get("verdict") or "INCONCLUSIVE")
     if variant == "T5":
         return "SUPPORTED" if m.get("within_band") else "REFUTED"
-    return "SUPPORTED"
+    key, side = _EFFECT_CI[variant]
+    d = m[key]
+    lo, hi = float(d["lower"]), float(d["upper"])
+    if side == "<1":
+        if hi < 1.0:
+            return "SUPPORTED"
+        return "REFUTED" if lo > 1.0 else "INCONCLUSIVE"
+    if lo > 1.0:
+        return "SUPPORTED"
+    return "REFUTED" if hi < 1.0 else "INCONCLUSIVE"
 
 
 def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
@@ -170,14 +184,20 @@ def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
     # T4 的 INCONCLUSIVE 与零效应负控 REFUTED 指同一事实（无效应）；T1–T3 的正结果
     # claim 与「运行有效性」负控语义不同层，NC 失败由 EXPECTED_NC 在验收处 fail-closed。
     nc_verdict = str(_nc(study).get("verdict"))
+    # 分层语义（rev17）：NC 验运行有效性、claim 验效应；T1–T3 的效应不可区分
+    # （INCONCLUSIVE）与运行控制成立（SUPPORTED）可共存。
+    layered = (v in ("T1", "T2", "T3") and claim_verdict == "INCONCLUSIVE"
+               and nc_verdict == "SUPPORTED")
     consistent = (claim_verdict == nc_verdict
                   or (v == "T4" and claim_verdict == "INCONCLUSIVE"
-                      and nc_verdict == "REFUTED"))
+                      and nc_verdict == "REFUTED")
+                  or layered)
     if v in ("T4", "T5") and not consistent:
         raise ValueError(f"CLAIM_NC_MISMATCH:{v}:{claim_verdict}vs{nc_verdict}")
     return {"id": ROLES[v][0], "role": ROLES[v][0], "verdict": claim_verdict,
             "verdict_consistency": {"nc_verdict": nc_verdict,
-                                    "consistent": consistent},
+                                    "consistent": consistent,
+                                    "layers": "claim=effect, nc=run_validity"},
             "verdict_source": "host", "research_ok": True,
             "metric": S.VARIANT_TARGETS[v],
             "evidence": {"report_sha256": _sha(study_path), "study_key": item["name"],
@@ -472,6 +492,9 @@ def run_one(item: dict, *, repairs_allowed: int, rerun_cache: dict,
         "environment": _load(study_path)["environment"],
         "repro_commands": [f"python -m orchestrator.track.r2p_twin_study --variant {item['variant']}"],
         "negative_control": ev.get("negative_control"),
+        # rev17（评审 D'3）：评审 pack 带完整宿主 measurements（逐块原始数据），
+        # 不再只有 summary 的 ratio 字典。
+        "host_study": _load(study_path)["measurements"],
         "subquestions": ev.get("subquestions") or [],
         "boundaries": ev.get("boundaries") or "",
     })

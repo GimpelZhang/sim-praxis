@@ -319,6 +319,10 @@ def test_normal_loop_records_host_rerun(tmp_roots):
     loop = json.loads((rp.rsi_s2h_baseline_evidence_dir() / ITEM["id"]
                        / "loop_result.json").read_text(encoding="utf-8"))
     assert loop["host_rerun"]["ok"] is True
+    # rev17：评审 pack 带完整宿主 measurements（逐块原始数据）
+    ev = json.loads((rp.rsi_s2h_baseline_evidence_dir() / ITEM["id"]
+                     / "review_evidence.json").read_text(encoding="utf-8"))
+    assert "host_study" in ev and ev["host_study"] == study["measurements"]
 
 
 def _run_gate_decision(tmp_path, monkeypatch, samples):
@@ -571,7 +575,8 @@ def test_host_claim_verdict_from_truth(tmp_path):
     c4 = RB._host_claim({"id": "D'4", "name": "x", "variant": "T4"}, p4,
                         {"ok": True, "n_diffs": 0})
     assert c4["verdict"] == "INCONCLUSIVE"
-    assert c4["verdict_consistency"] == {"nc_verdict": "REFUTED", "consistent": True}
+    assert c4["verdict_consistency"]["nc_verdict"] == "REFUTED"
+    assert c4["verdict_consistency"]["consistent"] is True
 
     t5 = _study_for("T5", predicted=49545.6, actual=34843.7)
     p5 = tmp_path / "t5.json"
@@ -694,3 +699,36 @@ def test_actor_request_strips_verdict_consistency():
     req = RB._actor_request(ITEM, [claim])
     assert req["claims"][0]["verdict"] == "INCONCLUSIVE"
     assert "verdict_consistency" not in req["claims"][0]
+
+
+def test_claim_verdict_derived_for_effect_variants():
+    """rev17：T1/T2/T3 claim 判词由 CI 与假设侧派生（含 1 → INCONCLUSIVE）。"""
+    def ci(lo, hi):
+        return {"lower": lo, "upper": hi, "level": "0.95", "n_blocks": 10}
+    assert RB._claim_verdict("T1", {"throughput_ratio_het_over_hom": ci(0.70, 0.78)}) == "SUPPORTED"
+    assert RB._claim_verdict("T1", {"throughput_ratio_het_over_hom": ci(0.95, 1.05)}) == "INCONCLUSIVE"
+    assert RB._claim_verdict("T1", {"throughput_ratio_het_over_hom": ci(1.02, 1.10)}) == "REFUTED"
+    assert RB._claim_verdict("T2", {"recovery_overhead_ratio": ci(1.90, 1.95)}) == "SUPPORTED"
+    assert RB._claim_verdict("T2", {"recovery_overhead_ratio": ci(0.95, 1.02)}) == "INCONCLUSIVE"
+    assert RB._claim_verdict("T2", {"recovery_overhead_ratio": ci(0.80, 0.95)}) == "REFUTED"
+    # 现行 D'3 参照（0.9734, CI 含 1）必须判 INCONCLUSIVE
+    assert RB._claim_verdict("T3", {"degradation_ratio_loaded_over_clean":
+                                    ci(0.916229, 1.004408)}) == "INCONCLUSIVE"
+
+
+def test_nc_uses_control_arm_ci(tmp_path):
+    """rev17：T3 负控 CI 来自 clean_ci（对照臂独立 CI），不复用处理 CI；分层一致性成立。"""
+    study = {"variant": "T3", "measurements": {
+        "degradation_ratio_loaded_over_clean": {"ratio": 0.97, "lower": 0.92,
+                                                "upper": 1.00, "level": "0.95",
+                                                "n_blocks": 10},
+        "clean_ci": {"lower": 43085.0, "upper": 43742.0, "level": "0.95",
+                     "n_blocks": 10}}}
+    nc = RB._nc(study)
+    assert nc["ci"]["lower"] == 43085.0 and nc["ci"]["upper"] == 43742.0
+    p = tmp_path / "t3.json"
+    p.write_text(json.dumps(study), encoding="utf-8")
+    c = RB._host_claim({"id": "D'3", "name": "x", "variant": "T3"}, p,
+                       {"ok": True, "n_diffs": 0})
+    assert c["verdict"] == "INCONCLUSIVE"
+    assert c["verdict_consistency"]["consistent"] is True
