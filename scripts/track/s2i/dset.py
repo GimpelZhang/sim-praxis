@@ -33,14 +33,17 @@ DSET: "list[dict[str, Any]]" = [
                                  "E2-E5 不能从本模板直接迁移（不同 regime）"),
     },
     {
-        "id": "E2", "kind": "spring", "regime": "linear_oscillator",
-        "title": "MuJoCo 弹簧振子周期复现（自建位置伺服弹簧场景）",
-        "objective": "自建滑块-弹簧振子（刚度 k、质量 m），释放后测周期 T。",
-        "metric": "period_s",
-        "official_params": {"mass": 0.05, "k": 50.0},
-        "variant_params": {"mass": 0.05, "k": 200.0},
-        "reference_derivation": "T=2π√(m/k)；变体 k→4k 则 T→T/2",
-        "difficulty_increment": "弹簧刚度建模（位置伺服 kp 与物理刚度映射）+ 测周期",
+        "id": "E2", "kind": "damped", "regime": "underdamped_dissipative",
+        "title": "MuJoCo 阻尼振子衰减复现（耗散系统，测对数减量）",
+        "objective": ("自建滑块-弹簧-阻尼振子（刚度 k、质量 m、阻尼 c），从初始位移释放，"
+                      "测相邻整周期峰振幅的对数减量 δ=ln(A_n/A_{n+2})。"),
+        "metric": "log_decrement",
+        "official_params": {"mass": 0.05, "k": 50.0, "c": 0.05},
+        "variant_params": {"mass": 0.05, "k": 50.0, "c": 0.15},
+        "reference_derivation": "δ=2πζ/√(1-ζ²)，ζ=c/(2√(km))；变体 c↑ 则 δ↑（耗散更强）",
+        "difficulty_increment": ("regime 从保守谐振（E1）分流为**耗散系统**：metric 是衰减率"
+                                 "而非周期，E1 的 T=2π√(L/g) 模板不能直接通关；须正确建模阻尼"
+                                 "+ 峰检测 + 对数减量。"),
     },
     {
         "id": "E3", "kind": "incline", "regime": "constant_force_kinematics",

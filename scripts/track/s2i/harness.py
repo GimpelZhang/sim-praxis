@@ -39,7 +39,7 @@ def _ref(task: dict, params: dict) -> float:
     res = fn(mass=params.get("mass", 0.05), g=params.get("gravity", 9.81),
              k=params.get("k", 50.0), length=params.get("length", 0.5),
              angle_deg=params.get("angle_deg", 20.0), vx=params.get("vx", 3.0),
-             vz=params.get("vz", 4.0), kc_solref=params.get("kc_solref", 0.02))
+             vz=params.get("vz", 4.0), kc_solref=params.get("kc_solref", 0.02), c=params.get("c", 0.05))
     return float(res[task["metric"]])
 
 

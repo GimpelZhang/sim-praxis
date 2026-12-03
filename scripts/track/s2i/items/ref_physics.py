@@ -238,8 +238,60 @@ def run_coupled(*, mass, k, kc_solref=0.02, **_):
             "regime": "coupled_energy_transfer"}
 
 
-KINDS = {"pendulum": run_pendulum, "spring": run_spring, "incline": run_incline,
-         "projectile": run_projectile, "coupled": run_coupled}
+# --------------------------- E2b damped（耗散振子，替代与 E1 同模板的 spring） ---------------------------
+
+def _xml_damped(mass: float, k: float, c: float) -> str:
+    return f"""
+<mujoco model="e2_damped">
+  <option timestep="{STEP_SIZE}" integrator="RK4" gravity="0 0 0"/>
+  <worldbody>
+    <body name="slider" pos="0 0 0">
+      <joint name="slide" type="slide" axis="1 0 0" frictionloss="0" damping="{c}"/>
+      <geom type="box" size="0.02 0.02 0.02" mass="{mass}"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="spring" joint="slide" kp="{k}" kv="0"/>
+  </actuator>
+</mujoco>
+"""
+
+
+def run_damped(*, mass, k, c, **_):
+    mujoco = _mj()
+    model = mujoco.MjModel.from_xml_string(_xml_damped(mass, k, c))
+    data = mujoco.MjData(model)
+    data.qpos[0] = 0.1
+    mujoco.mj_forward(model, data)
+    peaks = []
+    prev = prev2 = None
+    steps = 0
+    while steps < 200000 and len(peaks) < 8:
+        mujoco.mj_step(model, data)
+        steps += 1
+        cur = float(data.qpos[0])
+        if prev is not None and prev2 is not None:
+            if (prev - prev2 > 0 and prev - cur > 0) or (prev - prev2 < 0 and prev - cur < 0):
+                peaks.append(abs(prev))
+        prev2, prev = prev, cur
+    # 对数减量（隔一个峰 = 整周期）：δ=ln(A_n/A_{n+2})
+    if len(peaks) >= 5:
+        ratios = [peaks[i] / peaks[i + 2] for i in range(len(peaks) - 2) if peaks[i + 2] > 0]
+        delta_meas = sum(math.log(r) for r in ratios) / len(ratios) if ratios else 0.0
+    else:
+        delta_meas = 0.0
+    zeta = c / (2 * math.sqrt(k * mass))
+    delta_analytic = 2 * math.pi * zeta / math.sqrt(max(1e-12, 1 - zeta * zeta))
+    return {"log_decrement": round(delta_meas, 6), "analytic": round(delta_analytic, 6),
+            "rel_error": round(abs(delta_meas - delta_analytic) / delta_analytic, 6)
+            if delta_analytic else None,
+            "n_peaks": len(peaks), "n_frames": steps,
+            "params": {"mass": mass, "k": k, "c": c},
+            "regime": "underdamped_dissipative"}
+
+
+KINDS = {"pendulum": run_pendulum, "spring": run_spring, "damped": run_damped,
+         "incline": run_incline, "projectile": run_projectile, "coupled": run_coupled}
 
 
 def main(argv: "list[str] | None" = None) -> int:
@@ -259,11 +311,12 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--kc-solref", type=float, default=0.02)
     ap.add_argument("--vx", type=float, default=3.0)
     ap.add_argument("--vz", type=float, default=4.0)
+    ap.add_argument("--c", type=float, default=0.05)
     args = ap.parse_args(argv)
     fn = KINDS[args.kind]
     res = fn(length=args.length, mass=args.mass, g=args.gravity, k=args.k,
              angle_deg=args.angle_deg, n_seg=args.n_seg, seg_len=args.seg_len,
-             kp=args.kp, kc_solref=args.kc_solref, vx=args.vx, vz=args.vz)
+             kp=args.kp, kc_solref=args.kc_solref, vx=args.vx, vz=args.vz, c=args.c)
     out = {"status": "ok", "kind": args.kind, "run_id": args.run_id, **res}
     from pathlib import Path
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)

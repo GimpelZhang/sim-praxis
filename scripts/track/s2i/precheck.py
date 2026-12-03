@@ -37,7 +37,8 @@ def _run(task: dict) -> dict:
     return fn(mass=kp.get("mass", 0.05), g=kp.get("gravity", 9.81),
               k=kp.get("k", 50.0), length=kp.get("length", 0.5),
               angle_deg=kp.get("angle_deg", 20.0), vx=kp.get("vx", 3.0),
-              vz=kp.get("vz", 4.0), kc_solref=kp.get("kc_solref", 0.02))
+              vz=kp.get("vz", 4.0), kc_solref=kp.get("kc_solref", 0.02),
+              c=kp.get("c", 0.05))
 
 
 def _metric(res: dict, task: dict) -> "float | None":

@@ -19,11 +19,12 @@ def test_dset_is_five_distinct_regimes():
 
 
 @pytest.mark.parametrize("kind,tol", [
-    ("pendulum", 0.01), ("spring", 0.01), ("incline", 0.01), ("projectile", 0.01),
+    ("pendulum", 0.01), ("spring", 0.01), ("damped", 0.01), ("incline", 0.01),
+    ("projectile", 0.01),
 ])
 def test_analytic_kinds_match(kind, tol):
     res = R.KINDS[kind](mass=0.05, g=9.81, k=50.0, length=0.5, angle_deg=20.0,
-                        vx=3.0, vz=4.0)
+                        vx=3.0, vz=4.0, c=0.05)
     assert res["rel_error"] is not None
     assert res["rel_error"] < tol, f"{kind} rel_error={res['rel_error']} >= {tol}"
 
