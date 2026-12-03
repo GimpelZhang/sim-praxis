@@ -142,9 +142,12 @@ def main(argv: "list[str] | None" = None) -> int:
     gate_paths = [p for p in gate_paths if p.is_file()]
     floors, refused = register(gate_paths=gate_paths, recal_paths=recal_paths)
     doc = {"schema": "simpraxis.rsi_s2h.noise_floors.v2",
-           "policy": ("total measurement noise = sqrt(max within-batch dispersion^2 + "
-                      "inter-batch drift^2)；sources=registered quiet batches；"
-                      "floor>=0.5 → BLOCKED"),
+           "policy": ("total measurement noise (variance components) = "
+                      "sqrt(mean_batch_dispersion^2 + variance_of_batch_medians)；"
+                      "disp unified to the judged quantity (run-to-run); per-sequence-only "
+                      "sources contribute median only；sources=registered quiet batches；"
+                      "resolution 2*floor>=0.5 → no anchoring (refused; design-ruled "
+                      "CI-channel tasks not counted red)"),
            "gate_sources": [str(p) for p in gate_paths],
            "recal_sources": [str(p) for p in recal_paths],
            "floors": floors, "refused": refused}
