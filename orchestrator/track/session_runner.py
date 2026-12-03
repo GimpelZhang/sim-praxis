@@ -182,12 +182,18 @@ class TrackContainer:
 class TrackSessionRunner:
     def __init__(self, *, container: TrackContainer, ledger: SessionLedger,
                  timeout_s: int = 3600, max_turns: int = 60,
-                 instructions: "Mapping[str, str] | None" = None) -> None:
+                 instructions: "Mapping[str, str] | None" = None,
+                 output_format: str = "text") -> None:
+        if output_format not in ("text", "stream-json"):
+            raise TrackSessionError("BAD_OUTPUT_FORMAT", output_format)
         self.container = container
         self.ledger = ledger
         self.timeout_s = int(timeout_s)
         self.max_turns = int(max_turns)
         self.instructions = dict(instructions or TOUCHPOINT_INSTRUCTIONS_TRACK)
+        # S2i 成本计量（A2）：``stream-json`` 让 result 事件携带 usage，SessionLedger
+        # 可记真实 tokens（text 模式无 usage → UNKNOWN）。默认 text 保持旧行为不变。
+        self.output_format = output_format
 
     @staticmethod
     def _parse_stream(stdout: str) -> "tuple[str, dict[str, Any]]":
@@ -241,9 +247,15 @@ class TrackSessionRunner:
         # 重开修复（2026-12-02）：stream-json/json 在当前 CLI+供应商组合下对
         # 长任务静默无产物（text 模式同一任务稳定成功）→ 改 text；此时无 usage
         # result 事件，SessionLedger 记 UNKNOWN（不补零），成本以 review 网关侧为准。
+        # S2i（A2，2026-12-03 design 裁）：内置 ``output_format`` 可切回 stream-json
+        # 以便 result 事件带 usage；`--verbose` 是 stream-json 的强制伴随旗标。
+        if self.output_format == "stream-json":
+            fmt_flags = ["--output-format", "stream-json", "--verbose"]
+        else:
+            fmt_flags = ["--output-format", "text"]
         argv = ["/opt/claude", "-p", brief,
                 "--model", os.environ.get("ANTHROPIC_MODEL", "deepseek-v4.1-flash"),
-                "--output-format", "text", "--max-turns", str(self.max_turns),
+                *fmt_flags, "--max-turns", str(self.max_turns),
                 "--allowedTools", "Bash,Read,Write,Edit",
                 "--permission-mode", "acceptEdits"]
         try:
