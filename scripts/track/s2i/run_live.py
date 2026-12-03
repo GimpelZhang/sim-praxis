@@ -34,6 +34,9 @@ from orchestrator.track.session_runner import (TrackContainer,  # noqa: E402
                                               TrackSessionRunner)
 from scripts.track.s2i import dset, eng_net, harness  # noqa: E402
 from scripts.track.s2i import lock_s2i as LOCK  # noqa: E402
+from orchestrator.track import s2i_admission as ADM  # noqa: E402
+
+REF_GEN = REPO / "scripts/track/s2i/items/ref_physics.py"
 
 STALL_RC = {124, 137, 143}
 MAX_REPAIRS = 2
@@ -110,6 +113,10 @@ def run_task(task: dict, *, dry_host: bool = False) -> dict:
     res = {"task": tid, "kind": task["kind"], "sessions": 0, "tokens": 0,
            "stalls": 0, "repairs": 0, "first_attempt_accepted": False,
            "accepted": False, "attempts": []}
+    # 准入项③ batch_id 修根：构造处断言（非法即 ValueError，绝不流到落盘）
+    res["batch_id"] = ADM.make_batch_id("s2i-baseline", tid)
+    # 准入项④ blocked 余量：批次按实呼+每轮 blocked 预留规划
+    res["blocked_reserved"] = ADM.plan_blocked_margin(8).blocked_reserved
     stalls = 0
     repairs = 0
     accepted = False
@@ -175,8 +182,18 @@ def run_task(task: dict, *, dry_host: bool = False) -> dict:
         res["state"] = res.get("state") or ("DONE" if accepted else "FAILED")
     finally:
         eng_net.stop_egress_isolation()
-    (root / "loop_result.json").write_text(
-        json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # 准入项②：参照件 stamp + 读验（生成器受保护）
+    ref_doc = ADM.stamp_reference({"task": tid, "metric": task["metric"],
+                                   "ref_official": harness._ref(task, task["official_params"]),
+                                   "ref_variant": harness._ref(task, task["variant_params"])},
+                                  generator_path=REF_GEN, params=task["official_params"])
+    (root / "ref_stamped.json").write_text(
+        json.dumps(ref_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    ADM.verify_reference_stamp(ref_doc, generator_path=REF_GEN)
+    # 准入项①：判据写盘守卫——loop_result 的判定值首次锚定，防重跑取优静默翻转
+    ADM.write_criteria_guarded(root / "loop_result.json", res,
+                               anchor_path=root / ".loop_anchor.json",
+                               anchored_keys=("accepted", "first_attempt_accepted", "state"))
     return res
 
 

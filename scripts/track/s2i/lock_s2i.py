@@ -31,7 +31,8 @@ from scripts.track.s2i.items import ref_physics as R  # noqa: E402
 SCHEMA_RULES = "simpraxis.rsi_s2i.baseline_rules.v1"
 SCHEMA_LOCK = "simpraxis.rsi_s2i.baseline_lock.v1"
 
-#: 冻结模块（相对仓库根；sha256 入证据）。仪器 + 隔离 + 准入 + 共享引擎。
+#: 冻结模块（相对仓库根；sha256 入证据）。仪器 + 隔离 + 准入 + 共享引擎 + 付费执行器
+#: + 判据函数（reviewer 两通道 2026-12-03 指出 rev1 漏了执行器/判据函数，rev2 补入）。
 FROZEN_MODULES = (
     "scripts/track/s2i/items/ref_physics.py",
     "scripts/track/s2i/dset.py",
@@ -39,11 +40,20 @@ FROZEN_MODULES = (
     "scripts/track/s2i/harness.py",
     "scripts/track/s2i/eng_net.py",
     "scripts/track/s2i/egress_filter_proxy.py",
+    "scripts/track/s2i/run_live.py",
+    "scripts/track/s2i/lock_s2i.py",
     "orchestrator/track/s2i_admission.py",
+    "orchestrator/track/r2_evidence.py",
     "orchestrator/track/engineering_loop.py",
     "orchestrator/track/session_runner.py",
     "orchestrator/track/acceptance.py",
     "orchestrator/track/touchpoints.py",
+)
+
+#: 四闸预检件（须 hash 绑进 rules_bundle 并在 verify 复算；两通道 rev1 指出未绑）。
+GATE_ARTIFACTS = (
+    "evidence/dprime/precheck.json",
+    "evidence/dprime/accept_dryrun.json",
 )
 
 
@@ -81,15 +91,31 @@ def _expected(task: dict, params: dict) -> float:
     return round(float(res[task["metric"]]), 6)
 
 
+def _data_path(rel: str) -> Path:
+    from orchestrator.common.runtime_paths import rsi_s2i_root
+    return rsi_s2i_root() / rel
+
+
+def _gate_artifact_shas() -> dict:
+    out = {}
+    for rel in GATE_ARTIFACTS:
+        p = _data_path(rel)
+        if p.is_file():
+            out[rel] = _sha_file(p)
+    return out
+
+
 def build(rev: int = 1) -> dict:
+    from orchestrator.track import s2i_admission as ADM
     base = rsi_s2i_baseline_prereg_dir()
+    gen = REPO / "scripts/track/s2i/items/ref_physics.py"
     # d_set（可见）
     d_doc = {"schema": "simpraxis.rsi_s2i.d_set.v1",
              "tasks": [{k: v for k, v in t.items()} for t in dset.DSET]}
     d_path = base / "d_set.json"
     d_path.write_text(json.dumps(d_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
                       encoding="utf-8")
-    # h_set（封存 0600）：变体参数 + 期望 metric
+    # h_set（封存 0600）：变体参数 + 期望 metric（stamp 生成器 + 写盘守卫锚定判据）
     h_doc = {"schema": "simpraxis.rsi_s2i.h_set.v1", "tasks": {}}
     for t in dset.DSET:
         h_doc["tasks"][t["id"]] = {
@@ -97,9 +123,15 @@ def build(rev: int = 1) -> dict:
             "expected_official": _expected(t, t["official_params"]),
             "expected_variant": _expected(t, t["variant_params"]),
         }
+    # 准入项②：参照件 stamp（生成器 sha + 参数 sha）
+    h_doc = ADM.stamp_reference(h_doc, generator_path=gen,
+                                params={"frozen_sha_of": "ref_physics.py",
+                                        "tasks": dset.DSET_IDS})
     h_path = base / "h_set.json"
-    h_path.write_text(json.dumps(h_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                      encoding="utf-8")
+    # 准入项①（H2）：判据写盘守卫——anchored_keys=["tasks"]，翻转即拒。
+    ADM.write_criteria_guarded(h_path, h_doc,
+                               anchor_path=base / ".criteria_anchor.json",
+                               anchored_keys=["tasks"])
     os.chmod(h_path, 0o600)
     d_set_sha = _sha_file(d_path)
     h_set_sha = _sha_file(h_path)
@@ -108,6 +140,7 @@ def build(rev: int = 1) -> dict:
         "schema": SCHEMA_RULES, "rev": rev, "frozen_at_utc": _now(),
         "d_set_sha256": d_set_sha, "h_set_sha256": h_set_sha, "h_set_count": len(dset.DSET),
         "frozen_module_anchors": _frozen_anchors(),
+        "gate_artifacts_sha256": _gate_artifact_shas(),
         "budget": {"hard_cap_gateway": 100, "session_cap": 260,
                    "task_caps": {1: 4, 2: 8, 3: 4, 4: 48, 5: 0, 6: 12, 7: 40}},
         "isolation": {
@@ -117,10 +150,14 @@ def build(rev: int = 1) -> dict:
                      "问答域=内核级白名单隔离。两域口径差异如实声明，判词 scope 据此窄化。"),
         },
         "admission_controls": {
-            "study_write_guard": "orchestrator/track/s2i_admission.write_criteria_guarded（判据翻转拒）",
-            "reference_generator_sha": "ref_physics.py sha 入 frozen_module_anchors（准入项②）",
-            "batch_id_rootfix": "s2i_admission.make_batch_id（构造处断言 [A-Za-z0-9_-]）",
-            "blocked_margin": "s2i_admission.plan_blocked_margin（13 行/轮预留）",
+            "study_write_guard": ("s2i_admission.write_criteria_guarded——已挂 lock_s2i.build "
+                                  "写 h_set（anchored_keys=['tasks']，翻转即拒）+ run_live 写 loop_result"),
+            "reference_generator_sha": ("s2i_admission.stamp_reference/verify_reference_stamp——已挂 "
+                                        "lock_s2i.build 给 h_set 盖生成器 sha + run_live 读验"),
+            "batch_id_rootfix": ("s2i_admission.make_batch_id——已挂 run_live 每任务 batch 标签"
+                                 "构造处断言 [A-Za-z0-9_-]"),
+            "blocked_margin": ("s2i_admission.plan_blocked_margin——已挂 run_live 批次预算规划"
+                               "（13 行/轮预留）"),
         },
         "stop_rules": [
             "供应商连 3 停滞 → BLOCKED_SUPPLIER",
@@ -131,7 +168,7 @@ def build(rev: int = 1) -> dict:
             "硬停：LOCK 终签后最后一次全量预检红项 → BLOCKED_INSTRUMENT 报用户",
         ],
         "headroom_rule": {
-            "order": ["D''<5/H''未封存/预检不全/仪器缺陷→BLOCKED",
+            "order": ["D''<5 / h_set 未封存 / 预检不全 / 仪器缺陷 → BLOCKED",
                       "首过率<1→HEADROOM(主指标=首过率)",
                       "全首过且(≥2可避免重试 或 ≥2成本>1.5×中位)→HEADROOM(主指标=成本)",
                       "否则 SATURATED_NO_HEADROOM"],
@@ -180,6 +217,31 @@ def verify() -> dict:
     # h_set 权限 0600
     if oct((base / "h_set.json").stat().st_mode & 0o777) != "0o600":
         problems.append("h_set 权限非 0600")
+    # 准入项②：h_set 生成器 stamp 复算
+    from orchestrator.track import s2i_admission as ADM
+    gen = REPO / "scripts/track/s2i/items/ref_physics.py"
+    try:
+        ADM.verify_reference_stamp(
+            json.loads((base / "h_set.json").read_text(encoding="utf-8")),
+            generator_path=gen)
+    except ADM.ReferenceStampError as exc:
+        problems.append(f"h_set 生成器 stamp 不符：{exc}")
+    # 准入项①：判据锚点与 h_set tasks 一致（防静默翻转）
+    anchor = base / ".criteria_anchor.json"
+    if not anchor.is_file():
+        problems.append("缺判据锚点 .criteria_anchor.json（写盘守卫未挂）")
+    else:
+        av = (json.loads(anchor.read_text(encoding="utf-8")).get("values") or {}).get("tasks")
+        hv = json.loads((base / "h_set.json").read_text(encoding="utf-8")).get("tasks")
+        if av != hv:
+            problems.append("判据锚点与 h_set tasks 不一致（真值翻转）")
+    # 四闸预检件 hash 绑定复算
+    for rel, want in (rules.get("gate_artifacts_sha256") or {}).items():
+        p = _data_path(rel)
+        if not p.is_file():
+            problems.append(f"闸件缺失：{rel}")
+        elif _sha_file(p) != want:
+            problems.append(f"闸件漂移：{rel}")
     # 签名：至少 executor + 绑定 rules_sha
     roles = {s.get("role") for s in lock.get("signatures") or []}
     if "executor" not in roles:

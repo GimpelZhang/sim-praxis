@@ -74,7 +74,8 @@ DSET: "list[dict[str, Any]]" = [
         "official_params": {"mass": 0.05, "k": 50.0, "kc_solref": 0.02},
         "variant_params": {"mass": 0.05, "k": 50.0, "kc_solref": 0.01},
         "reference_derivation": ("无简洁闭式；host 参照以受保护 ref_physics 实测比值，"
-                                 "actor 入口复跑须与之容差内一致；变体改耦合刚度改变比值"),
+                                 "actor 入口复跑须与之容差内一致；变体改耦合 solref（kc_solref）"
+                                 "改变能量传递比值"),
         "difficulty_increment": "二自由度耦合建模（equality connect 耦合）+ 能量传递测量——单振子模板不产生能量传递",
     },
 ]
