@@ -33,13 +33,20 @@ def test_register_combines_dispersion_and_drift(tmp_path, monkeypatch):
     floors, refused = RF.register(gate_paths=[g1, g2], recal_paths=[r1])
     assert list(floors) == ["T1"] and not refused
     rec = floors["T1"]
-    meds = [statistics.median([0.98, 1.00, 1.02, 0.99, 1.01]),
-            statistics.median([1.04, 1.06, 1.05, 1.03, 1.07]),
-            statistics.median([0.99, 1.01, 1.00, 1.02, 0.98])]
-    drift = (max(meds) - min(meds)) / statistics.median(meds)
-    assert rec["inter_batch_drift"] == round(drift, 6)
-    assert rec["rel"] == round(math.sqrt(rec["max_batch_dispersion"] ** 2
-                                         + drift ** 2), 6)
+    sets = [[0.98, 1.00, 1.02, 0.99, 1.01],
+            [1.04, 1.06, 1.05, 1.03, 1.07],
+            [0.99, 1.01, 1.00, 1.02, 0.98]]
+
+    def _mad_rel(xs):
+        med = statistics.median(xs)
+        return 1.4826 * statistics.median([abs(x - med) for x in xs]) / abs(med)
+
+    mean_d2 = sum(_mad_rel(x) ** 2 for x in sets) / len(sets)
+    var_m = statistics.pvariance([statistics.median(x) for x in sets])
+    assert rec["mean_batch_dispersion_sq"] == round(mean_d2, 8)
+    assert rec["variance_of_batch_medians"] == round(var_m, 8)
+    assert rec["rel"] == round(math.sqrt(mean_d2 + var_m), 6)
+    assert rec["resolution_2x"] == round(2 * math.sqrt(mean_d2 + var_m), 6)
     assert rec["source"] == "archive_total_noise"
     assert all(s.get("sha256") for s in rec["sources"])
 

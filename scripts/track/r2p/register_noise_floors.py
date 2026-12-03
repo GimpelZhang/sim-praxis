@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """R2' 噪声底登记：总量测噪声 = 批内离散 ⊕ 批间漂移（design 2026-12-03 裁）。
 
-- 来源：**已登记安静批**——有效的安静 gate 批（N=20，loadavg 留证）与安静重标定批
-  （N>=10，provenance host_condition=quiet）。批内离散 disp_b = 1.4826*MAD/|median|
-  （gate 批取构件已算值；重标定批由 samples 现算）。
-- 漂移 drift = (max_b median_b - min_b median_b) / median_b(median_b)（批中位散布）。
-- floor = sqrt(max_b(disp_b)^2 + drift^2)；floor>=0.5 → 拒绝登记（BLOCKED 报 design）。
-- 有效容差仍为 max(CI 容差, 2*floor)（只放宽不收窄）；本件随 LOCK 冻结。
+- **方差分量估计（design 2026-12-03 裁 b）**：floor^2 = mean_b(disp_b^2) + var_b(median_b)，
+  floor=sigma_total（总量测噪声标准差）。disp_b 统一到**判定量口径**（study 级比较键的
+  run-to-run 离散）；仅逐序列离散的源（如 reference_measurement 的单 study 逐序列 ratio）
+  不计 disp、只计 median。极差→σ 的放大与前版 max/range 的「来源越多越高」病灶已移除。
+- 来源：已登记安静批——有效安静 gate 批（N=20，loadavg 留证）与安静重标定批（N>=10，
+  host_condition=quiet）；interim 批次照 design (ii) 纳入（superseded-as-reference ≠
+  invalid-as-noise-source）。
+- 有效容差 = max(CI 容差, 2*floor)（只放宽不收窄）；**分辨率 2*floor >= 0.5 → 无锚定资格**
+  （拒登记；经 design 裁定走 CI 通道的任务不因拒登记计红）。本件随 LOCK 冻结。
 """
 from __future__ import annotations
 
@@ -56,6 +59,11 @@ def _recal_sources(path: Path) -> dict:
     if not samples:
         return {}
     med, disp = _disp(samples)
+    # 判定量口径（design 裁 b / 评审 B M-A）：reference_measurement 的 samples 是
+    # 单 study 的**逐序列** ratio（如 T4 seq1 冷启），不是 run-to-run 的判定量
+    # （ratio_median）离散——不计 disp，只把其 median 计入批中位。
+    if "reference_measurement_" in path.name:
+        disp = None
     return {pr["task_id"]: {"median": med, "disp": disp, "n": len(samples),
                             "source": str(path), "sha256": _sha(path)}}
 
@@ -83,20 +91,24 @@ def register(*, gate_paths: "list[Path]", recal_paths: "list[Path]"):
     floors, refused = {}, {}
     for tid, srcs in by_task.items():
         variant = vmap.get(tid, tid)   # 判件按 variant 键消费
-        disp_max = max(s["disp"] for s in srcs)
+        # design 2026-12-03 裁 (b)：方差分量估计——
+        # floor^2 = mean_b(disp_b^2) + var_b(median_b)；disp 统一到判定量口径
+        # （逐序列离散源如 reference_measurement 以 disp=None 标注，只贡献 median）。
+        disps = [s["disp"] for s in srcs if s.get("disp") is not None]
         meds = [s["median"] for s in srcs]
-        med_of_med = statistics.median(meds)
-        drift = (max(meds) - min(meds)) / abs(med_of_med) if med_of_med else float("inf")
-        floor = math.sqrt(disp_max ** 2 + drift ** 2)
+        mean_d2 = (sum(d * d for d in disps) / len(disps)) if disps else 0.0
+        var_m = statistics.pvariance(meds) if len(meds) > 1 else 0.0
+        floor = math.sqrt(mean_d2 + var_m)
         rec = {"rel": round(floor, 6), "task_id": tid,
                "source": "archive_total_noise",
-               "task_id": tid,
-               "formula": "sqrt(max_batch_dispersion^2 + inter_batch_drift^2)",
-               "max_batch_dispersion": round(disp_max, 6),
-               "inter_batch_drift": round(drift, 6),
+               "formula": "sqrt(mean_batch_dispersion^2 + variance_of_batch_medians)",
+               "mean_batch_dispersion_sq": round(mean_d2, 8),
+               "variance_of_batch_medians": round(var_m, 8),
+               "resolution_2x": round(2.0 * floor, 6),
                "sources": srcs}
         key = tid2var.get(tid, tid)
-        if floor >= FLOOR_CAP:
+        # 分辨率（2σ）超帽 → 无锚定资格（design 裁：T5 2σ≈0.66≥0.5 → 拒登记走 CI 通道）
+        if 2.0 * floor >= FLOOR_CAP:
             refused[key] = rec
         else:
             floors[key] = rec

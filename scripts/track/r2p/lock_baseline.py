@@ -119,13 +119,22 @@ NOISE_FLOOR_POLICY = {
                              "仅作描述性记录，不进 AND——max 随 N 只增不减（design 2026-12-03 裁）"),
         "improve_precision": "其余（提精度或 BLOCKED）",
     },
-    "noise_floor_rule": ("通用：一致性检查的合法分辨率=量的实测噪声底；有效容差 = "
+    "noise_floor_rule": ("通用：一致性检查的合法分辨率=量的**实测总噪声底**；有效容差 = "
                          "max(CI 容差, 2×登记噪声底)（只放宽不收窄，design 2026-12-03 收敛令）；"
-                         "登记噪声底取 noise_floors.json（随 LOCK 冻结），未登记者用闸批 dispersion；"
-                         "噪声底>=50% → 无锚定资格（BLOCKED 报 design）。"),
+                         "登记噪声底取 noise_floors.json（随 LOCK 冻结）。总量测噪声估计"
+                         "（rev16 终版，design 裁 b，方差分量）：floor^2 = mean_b(disp_b)^2 + "
+                         "var_b(median_b)，floor=sigma_total；disp_b 统一到**判定量口径**"
+                         "（study 级比较键的 run-to-run 离散；逐序列离散源不计 disp、只计 median）；"
+                         "来源=已登记安静批（有效安静 gate 批 + 安静重标定批，含 interim；"
+                         "superseded-as-reference ≠ invalid-as-noise-source；provenance 随 "
+                         "noise_floors.json）；未登记者用闸批 dispersion；**分辨率 2×floor>=50% → "
+                         "无锚定资格**（拒登记；经 design 裁定走 CI 容差通道的任务——当前 T5——"
+                         "不因拒登记计红）；margin 仅描述性，不参与 pass/fail（裁 X）。"),
     "recalibration": ("单侧系统偏置 → 重标定参照：新旧值都入账（旧件归档）、d_set study_sha 同步、"
                       "预注册记重定标条目；安静宿主同精度（REPS=10）测量；重标定不得翻转任务真值"
-                      "（D'4 零效应 CI 含 1 须保持）。"),
+                      "（D'4 零效应 CI 含 1 须保持）。注（rev16 尾债红旗）：该不变量目前仅在"
+                      "重标定路径强制；study CLI 无写盘守卫=已知静默翻转风险，见 prereg "
+                      "noise_recharacterization.tail_debt_red_flag（下战役准入项）。"),
     "forbidden": ("重跑到过；任意放宽容差（B4 已拒；本策略 noise_floor_rule 预授权的"
                   "登记噪声底调整除外）；调闸阈值（选项 4 已拒）。"),
 }
