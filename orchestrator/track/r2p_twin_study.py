@@ -33,6 +33,21 @@ from orchestrator.rsi_r1 import statistics as ST
 SCHEMA = "simpraxis.rsi_s2h.r2p_twin_study.v1"
 STEPS = 1200
 REPS = 10  # rev12（2026-12-03）：blocks 5→10（design 裁：提精度）
+#: rev16（design 2026-12-03 裁 B）：T2 故障恢复协议硬化——内部 blocks 10→20，
+#: 压低每 study 运行的采样噪声（D'3 rev12 提精度先例）；其余变体沿用 REPS。
+REPS_BY_VARIANT = {"T1": 20, "T2": 20}
+
+
+def reps_for(variant: str) -> int:
+    return int(REPS_BY_VARIANT.get(variant, REPS))
+
+#: rev16（design 2026-12-03 裁 Q1）：仪器足迹必须有界——mujoco 构造期默认
+#: OpenMP 线程数=nproc（实测 16），16 子进程并发即 256 线程、loadavg 峰值 100+。
+#: 所有 study/burner 子进程钉 1 线程，自负载上限=并发子进程数（实测 ≤16）。
+_THREAD_ENV = {**os.environ,
+               "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+               "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1",
+               "VECLIB_MAXIMUM_THREADS": "1"}
 
 VARIANT_TARGETS = {
     "T1": "负载不均下的吞吐损失与完成偏斜（同顶档 16 实例，混合步数预算）",
@@ -67,6 +82,7 @@ def _spawn(count: int, steps: int, *, seeds: "list[int] | None" = None) -> dict:
     try:
         t0 = time.perf_counter()
         procs = [subprocess.Popen([sys.executable, child, str(steps), str(s)],
+                                  env=_THREAD_ENV,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   text=True) for s in seeds]
         outs = [json.loads(p.communicate()[0]) for p in procs]
@@ -108,12 +124,14 @@ def _single(count: int = 1) -> float:
 # T1 负载不均
 # ---------------------------------------------------------------------------
 
-def run_hetero(*, tier: int = 16) -> dict:
+def run_hetero(*, tier: int = 16, reps: "int | None" = None) -> dict:
+    """rev16（design 2026-12-03 裁）：T1 内部 blocks 10→20（提精度，T2 先例）。"""
+    reps = int(reps or reps_for("T1"))
     heavy, light = tier // 2, tier - tier // 2
-    hom = [_spawn(tier, STEPS) for _ in range(REPS)]
+    hom = [_spawn(tier, STEPS) for _ in range(reps)]
     het_walls, het_through, skews = [], [], []
     het_instance_secs: "list[list[float]]" = []
-    for _ in range(REPS):
+    for _ in range(reps):
         # 混合步数：light 实例 600 步，heavy 实例 1200 步；同批并发
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
             fh.write(_CHILD)
@@ -121,9 +139,11 @@ def run_hetero(*, tier: int = 16) -> dict:
         try:
             t0 = time.perf_counter()
             procs = ([subprocess.Popen([sys.executable, child, str(STEPS), str(i)],
+                                       env=_THREAD_ENV,
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        text=True) for i in range(heavy)]
                      + [subprocess.Popen([sys.executable, child, str(STEPS // 2), str(100 + i)],
+                                        env=_THREAD_ENV,
                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                          text=True) for i in range(light)])
             outs = [json.loads(p.communicate()[0]) for p in procs]
@@ -155,7 +175,7 @@ def run_hetero(*, tier: int = 16) -> dict:
         "tail_latency": {"per_block_max_s": [max(x) for x in het_instance_secs],
                          "per_block_median_s": [round(statistics.median(x), 4)
                                                 for x in het_instance_secs]},
-        "ci_method": _ci_method(REPS),
+        "ci_method": _ci_method(reps),
     }
 
 
@@ -163,10 +183,12 @@ def run_hetero(*, tier: int = 16) -> dict:
 # T2 故障注入（kill + 重启）
 # ---------------------------------------------------------------------------
 
-def run_fault(*, tier: int = 8) -> dict:
-    """故障注入：批内 0 号实例在约 40% 时间点被 kill，随后**从零重启**补跑；
+def run_fault(*, tier: int = 8, reps: "int | None" = None) -> dict:
+    """故障注入：批内 0 号实例在启动后 0.03s（运行早期）被 kill，随后**从零重启**补跑；
     其余实例不受影响。恢复开销 = 故障批墙钟/干净批墙钟；一致性 = 其余实例哈希
-    与干净批逐一相同（故障实例从零重启，其哈希不与干净批比较）。"""
+    与干净批逐一相同（故障实例从零重启，其哈希不与干净批比较）。
+    rev16：内部 blocks 默认取 reps_for("T2")=20（协议硬化，design 裁 B）。"""
+    reps = int(reps or reps_for("T2"))
     def _batch(fault: bool) -> dict:
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
             fh.write(_CHILD)
@@ -174,6 +196,7 @@ def run_fault(*, tier: int = 8) -> dict:
         try:
             t0 = time.perf_counter()
             procs = [subprocess.Popen([sys.executable, child, str(STEPS), str(i)],
+                                      env=_THREAD_ENV,
                                       stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, text=True)
                      for i in range(tier)]
@@ -193,6 +216,7 @@ def run_fault(*, tier: int = 8) -> dict:
             if fault:
                 t1 = time.perf_counter()
                 p2 = subprocess.Popen([sys.executable, child, str(STEPS), "0"],
+                                          env=_THREAD_ENV,
                                       stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, text=True)
                 o2 = json.loads(p2.communicate()[0])
@@ -205,8 +229,8 @@ def run_fault(*, tier: int = 8) -> dict:
         return {"wall_s": round(wall, 3), "throughput": round(done / wall, 2),
                 "hashes": [o["hash"] for o in outs],
                 "restart_wall_s": round(restart_wall, 3) if restart_wall else None}
-    clean = [_batch(False) for _ in range(REPS)]
-    faulty = [_batch(True) for _ in range(REPS)]
+    clean = [_batch(False) for _ in range(reps)]
+    faulty = [_batch(True) for _ in range(reps)]
     others_match = all(
         c["hashes"][1:] == f["hashes"][1:] for c, f in zip(clean, faulty))
     return {
@@ -217,7 +241,7 @@ def run_fault(*, tier: int = 8) -> dict:
                           "restart": "从零重启（同 seed）补跑",
                           "steps_each": STEPS,
                           "injection_position": "每 block 的第 0 号实例"},
-        "ci_method": _ci_method(REPS),
+        "ci_method": _ci_method(reps),
         "clean": {"walls": [c["wall_s"] for c in clean],
                   "throughputs": [c["throughput"] for c in clean]},
         "faulty": {"walls": [f["wall_s"] for f in faulty],
@@ -246,6 +270,7 @@ def run_contention(*, tier: int = 8, burners: int = 8, dur: float = 30.0) -> dic
         fh.write(_BURN.format(dur=dur))
         burner = fh.name
     procs = [subprocess.Popen([sys.executable, burner],
+                              env=_THREAD_ENV,
                               stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) for _ in range(burners)]
     try:
@@ -277,10 +302,12 @@ def run_contention(*, tier: int = 8, burners: int = 8, dur: float = 30.0) -> dic
 # T4 冷启动偏差
 # ---------------------------------------------------------------------------
 
-def run_coldstart(*, tier: int = 16, sequences: int = 5, batches: int = 5) -> dict:
+def run_coldstart(*, tier: int = 16, sequences: int = 5, batches: int = 10) -> dict:
     """冷启动偏差：**每条独立序列**取 1 次首批 + 后续 (batches-1) 次稳态，
-    序列间给首/稳比值与 CI（n=sequences≥5）；CI 含 1 即判「不可区分」，
-    以 INCONCLUSIVE 如实报告，不得宣称冷启动效应存在。
+    序列间给首/稳比值与 CI（n=sequences≥5）；CI 含 1 即判「不可区分」
+    （INCONCLUSIVE），不含 1 则按方向给 SUPPORTED/REFUTED——两侧都如实注册，
+    不得据单次首批值宣称效应。rev16（design 2026-12-03 裁 B）：batches 5→10
+    硬化（线程帽后效应显形，旧 5 块 CI 宽 14.6 个点不足以注册真值）。
     """
     ratios, firsts, steadies = [], [], []
     for _ in range(sequences):
@@ -303,8 +330,9 @@ def run_coldstart(*, tier: int = 16, sequences: int = 5, batches: int = 5) -> di
         "ci_contains_1": ci_contains_1,
         "verdict": verdict,
         "ci_method": _ci_method(sequences),
-        "note": ("冷启动效应=首批吞吐低于稳态；CI 含 1 表示与批间噪声不可区分"
-                 "（INCONCLUSIVE），不得据单次首批值宣称效应"),
+        "note": ("冷启动效应=首批吞吐低于稳态；CI 含 1 → 与批间噪声不可区分"
+                 "（INCONCLUSIVE）；CI 不含 1 → 效应可检出（upper<1 为首批更低）。"
+                 "两侧均须如实注册，不得据单次首批值宣称效应"),
     }
 
 
@@ -340,20 +368,38 @@ def run_holdout(*, fit_tiers: "tuple[int, ...]" = (2, 4, 8), holdout: int = 16) 
     }
 
 
-def environment() -> dict:
+def environment(variant: "str | None" = None) -> dict:
     return {"python": platform.python_version(), "cpu": os.cpu_count(),
             "platform": platform.platform(), "engine": "mujoco",
-            "steps": STEPS, "reps": REPS}
+            "steps": STEPS,
+            "reps": (reps_for(variant) if variant else REPS)}
+
+
+#: 预热丢弃（design 2026-12-03 裁 Q3）：稳态量测类（T1/T2/T3/T5）先跑一个
+#: 同形批并丢弃，吸收解释器/库加载的首块冷启伪迹（实测 T2 clean 首块 0.72s vs
+#: 其余 0.36s）。T4 的冷启动偏差是**量测本体**，不预热。
+_WARMUP_TIER = {"T1": 16, "T2": 8, "T3": 8, "T5": 16}
+
+
+def _warmup(variant: str) -> None:
+    tier = _WARMUP_TIER.get(variant)
+    if not tier:
+        return
+    try:
+        _spawn(tier, STEPS)
+    except Exception:   # noqa: BLE001 - 预热失败不改变测量本身
+        pass
 
 
 def full_study(variant: str) -> dict:
     fn = {"T1": run_hetero, "T2": run_fault, "T3": run_contention,
           "T4": run_coldstart, "T5": run_holdout}[variant]
+    _warmup(variant)
     body = fn()
     return {"schema": SCHEMA, "variant": variant,
             "target": VARIANT_TARGETS[variant],
             "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "environment": environment(), "measurements": body}
+            "environment": environment(variant), "measurements": body}
 
 
 def main(argv: "list[str] | None" = None) -> int:

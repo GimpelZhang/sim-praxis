@@ -72,7 +72,16 @@ def main(argv: "list[str] | None" = None) -> int:
         detail = {"first_pass_rate": first_rate, "cost_median": med,
                   "cost_axis": "MEASURED" if cost_known else "UNKNOWN",
                   "avoidable_retries": retries, "cost_anomalies": anomalies,
-                  "review_fail": review_fail, "rows": rows}
+                  "review_fail": review_fail, "rows": rows,
+                  # rev16（评审 B M4）：轴级判词显式化——成本轴 UNKNOWN 时顶层 verdict
+                  # 只代表首过率轴（design 裁 e），不得被读成「成本轴也饱和」。
+                  "axis_verdicts": {
+                      "first_pass_rate": ("SATURATED" if first_rate >= 1.0
+                                          else "HEADROOM_AVAILABLE"),
+                      "cost": ("UNKNOWN" if not cost_known else
+                               ("HEADROOM_AVAILABLE"
+                                if (len(retries) >= 2 or len(anomalies) >= 2)
+                                else "SATURATED"))}}
         if not cost_known:
             detail["qualifiers"] = ["text 模式会话无 usage：成本轴 UNKNOWN，仅首过率轴可判"]
         if review_fail:

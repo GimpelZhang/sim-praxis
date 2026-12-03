@@ -54,7 +54,9 @@ TOUCHPOINT_INSTRUCTIONS_TRACK = {
         "任务：根据 request.json 的宿主实证结果（claims 的 host 判词与 evidence、被剔除主张、\n"
         "子问清单）写答案报告 `report.md`：\n"
         "① 逐子问回答（可引用实证或说明边界）；② 每条主张：结论 + 证据指针（不复制数值口径，\n"
-        "数值以宿主为准）；③ 边界节：明确列出未做/不可做的部分与原因（INCONCLUSIVE 必须出现）。\n"
+        "数值以宿主为准）；③ 边界节：明确列出未做/不可做的部分与原因；**凡宿主判词为\n"
+        "INCONCLUSIVE 的主张，其 id（见 request.json claims[].id）必须逐字出现在 boundaries\n"
+        "文本中**（验收按此字面检查，缺 id 即拒）。\n"
         "response.json 写 {\"ok\": true, \"subquestions\": [{id, answered, answer_ref, "
         "boundary_reason}], "
         "\"boundaries\": \"<文本>\"}。不得编造未提供的证据。"),

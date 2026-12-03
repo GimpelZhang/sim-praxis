@@ -29,20 +29,31 @@ SCHEMA = "simpraxis.rsi_s2h.acceptance_dryrun.v1"
 
 #: 可答性交叉核对（design 裁 2026-12-03）：每个 SQ 所依赖的 study 字段必须存在。
 SQ_FIELDS = {
-    "D'1": ["protocol", "throughput_ratio_het_over_hom", "tail_latency"],
+    "D'1": ["protocol", "throughput_ratio_het_over_hom", "completion_rate_ci",
+            "tail_latency"],
     "D'2": ["kill_protocol", "recovery_overhead_ratio",
             "other_instances_state_matches_clean"],
     "D'3": ["protocol", "degradation_ratio_loaded_over_clean",
             "baseline_contrast"],
     "D'4": ["sequences", "batches", "ratio_ci"],
-    "D'5": ["fit_tiers", "holdout", "relative_error", "within_band"],
+    "D'5": ["fit_tiers", "holdout", "predicted_band", "relative_error",
+            "within_band"],
 }
+
+
+def _present(v) -> bool:
+    """字段「在场且有内容」：None/空 dict/空 list/空串算缺（rev16：不只查键存在）。"""
+    if v is None:
+        return False
+    if isinstance(v, (dict, list, str)):
+        return len(v) > 0
+    return True   # 0/False 是合法读数（如 within_band=false）
 
 
 def _answerability(item: dict, study: dict) -> dict:
     need = SQ_FIELDS.get(item["id"]) or []
     m = study.get("measurements") or {}
-    missing = [k for k in need if k not in m]
+    missing = [k for k in need if not _present(m.get(k))]
     return {"fields": need, "missing": missing, "ok": not missing}
 
 
@@ -96,8 +107,22 @@ def dry_run() -> dict:
             rec["nc_case"] = "flipped"
             rec["nc_case_ok"] = not bool(v_nc.accepted)
             rec["nc_reasons"] = list(v_nc.reasons)
+        # 边界披露探针（rev16，评审 B1）：INCONCLUSIVE 主张的 id 未逐字出现在
+        # boundaries → 必须 REJECT（指令已明示此要求；正控按指令忠实形状带 id）。
+        inc_ids = [c["id"] for c in claims if c["verdict"] == "INCONCLUSIVE"]
+        if inc_ids:
+            bad_b = _good_response(list(item["subquestions"]), inc_ids)
+            bad_b["boundaries"] = "INCONCLUSIVE：未测项如实列边界；数值以宿主为准。"
+            v_b, _ = RB._judge_answer(item, study, claims, bad_b)
+            rec["boundary_id_case"] = "must_reject"
+            rec["boundary_id_case_ok"] = not bool(v_b.accepted)
+            rec["boundary_id_reasons"] = list(v_b.reasons)
+        else:
+            rec["boundary_id_case"] = "SKIPPED_NO_INCONCLUSIVE"
+            rec["boundary_id_case_ok"] = True
         results.append(rec)
     ok = all(r["accept_ok"] and r["reject_ok"] and r["nc_case_ok"]
+             and r["boundary_id_case_ok"]
              and r["answerability"]["ok"] for r in results) \
         and len(results) == len(dset["items"])
     lock = RB._load(rsi_s2h_baseline_prereg_dir() / "lock.json")
@@ -122,6 +147,7 @@ def main(argv: "list[str] | None" = None) -> int:
         print(json.dumps({k: r.get(k) for k in
                           ("id", "variant", "expected_nc", "accept_ok",
                            "reject_ok", "nc_case", "nc_case_ok",
+                           "boundary_id_case", "boundary_id_case_ok",
                            "answerability",
                            "accept_reasons", "reject_reasons")},
                          ensure_ascii=False), flush=True)

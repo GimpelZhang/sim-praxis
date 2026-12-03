@@ -135,36 +135,30 @@ def _evaluate(item: dict, study: dict, variant: str,
     rec["floor_source"] = floor_source
     eff_tol = max(tol, 2.0 * floor)   # 只放宽，不收窄（design 收敛令）
     rec["tolerance_effective_max"] = round(eff_tol, 6)
+    eff_fp = sum(1 for d in devs if d > eff_tol) / len(devs)
+    eff_tfp = sum(1 for d in tdevs if d > eff_tol) / len(tdevs)
+    rec["fp_rate_single_effective"] = round(eff_fp, 4)
+    rec["fp_rate_triples_effective"] = round(eff_tfp, 4)
     if bias_driven:
         rec["decision"] = "recalibrate"
-    elif eff_tol > tol + 1e-12 and floor < NOISE_FLOOR_CAP:
-        # 预登记噪声底高于 CI 容差 → 一致性检查分辨率=2×登记噪声底
+    elif (eff_tol > tol + 1e-12 and floor < NOISE_FLOOR_CAP
+          and eff_tfp <= ALPHA):
+        # 预登记噪声底高于 CI 容差 → 一致性检查分辨率=2×登记噪声底。
+        # rev16（design 2026-12-03 裁）：判定量=有效容差下的 FP≤α（裁 X 同款）；
+        # 「2×噪声底 ≥ max|median3 偏差|」（margin≥1）仅作描述性记录，不进 AND
+        # ——max 随 N 只增不减，拿它当 AND 永不收敛。
         rec["decision"] = "pass_noise_floor"
         rec["tolerance"] = round(eff_tol, 6)
         rec["tolerance_source"] = "noise_floor_2x"
-        eff_fp = sum(1 for d in devs if d > eff_tol) / len(devs)
-        eff_tfp = sum(1 for d in tdevs if d > eff_tol) / len(tdevs)
-        rec["fp_rate_single_effective"] = round(eff_fp, 4)
-        rec["fp_rate_triples_effective"] = round(eff_tfp, 4)
         rec["margin"] = round(eff_tol / max_dev, 3) if max_dev else 1e9
         override = {"source": "noise_floor_2x", "tolerance": round(eff_tol, 6)}
     elif fp_triples <= ALPHA:
         # 裁 X：FP 主判据；margin 仅描述（不再作为 AND 条件）
         rec["decision"] = "pass"
-    elif floor < NOISE_FLOOR_CAP and 2.0 * floor >= max_dev:
-        rec["decision"] = "pass_noise_floor"
-        rec["tolerance"] = round(2.0 * floor, 6)   # 有效容差
-        rec["tolerance_source"] = "noise_floor_2x"
-        eff_tol = rec["tolerance"]
-        eff_devs = [abs(x - frozen) / abs(frozen) for x in samples]
-        eff_fp = sum(1 for d in eff_devs if d > eff_tol) / len(eff_devs)
-        eff_tfp = sum(1 for d in tdevs if d > eff_tol) / len(tdevs)
-        rec["fp_rate_single_effective"] = round(eff_fp, 4)
-        rec["fp_rate_triples_effective"] = round(eff_tfp, 4)
-        rec["margin"] = round(rec["tolerance"] / max_dev, 3) if max_dev else 1e9
-        override = {"source": "noise_floor_2x",
-                    "tolerance": round(2.0 * floor, 6)}
     else:
+        # rev16（design 裁）：原第二 pass_noise_floor 分支以「2×噪声底 ≥ max|偏差|」
+        # 为 AND 且不查有效 FP——max 随 N 只增不减，此条件与裁 X 相抵；
+        # 统一由上面 fp 主判据分支裁决，其余一律 improve_precision（→ 闸 fail）。
         rec["decision"] = "improve_precision"
     rec.setdefault("fp_rate_single_effective", rec["fp_rate_single_ci"])
     rec.setdefault("fp_rate_triples_effective", rec["fp_rate_triples_ci"])
@@ -174,7 +168,12 @@ def _evaluate(item: dict, study: dict, variant: str,
 def _registered_floors() -> dict:
     path = rsi_s2h_baseline_prereg_dir() / "noise_floors.json"
     if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        # rev16：登记件为带 provenance 的文档（schema/policy/floors/refused），
+        # 判定只消费 variant→{rel,...} 的扁平映射；兼容旧扁平格式。
+        if isinstance(doc, dict) and isinstance(doc.get("floors"), dict):
+            return doc["floors"]
+        return doc
     return {}
 
 
@@ -212,18 +211,20 @@ def measure(*, runs: int = MIN_RUNS, study_fn=None) -> dict:
         raise SystemExit(json.dumps({"refused": "RUNS_TOO_FEW", "runs": runs}))
     dset = RB._load(RB.rsi_s2h_baseline_prereg_path())
     fn = study_fn or (lambda v: S.full_study(v)["measurements"])
-    samples_by_id = {}
+    samples_by_id, reps_by_id = {}, {}
     for item in dset["items"]:
         path = RB._COMPARE_KEY.get(item["variant"], ())
-        samples = []
+        samples, reps = [], None
         for _ in range(runs):
             m = fn(item["variant"])
+            if reps is None:   # rev16：内部 blocks 随变体不同（T2 硬化=20）
+                reps = int((m.get("ci_method") or {}).get("n_blocks") or S.REPS)
             if path:
                 v = _value(m, list(path))
                 samples.append(float(v) if v is not None else float("nan"))
         samples_by_id[item["id"]] = samples
-    return _evaluate_all(samples_by_id,
-                         {i: int(S.REPS) for i in samples_by_id})
+        reps_by_id[item["id"]] = int(reps or S.REPS)
+    return _evaluate_all(samples_by_id, reps_by_id)
 
 
 def restamp(src: Path) -> dict:

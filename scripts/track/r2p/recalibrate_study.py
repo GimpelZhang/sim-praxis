@@ -120,7 +120,9 @@ def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
         "schema": "simpraxis.rsi_s2h.recalibration.v1",
         "task_id": task_id, "variant": variant, "key": ".".join(path),
         "old_value": old_value, "new_value": med, "ci": ci,
-        "samples": vals, "runs": runs, "reps": S.REPS,
+        "samples": vals, "runs": runs,
+        "reps": int((new_measurements.get("ci_method") or {}).get("n_blocks")
+                    or S.REPS),
         "measured_at_utc": stamp, "host_condition": "quiet（无并发重任务）",
         "design_ruling": "2026-12-03 选项 2（单侧系统偏置触发；前置 D'4 零效应须保持）",
         "archived_old": str(archived),
@@ -128,7 +130,8 @@ def recalibrate(*, task_id: str, variant: str, runs: int = 10) -> dict:
     new_measurements["recalibration"] = provenance
     env = study.get("environment")
     if isinstance(env, dict):
-        env["reps"] = S.REPS   # 更正 study 级环境重复数（评审 B-3）
+        env["reps"] = int((new_measurements.get("ci_method") or {}).get("n_blocks")
+                          or S.REPS)   # 更正 study 级环境重复数（评审 B-3；rev16 随变体）
     study["measurements"] = new_measurements
     study["recalibrated_at_utc"] = stamp
     tmp = study_path.with_suffix(".json.tmp")

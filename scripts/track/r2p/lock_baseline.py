@@ -44,6 +44,7 @@ FROZEN_MODULES = (
     "scripts/track/r2p/run_baseline.py",
     "scripts/track/r2p/review_baseline.py",
     "scripts/track/r2p/analyze_headroom.py",
+    "scripts/track/r2p/register_noise_floors.py",
     "orchestrator/track/r2p_taskset.py",
     "orchestrator/track/touchpoints.py",
     "orchestrator/rsi_bridge/session_ledger.py",
@@ -109,11 +110,13 @@ NOISE_FLOOR_POLICY = {
              "dispersion=1.4826*MAD/|frozen|（另报 IQR）；预注册假阳性目标 alpha=0.05"
              "（C(N,3) 个 median-of-3 三元组越容差比例）。"),
     "decisions": {
-        "recalibrate": "单侧偏置主导（同侧且 |bias|>max(2*dispersion, tol/2)）→ 重标定参照",
+        "recalibrate": ("单侧偏置主导（全同侧且（符号检验 p=2·(1/2)^N<=0.01 或 "
+                        "|bias|>max(2*dispersion, tol/2)））→ 重标定参照"),
         "pass": "fp_triples<=alpha=0.05（主判据；margin=tol/max|median3-frozen| 仅安全性描述，不参与 pass/fail——design 裁 X）",
-        "pass_noise_floor": ("噪声底<50% 且 2×噪声底 >= max|偏差| → 该任务有效容差 = "
-                             "max(CI 容差, 2×登记噪声底)（tolerance_source=noise_floor_2x；"
-                             "只放宽不收窄）"),
+        "pass_noise_floor": ("噪声底<50% 且 有效容差 max(CI, 2×噪声底) 下 fp_triples<=alpha（裁 X 同款）"
+                             "→ 该任务有效容差 = max(CI 容差, 2×登记噪声底)（tolerance_source="
+                             "noise_floor_2x；只放宽不收窄）；margin（2×噪声底 vs max|median3 偏差），"
+                             "仅作描述性记录，不进 AND——max 随 N 只增不减（design 2026-12-03 裁）"),
         "improve_precision": "其余（提精度或 BLOCKED）",
     },
     "noise_floor_rule": ("通用：一致性检查的合法分辨率=量的实测噪声底；有效容差 = "
@@ -212,6 +215,10 @@ def build(*, rev: int = 1, root: "Path | None" = None) -> dict:
         "noise_floors": (json.loads(nf_path.read_text(encoding="utf-8"))
                          if (nf_path := (rroot / "noise_floors.json")).is_file()
                          else {}),
+        # rev16：失败触发的首次噪声重表征预注册（design 2026-12-03 裁 B/C 阶梯）
+        "noise_recharacterization": (json.loads(nr_path.read_text(encoding="utf-8"))
+                                     if (nr_path := (rroot / "noise_recharacterization.json")
+                                         ).is_file() else {}),
         "isolation": ISOLATION_REQUIRED, "budget": BUDGET,
         "review_instrument": REVIEW_INSTRUMENT,
         "required_roles": {k: list(v) for k, v in TS.ROLES.items()},

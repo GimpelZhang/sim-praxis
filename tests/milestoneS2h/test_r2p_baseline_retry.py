@@ -331,6 +331,8 @@ def _run_gate_decision(tmp_path, monkeypatch, samples):
     monkeypatch.setattr(RB, "rsi_s2h_baseline_prereg_path",
                         lambda: tmp_path / "d_set.json")
     monkeypatch.setattr(RB, "_sha", lambda _p: "dsha")
+    # rev16：隔离真实登记噪声底（否则会读活 prereg 的 noise_floors.json）
+    monkeypatch.setattr(NG, "_registered_floors", lambda: {})
 
     def _load(p):
         s = str(p)
@@ -488,7 +490,6 @@ def test_judge_answer_expected_nc_mapping():
     item4 = {"id": "D'4", "name": "x", "variant": "T4",
              "subquestions": ["SQ1", "SQ2", "SQ3"]}
     s4 = _study_for("T4")
-    claims = [RB._host_claim(item4, None, {"ok": True, "n_diffs": 0})] if False else None
     # 直接用 study 自产 claims（_host_claim 需要 study_path；这里构造等价 claim）
     claim = {"id": "coldstart_bias", "role": "coldstart_bias", "verdict": "SUPPORTED",
              "verdict_source": "host", "research_ok": True, "metric": "m",
@@ -551,10 +552,135 @@ def test_answerability_gate_flags_missing_fields():
     from scripts.track.r2p import acceptance_dryrun as AD
 
     item = {"id": "D'1"}
-    good = {"measurements": {"protocol": {}, "throughput_ratio_het_over_hom": {},
-                             "tail_latency": {}}}
+    good = {"measurements": {"protocol": {"tier": 8},
+                             "throughput_ratio_het_over_hom": {"ratio": 0.78},
+                             "completion_rate_ci": [0.75, 0.75],
+                             "tail_latency": {"max": 1.0}}}
     assert AD._answerability(item, good)["ok"] is True
     bad = {"measurements": {"protocol": {}}}
     r = AD._answerability(item, bad)
     assert r["ok"] is False
     assert "tail_latency" in r["missing"]
+
+
+def test_host_claim_verdict_from_truth(tmp_path):
+    """rev16（评审 B1/B2）：claim 判词由宿主真值派生，并与负控一致性互证。"""
+    t4 = _study_for("T4")
+    p4 = tmp_path / "t4.json"
+    p4.write_text(json.dumps(t4), encoding="utf-8")
+    c4 = RB._host_claim({"id": "D'4", "name": "x", "variant": "T4"}, p4,
+                        {"ok": True, "n_diffs": 0})
+    assert c4["verdict"] == "INCONCLUSIVE"
+    assert c4["verdict_consistency"] == {"nc_verdict": "REFUTED", "consistent": True}
+
+    t5 = _study_for("T5", predicted=49545.6, actual=34843.7)
+    p5 = tmp_path / "t5.json"
+    p5.write_text(json.dumps(t5), encoding="utf-8")
+    c5 = RB._host_claim({"id": "D'5", "name": "x", "variant": "T5"}, p5,
+                        {"ok": True, "n_diffs": 0})
+    assert c5["verdict"] == "REFUTED"
+    assert c5["verdict_consistency"]["consistent"] is True
+
+    t5_ok = _study_for("T5", within_band=True, predicted=49545.6, actual=34843.7)
+    p5b = tmp_path / "t5b.json"
+    p5b.write_text(json.dumps(t5_ok), encoding="utf-8")
+    c5b = RB._host_claim({"id": "D'5", "name": "x", "variant": "T5"}, p5b,
+                         {"ok": True, "n_diffs": 0})
+    assert c5b["verdict"] == "SUPPORTED"
+
+
+def test_boundary_requires_inconclusive_claim_id():
+    """rev16（评审 A#2/B1）：INCONCLUSIVE 主张 id 未逐字出现在 boundaries → 拒。"""
+    item = {"id": "D'4", "name": "x", "variant": "T4",
+            "subquestions": ["SQ1", "SQ2", "SQ3"]}
+    s4 = _study_for("T4")
+    claim = {"id": "coldstart_bias", "role": "coldstart_bias", "verdict": "INCONCLUSIVE",
+             "verdict_source": "host", "research_ok": True, "metric": "m",
+             "evidence": {"report_sha256": "x", "study_key": "k", "summary": {},
+                          "independent_rerun": {"ok": True, "n_diffs": 0}}}
+    subs = [{"id": s, "answered": True, "answer_ref": f"r#{s}"} for s in ("SQ1", "SQ2", "SQ3")]
+    v_ok, _ = RB._judge_answer(item, s4, [claim],
+                               {"subquestions": subs,
+                                "boundaries": "INCONCLUSIVE（coldstart_bias）：边界"})
+    assert v_ok.accepted is True
+    v_bad, _ = RB._judge_answer(item, s4, [claim],
+                                {"subquestions": subs,
+                                 "boundaries": "INCONCLUSIVE：边界"})
+    assert not v_bad.accepted and "BOUNDARY_MISSING" in v_bad.reasons
+
+
+def test_gate_pass_noise_floor_requires_effective_fp(tmp_path, monkeypatch):
+    """rev16（design 裁）：噪声底路径判定量=有效容差下 fp≤α；max_dev 仅描述。
+
+    构造：2×disp > CI 容差（进入噪声底路径），但 4 个远端样本让三元组 FP=34%>α
+    → 必须 improve_precision（旧代码只看 eff_tol>tol 会误授 pass_noise_floor）。
+    """
+    samples = [1.04, 1.04, 1.04, 0.96, 0.96, 0.96, 1.20, 1.20, 0.80, 0.80]
+    rep = _run_gate_decision(tmp_path, monkeypatch, samples)
+    rec = rep["tasks"][0]
+    assert rec["tolerance_effective_max"] > rec["tolerance_ci"]
+    assert rec["fp_rate_triples_effective"] > 0.05
+    assert rec["decision"] == "improve_precision" and rep["ok"] is False
+
+
+def test_t2_protocol_hardened_reps():
+    """rev16（design 裁 B）：T2 内部 blocks 10→20（D'3 提精度先例），其余不变。"""
+    from orchestrator.track import r2p_twin_study as S
+
+    assert S.reps_for("T2") == 20
+    assert S.reps_for("T1") == 20     # rev16：T1 blocks 10→20（design 裁）
+    assert S.reps_for("T3") == S.REPS == 10
+    assert S.environment("T2")["reps"] == 20
+    assert S.environment("T1")["reps"] == 20
+    assert S.environment()["reps"] == 10
+
+
+def test_analyze_headroom_cost_unknown_axis(tmp_path, monkeypatch):
+    """rev16（评审 B M4）：成本轴 UNKNOWN 时轴级判词显式，顶层判词仅首过率轴。"""
+    import scripts.track.r2p.analyze_headroom as AH
+
+    pre = tmp_path / "prereg"
+    ev = tmp_path / "ev"
+    pre.mkdir()
+    ev.mkdir()
+    items = [{"id": f"D'{i}"} for i in range(1, 6)]
+    (pre / "d_set.json").write_text(json.dumps({"items": items}), encoding="utf-8")
+    (pre / "h_set.json").write_text(json.dumps(
+        {"sealed": True, "items": [{"id": f"H'{i}"} for i in range(1, 6)]}),
+        encoding="utf-8")
+    for it in items:
+        root = ev / it["id"]
+        root.mkdir()
+        (root / "loop_result.json").write_text(json.dumps(
+            {"state": "DONE", "first_attempt_accepted": True, "sessions": 1,
+             "repairs": 0, "tokens": 0, "repair_failure_classes": [],
+             "acceptance": {"level": "A5"}}), encoding="utf-8")
+        (root / "review.json").write_text(json.dumps(
+            {"merged": {"verdict": "PASS"}}), encoding="utf-8")
+    monkeypatch.setattr(AH, "rsi_s2h_baseline_prereg_dir", lambda: pre)
+    monkeypatch.setattr(AH, "rsi_s2h_baseline_evidence_dir", lambda: ev)
+    monkeypatch.setattr(AH, "rsi_s2h_closeout_dir", lambda: tmp_path / "out")
+    out = tmp_path / "headroom.json"
+    assert AH.main(["--out", str(out)]) == 0
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert doc["verdict"] == "SATURATED_NO_HEADROOM"
+    assert doc["cost_axis"] == "UNKNOWN" and doc["cost_median"] is None
+    assert doc["axis_verdicts"] == {"first_pass_rate": "SATURATED", "cost": "UNKNOWN"}
+    assert doc["qualifiers"]
+
+
+def test_review_pack_top_level_env_and_repro():
+    """rev16（评审 A#1/B M3）：build_pack 顶层 environment/repro_commands 必须非空。"""
+    from scripts.track.r2p import review_baseline as RV
+
+    ev = {"environment": {"python": "3.10.12", "cpu": 32},
+          "repro_commands": ["python -m orchestrator.track.r2p_twin_study --variant T1"],
+          "role_evidence": [{"role": "load_imbalance_effect",
+                             "verdict": "SUPPORTED", "evidence": {}}]}
+    task = {"task_id": "D'1", "title": "twin_hetero_load"}
+    summary = {"deliverable": "答案报告", "acc_level": "A5"}
+    packs = RV._build_packs(task, summary, ev)
+    for ch, pack in packs.items():
+        assert pack["environment"] == ev["environment"], ch
+        assert pack["repro_commands"] == ev["repro_commands"], ch
+        assert "environment" not in pack["public_summary"]

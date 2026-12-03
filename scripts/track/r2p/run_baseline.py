@@ -132,11 +132,23 @@ def _judge_answer(item: dict, study: dict, claims: list, resp: dict
     return v, ev
 
 
+def _claim_verdict(variant: str, m: dict) -> str:
+    """claim 顶层判词由宿主真值派生（rev16，评审 B1/B2）。
+
+    T4 零效应题：study 自带 verdict（INCONCLUSIVE 合法，不得伪造 SUPPORTED）；
+    T5 负结果设计：within_band=false 即 claim 判 REFUTED（与 NC 同向）；
+    其余正结果任务：SUPPORTED。
+    """
+    if variant == "T4":
+        return str(m.get("verdict") or "INCONCLUSIVE")
+    if variant == "T5":
+        return "SUPPORTED" if m.get("within_band") else "REFUTED"
+    return "SUPPORTED"
+
+
 def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
-    m = _load(study_path)["measurements"]
-    # 一致性（评审 D'4）：若 study 自带 verdict，claim 顶层 verdict 必须一致
-    if m.get("verdict") is not None:  # pragma: no branch
-        pass
+    study = _load(study_path)
+    m = study["measurements"]
     v = item["variant"]
     if v == "T1":
         summary = {"throughput_median": m["heterogeneous"]["median"],
@@ -153,8 +165,19 @@ def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
         summary = {"predicted": m["predicted"], "actual": m["actual"],
                    "relative_error": m["relative_error"],
                    "within_band": m["within_band"]}
-    claim_verdict = str(m.get("verdict") or "SUPPORTED")
+    claim_verdict = _claim_verdict(v, m)
+    # 一致性记录（rev16，评审 B2）：claim 判词与同 study 负控判词同屏可读，必须解释得通。
+    # T4 的 INCONCLUSIVE 与零效应负控 REFUTED 指同一事实（无效应）；T1–T3 的正结果
+    # claim 与「运行有效性」负控语义不同层，NC 失败由 EXPECTED_NC 在验收处 fail-closed。
+    nc_verdict = str(_nc(study).get("verdict"))
+    consistent = (claim_verdict == nc_verdict
+                  or (v == "T4" and claim_verdict == "INCONCLUSIVE"
+                      and nc_verdict == "REFUTED"))
+    if v in ("T4", "T5") and not consistent:
+        raise ValueError(f"CLAIM_NC_MISMATCH:{v}:{claim_verdict}vs{nc_verdict}")
     return {"id": ROLES[v][0], "role": ROLES[v][0], "verdict": claim_verdict,
+            "verdict_consistency": {"nc_verdict": nc_verdict,
+                                    "consistent": consistent},
             "verdict_source": "host", "research_ok": True,
             "metric": S.VARIANT_TARGETS[v],
             "evidence": {"report_sha256": _sha(study_path), "study_key": item["name"],
@@ -309,7 +332,11 @@ def _require_acceptance_dryrun(lock_rep: dict) -> dict:
                                                rep.get("tasks") or []
                                                if not (t.get("accept_ok") and
                                                        t.get("reject_ok") and
-                                                       t.get("nc_case_ok"))]}))
+                                                       t.get("nc_case_ok") and
+                                                       t.get("boundary_id_case_ok",
+                                                             True) and
+                                                       (t.get("answerability")
+                                                        or {}).get("ok"))]}))
     if rep.get("rules_sha256") != lock_rep.get("rules_sha256"):
         raise SystemExit(json.dumps({"refused": "ACCEPTANCE_DRYRUN_STALE_LOCK"}))
     if rep.get("d_set_sha256") != _sha(rsi_s2h_baseline_prereg_path()):

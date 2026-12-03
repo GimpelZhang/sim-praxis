@@ -22,6 +22,21 @@ def _load(p: Path) -> dict:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def _build_packs(task: dict, summary: dict, ev: dict) -> dict:
+    """构造双通道 review pack（rev16：environment/repro 走 build_pack 顶层参数）。"""
+    return {ch: RT.build_pack(instance_id=f"{task['task_id']}-review", kind="question",
+                              channel=ch, task=task, public_summary=summary,
+                              evidence=ev,
+                              # 裁 (d)：repro/env 进 pack **顶层**参数（rev16 修复：
+                              # 原实现只塞 public_summary，顶层恒空——评审 A#1/B M3）
+                              environment=(ev.get("environment") or {}),
+                              repro_commands=(ev.get("repro_commands") or []),
+                              role_evidence={r.get("role"): {"verdict": r.get("verdict"),
+                                                             "evidence": r.get("evidence")}
+                                             for r in ev.get("role_evidence") or []})
+            for ch in RT.CHANNELS}
+
+
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="R2' 基线双审")
     ap.add_argument("--task", required=True)
@@ -38,17 +53,8 @@ def main(argv: "list[str] | None" = None) -> int:
                "audited_claims": [{k: c.get(k) for k in ("id", "role", "verdict")}
                                   for c in loop.get("claims") or []],
                "sessions": loop.get("sessions"), "repairs": loop.get("repairs"),
-               "tokens": loop.get("tokens"),
-               # 裁 (d)：repro/env 显式入 pack 顶层（评审「顶层为空」缺陷）
-               "environment": ev.get("environment"),
-               "repro_commands": ev.get("repro_commands")}
-    packs = {ch: RT.build_pack(instance_id=f"{args.task}-review", kind="question",
-                               channel=ch, task=task, public_summary=summary,
-                               evidence=ev,
-                               role_evidence={r.get("role"): {"verdict": r.get("verdict"),
-                                                              "evidence": r.get("evidence")}
-                                              for r in ev.get("role_evidence") or []})
-             for ch in RT.CHANNELS}
+               "tokens": loop.get("tokens")}
+    packs = _build_packs(task, summary, ev)
     if args.fake:
         chans = {ch: RT.run_channel(RT.fake_call_factory(packs[ch]), pack=packs[ch],
                                     channel=ch) for ch in RT.CHANNELS}
