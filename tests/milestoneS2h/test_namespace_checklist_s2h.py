@@ -15,10 +15,13 @@ def test_ledger_phase_and_caps():
     assert RSI_S2H_HARD_CAP == 92
     assert RSI_S2H_NAMESPACE.hard_cap == 92
     assert RSI_S2H_NAMESPACE.normal_budget == 92
-    # 计划 §5：0+8+8+10+2+24+8+32 = 92（阶段 0…5b）
+    # 计划 §5 原分配 0+8+8+10+2+24+8+32=92；2026-12-03 design 裁 task6 24→44
+    # （两级口径：战役硬帽 92 不变；任务级帽是硬帽内分配机制，调整走完整 LOCK 变更链，
+    # 带用量论证）。分配帽之和可超硬帽——全局 preflight 仍以 92 为界。
     assert dict(RSI_S2H_TASK_CAPS) == {1: 0, 2: 8, 3: 8, 4: 10,
-                                       5: 2, 6: 24, 7: 8, 8: 32}
-    assert sum(dict(RSI_S2H_TASK_CAPS).values()) == RSI_S2H_HARD_CAP
+                                       5: 2, 6: 44, 7: 8, 8: 32}
+    assert RSI_S2H_NAMESPACE.hard_cap == 92
+    assert all(v <= RSI_S2H_HARD_CAP for v in RSI_S2H_TASK_CAPS.values())
 
 
 def test_three_sealed_sets_include_2918():

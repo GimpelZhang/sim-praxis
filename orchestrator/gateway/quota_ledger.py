@@ -1397,8 +1397,10 @@ RSI_R2_NAMESPACE = _LedgerNamespace(
 
 #: RSI-S2h：S2 阶段收尾轮——Track 硬项战役 + R2' 更难域重开（2026-12-02，
 #: RSI_S2h_Plan_detailed.md §5）。与 S2e/S2f/S2g/R2 四本 Track 账**互不继承**：
-#: 新任务域、新 D' 集、新预注册、新预算、新停止条件；未用额度不挪用，
-#: 战役中不上调硬帽。段帽（网关 92 / 会话 210）见计划 §5：
+#: 新任务域、新 D' 集、新预注册、新预算、新停止条件；未用额度不挪用。
+#: 预算两级口径（2026-12-03 design 裁）：**战役硬帽（网关 92 / 会话 210）战役中
+#: 不上调**；**任务级分配帽是硬帽内的分配机制**，按需调整须走完整 LOCK 变更链
+#: （commit→rebuild→双通道→design 签），每次调整带用量论证入档。段帽见计划 §5：
 #: 阶段 0 0/2、T2-4 8/16、RoboCasa 8/16、IsaacLab 10/24、D'+预注册 2/4、
 #: R2' 基线 24/60、5b proposer 8/12、5b 确认 32/76。
 #: 会话面（SessionLedger，非本账）：210。
@@ -1411,7 +1413,9 @@ RSI_S2H_TASK_CAPS = types.MappingProxyType({
     3: 8,    # s2h_robocasa：阶段 2 T1-5 RoboCasa（安装攻关 + 任务 + 双审）
     4: 10,   # s2h_isaaclab：阶段 3 T1-6 IsaacLab（磁盘门后）
     5: 2,    # s2h_dprime：阶段 4 D' 集构造 + R2' 预注册（宿主侧为主）
-    6: 24,   # s2h_baseline：阶段 5 R2' 基线（5 项，沿 R2 轮 24/60 实测口径）
+    6: 44,   # s2h_baseline：阶段 5 R2' 基线（2026-12-03 design 裁 24→44：
+             # 24=rev14 双审 10+rev16 双审 10+rev15 相关 4，本轮 rev17 双审 10+一次复评余量 10；
+             # 全局 30→40/92 未触战役硬帽；每次调整带用量论证入档）
     7: 8,    # s2h_propose：阶段 5b proposer 预留（有余量才用）
     8: 32,   # s2h_confirm：阶段 5b 配对确认预留（有余量才用）
 })

@@ -70,11 +70,16 @@ BUDGET = {
         "3": {"name": "s2h_robocasa", "gateway": 8, "sessions": 16},
         "4": {"name": "s2h_isaaclab", "gateway": 10, "sessions": 24},
         "5": {"name": "s2h_dprime", "gateway": 2, "sessions": 4},
-        "6": {"name": "s2h_baseline", "gateway": 24, "sessions": 60},
+        "6": {"name": "s2h_baseline", "gateway": 44, "sessions": 60},
         "7": {"name": "s2h_propose", "gateway": 8, "sessions": 12},
         "8": {"name": "s2h_confirm", "gateway": 32, "sessions": 76},
     },
-    "raise_policy": "战役中不上调；未用额度不挪用；公共校准/LOCK/预检不摊入单任务",
+    "raise_policy": ("两级口径（2026-12-03 design 裁）：战役硬帽（网关 92 / 会话 210）"
+                     "战役中不上调；任务级分配帽是硬帽内的分配机制，按需调整须走完整 "
+                     "LOCK 变更链（commit→rebuild→双通道→design 签），每次调整带用量论证入档。"
+                     "未用额度不挪用；公共校准/LOCK/预检不摊入单任务。"
+                     "本次调整：task6 24→44（用量论证：24=rev14 双审 10+rev16 双审 10+"
+                     "rev15 相关 4；本轮 rev17 双审 10+复评余量 10；全局 30→40/92）。"),
 }
 
 HEADROOM_RULE = {
