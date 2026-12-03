@@ -1413,9 +1413,9 @@ RSI_S2H_TASK_CAPS = types.MappingProxyType({
     3: 8,    # s2h_robocasa：阶段 2 T1-5 RoboCasa（安装攻关 + 任务 + 双审）
     4: 10,   # s2h_isaaclab：阶段 3 T1-6 IsaacLab（磁盘门后）
     5: 2,    # s2h_dprime：阶段 4 D' 集构造 + R2' 预注册（宿主侧为主）
-    6: 44,   # s2h_baseline：阶段 5 R2' 基线（2026-12-03 design 裁 24→44：
-             # 24=rev14 双审 10+rev16 双审 10+rev15 相关 4，本轮 rev17 双审 10+一次复评余量 10；
-             # 全局 30→40/92 未触战役硬帽；每次调整带用量论证入档）
+    6: 44,   # s2h_baseline：阶段 5 R2' 基线（2026-12-03 design 裁 24→44）
+             # 当前全局实花 30/92；task6 已用 24、分配帽 44（+rev17 双审 10 +复评余量 10）；
+             # 全局预计 40/92。分配帽可超额认购：总花费由全局硬帽 92 经 preflight 强制。
     7: 8,    # s2h_propose：阶段 5b proposer 预留（有余量才用）
     8: 32,   # s2h_confirm：阶段 5b 配对确认预留（有余量才用）
 })
