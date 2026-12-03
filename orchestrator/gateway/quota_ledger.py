@@ -225,6 +225,13 @@ from orchestrator.common.runtime_paths import (
     rsi_s2h_gateway_state_path,
     rsi_s2h_ledger_path,
     rsi_s2h_quota_dir,
+    assert_rsi_s2i_roots_isolated,  # RSI-S2i：「做更多」工程搭建域重开 R2''（新账 2919）
+    rsi_s2i_approvals_dir,
+    rsi_s2i_counters_path,
+    rsi_s2i_gateway_state_dir,
+    rsi_s2i_gateway_state_path,
+    rsi_s2i_ledger_path,
+    rsi_s2i_quota_dir,
 )
 from orchestrator.common.validators import validate_batch_id
 from orchestrator.gateway.router import (
@@ -929,7 +936,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
                               LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
-                              LEDGER_RSI_R2, LEDGER_RSI_S2H)
+                              LEDGER_RSI_R2, LEDGER_RSI_S2H, LEDGER_RSI_S2I)
 
     def uses_batch_occupancy(self) -> bool:
         """blocked 行是否占批次（2.5 起签收口径：含 seq=null 行）。"""
@@ -940,7 +947,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
                               LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
-                              LEDGER_RSI_R2, LEDGER_RSI_S2H)
+                              LEDGER_RSI_R2, LEDGER_RSI_S2H, LEDGER_RSI_S2I)
 
     def in_sealed_set_for_read(self) -> bool:
         """读侧严格校验 + 放行开账 selfcheck 行（2.5/2.6/2.7 新账口径）。"""
@@ -951,7 +958,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R1N, LEDGER_RSI_S0,
                               LEDGER_RSI_S1, LEDGER_RSI_S2, LEDGER_RSI_S2B, LEDGER_RSI_S2C,
                               LEDGER_RSI_S2D, LEDGER_RSI_S2E, LEDGER_RSI_S2F, LEDGER_RSI_S2G,
-                              LEDGER_RSI_R2, LEDGER_RSI_S2H)
+                              LEDGER_RSI_R2, LEDGER_RSI_S2H, LEDGER_RSI_S2I)
 
 
 PHASE2_NAMESPACE = _LedgerNamespace(
@@ -1434,6 +1441,41 @@ RSI_S2H_NAMESPACE = _LedgerNamespace(
 )
 
 
+#: RSI-S2i：「做更多」工程搭建域重开 R2''（2026-12-03，RSI_S2i_Plan_detailed.md §5）。
+#: 与 S2h（2918）及 S2e/S2f/S2g/R2 四本 Track 账**互不继承**：新 D'' 集、新预注册、
+#: 新预算、新停止条件；未用额度不挪用。预算两级口径（沿 S2h rev18）：
+#: **战役硬帽（网关 100 / 会话 260）战役中不上调**；任务级分配帽是硬帽内的分配机制，
+#: 按 S2h 教训一次给余量（预算基线+一轮复评+blocked 余量），分配帽之和可超额认购，
+#: 总花费由全局硬帽 100 经 preflight 强制。计划 §5 段基线：阶段 0 2/4、D'' 4/8、
+#: LOCK 2/4、基线 40/120、判定 0/0、5b proposer 12/24、5b 确认 40/100。
+#: 会话面（SessionLedger，非本账）：260。
+LEDGER_RSI_S2I = 2919
+RSI_S2I_HARD_CAP = 100
+RSI_S2I_NORMAL_BUDGET = 100
+RSI_S2I_TASK_CAPS = types.MappingProxyType({
+    1: 4,    # s2i_prep：阶段 0 前置（成本计量验证实验小呼 + 准入四项；计划基线 2 +余量）
+    2: 8,    # s2i_dprime：阶段 1 D'' 集构造 + 四闸预检 + 预注册（宿主侧为主；基线 4 +复评余量）
+    3: 4,    # s2i_lock：阶段 2 R2''-BASELINE-LOCK（预注册 + 双通道评审；基线 2 +一次复评）
+    4: 48,   # s2i_baseline：阶段 3 基线（5 项×多会话 + 双审；计划基线 40 +一轮复评 +blocked 余量）
+    5: 0,    # s2i_judge：阶段 4 READINESS 机判（零 LLM，不给网关额度）
+    6: 12,   # s2i_propose：阶段 5b proposer 预留（有余量才用）
+    7: 40,   # s2i_confirm：阶段 5b 配对确认预留（有余量才用）
+})
+
+RSI_S2I_NAMESPACE = _LedgerNamespace(
+    phase=LEDGER_RSI_S2I,
+    quota_dir_fn=rsi_s2i_quota_dir,
+    ledger_path_fn=rsi_s2i_ledger_path,
+    counters_path_fn=rsi_s2i_counters_path,
+    approvals_dir_fn=rsi_s2i_approvals_dir,
+    pause_dir_fn=rsi_s2i_gateway_state_dir,
+    pause_path_fn=rsi_s2i_gateway_state_path,
+    task_caps=RSI_S2I_TASK_CAPS,
+    hard_cap=RSI_S2I_HARD_CAP,
+    normal_budget=RSI_S2I_NORMAL_BUDGET,
+)
+
+
 RSI_S2E_NAMESPACE = _LedgerNamespace(
     phase=LEDGER_RSI_S2E,
     quota_dir_fn=rsi_s2e_quota_dir,
@@ -1505,6 +1547,8 @@ def _assert_namespace_roots_isolated(ns: "_LedgerNamespace") -> None:
         assert_rsi_r2_roots_isolated()
     elif ns.phase == LEDGER_RSI_S2H:
         assert_rsi_s2h_roots_isolated()
+    elif ns.phase == LEDGER_RSI_S2I:
+        assert_rsi_s2i_roots_isolated()
     elif ns.phase == LEDGER_PHASE:
         # 历史 Phase 2 缺省命名空间自 2.5 起就不参与根隔离检查——此处显式列名，
         # 只为让「未知期号」fail-fast 能区分「已知但豁免」与「真未知」。
@@ -1847,6 +1891,11 @@ class QuotaLedger:
     def rsi_s2h(cls) -> "QuotaLedger":
         """RSI-S2h 账（2918；硬帽 92 网关实呼 + 210 会话面）。"""
         return cls(RSI_S2H_NAMESPACE)
+
+    @classmethod
+    def rsi_s2i(cls) -> "QuotaLedger":
+        """RSI-S2i 账（2919；硬帽 100 网关实呼 + 260 会话面）。"""
+        return cls(RSI_S2I_NAMESPACE)
 
     @classmethod
     def rsi_track(cls) -> "QuotaLedger":

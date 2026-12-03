@@ -3191,3 +3191,156 @@ def assert_rsi_s2h_roots_isolated() -> None:
         message=(f"RSI-S2h 根必须与封存期根及 R0…S2g/R2 族根互异且互不嵌套（解析后）："
                  f"rsi_s2h={rsi_s2h_root().resolve(strict=False)} "
                  f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
+
+
+# ---------------------------------------------------------------------------
+# RSI-S2i（2026-12-03）：S2 阶段第四域——「做更多」工程搭建域重开 R2''；
+# 命名空间 2919（RSI_S2i_Plan_detailed.md §3.0.3 / §5）。与 S2h（2918）及
+# S2e/S2f/S2g/R2 四本 Track 账**互不继承**：新 D'' 集、新预注册、新预算、
+# 新停止条件；未用额度不挪用。旧根一律只读（写前 fail-fast）。
+# 子目录：
+#   quota/{ledger.jsonl,counters.json,approvals/,gateway_state/} —— 网关面账
+#   prereg/{baseline,campaign} —— R2'' 两份 LOCK（与 S2h LOCK 根互异，旧件只读）
+#   evidence/{baseline,confirm,candidate,select,calibration} —— 证据根（沿 R2 形状）
+#   evidence/cost_metering/ —— 阶段 0.1 成本计量验证实验（方案 A/B 定案件）
+#   evidence/dprime/ —— 阶段 1 D'' 集 reference_derivation 与工程可验性预检
+#   sessions/   会话账（双面记账的会话面）
+#   studies/    宿主实证 study JSON（engineering-task 变体）
+#   briefs/ review/ closeout/
+# 注：计划 §3.1 D'' 五候选全部落在**已装平台**（MuJoCo/Gazebo/ManiSkill/
+# 软体 MjSpec；RoboCasa 仅资产门过后进候选项），资产墙不入本轮 D''。
+# ---------------------------------------------------------------------------
+
+_RSI_S2I_ROOT_ENV = "SIMPRAXIS_RSI_S2I_ROOT"
+
+_RSI_S2I_SUBDIRS = frozenset({
+    "quota", "quota/approvals", "quota/gateway_state",
+    "prereg", "prereg/baseline", "prereg/campaign",
+    "evidence", "evidence/baseline", "evidence/confirm", "evidence/candidate",
+    "evidence/select", "evidence/calibration",
+    "evidence/cost_metering", "evidence/dprime",
+    "sessions", "studies", "briefs", "review", "closeout",
+})
+
+
+def rsi_s2i_root() -> Path:
+    """RSI-S2i 根：显式 env 优先；否则 ``$DATA_ROOT/rsi_s2i``。"""
+    root = os.environ.get(_RSI_S2I_ROOT_ENV)
+    if root:
+        return Path(root)
+    return Path(DEFAULT_DATA_ROOT) / "rsi_s2i"
+
+
+def _s2i_dir(name: str) -> Path:
+    if name not in _RSI_S2I_SUBDIRS:
+        raise ValueError(f"未知 RSI-S2i 子目录：{name!r}")
+    return ensure_private_dir(rsi_s2i_root() / name)
+
+
+def rsi_s2i_quota_dir() -> Path:
+    return _s2i_dir("quota")
+
+
+def rsi_s2i_ledger_path() -> Path:
+    return rsi_s2i_quota_dir() / "ledger.jsonl"
+
+
+def rsi_s2i_counters_path() -> Path:
+    return rsi_s2i_quota_dir() / "counters.json"
+
+
+def rsi_s2i_approvals_dir() -> Path:
+    return _s2i_dir("quota/approvals")
+
+
+def rsi_s2i_gateway_state_dir() -> Path:
+    return _s2i_dir("quota/gateway_state")
+
+
+def rsi_s2i_gateway_state_path() -> Path:
+    return rsi_s2i_gateway_state_dir() / "gateway_state.json"
+
+
+def rsi_s2i_baseline_prereg_dir() -> Path:
+    return _s2i_dir("prereg/baseline")
+
+
+def rsi_s2i_campaign_prereg_dir() -> Path:
+    return _s2i_dir("prereg/campaign")
+
+
+def rsi_s2i_evidence_root() -> Path:
+    return _s2i_dir("evidence")
+
+
+def rsi_s2i_baseline_evidence_dir() -> Path:
+    return _s2i_dir("evidence/baseline")
+
+
+def rsi_s2i_confirm_evidence_dir() -> Path:
+    return _s2i_dir("evidence/confirm")
+
+
+def rsi_s2i_candidate_evidence_dir() -> Path:
+    return _s2i_dir("evidence/candidate")
+
+
+def rsi_s2i_select_evidence_dir() -> Path:
+    return _s2i_dir("evidence/select")
+
+
+def rsi_s2i_calibration_evidence_dir() -> Path:
+    return _s2i_dir("evidence/calibration")
+
+
+def rsi_s2i_cost_metering_dir() -> Path:
+    return _s2i_dir("evidence/cost_metering")
+
+
+def rsi_s2i_dprime_dir() -> Path:
+    return _s2i_dir("evidence/dprime")
+
+
+def rsi_s2i_sessions_dir() -> Path:
+    return _s2i_dir("sessions")
+
+
+def rsi_s2i_studies_dir() -> Path:
+    return _s2i_dir("studies")
+
+
+def rsi_s2i_briefs_dir() -> Path:
+    return _s2i_dir("briefs")
+
+
+def rsi_s2i_review_dir() -> Path:
+    return _s2i_dir("review")
+
+
+def rsi_s2i_closeout_dir() -> Path:
+    return _s2i_dir("closeout")
+
+
+def assert_rsi_s2i_roots_isolated() -> None:
+    """RSI-S2i 根与封存期根、R0…S2h 及 R2 族根互异且互不嵌套（写前 fail-fast）。"""
+    protected = rsi_r1n_protected_write_roots()
+    roots = dict(protected)
+    roots["rsi_r1n"] = rsi_r1n_root()
+    roots["rsi_s0"] = rsi_s0_root()
+    roots["rsi_s1"] = rsi_s1_root()
+    roots["rsi_s2"] = rsi_s2_root()
+    roots["rsi_s2b"] = rsi_s2b_root()
+    roots["rsi_s2c"] = rsi_s2c_root()
+    roots["rsi_s2d"] = rsi_s2d_root()
+    roots["rsi_s2e"] = rsi_s2e_root()
+    roots["rsi_s2f"] = rsi_s2f_root()
+    roots["rsi_s2g"] = rsi_s2g_root()
+    roots["rsi_r2"] = rsi_r2_root()
+    roots["rsi_s2h"] = rsi_s2h_root()
+    _assert_roots_isolated(
+        rsi_s2i_root(),
+        tuple(roots.values()),
+        label=_RSI_S2I_ROOT_ENV,
+        message=(f"RSI-S2i 根必须与封存期根及 R0…S2h/R2 族根互异且互不嵌套（解析后）："
+                 f"rsi_s2i={rsi_s2i_root().resolve(strict=False)} "
+                 f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
