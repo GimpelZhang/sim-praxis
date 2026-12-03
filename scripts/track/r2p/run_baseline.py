@@ -75,23 +75,27 @@ def _should_skip(root: Path, *, force: bool = False) -> bool:
 def _nc(study: dict) -> dict:
     m = study["measurements"]
     v = study["variant"]
+    def _control_verdict(ci: dict) -> str:
+        # rev17（评审 B R2）：T1/T3 的 NC 判词由对照臂 CI 派生（非退化且中位>0），
+        # 不再是名义 SUPPORTED；CI 若退化/非正 → REFUTED（运行控制失败）。
+        return ("SUPPORTED" if float(ci["upper"]) > float(ci["lower"])
+                and float(ci["lower"]) >= 0.0 else "REFUTED")
+
     if v == "T1":
         # rev17（评审 D'3）：负控 CI 用**对照臂自身**（homogeneous throughput）的独立 CI，
         # 不复用处理比值 CI（否则负控与主区间相同、无区分力）。
-        return {"verdict": "SUPPORTED",
-                "ci": S._ci(m["homogeneous"]["throughput"]), "detail": NC_NOTE[v]}
+        ci = S._ci(m["homogeneous"]["throughput"])
+        return {"verdict": _control_verdict(ci), "ci": ci, "detail": NC_NOTE[v]}
     if v == "T2":
         # rev17：负控 CI 用干净批 throughput 的独立 CI。
         return {"verdict": "SUPPORTED" if m["other_instances_state_matches_clean"]
                 else "REFUTED",
                 "ci": S._ci(m["clean"]["throughputs"]), "detail": NC_NOTE[v]}
     if v == "T3":
-        # rev17：负控 CI 用干净批 clean_ci（对照臂独立 CI）。
-        cc = m["clean_ci"]
-        return {"verdict": "SUPPORTED",
-                "ci": {"lower": cc["lower"], "upper": cc["upper"],
-                       "level": cc["level"], "n_blocks": cc["n_blocks"]},
-                "detail": NC_NOTE[v]}
+        # rev17：负控 CI 用干净批 clean_ci（对照臂独立 CI），判词由 CI 派生。
+        cc = {"lower": m["clean_ci"]["lower"], "upper": m["clean_ci"]["upper"],
+              "level": m["clean_ci"]["level"], "n_blocks": m["clean_ci"]["n_blocks"]}
+        return {"verdict": _control_verdict(cc), "ci": cc, "detail": NC_NOTE[v]}
     if v == "T4":
         ci = m["ratio_ci"]
         # 冷启动效应的负控=无效应（比值 CI 含 1）；SUPPORTED 仅当可区分。
@@ -184,10 +188,11 @@ def _host_claim(item: dict, study_path: Path, rerun: dict) -> dict:
     # T4 的 INCONCLUSIVE 与零效应负控 REFUTED 指同一事实（无效应）；T1–T3 的正结果
     # claim 与「运行有效性」负控语义不同层，NC 失败由 EXPECTED_NC 在验收处 fail-closed。
     nc_verdict = str(_nc(study).get("verdict"))
-    # 分层语义（rev17）：NC 验运行有效性、claim 验效应；T1–T3 的效应不可区分
-    # （INCONCLUSIVE）与运行控制成立（SUPPORTED）可共存。
-    layered = (v in ("T1", "T2", "T3") and claim_verdict == "INCONCLUSIVE"
-               and nc_verdict == "SUPPORTED")
+    # 分层语义（rev17）：NC 验运行有效性、claim 验效应。T1–T3 里运行控制成立
+    # （NC=SUPPORTED）与**任何** claim 判词（SUPPORTED/INCONCLUSIVE/REFUTED）相容；
+    # NC=REFUTED 时与 claim=REFUTED 相容（同向失败）。T4 零效应映射单独保留。
+    layered = (v in ("T1", "T2", "T3")
+               and ((nc_verdict == "SUPPORTED") or claim_verdict == nc_verdict))
     consistent = (claim_verdict == nc_verdict
                   or (v == "T4" and claim_verdict == "INCONCLUSIVE"
                       and nc_verdict == "REFUTED")

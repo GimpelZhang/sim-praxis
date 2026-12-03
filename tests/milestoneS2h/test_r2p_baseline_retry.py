@@ -726,9 +726,24 @@ def test_nc_uses_control_arm_ci(tmp_path):
                      "n_blocks": 10}}}
     nc = RB._nc(study)
     assert nc["ci"]["lower"] == 43085.0 and nc["ci"]["upper"] == 43742.0
+    assert nc["verdict"] == "SUPPORTED"   # 由对照臂非退化 CI 派生（rev17 R2）
+    deg = {"variant": "T3", "measurements": {
+        "degradation_ratio_loaded_over_clean": study["measurements"]["degradation_ratio_loaded_over_clean"],
+        "clean_ci": {"lower": 500.0, "upper": 500.0, "level": "0.95", "n_blocks": 10}}}
+    assert RB._nc(deg)["verdict"] == "REFUTED"   # 退化对照臂 → 运行控制失败
     p = tmp_path / "t3.json"
     p.write_text(json.dumps(study), encoding="utf-8")
     c = RB._host_claim({"id": "D'3", "name": "x", "variant": "T3"}, p,
                        {"ok": True, "n_diffs": 0})
     assert c["verdict"] == "INCONCLUSIVE"
     assert c["verdict_consistency"]["consistent"] is True
+    # R3：REFUTED claim 与 SUPPORTED 运行控制同样相容
+    ref = {"variant": "T3", "measurements": dict(study["measurements"])}
+    ref["measurements"]["degradation_ratio_loaded_over_clean"] = {
+        "ratio": 1.2, "lower": 1.1, "upper": 1.3, "level": "0.95", "n_blocks": 10}
+    p2 = tmp_path / "t3r.json"
+    p2.write_text(json.dumps(ref), encoding="utf-8")
+    c2 = RB._host_claim({"id": "D'3", "name": "x", "variant": "T3"}, p2,
+                        {"ok": True, "n_diffs": 0})
+    assert c2["verdict"] == "REFUTED"
+    assert c2["verdict_consistency"]["consistent"] is True
