@@ -302,12 +302,14 @@ def run_contention(*, tier: int = 8, burners: int = 8, dur: float = 30.0) -> dic
 # T4 冷启动偏差
 # ---------------------------------------------------------------------------
 
-def run_coldstart(*, tier: int = 16, sequences: int = 5, batches: int = 10) -> dict:
+def run_coldstart(*, tier: int = 16, sequences: int = 10, batches: int = 10) -> dict:
     """冷启动偏差：**每条独立序列**取 1 次首批 + 后续 (batches-1) 次稳态，
     序列间给首/稳比值与 CI（n=sequences≥5）；CI 含 1 即判「不可区分」
     （INCONCLUSIVE），不含 1 则按方向给 SUPPORTED/REFUTED——两侧都如实注册，
     不得据单次首批值宣称效应。rev16（design 2026-12-03 裁 B）：batches 5→10
     硬化（线程帽后效应显形，旧 5 块 CI 宽 14.6 个点不足以注册真值）。
+    rev16g（design 2026-12-03 最终精度循环）：sequences 5→10——n=5 的 CI 精度不足
+    是 D'4 闸 fp 超 α 的可分离因子；零效应判定（CI 含 1）须保持，翻转即停报。
     """
     ratios, firsts, steadies = [], [], []
     for _ in range(sequences):

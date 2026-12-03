@@ -684,3 +684,13 @@ def test_review_pack_top_level_env_and_repro():
         assert pack["environment"] == ev["environment"], ch
         assert pack["repro_commands"] == ev["repro_commands"], ch
         assert "environment" not in pack["public_summary"]
+
+
+def test_actor_request_strips_verdict_consistency():
+    """rev16（评审 B2）：verdict_consistency 为宿主侧审计字段，不得下发 actor。"""
+    claim = {"id": "coldstart_bias", "role": "coldstart_bias", "verdict": "INCONCLUSIVE",
+             "verdict_consistency": {"nc_verdict": "REFUTED", "consistent": True},
+             "verdict_source": "host", "metric": "m"}
+    req = RB._actor_request(ITEM, [claim])
+    assert req["claims"][0]["verdict"] == "INCONCLUSIVE"
+    assert "verdict_consistency" not in req["claims"][0]

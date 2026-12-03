@@ -199,7 +199,10 @@ def _actor_request(item: dict, claims: "list[dict] | None" = None) -> dict:
             # 维度相抵，会人工压低首过率造假余量）。response.json 形状由 INSTRUCTIONS.txt
             # （write_answer 触点）规定，信息面不减：host_study 全量、契约全文在触点。
             "instruction": "按 INSTRUCTIONS.txt 完成 report.md 与 response.json；逐子问 answered；未测项如实写边界。",
-            "claims": claims or [],
+            # rev16（评审 B2）：verdict_consistency 是宿主侧审计字段（claim↔NC 互证），
+            # 不随 actor-facing request 下发（否则 INCONCLUSIVE+REFUTED 并列无解释）。
+            "claims": [{k: v for k, v in c.items() if k != "verdict_consistency"}
+                       for c in (claims or [])],
             "rejected_claims": [],
             "subquestions": item["subquestions"],
             "required_roles": ROLES[item["variant"]]}

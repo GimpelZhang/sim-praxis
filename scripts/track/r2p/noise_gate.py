@@ -11,9 +11,11 @@
   * 判定（design 2026-12-03 裁 X）：**fp_triples ≤ alpha=0.05 是唯一 pass 主判据**，
     margin=tol/max|median3-frozen| 仅作安全性描述、不参与 pass/fail；单侧偏置
     （符号检验 p≤0.01 或幅度判据）→ `recalibrate`；FP 不达标且噪声底<50% 且
-    2×噪声底≥max|偏差| → `pass_noise_floor`（tolerance_source=noise_floor_2x，
-    逐任务进 LOCK）；否则 `improve_precision`。
-  * 容差公式本身不动（CI×2 / 25% 回落）；噪声底规则只替换**该任务**的复跑容差。
+    **有效容差 max(CI,2×噪声底) 下 fp_triples≤alpha** → `pass_noise_floor`
+    （tolerance_source=noise_floor_2x，逐任务进 LOCK；`2×噪声底≥max|偏差|` 仅为
+    描述性 margin，不进 AND——design 2026-12-03 裁）；否则 `improve_precision`。
+  * 容差公式本身不动（CI×2 / 25% 回落）；噪声底规则只替换**该任务**的复跑容差；
+    登记噪声底 = 总量测噪声 sqrt(max 批内离散² + 批间漂移²)（noise_floors.json）。
 """
 from __future__ import annotations
 

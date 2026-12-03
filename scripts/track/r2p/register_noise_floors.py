@@ -114,7 +114,12 @@ def main(argv: "list[str] | None" = None) -> int:
     gate_paths = [ev / "noise_gate.rev16_run3_try1.json",
                   ev / "noise_gate.rev16_run4_try1.json"]
     recal_paths = []
-    for p in sorted(ev.glob("recalibration_D'*.json")):
+    # rev16（design 2026-12-03 裁）：**superseded-as-reference ≠ invalid-as-noise-source**。
+    # interim 重标定批是合法安静测量，仍作为噪声观测纳入总量测噪声估计（保守方向）；
+    # superseded 仅指其不再充当参照。
+    cand = (sorted(ev.glob("recalibration_D'*.json"))
+            + sorted(ev.glob("reference_measurement_D'*.json")))
+    for p in cand:
         try:
             at = str((json.loads(p.read_text(encoding="utf-8")).get("provenance") or {})
                      .get("measured_at_utc") or "")
