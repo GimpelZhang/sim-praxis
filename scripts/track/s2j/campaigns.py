@@ -82,8 +82,8 @@ REASON_CODES: "dict[str, dict[str, str]]" = {
                            "detail": "确认计划未冻结即复跑"},
     "CONFIRM_METHOD_DRIFT": {"stage": "confirm", "category": "clarification",
                              "detail": "确认方法 sha 与冻结点不一致"},
-    "CONFIRM_RERUN_MISMATCH": {"stage": "confirm", "category": "avoidable",
-                               "detail": "宿主独立复跑与冻结结果不一致（actor 代码非确定性）"},
+    "CONFIRM_RERUN_MISMATCH": {"stage": "confirm", "category": "instrument",
+                               "detail": "宿主独立复跑与冻结结果不一致（宿主引擎/仪器侧）"},
     "CONFIRM_EVIDENCE_MISSING": {"stage": "confirm", "category": "instrument",
                                  "detail": "确认结果缺对比行/证据"},
     # ---- 隐藏变体（K7 之后、K8 之前）----
@@ -179,10 +179,11 @@ CAMPAIGNS: "list[dict[str, Any]]" = [
         "steps_per_second", "increase_gt", 1.0, "batch_size", [8, 16, 32],
         ["pickplace", "coffee"], 4, requires_platform="robocasa"),
     _proto(
-        "MS4", "isaac_arena", "IsaacLab-Arena 跨场景延迟对照战役",
-        "批量跑不同场景/种子的零动作 rollout，检验步进延迟在 δ 内跨场景不变"
-        "（equivalent）；入集前须过延迟噪声底表征（R-02）。",
-        "step_latency_ms", "equivalent", 20.0, "seed", [0, 1, 2],
+        "MS4", "isaac_arena", "IsaacLab-Arena 批量步数延迟战役",
+        "批量跑不同 num_steps（10/20/40）的零动作 rollout，检验步进 p50 延迟"
+        "在 δ 内不变（equivalent）；两个 scenario 标签共用同一 smoke 配置"
+        "（D-06：不作跨场景对照）；入集前须过延迟噪声底表征（R-02）。",
+        "step_latency_ms", "equivalent", 20.0, "num_steps", [10, 20, 40],
         ["cube_goal_pose", "stack"], 4, requires_platform="isaac_arena"),
     _proto(
         "MS5", "mujoco", "多规模孪生战役（尺度不变性）",

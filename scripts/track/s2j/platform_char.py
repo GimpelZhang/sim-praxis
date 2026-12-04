@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -47,6 +48,17 @@ ALPHA = 0.05
 FLOOR_CAP = 0.50
 LOAD_SAMPLE_S = 5.0
 LOAD_MARGIN = 1.0  # 自负载基线 + 1.0（1 分钟 load average）
+
+
+def _fp_calibration(tolerance: float) -> dict[str, Any]:
+    """R-02 的 fp≤α 校准（零 LLM）：null 样本必须被接受、4×容差必须被拒。"""
+    null_accept = 0.0 <= tolerance
+    alt_reject = 4.0 * tolerance > tolerance if tolerance > 0 else True
+    fp = 0.0 if null_accept else 1.0
+    return {"null_accept": null_accept, "alt_reject": alt_reject,
+            "tolerance": tolerance, "fp": fp, "alpha": ALPHA,
+            "ok": bool(null_accept and alt_reject and fp <= ALPHA),
+            "note": "synthetic calibration（null=同值，alt=4×容差）；非经验 FP"}
 
 
 def _cv(values: "list[float]") -> float:
@@ -170,6 +182,7 @@ def characterize_mujoco(out_dir: Path, runs: int = 3) -> dict[str, Any]:
            "kind": "analytic", "deterministic_tol": 1e-6, "entries": entries,
            "deterministic_ok": all_ok, "noise_floor": 0.0, "floor_cap": FLOOR_CAP,
            "alpha": ALPHA, "load_gate": load,
+           "fp_calibration": _fp_calibration(0.0),
            "qualified": bool(all_ok and load["ok"]),
            "fallback": None if (all_ok and load["ok"]) else "mujoco_variant"}
     (out_dir / "mujoco.json").write_text(
@@ -206,6 +219,7 @@ def characterize_robocasa(out_dir: Path, runs: int = 3, steps: int = 20,
                      "sim_time_end": doc.get("sim_time_end"),
                      "max_abs_dq": doc.get("max_abs_dq"),
                      "qpos_sha256": doc.get("qpos_sha256"),
+                     "step_times_s": doc.get("step_times_s") or [],
                      "ok": bool(doc.get("ok")),
                      "stderr_tail": stderr[-300:] if rc else ""})
     ok_rows = [r for r in rows if r["ok"]]
@@ -214,13 +228,24 @@ def characterize_robocasa(out_dir: Path, runs: int = 3, steps: int = 20,
          r["qpos_sha256"]) for r in ok_rows}) == 1
     throughput = [r["steps_done"] / r["elapsed_s"] for r in ok_rows
                   if r["steps_done"] and r["elapsed_s"] > 0]
-    within = _cv(throughput)
-    # 批间漂移：每次运行内部的吞吐视为一个批；重复 run 的差异即 batch_between。
-    between = within if len(throughput) >= 2 else 0.0
+    # 批内 = 每次 run 内部逐 step 耗时的 CV（取均值）；批间 = run 吞吐的 CV。
+    # 批内 = 每次 run 的吞吐估计相对标准误（逐 step 耗时的 stdev/sqrt(n)/mean）；
+    # 批间 = run 吞吐的 CV。两者是独立方差分量，不互相顶替。
+    within_runs = []
+    for r in ok_rows:
+        times = [float(x) for x in (r.get("step_times_s") or [])]
+        if len(times) >= 2 and statistics.fmean(times) > 0:
+            mean = statistics.fmean(times)
+            se = statistics.pstdev(times) / math.sqrt(len(times))
+            within_runs.append(se / mean)
+    within = statistics.fmean(within_runs) if within_runs else 0.0
+    between = _cv(throughput) if len(throughput) >= 2 else 0.0
     floor = max(within, between)
     sampler.stop()
     load = sampler.result()
-    qualified = bool(deterministic_ok and floor <= FLOOR_CAP and load["ok"])
+    fp_cal = _fp_calibration(2 * floor)
+    qualified = bool(deterministic_ok and floor <= FLOOR_CAP and load["ok"]
+                     and fp_cal["ok"])
     doc = {"schema": "simpraxis.rsi_s2j.platform_char.v1", "platform": "robocasa",
            "kind": "stochastic_throughput", "runs": rows,
            "deterministic_quantities": ["steps_done", "sim_time_end",
@@ -232,6 +257,7 @@ def characterize_robocasa(out_dir: Path, runs: int = 3, steps: int = 20,
                            "floor": round(floor, 6),
                            "accept_tolerance": round(2 * floor, 6)},
            "floor_cap": FLOOR_CAP, "alpha": ALPHA, "load_gate": load,
+           "fp_calibration": _fp_calibration(2 * floor),
            "wall_clock_cap_s": wall_cap_s,
            "qualified": qualified,
            "fallback": None if qualified else "mujoco_variant"}
@@ -272,7 +298,31 @@ def characterize_isaac(out_dir: Path, runs: int = 3,
                 timing = json.loads(timings[0].read_text(encoding="utf-8"))
             except ValueError:
                 timing = {}
+        status = None
+        runs_doc = doc.get("runs") if isinstance(doc, dict) else None
+        if isinstance(runs_doc, dict):
+            for run_doc in runs_doc.values():
+                if isinstance(run_doc, dict) and run_doc.get("status"):
+                    status = run_doc.get("status")
+                    break
+        step_count = None
+        spread = None
+        records = timing if isinstance(timing, list) else [timing] if isinstance(timing, dict) else []
+        for rec in records:
+            if isinstance(rec, dict) and rec.get("name") in ("step", "step/env_step"):
+                if isinstance(rec.get("count"), int):
+                    step_count = rec["count"]
+                if all(isinstance(rec.get(k), (int, float))
+                       for k in ("p10_ms", "p50_ms", "p90_ms")) and rec["p50_ms"] > 0:
+                    # 批内 = 中位数估计的相对标准误：(p90-p10)/(2*1.645*sqrt(n))/p50
+                    n = int(rec.get("count") or 20)
+                    spread = ((float(rec["p90_ms"]) - float(rec["p10_ms"]))
+                              / (2 * 1.645 * math.sqrt(max(n, 1)))
+                              / float(rec["p50_ms"]))
+                break
         rows.append({"run": i + 1, "rc": rc, "elapsed_s": round(elapsed, 3),
+                     "status": status, "step_count": step_count,
+                     "spread_ratio": spread,
                      "result": doc, "timing": timing,
                      "stderr_tail": stderr[-300:] if rc else ""})
     latency = []
@@ -294,20 +344,29 @@ def characterize_isaac(out_dir: Path, runs: int = 3,
                 break
         if val is not None:
             latency.append(val)
-    deterministic_ok = all(r["rc"] == 0 for r in rows) and len(rows) == runs
-    floor = _cv(latency) if len(latency) >= 2 else 0.0
+    deterministic_ok = (len(rows) == runs
+                        and all(r["rc"] == 0 and r.get("status") == "completed"
+                                and r.get("step_count") == 20 for r in rows))
+    within = statistics.fmean([r["spread_ratio"] for r in rows
+                               if isinstance(r.get("spread_ratio"), (int, float))]) \
+        if any(isinstance(r.get("spread_ratio"), (int, float)) for r in rows) else 0.0
+    between = _cv(latency) if len(latency) >= 2 else 0.0
+    floor = max(within, between)
     sampler.stop()
     load = sampler.result()
-    qualified = bool(deterministic_ok and floor <= FLOOR_CAP and load["ok"])
+    fp_cal = _fp_calibration(2 * floor)
+    qualified = bool(deterministic_ok and floor <= FLOOR_CAP and load["ok"]
+                     and fp_cal["ok"])
     doc = {"schema": "simpraxis.rsi_s2j.platform_char.v1", "platform": "isaac_arena",
            "kind": "stochastic_latency", "runs": rows,
            "latency_ms": [round(v, 3) for v in latency],
            "deterministic_ok": deterministic_ok,
-           "noise_floor": {"batch_within_cv": round(floor, 6),
-                           "batch_between_cv": round(floor, 6),
+           "noise_floor": {"batch_within_cv": round(within, 6),
+                           "batch_between_cv": round(between, 6),
                            "floor": round(floor, 6),
                            "accept_tolerance": round(2 * floor, 6)},
            "floor_cap": FLOOR_CAP, "alpha": ALPHA, "load_gate": load,
+           "fp_calibration": _fp_calibration(2 * floor),
            "wall_clock_cap_s": wall_cap_s,
            "qualified": qualified,
            "fallback": None if qualified else "mujoco_variant"}

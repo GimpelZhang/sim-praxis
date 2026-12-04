@@ -108,7 +108,8 @@ def _artifact_shas() -> dict:
 def visible_d_set() -> dict:
     return {
         "schema": "simpraxis.rsi_s2j.d_set.v1",
-        "scope": "多 Stage 战役域（触点级会话口径）",
+        "scope": ("R2''' 认知链多 Stage 战役（actor 执行 K1 计划/K4 分析/K8 提交"
+                  " + Gate 修复；K2/K3/K5/K6/K7 由宿主引擎与验证点执行）"),
         "stage_order": list(C.STAGE_ORDER),
         "campaigns": [
             {**{k: v for k, v in camp.items() if k != "hidden_variant"},
@@ -117,6 +118,16 @@ def visible_d_set() -> dict:
                               for key in C.STAGE_ORDER}}
             for camp in C.CAMPAIGNS
         ],
+        "deviations": {
+            "D-04": ("actor 只执行 K1 计划/K4 分析/K8 提交 + Gate 修复；"
+                     "K2/K3/K5/K6/K7 由宿主引擎与验证点执行。"
+                     "deviates from design K-touchpoint ruling, approved "
+                     "(design 2026-12-04)。判词 scope 为认知链口径。"),
+            "D-06": ("MS4 两个 scenario 标签共用同一 Isaac smoke 配置，"
+                     "scenario 标签不改变执行；真实批量轴是 num_steps"
+                     "（10/20/40，Hydra override）。MS4 为重复运行证据，"
+                     "不作跨场景对照。"),
+        },
         "reason_codes": {code: dict(meta) for code, meta in C.REASON_CODES.items()},
         "platform_gates": {k: dict(v) for k, v in C.PLATFORM_GATES.items()},
     }
@@ -161,7 +172,11 @@ def build(rev: int = 1) -> dict:
     h_sha = _sha_file(h_path)
     rules = {
         "schema": SCHEMA_RULES, "rev": rev, "frozen_at_utc": _now(),
-        "scope": "R2''' 多 Stage 战役域（触点级会话口径）",
+        "scope": ("R2''' 认知链多 Stage 战役（actor 执行 K1 计划/K4 分析/K8 提交"
+                  " + Gate 修复；K2/K3/K5/K6/K7 由宿主引擎与验证点执行）"),
+        "d04_scope_note": ("deviates from design K-touchpoint ruling, approved "
+                           "(design 2026-12-04)：机械执行阶段由宿主引擎承担，"
+                           "actor 只测量认知链 + Gate 打回循环"),
         "d_set_sha256": d_sha, "h_set_sha256": h_sha,
         "h_set_count": len(C.CAMPAIGNS),
         "frozen_module_anchors": _frozen_anchors(),
@@ -194,8 +209,29 @@ def build(rev: int = 1) -> dict:
                                          if v["stage"] == "confirm"]},
             "reject_cap_per_gate": 2,
         },
+        "deviations": {
+            "D-04": ("actor 只执行 K1 计划/K4 分析/K8 提交 + Gate 修复；"
+                     "K2/K3/K5/K6/K7 由宿主引擎与验证点执行。"
+                     "deviates from design K-touchpoint ruling, approved "
+                     "(design 2026-12-04)。判词 scope 为认知链口径。"),
+            "D-06": ("MS4 两个 scenario 标签共用同一 Isaac smoke 配置，"
+                     "scenario 标签不改变执行；真实批量轴是 num_steps"
+                     "（10/20/40，Hydra override）。MS4 为重复运行证据，"
+                     "不作跨场景对照。"),
+        },
         "reason_codes": {code: dict(meta) for code, meta in C.REASON_CODES.items()},
         "platform_gates": {k: dict(v) for k, v in C.PLATFORM_GATES.items()},
+        "limitations": [
+            "blocked_margin 记录在 loop_result（13 行/轮）但基线无网关审批调用，"
+            "未实际消费（AC-01 的台账层面已预留）",
+            "MS4 两个场景标签共用 Isaac smoke 配置；真正变化的轴是 num_steps"
+            "（10/20/40），由 --experiment_config 的 Hydra override 实现",
+            "阶段 verdict 件（K1_attemptN 等）为普通写盘；只有 loop_result 与 h_set"
+            "走过判据写盘守卫",
+            "fp≤α 为合成校准（null 同值接受、4×容差拒绝），非经验假阳性率",
+            "基线无网关调用：gateway 帽 40 预留给阶段 3 评审/5b；会话面由 "
+            "SessionLedger 硬帽 294 强制，gateway 帽不在本基线路径消费",
+        ],
         "stop_rules": [
             "每 Gate 打回帽 2；超帽=战役失败并记阶段首败点",
             "供应商停滞语义照 S2i；单战役 stall 连 3 → BLOCKED_SUPPLIER",
@@ -212,7 +248,10 @@ def build(rev: int = 1) -> dict:
                 "否则 SATURATED_NO_HEADROOM",
             ],
             "cost_unit": "input+output+review tokens（USD 双记；UNKNOWN 不阻塞首过率轴）",
-            "stage_distribution": "阶段级首败点按 K1/K3/K4/K5/freeze/K7/confirm/K8 分账",
+            "stage_distribution": ("阶段级首败点按 K1/K3/K4/K5/freeze/K7/confirm/"
+                                   "hidden_variant/K8 分账"),
+            "scope": ("认知链口径：K3/K5/K7 的失败是宿主/仪器证据，"
+                      "不占 actor 首败"),
         },
     }
     r_path = base / "rules_bundle.json"

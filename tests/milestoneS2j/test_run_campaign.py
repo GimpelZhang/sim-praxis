@@ -61,13 +61,14 @@ def test_instrument_does_not_claim_actor_first_failure(tmp_path):
     assert res["reject_categories"]["instrument"] >= 1
 
 
-def test_confirm_gate_reject_classified_avoidable(tmp_path):
+def test_confirm_gate_reject_is_instrument(tmp_path):
     camp = C.get_campaign("MS1")
     res = R.dry_run_campaign(camp, ("confirm_mismatch",), tmp_path)
-    assert res["state"] == "DONE"
+    assert res["state"] == "BLOCKED_INSTRUMENT"
     assert res["gate_rejects"]["confirm"][0]["codes"] == \
         ["CONFIRM_RERUN_MISMATCH"]
-    assert res["reject_categories"]["avoidable"] >= 1
+    assert res["reject_categories"]["instrument"] >= 1
+    assert res["actor_first_failure"] is None
 
 
 def test_delivery_defect_blocks_before_actor(monkeypatch, tmp_path):
@@ -107,3 +108,43 @@ def test_multi_fault_dryrun_writes_json(tmp_path, capsys):
     doc = json.loads(out.read_text())
     assert doc["ok"] is True
     assert doc["campaigns"]["MS1"]["positive"]["state"] == "DONE"
+
+
+def test_k4_and_freeze_rejections_route_to_repair_with_reasons(tmp_path):
+    """AC-04/D-04-3：K4/freeze 打回必须把理由码送到 actor 修复会话。"""
+    for defect, stage, code in (
+            ("analysis_source_empty", "K4", "ANALYSIS_PROGRAM_EMPTY"),
+            ("freeze_criteria_missing", "freeze", "FREEZE_CRITERIA_MISSING")):
+        camp = C.get_campaign("MS1")
+        actor = R.SyntheticActor(camp, (defect,))
+        engine = R.SyntheticEngine(camp, (defect,))
+        seen = []
+
+        def session_fn(name, request, _actor=actor):
+            seen.append((name, list(request.get("reasons") or [])))
+            return _actor(name, request)
+
+        runner = R.CampaignRunner(camp, session_fn, engine, dry_run=True,
+                                  evidence_root=tmp_path / defect)
+        res = runner.run()
+        assert res["state"] == "DONE", (defect, res.get("detail"))
+        assert res["stage_first_failure"] == stage, defect
+        assert res["actor_first_failure"] == stage, defect
+        assert ("write_analysis_repair", [code]) in seen, (defect, seen)
+
+
+def test_repair_audit_rejects_unregistered_or_missing_reasons(tmp_path):
+    camp = C.get_campaign("MS1")
+    actor = R.SyntheticActor(camp)
+    engine = R.SyntheticEngine(camp)
+    runner = R.CampaignRunner(camp, actor, engine, dry_run=True,
+                              evidence_root=tmp_path)
+    try:
+        runner._repair_call("write_analysis_repair",
+                            {"stage_brief": C.stage_brief(camp, "K4"),
+                             "reasons": ["BOGUS_CODE"]},
+                            expected_reasons=["BOGUS_CODE"])
+    except R.DeliveryError as exc:
+        assert any(p.get("kind") == "unregistered" for p in exc.problems)
+    else:  # pragma: no cover
+        raise AssertionError("未预注册理由码应被拒")

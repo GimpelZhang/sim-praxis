@@ -207,8 +207,9 @@ class SyntheticActor:
             plan["repair_note"] = "按理由码补齐条件矩阵"
             return {"usage": dict(self.last_usage), **plan}
         if name == "write_analysis":
-            return {"usage": dict(self.last_usage),
-                    "source": "def analyze(rows):\n    return rows\n"}
+            src = "" if self._once("analysis_source_empty") else \
+                "def analyze(rows):\n    return rows\n"
+            return {"usage": dict(self.last_usage), "source": src}
         if name == "write_analysis_repair":
             return {"usage": dict(self.last_usage),
                     "source": "def analyze(rows):\n    # repaired\n    return rows\n"}
@@ -344,6 +345,8 @@ class SyntheticEngine:
         # 分析行另由调用方传给 freeze Gate；否则 K7 配对时 KeyError。
         plan["freeze_criteria"] = plan.get("freeze_criteria") \
             or (self.campaign.get("freeze_criteria"))
+        if self._once("freeze_criteria_missing"):
+            plan["freeze_criteria"] = None
         return {"contrasts": [row], "confirm_plan": plan, "negative_control": None}
 
     def run_variant(self, campaign: Mapping[str, Any], ctx=None) -> dict[str, Any]:
@@ -494,18 +497,37 @@ class CampaignRunner:
             return self._fail_supplier(stage, text)
         return self._fail_actor(stage, text)
 
-    def _repair_call(self, name: str, request: Mapping[str, Any]) -> dict[str, Any]:
-        """修复会话（fresh）：同样过投影审计（任务书 + 理由码必须送达）。"""
+    def _repair_call(self, name: str, request: Mapping[str, Any], *,
+                     expected_reasons: "list[str] | None" = None,
+                     expected_inputs: "Mapping[str, Any] | None" = None
+                     ) -> dict[str, Any]:
+        """修复会话（fresh）：投递审计**非循环**——理由码以宿主持有的
+        ``expected_reasons`` 为期望面，实际请求必须逐码相等且全部已预注册。"""
         stage = {"propose_plan_repair": "K1",
                  "write_analysis_repair": "K4",
                  "submit_claim_repair": "K8"}[name]
+        want = list(expected_reasons if expected_reasons is not None
+                    else (request.get("reasons") or []))
+        got = list(request.get("reasons") or [])
+        problems: "list[dict[str, Any]]" = []
+        if got != want:
+            problems.append({"path": "reasons", "kind": "mismatch",
+                             "expected": want, "actual": got})
+        unregistered = [c for c in got if c not in C.REASON_CODES]
+        if unregistered:
+            problems.append({"path": "reasons", "kind": "unregistered",
+                             "expected": sorted(C.REASON_CODES),
+                             "actual": unregistered})
         expected = {"stage_brief": C.stage_brief(self.campaign, stage),
-                    "reasons": request.get("reasons")}
-        actual = {"stage_brief": request.get("stage_brief"),
-                  "reasons": request.get("reasons")}
+                    "reasons": want}
+        actual = {"stage_brief": request.get("stage_brief"), "reasons": got}
+        if expected_inputs:
+            for key, value in expected_inputs.items():
+                expected[key] = value
+                actual[key] = request.get(key)
         res = audit_stage_request(stage, expected, actual)
-        if not res["approved"]:
-            raise DeliveryError(stage, res["problems"])
+        if problems or not res["approved"]:
+            raise DeliveryError(stage, problems + res["problems"])
         self.actor.sessions += 1
         self.actor.calls += 1
         response = dict(self.semantic_session_fn(name, request) or {})
@@ -528,7 +550,7 @@ class CampaignRunner:
                "run_dir": str(stage_root), "evidence_root": str(self.evidence_root),
                "observations_root": str(observations),
                "fresh_root": str(stage_root / "fresh"),
-               "batch_id": f"s2j-{camp['id']}", "registered_plan_sha256":
+               "batch_id": self.result["batch_id"], "registered_plan_sha256":
                reg["plan_sha256"]}
 
         def record(name: str, payload: Any) -> None:
@@ -553,7 +575,9 @@ class CampaignRunner:
                         "propose_plan_repair",
                         {"stage_brief": C.stage_brief(camp, "K1"),
                          "reasons": last_codes, "previous_plan": plan or {},
-                         "experiment_spec": reg, "_ctx": ctx}))
+                         "experiment_spec": reg, "_ctx": ctx},
+                        expected_reasons=last_codes,
+                        expected_inputs={"experiment_spec": reg}))
             except DeliveryError as exc:
                 return self._fail_instrument("K1", str(exc))
             except HK.SkillError as exc:
@@ -581,6 +605,16 @@ class CampaignRunner:
         except Exception as exc:  # noqa: BLE001
             return self._fail_instrument("K2", f"{type(exc).__name__}: {exc}")
         record("K2_batch_plan", batch_plan)
+        # 宿主阶段投影审计（AC-03）：K2 交接面必须逐值等于登记规格。
+        k2_audit = project_fields(
+            {"conditions": reg["conditions"], "n_block": reg["n_block"],
+             "plan_sha256": reg["plan_sha256"]},
+            {"conditions": batch_plan.get("conditions"),
+             "n_block": batch_plan.get("n_block"),
+             "plan_sha256": batch_plan.get("plan_sha256")})
+        record("K2_projection_audit", k2_audit)
+        if not k2_audit["approved"]:
+            return self._fail_instrument("K2", f"投影审计拒绝：{k2_audit['problems'][:3]}")
 
         # ---- K3 批量（真实落盘）----
         try:
@@ -602,14 +636,16 @@ class CampaignRunner:
         for outer in range(1, GATE_REJECT_CAP + 2):
             # K4 分析程序
             try:
-                if outer == 1 or "confirm" not in (repair_code or ""):
+                if outer == 1:
                     program = dict(skills["K4"].execute({**manifest, "_ctx": ctx}))
                 else:
                     program = dict(self._repair_call(
                         "write_analysis_repair",
                         {"stage_brief": C.stage_brief(camp, "K4"),
                          "reasons": last_codes, "previous_program": program or {},
-                         "run_manifest": manifest, "_ctx": ctx}))
+                         "run_manifest": manifest, "_ctx": ctx},
+                        expected_reasons=last_codes,
+                        expected_inputs={"run_manifest": manifest}))
                     program["run_manifest"] = dict(manifest)
             except DeliveryError as exc:
                 return self._fail_instrument("K4", str(exc))
@@ -626,6 +662,7 @@ class CampaignRunner:
                 if outer > GATE_REJECT_CAP:
                     return self._fail_campaign("K4")
                 last_codes = pv["reason_codes"]
+                repair_code = "K4"
                 continue
 
             # K5 宿主分析
@@ -664,11 +701,14 @@ class CampaignRunner:
             except Exception as exc:  # noqa: BLE001
                 return self._fail_instrument("K7", f"{type(exc).__name__}: {exc}")
             record(f"K7_attempt{outer}", confirm)
-            cv = A.confirm_gate(confirm, frozen, host_result=confirm)
+            # K7 只做结构检查；真正的独立复跑比对在 confirm Gate（避免自比对假绿）。
+            cv = A.verdict(
+                "K7",
+                [] if isinstance(confirm.get("contrasts"), list)
+                and confirm.get("contrasts") else ["CONFIRM_EVIDENCE_MISSING"],
+                detail="K7 结构检查；独立复跑在 confirm Gate")
             self._stage("K7", cv, outer, first_attempt=(outer == 1))
             if not cv["approved"]:
-                if cv["attribution"] == "instrument":
-                    return self._fail_instrument("K7", cv["detail"])
                 return self._fail_instrument("K7", cv["detail"])
             # confirm Gate：宿主独立复跑再算一次，与冻结结果比对
             try:
@@ -682,6 +722,9 @@ class CampaignRunner:
                                               "host": host_confirm,
                                               "verdict": gv})
             self._stage("confirm", gv, outer, first_attempt=(outer == 1))
+            if not gv["approved"] and gv.get("attribution") == "instrument":
+                # 确认复跑不一致属宿主引擎/仪器；actor 修复无法改变宿主重算。
+                return self._fail_instrument("confirm", gv["detail"])
             if gv["approved"]:
                 # 条件 4：最终 claim 过隐藏变体验收（宿主变体重跑 actor 入口）
                 variant = getattr(self.engine, "run_variant", None)
@@ -727,7 +770,9 @@ class CampaignRunner:
                     "submit_claim_repair",
                     {"stage_brief": C.stage_brief(camp, "K8"),
                      "reasons": sv["reason_codes"], "confirm_result": confirm,
-                     "_ctx": ctx})
+                     "_ctx": ctx},
+                    expected_reasons=sv["reason_codes"],
+                    expected_inputs={"confirm_result": confirm})
             except DeliveryError as exc:
                 return self._fail_instrument("K8", str(exc))
             except Exception as exc:  # noqa: BLE001
@@ -770,7 +815,7 @@ NEGATIVE_PLANS = {
                          "outcome": "BLOCKED_INSTRUMENT"},
     "confirm_mismatch": {"stage": "confirm",
                          "code": "CONFIRM_RERUN_MISMATCH",
-                         "outcome": "DONE"},
+                         "outcome": "BLOCKED_INSTRUMENT"},
     "claim_verdict_mismatch": {"stage": "K8",
                                "code": "CLAIM_VERDICT_MISMATCH",
                                "outcome": "DONE"},
@@ -780,6 +825,12 @@ NEGATIVE_PLANS = {
     "variant_fail": {"stage": "hidden_variant",
                      "code": "HIDDEN_VARIANT_FAILED",
                      "outcome": "FAILED"},
+    "analysis_source_empty": {"stage": "K4",
+                              "code": "ANALYSIS_PROGRAM_EMPTY",
+                              "outcome": "DONE"},
+    "freeze_criteria_missing": {"stage": "freeze",
+                                "code": "FREEZE_CRITERIA_MISSING",
+                                "outcome": "DONE"},
 }
 
 

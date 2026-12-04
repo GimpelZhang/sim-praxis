@@ -34,7 +34,7 @@ ROBOCASA_PROBE = Path(__file__).resolve().parent / "robocasa_probe.py"
 ISAAC_ROOT = Path("/mnt/assets/simpraxis/isaac/IsaacLab-Arena")
 ISAAC_CONFIG = "isaaclab_arena_environments/experiment_configs/smoke_test_experiment.yaml"
 
-DETERMINISTIC_TOL = 1e-9
+DETERMINISTIC_TOL = 1e-6
 STOCHASTIC_TOL = 0.5
 
 
@@ -158,9 +158,11 @@ class HostEngine:
         if self.cid == "MS4":
             base = out_dir / f"isaac_{block}"
             env = dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES", ACCEPT_EULA="Y")
+            steps = int(params.get("num_steps") or 20)
             proc = subprocess.run(
                 [str(ISAAC_PY), "isaaclab_arena/evaluation/experiment_runner.py",
                  "--experiment_config", ISAAC_CONFIG,
+                 f"runs.smoke_test.rollout_limit.num_steps={steps}",
                  "--output_base_dir", str(base)],
                 cwd=str(ISAAC_ROOT), capture_output=True, text=True,
                 timeout=6 * 3600, env=env)

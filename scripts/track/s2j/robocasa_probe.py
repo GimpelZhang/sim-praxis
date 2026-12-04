@@ -55,10 +55,13 @@ def probe(task: str, steps: int) -> dict:
     if sp is not None and hasattr(sp, "seed"):
         sp.seed(0)
     done = 0
+    step_times = []
     t1 = time.perf_counter()
     for _ in range(steps):
         act = sp.sample() if sp is not None else np.zeros(action_dim)
+        ts = time.perf_counter()
         env.step(act)
+        step_times.append(time.perf_counter() - ts)
         done += 1
         if env.action_space is None:
             break
@@ -80,6 +83,7 @@ def probe(task: str, steps: int) -> dict:
         "max_abs_dq": dq,
         "qpos_sha256": hashlib.sha256(q1.tobytes()).hexdigest(),
         "elapsed_s": round(elapsed, 6),
+        "step_times_s": [round(t, 6) for t in step_times],
         "action_dim": action_dim,
         "versions": {"python": platform.python_version(),
                      "mujoco": getattr(mujoco, "__version__", ""),

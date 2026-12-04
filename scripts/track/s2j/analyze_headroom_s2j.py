@@ -62,7 +62,10 @@ def judge(results: Mapping[str, Mapping[str, Any]], *, precheck_ok: bool,
     instrument = []
     for cid in ids:
         r = results[cid]
-        first_pass = bool(r.get("first_attempt")) and r.get("state") == "DONE"
+        # 首过率是 **actor 首过**：仪器类首败不占（AC-11）；actor_first_failure
+        # 为 None 且最终 DONE 才算首过。
+        first_pass = (bool(r.get("first_attempt")) and r.get("state") == "DONE"
+                      and not r.get("actor_first_failure"))
         if first_pass:
             first_pass_count += 1
         sff = r.get("stage_first_failure")
@@ -103,7 +106,8 @@ def judge(results: Mapping[str, Mapping[str, Any]], *, precheck_ok: bool,
         axis = "none"
     return {
         "schema": "simpraxis.rsi_s2j.headroom_judgment.v1",
-        "scope": "多 Stage 战役域（触点级会话口径）",
+        "scope": ("认知链多 Stage 战役（actor 执行 K1/K4/K8 + Gate 修复；"
+                  "K2/K3/K5/K6/K7 宿主引擎/验证点）"),
         "n_campaigns": n, "first_pass_count": first_pass_count,
         "first_pass_rate": round(fp_rate, 4),
         "median_cost": median, "campaigns_over_1_5x_median": over,
@@ -120,7 +124,8 @@ def _blocked(code: str, results: Mapping[str, Mapping[str, Any]],
              ids: "list[str]", *, detail: str = "",
              per: "dict[str, Any] | None" = None) -> dict[str, Any]:
     return {"schema": "simpraxis.rsi_s2j.headroom_judgment.v1",
-            "scope": "多 Stage 战役域（触点级会话口径）",
+            "scope": ("认知链多 Stage 战役（actor 执行 K1/K4/K8 + Gate 修复；"
+                      "K2/K3/K5/K6/K7 宿主引擎/验证点）"),
             "n_campaigns": len(ids), "verdict": code,
             "basis": detail or code, "campaigns": per or {},
             "first_pass_rate": 0.0, "stage_failure_distribution": {},
@@ -148,8 +153,13 @@ def _precheck_ok() -> bool:
 
 
 def _h_set_ok() -> bool:
+    """h_set 封存 + LOCK 完整性（sha/生成器 stamp/闸件锚点）。"""
     h = rsi_s2j_baseline_prereg_dir() / "h_set.json"
-    return h.is_file() and oct(h.stat().st_mode & 0o777) == "0o600"
+    if not (h.is_file() and oct(h.stat().st_mode & 0o777) == "0o600"):
+        return False
+    from scripts.track.s2j import lock_s2j as LOCK
+    v = LOCK.verify()
+    return not v.get("problems")
 
 
 def main(argv: "list[str] | None" = None) -> int:
