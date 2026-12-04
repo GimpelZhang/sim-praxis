@@ -49,6 +49,7 @@ FROZEN_MODULES = (
     "scripts/track/s2j/live_actor.py",
     "scripts/track/s2j/run_live.py",
     "scripts/track/s2j/analyze_headroom_s2j.py",
+    "scripts/verification/check_s2j_closure.py",
     "orchestrator/hk/skills.py",
     "orchestrator/hk/contracts.py",
     "orchestrator/hk/guards.py",
@@ -195,7 +196,8 @@ def build(rev: int = 1) -> dict:
                                         "盖 campaigns.py 生成器 sha"),
             "batch_id_rootfix": "s2i_admission.make_batch_id——run_campaign 构造处断言",
             "blocked_margin": ("s2i_admission.plan_blocked_margin——run_campaign "
-                               "批次预算预留 blocked 行"),
+                               "记录 blocked 预留数；基线无网关审批调用，"
+                               "该值不进入审批件（见 limitations）"),
             "stage_projection_audit": ("stage_projection_audit.audit_stage_request——"
                                        "每次触点发请求前逐字段核对，缺字段即 "
                                        "BLOCKED_INSTRUMENT"),
@@ -229,8 +231,13 @@ def build(rev: int = 1) -> dict:
             "阶段 verdict 件（K1_attemptN 等）为普通写盘；只有 loop_result 与 h_set"
             "走过判据写盘守卫",
             "fp≤α 为合成校准（null 同值接受、4×容差拒绝），非经验假阳性率",
-            "基线无网关调用：gateway 帽 40 预留给阶段 3 评审/5b；会话面由 "
-            "SessionLedger 硬帽 294 强制，gateway 帽不在本基线路径消费",
+            "基线无网关调用：gateway 帽 100（其中基线/评审段 40）预留给阶段 3 "
+            "评审/5b；会话面由 SessionLedger 硬帽 294 强制，gateway 帽不在本基线路径消费",
+            "freeze Gate 的 actor 返工只改分析程序；若冻结判据本身缺失/漂移，根因在 "
+            "K1 计划（K1 已拒），该类冻结拒绝按 clarification/instrument 记录，"
+            "不冒充 actor 可修",
+            "MS3 的 run 间吞吐 CV 实测约 19%、确认容差约 38%——MS3 确认 Gate "
+            "分辨力弱，如实登记；结论以首过率/成本轴为主",
         ],
         "stop_rules": [
             "每 Gate 打回帽 2；超帽=战役失败并记阶段首败点",

@@ -498,7 +498,7 @@ class CampaignRunner:
         return self._fail_actor(stage, text)
 
     def _repair_call(self, name: str, request: Mapping[str, Any], *,
-                     expected_reasons: "list[str] | None" = None,
+                     expected_reasons: "list[str]",
                      expected_inputs: "Mapping[str, Any] | None" = None
                      ) -> dict[str, Any]:
         """修复会话（fresh）：投递审计**非循环**——理由码以宿主持有的
@@ -506,8 +506,7 @@ class CampaignRunner:
         stage = {"propose_plan_repair": "K1",
                  "write_analysis_repair": "K4",
                  "submit_claim_repair": "K8"}[name]
-        want = list(expected_reasons if expected_reasons is not None
-                    else (request.get("reasons") or []))
+        want = list(expected_reasons)
         got = list(request.get("reasons") or [])
         problems: "list[dict[str, Any]]" = []
         if got != want:

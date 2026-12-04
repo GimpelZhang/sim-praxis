@@ -151,8 +151,10 @@ def _proto(cid: str, platform: str, title: str, objective: str, metric: str,
         "batch_axis": {"name": axis_name, "values": list(axis_values)},
         "scenarios": list(scenarios), "n_block": n_block,
         "conditions": conditions, "primary_contrast": primary,
+        # 隐藏变体取**不在可见网格**的轴值（75% 处），避免 actor 从登记条件
+        # 直接得知变体真值（AC-06 条件 4）。
         "hidden_variant": {"axis_name": axis_name,
-                           "value": axis_values[len(axis_values) // 2],
+                           "value": axis_values[-1] * 0.75,
                            "scenario": scenarios[-1]},
         "requires_platform": requires_platform,
         "platform_gate": PLATFORM_GATES[requires_platform or "mujoco"],

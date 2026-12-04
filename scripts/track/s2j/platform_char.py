@@ -28,6 +28,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -50,15 +51,22 @@ LOAD_SAMPLE_S = 5.0
 LOAD_MARGIN = 1.0  # 自负载基线 + 1.0（1 分钟 load average）
 
 
-def _fp_calibration(tolerance: float) -> dict[str, Any]:
-    """R-02 的 fp≤α 校准（零 LLM）：null 样本必须被接受、4×容差必须被拒。"""
-    null_accept = 0.0 <= tolerance
-    alt_reject = 4.0 * tolerance > tolerance if tolerance > 0 else True
-    fp = 0.0 if null_accept else 1.0
-    return {"null_accept": null_accept, "alt_reject": alt_reject,
-            "tolerance": tolerance, "fp": fp, "alpha": ALPHA,
-            "ok": bool(null_accept and alt_reject and fp <= ALPHA),
-            "note": "synthetic calibration（null=同值，alt=4×容差）；非经验 FP"}
+#: 两次独立重跑之差的 95% 分位：1.96 × sqrt(2) × floor。
+RERUN_Z = 1.959964
+
+
+def _fp_calibration(floor: float, tolerance: float) -> dict[str, Any]:
+    """R-02 的 fp≤α：容差按「重跑差 95% 分位」构造，fp 为**名义** 0.05。
+
+    n=3 无法经验估计 FP（3 个 pair 的分辨率 0.33 >> α）；这里不冒充经验值，
+    只登记由 1.96×sqrt(2)×floor 构造的名义 FP，并明确标注。
+    """
+    nominal = ALPHA if tolerance >= RERUN_Z * math.sqrt(2) * floor - 1e-12 else 1.0
+    return {"nominal_fp": nominal, "alpha": ALPHA,
+            "basis": "1.96*sqrt(2)*floor（两次独立重跑之差的 95% 分位）",
+            "tolerance": round(tolerance, 6), "floor": round(floor, 6),
+            "ok": bool(nominal <= ALPHA),
+            "note": "n=3 不估计经验 FP；容差由 95% 分位构造"}
 
 
 def _cv(values: "list[float]") -> float:
@@ -182,7 +190,7 @@ def characterize_mujoco(out_dir: Path, runs: int = 3) -> dict[str, Any]:
            "kind": "analytic", "deterministic_tol": 1e-6, "entries": entries,
            "deterministic_ok": all_ok, "noise_floor": 0.0, "floor_cap": FLOOR_CAP,
            "alpha": ALPHA, "load_gate": load,
-           "fp_calibration": _fp_calibration(0.0),
+           "fp_calibration": _fp_calibration(0.0, 0.0),
            "qualified": bool(all_ok and load["ok"]),
            "fallback": None if (all_ok and load["ok"]) else "mujoco_variant"}
     (out_dir / "mujoco.json").write_text(
@@ -198,6 +206,11 @@ def characterize_robocasa(out_dir: Path, runs: int = 3, steps: int = 20,
                           wall_cap_s: float = 4 * 3600) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sampler = _LoadSampler()
+    # 预热 run 不计入统计（Isaac 首跑冷启 142ms vs 稳态 60ms；R-02 表征稳态）
+    env = dict(os.environ, MUJOCO_GL="egl")
+    _run([str(ROBOCASA_PY), str(ROBOCASA_PROBE),
+          "--out", str(out_dir / "robocasa_warmup.json"), "--steps", str(steps)],
+         timeout_s=wall_cap_s, env=env)
     sampler.start()
     rows = []
     for i in range(runs):
@@ -240,10 +253,11 @@ def characterize_robocasa(out_dir: Path, runs: int = 3, steps: int = 20,
             within_runs.append(se / mean)
     within = statistics.fmean(within_runs) if within_runs else 0.0
     between = _cv(throughput) if len(throughput) >= 2 else 0.0
-    floor = max(within, between)
+    floor = math.sqrt(within ** 2 + between ** 2)
     sampler.stop()
     load = sampler.result()
-    fp_cal = _fp_calibration(2 * floor)
+    tolerance = RERUN_Z * math.sqrt(2) * floor
+    fp_cal = _fp_calibration(floor, tolerance)
     qualified = bool(deterministic_ok and floor <= FLOOR_CAP and load["ok"]
                      and fp_cal["ok"])
     doc = {"schema": "simpraxis.rsi_s2j.platform_char.v1", "platform": "robocasa",
@@ -255,9 +269,9 @@ def characterize_robocasa(out_dir: Path, runs: int = 3, steps: int = 20,
            "noise_floor": {"batch_within_cv": round(within, 6),
                            "batch_between_cv": round(between, 6),
                            "floor": round(floor, 6),
-                           "accept_tolerance": round(2 * floor, 6)},
+                           "accept_tolerance": round(tolerance, 6)},
            "floor_cap": FLOOR_CAP, "alpha": ALPHA, "load_gate": load,
-           "fp_calibration": _fp_calibration(2 * floor),
+           "fp_calibration": fp_cal,
            "wall_clock_cap_s": wall_cap_s,
            "qualified": qualified,
            "fallback": None if qualified else "mujoco_variant"}
@@ -274,10 +288,20 @@ def characterize_isaac(out_dir: Path, runs: int = 3,
                        wall_cap_s: float = 6 * 3600) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sampler = _LoadSampler()
+    warm = out_dir / "isaac_warmup"
+    shutil.rmtree(warm, ignore_errors=True)
+    env = dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES", ACCEPT_EULA="Y")
+    _run([str(ISAAC_PY), "isaaclab_arena/evaluation/experiment_runner.py",
+          "--experiment_config", "isaaclab_arena_environments/experiment_configs/smoke_test_experiment.yaml",
+          "--output_base_dir", str(warm)],
+         timeout_s=wall_cap_s, cwd=ISAAC_ROOT, env=env)
     sampler.start()
     rows = []
-    for i in range(runs):
+    # 先跑 1 个进程预热（不计入），再跑 runs+1 个 measured；首个 measured
+    # 仍是新进程冷启（实测 p50 99.9ms vs 稳态 57–60ms），也丢弃。
+    for i in range(runs + 1):
         base = out_dir / f"isaac_run{i + 1}"
+        shutil.rmtree(base, ignore_errors=True)  # 防 rglob 命中旧时间戳目录
         env = dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES", ACCEPT_EULA="Y")
         rc, stdout, stderr, elapsed = _run(
             [str(ISAAC_PY), "isaaclab_arena/evaluation/experiment_runner.py",
@@ -325,8 +349,9 @@ def characterize_isaac(out_dir: Path, runs: int = 3,
                      "spread_ratio": spread,
                      "result": doc, "timing": timing,
                      "stderr_tail": stderr[-300:] if rc else ""})
+    measured = rows[1:] if len(rows) > runs else rows
     latency = []
-    for row in rows:
+    for row in measured:
         t = row.get("timing") or {}
         val = None
         records = t if isinstance(t, list) else [t] if isinstance(t, dict) else []
@@ -344,29 +369,34 @@ def characterize_isaac(out_dir: Path, runs: int = 3,
                 break
         if val is not None:
             latency.append(val)
-    deterministic_ok = (len(rows) == runs
+    step_counts = [r.get("step_count") for r in measured]
+    deterministic_ok = (len(measured) == runs
                         and all(r["rc"] == 0 and r.get("status") == "completed"
-                                and r.get("step_count") == 20 for r in rows))
-    within = statistics.fmean([r["spread_ratio"] for r in rows
+                                and isinstance(r.get("step_count"), int)
+                                for r in measured)
+                        and len(set(step_counts)) == 1)
+    within = statistics.fmean([r["spread_ratio"] for r in measured
                                if isinstance(r.get("spread_ratio"), (int, float))]) \
-        if any(isinstance(r.get("spread_ratio"), (int, float)) for r in rows) else 0.0
+        if any(isinstance(r.get("spread_ratio"), (int, float)) for r in measured) else 0.0
     between = _cv(latency) if len(latency) >= 2 else 0.0
-    floor = max(within, between)
+    floor = math.sqrt(within ** 2 + between ** 2)
     sampler.stop()
     load = sampler.result()
-    fp_cal = _fp_calibration(2 * floor)
+    tolerance = RERUN_Z * math.sqrt(2) * floor
+    fp_cal = _fp_calibration(floor, tolerance)
     qualified = bool(deterministic_ok and floor <= FLOOR_CAP and load["ok"]
                      and fp_cal["ok"])
     doc = {"schema": "simpraxis.rsi_s2j.platform_char.v1", "platform": "isaac_arena",
-           "kind": "stochastic_latency", "runs": rows,
+           "kind": "stochastic_latency", "runs": measured,
+           "warmup_run": rows[0] if rows else None,
            "latency_ms": [round(v, 3) for v in latency],
            "deterministic_ok": deterministic_ok,
            "noise_floor": {"batch_within_cv": round(within, 6),
                            "batch_between_cv": round(between, 6),
                            "floor": round(floor, 6),
-                           "accept_tolerance": round(2 * floor, 6)},
+                           "accept_tolerance": round(tolerance, 6)},
            "floor_cap": FLOOR_CAP, "alpha": ALPHA, "load_gate": load,
-           "fp_calibration": _fp_calibration(2 * floor),
+           "fp_calibration": fp_cal,
            "wall_clock_cap_s": wall_cap_s,
            "qualified": qualified,
            "fallback": None if qualified else "mujoco_variant"}

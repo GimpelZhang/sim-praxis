@@ -75,3 +75,12 @@ def test_bad_campaign_shape_detected():
     problems = C.validate_campaign_shape(bad)
     assert "CONDITIONS_EMPTY" in problems
     assert "HIDDEN_VARIANT_MISSING" in problems
+
+
+def test_hidden_variant_is_off_grid():
+    """AC-06 条件 4：隐藏变体不得等于任一可见批量轴取值。"""
+    for camp in C.CAMPAIGNS:
+        hv = camp["hidden_variant"]
+        values = camp["batch_axis"]["values"]
+        assert hv["axis_name"] == camp["batch_axis"]["name"]
+        assert hv["value"] not in values, (camp["id"], hv["value"], values)

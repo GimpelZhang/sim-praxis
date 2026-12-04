@@ -47,9 +47,12 @@ def verdict(stage: str, codes: "list[str] | tuple[str, ...]" = (), *,
         approved = not codes
     cat = (REASON_CODES.get(codes[0], {}).get("category", "")
            if codes else "")
+    # 混合理由码：**任一**仪器码即判仪器（AC-11：仪器不占 actor 首败）。
+    attribution = ("instrument"
+                   if any(attribution_for(c) == "instrument" for c in codes)
+                   else "actor")
     return {"approved": bool(approved), "stage": stage, "reason_codes": codes,
-            "detail": detail, "category": cat,
-            "attribution": (attribution_for(codes[0]) if codes else "actor")}
+            "detail": detail, "category": cat, "attribution": attribution}
 
 
 def _is_finite(value: Any) -> bool:

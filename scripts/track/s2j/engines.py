@@ -175,6 +175,11 @@ class HostEngine:
             records = data if isinstance(data, list) else [data]
             for rec in records:
                 if isinstance(rec, dict) and rec.get("name") in ("step", "step/env_step"):
+                    count = rec.get("count")
+                    if isinstance(count, int) and count != steps:
+                        raise EngineError(
+                            "ISAAC_STEP_COUNT_MISMATCH",
+                            f"requested {steps}, got {count}")
                     for key in ("p50_ms", "mean_ms"):
                         if isinstance(rec.get(key), (int, float)):
                             return float(rec[key])
