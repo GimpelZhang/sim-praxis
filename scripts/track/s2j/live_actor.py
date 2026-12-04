@@ -35,8 +35,10 @@ S2J_INSTRUCTIONS = {
     "write_analysis": (
         "任务：写一份冻结分析程序 analysis_program。\n"
         "response.json 必须含 source（Python 源码字符串）：从 request.json 的 "
-        "run_manifest_summary 给出的记录路径出发，逐 block 计算线性对比值并给出"
-        "bootstrap 区间。宿主会用冻结方法独立重算，你的程序只作证据留档。\n"
+        "run_manifest 中逐 run 的 condition_id/block_id/value 出发，逐 block 计算"
+        "线性对比值并给出 bootstrap 区间。**run_manifest_summary.record_path 是"
+        "宿主路径，沙箱内不可读——不要尝试读取它**；数据已在 run_manifest 值里。\n"
+        "宿主会用冻结方法独立重算，你的程序只作证据留档。"
         "不得改 run_manifest/条件/判据。"),
     "submit_claim": (
         "任务：对 request.json 的 confirm_result 提交 claim。\n"
@@ -62,12 +64,17 @@ S2J_REPAIR_INSTRUCTIONS = {
         "n_block 非正改正整数；主对比非法逐字抄回登记主对比。不得自造条件。"),
     "write_analysis_repair": (
         "任务：上一版 analysis_program 被阶段验收打回。request.json 的 reasons "
-        "给出理由码，previous_program 是上一版，run_manifest 是本批产物句柄。\n"
-        "response.json 必须含 source（Python 源码字符串）：从 run_manifest 的"
-        "记录路径出发，逐 block 计算线性对比值并给出 bootstrap 区间；"
-        "宿主会用冻结方法独立重算，你的程序只作证据留档。\n"
+        "给出理由码，previous_program 是上一版，run_manifest 是本批产物。\n"
+        "response.json 必须含 source（Python 源码字符串）：从 run_manifest 的 "
+        "condition_id/block_id/value 出发，逐 block 计算线性对比值并给出 "
+        "bootstrap 区间。**record_path 是宿主路径，沙箱内不可读——不要读它。**\n"
+        "宿主会用冻结方法独立重算，你的程序只作证据留档。"
         "按 reasons 修复：source 为空则补写；不得改 run_manifest/条件/判据。"),
 }
+
+
+STALL_CODES = ("SESSION_TIMEOUT", "SESSION_LAUNCH_FAILED")
+MAX_STALL_RETRIES = 3
 
 
 class LiveActorError(RuntimeError):
@@ -95,24 +102,36 @@ def make_session_fn(*, sessions_root: "Path | None" = None,
     counter = {"n": 0}
 
     def session_fn(name: str, request: Mapping[str, Any]) -> dict[str, Any]:
-        counter["n"] += 1
-        ws = root / f"{name}-{counter['n']:03d}-{uuid.uuid4().hex[:8]}"
-        try:
-            record = runner.run(touchpoint=name, workspace=ws,
-                                request=request, host_label=name)
-        except Exception as exc:  # noqa: BLE001 - 保留机器码，供执行器归因
-            code = getattr(exc, "code", type(exc).__name__)
-            raise LiveActorError(str(code), str(exc)) from None
-        try:
-            response = json.loads(record.response_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            raise LiveActorError("RESPONSE_MALFORMED", str(exc)) from None
-        if not isinstance(response, dict):
-            raise LiveActorError("RESPONSE_SHAPE", "response.json 不是对象")
-        response["usage"] = dict(record.usage or {})
-        response["_session"] = {"session_id": record.claude_session_id,
-                                "model": record.model,
-                                "elapsed_s": record.elapsed_s}
-        return response
+        last_code = "SESSION_FAILED"
+        last_detail = ""
+        for attempt in range(1, MAX_STALL_RETRIES + 1):
+            counter["n"] += 1
+            ws = root / (f"{name}-{counter['n']:03d}-"
+                         f"{uuid.uuid4().hex[:8]}-a{attempt}")
+            try:
+                record = runner.run(touchpoint=name, workspace=ws,
+                                    request=request, host_label=name)
+            except Exception as exc:  # noqa: BLE001 - 保留机器码，供执行器归因
+                code = str(getattr(exc, "code", type(exc).__name__))
+                last_code, last_detail = code, str(exc)
+                # S2h/S2i 继承语义：供应商停滞（超时/启动失败）最多重试 3 次，
+                # 每次全新 workspace；连续 3 次才向上抛，由 CampaignRunner 判
+                # BLOCKED_SUPPLIER。非停滞类错误（形状/缺 response）不重试。
+                if code in STALL_CODES and attempt < MAX_STALL_RETRIES:
+                    continue
+                raise LiveActorError(code, last_detail) from None
+            try:
+                response = json.loads(record.response_path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise LiveActorError("RESPONSE_MALFORMED", str(exc)) from None
+            if not isinstance(response, dict):
+                raise LiveActorError("RESPONSE_SHAPE", "response.json 不是对象")
+            response["usage"] = dict(record.usage or {})
+            response["_session"] = {"session_id": record.claude_session_id,
+                                    "model": record.model,
+                                    "elapsed_s": record.elapsed_s,
+                                    "attempt": attempt}
+            return response
+        raise LiveActorError(last_code, last_detail)
 
     return session_fn

@@ -223,6 +223,17 @@ def build(rev: int = 1) -> dict:
         },
         "reason_codes": {code: dict(meta) for code, meta in C.REASON_CODES.items()},
         "platform_gates": {k: dict(v) for k, v in C.PLATFORM_GATES.items()},
+        "stall_retry": {
+            "timeout_s": 1500,
+            "max_attempts": 3,
+            "retry_codes": ["SESSION_TIMEOUT", "SESSION_LAUNCH_FAILED"],
+            "rule": ("S2h/S2i 继承语义：供应商停滞逐次重试（每次新 workspace），"
+                     "连续 3 次才 BLOCKED_SUPPLIER；不占 actor 首败"),
+        },
+        "superseded_note": (
+            "rev4 基线下的 MS1（DONE）与 MS2（K4 供应商停滞）结果归档 "
+            "evidence/campaigns/_superseded_rev4/；rev5 全五重跑为终局读数，"
+            "新旧不挑（防重跑取优的预先声明）"),
         "limitations": [
             "blocked_margin 记录在 loop_result（13 行/轮）但基线无网关审批调用，"
             "未实际消费（AC-01 的台账层面已预留）",
