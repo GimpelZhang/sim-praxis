@@ -144,3 +144,12 @@ def test_classify_reject_counts():
         "PLAN_MISSING_CONDITIONS", "PLAN_CONDITIONS_DRIFT",
         "FREEZE_ESTIMATE_NONFINITE"])
     assert counts == {"avoidable": 1, "clarification": 1, "instrument": 1}
+
+
+def test_mixed_codes_any_instrument_wins():
+    """AC-11：混合理由码中任一仪器码 → 判仪器（不占 actor 首败）。"""
+    mixed = A.verdict("confirm", ["CONFIRM_NOT_FROZEN", "CONFIRM_RERUN_MISMATCH"])
+    assert mixed["attribution"] == "instrument"
+    actor_only = A.verdict("K1", ["PLAN_MISSING_CONDITIONS",
+                                  "PLAN_MISSING_CRITERIA"])
+    assert actor_only["attribution"] == "actor"

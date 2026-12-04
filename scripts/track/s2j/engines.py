@@ -176,7 +176,11 @@ class HostEngine:
             for rec in records:
                 if isinstance(rec, dict) and rec.get("name") in ("step", "step/env_step"):
                     count = rec.get("count")
-                    if isinstance(count, int) and count != steps:
+                    if not isinstance(count, int):
+                        raise EngineError(
+                            "ISAAC_STEP_COUNT_MISSING",
+                            f"timing record lacks integer count; requested {steps}")
+                    if count != steps:
                         raise EngineError(
                             "ISAAC_STEP_COUNT_MISMATCH",
                             f"requested {steps}, got {count}")

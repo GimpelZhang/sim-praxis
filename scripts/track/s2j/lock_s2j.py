@@ -230,14 +230,15 @@ def build(rev: int = 1) -> dict:
             "（10/20/40），由 --experiment_config 的 Hydra override 实现",
             "阶段 verdict 件（K1_attemptN 等）为普通写盘；只有 loop_result 与 h_set"
             "走过判据写盘守卫",
-            "fp≤α 为合成校准（null 同值接受、4×容差拒绝），非经验假阳性率",
+            "fp≤α 为**名义** 95% 规则：确认容差 = 1.96×sqrt(2)×floor"
+            "（两次独立重跑之差的 95% 分位）；n=3 不估计经验 FP",
             "基线无网关调用：gateway 帽 100（其中基线/评审段 40）预留给阶段 3 "
             "评审/5b；会话面由 SessionLedger 硬帽 294 强制，gateway 帽不在本基线路径消费",
             "freeze Gate 的 actor 返工只改分析程序；若冻结判据本身缺失/漂移，根因在 "
-            "K1 计划（K1 已拒），该类冻结拒绝按 clarification/instrument 记录，"
-            "不冒充 actor 可修",
-            "MS3 的 run 间吞吐 CV 实测约 19%、确认容差约 38%——MS3 确认 Gate "
-            "分辨力弱，如实登记；结论以首过率/成本轴为主",
+            "K1 计划（K1 已拒）。代码表中 FREEZE_CRITERIA_MISSING/DRIFT 仍为 "
+            "avoidable；若修复后仍失败，如实计入 actor 首败（不冒充可修）",
+            "MS3 的 run 间吞吐 CV 在 final 表征约 6.9%、确认容差约 19%"
+            "（早期 run 曾达 19%/38%）——分辨力偏弱，结论以首过率/成本轴为主",
         ],
         "stop_rules": [
             "每 Gate 打回帽 2；超帽=战役失败并记阶段首败点",
