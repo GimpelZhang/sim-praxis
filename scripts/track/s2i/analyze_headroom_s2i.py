@@ -97,7 +97,7 @@ def analyze() -> dict:
         "verdict": verdict,
         "basis": basis,
         "attribution_note": ("rev3 终局：信息面投递修复后 E5 首过（5/5 全首过）→ 证实旧 rev2 "
-                             "E5 首败为投递缺馅（通道 X 的 B），非能力缺口。rev2 读数 superseded。"),
+                             "E5 首败为投递缺陷（通道 X 的 B），非能力缺口。rev2 读数 superseded。"),
         "cost_note": "成本为下界（stall 会话 unmeasured）；异常判定用下界（保守方向）。",
     }
 
