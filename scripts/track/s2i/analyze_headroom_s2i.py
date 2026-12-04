@@ -6,7 +6,8 @@
 - 成本 = 每任务非 None 的 total_cost_usd 之和（stall 会话 unmeasured → **下界**）；
 - 顺序门：D''<5/h_set 未封存/预检不全/仪器缺陷 → BLOCKED；首过率<1 → HEADROOM(首过率)；
   全首过且(≥2 可避免重试 或 ≥2 成本>1.5×中位) → HEADROOM(成本)；否则 SATURATED。
-机判**只做机械计算**；E5 归因（A 计入 vs B 仪器）由 design 裁 A + 双审独立裁决（判词件记 basis）。
+机判**只做机械计算**；E5 归因经 rev3 终局落定：信息面投递修复后 E5 首过→证实通道 X 的 B
+（旧首败为投递缺陷非能力缺口），rev2 的 A/HEADROOM 作废（判词件记 basis）。
 """
 from __future__ import annotations
 
@@ -95,8 +96,8 @@ def analyze() -> dict:
         "tasks": tasks,
         "verdict": verdict,
         "basis": basis,
-        "attribution_note": ("E5 归因：design 裁 A（题面含 solref 命名参数→actor 解码失误计入"
-                             "首真败）；须双审两通道独立裁决无异议才成立（见 signs）。"),
+        "attribution_note": ("rev3 终局：信息面投递修复后 E5 首过（5/5 全首过）→ 证实旧 rev2 "
+                             "E5 首败为投递缺馅（通道 X 的 B），非能力缺口。rev2 读数 superseded。"),
         "cost_note": "成本为下界（stall 会话 unmeasured）；异常判定用下界（保守方向）。",
     }
 
