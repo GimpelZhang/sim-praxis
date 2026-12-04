@@ -54,17 +54,21 @@ def probe(task: str, steps: int) -> dict:
     q0 = np.array(sim.data.qpos, dtype=float).copy()
     sim0 = float(sim.data.time)
     rng = np.random.default_rng(0)
-    act = env.action_space.sample()
+    sp = env.action_space
+    # robocasa 环境在 done 后可能把 action_space 置空：动作维在步进前取样
+    action_dim = int(sp.shape[0]) if sp is not None and getattr(sp, "shape", None) \
+        else int(getattr(sim.model, "nu", 0))
+    act = sp.sample()
     rewards = []
     for _ in range(steps):
-        act = env.action_space.sample()
+        if env.action_space is not None:
+            act = env.action_space.sample()
         obs, rew, term, trunc, info = env.step(act)
         rewards.append(float(rew))
         if term or trunc:
             break
     q1 = np.array(sim.data.qpos, dtype=float).copy()
     sim1 = float(sim.data.time)
-    action_dim = int(env.action_space.shape[0])
     env.close()
     nq = int(q0.shape[0])
     dq = float(np.abs(q1 - q0).max()) if nq else 0.0
