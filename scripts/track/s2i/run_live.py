@@ -47,6 +47,8 @@ BRIEF = """任务：你是 MuJoCo 工程复现的执行者（fresh 会话）。�
 2. 自建场景：按题面物理写 `solution.py`，命令行接 `--out-dir <dir>` 及参数 {params}，
    模拟并输出**恰好一行 JSON**到 stdout（含键 {metric} 与 params），并写 <out-dir>/telemetry.json（同内容）。
 3. 物理规格：{objective}
+   参照/机制（设计原文）：{reference_derivation}
+   难度机制（设计原文）：{difficulty_increment}
    变体说明：{variant}
 4. 写 README.md（安装/运行/产物）。不得联网抄现成方案，只能查 MuJoCo 官方文档。
 不要写 KB、不要 push。response.json 写 {{"ok": true|false, "entry": "solution.py", "notes": "..."}}。
@@ -54,10 +56,15 @@ BRIEF = """任务：你是 MuJoCo 工程复现的执行者（fresh 会话）。�
 
 
 def _brief(task: dict) -> str:
+    # 投递保真：把 d_set 设计者明写的机制（reference_derivation / difficulty_increment）
+    # **原文透传**给 actor（此前只渲染 objective，丢弃机制描述 → E5 靠参数名猜机制而失败）。
+    # 透传不等于加戏：只搬 d_set 字段原文，不自行扩写。
     keys = sorted(task["official_params"].keys())
     params = " ".join(f"--{k.replace('_','-')} <v>" for k in keys)
     return BRIEF.format(params=params or "(无)", metric=task["metric"],
                         objective=task["objective"],
+                        reference_derivation=task.get("reference_derivation", "(无)"),
+                        difficulty_increment=task.get("difficulty_increment", "(无)"),
                         variant="宿主会用不同参数值重跑你的 solution.py，须自行处理参数、不得写死")
 
 
