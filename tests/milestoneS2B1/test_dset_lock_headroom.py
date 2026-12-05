@@ -8,6 +8,7 @@ import pytest
 from scripts.track.s2b import dset as DS
 from scripts.track.s2b import lock_s2b as LOCK
 from scripts.track.s2b import analyze_headroom_s2b as AH
+from scripts.track.s2b import summarize_calibration as SC
 
 
 def _calib(rate_flags: "list[bool]") -> dict:
@@ -141,3 +142,24 @@ def test_headroom_failure_summary_and_judge_accuracy():
     out = AH.judge(results)
     assert out["failure_summary"]["nonzero"] == {"ADAPT_CRASH": 1}
     assert out["judge_accuracy"] == {"n": 5, "agree": 5, "rate": 1.0}
+
+
+def test_calibration_summary_reads_first_pass_and_untested():
+    chain = {"chain": "robocasa", "task_id": "cal_robocasa",
+             "stages": ["T1-SEL", "T1-ADAPT", "T1-RUN"],
+             "outcomes": [
+                 {"stage": "T1-SEL", "ok": True, "attempts": 1,
+                  "failure_class": None},
+                 {"stage": "T1-ADAPT", "ok": False, "attempts": 2,
+                  "failure_class": "ADAPT_CRASH"}],
+             "first_attempt": False, "stage_first_failure": "T1-ADAPT",
+             "sessions": 3, "tokens": 100, "cost_usd": None}
+    s = SC.summarize_chain(chain)
+    assert s["stage_first_pass_rate"] == 0.5
+    assert s["untested_stages"] == ["T1-RUN"]
+    assert s["failure_summary"]["nonzero"] == {"ADAPT_CRASH": 1}
+    assert s["cost_usd"] is None
+    doc = SC.summarize([chain])
+    assert list(doc["chains"]) == ["robocasa"]
+    with pytest.raises(ValueError):
+        SC.summarize([chain, chain])

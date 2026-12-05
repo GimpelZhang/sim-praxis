@@ -406,6 +406,9 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
     attempts = [{"failure_class": o["failure_class"]}
                 for o in outcomes if o.get("failure_class")]
     result["failure_summary"] = FT.summarize(attempts)
+    fsutil.atomic_write_text(
+        workroot / "chain_result.json",
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     return result
 
 
