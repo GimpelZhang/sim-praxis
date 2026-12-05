@@ -92,3 +92,17 @@ def test_summarize_descriptive_rules():
     assert res["judgment"] == "DESCRIPTIVE_CANDIDATE_PASS"
     assert res["candidate_k1_first_failure_count"] == 0
     assert res["baseline_k1_first_failure_count"] == 1
+
+
+def test_gate_artifact_drift_detected(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMPRAXIS_RSI_S2J_ROOT", str(tmp_path / "s2j"))
+    rel = "evidence/stage/fake_gate.json"
+    p = L.rsi_s2j_root() / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("{}\n")
+    monkeypatch.setattr(L, "GATE_ARTIFACTS", (rel,))
+    L.build(rev=1)
+    assert L.verify()["problems"] == []
+    p.write_text('{"tampered": true}\n')
+    v = L.verify()
+    assert any("闸件漂移" in x for x in v["problems"])

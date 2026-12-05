@@ -114,7 +114,7 @@ POST_5B_MAINTENANCE = [
      "evidence": "campaigns.stage_brief K1 + brief_coverage（代码保留，5b 不启用）"},
 ]
 
-#: 功率：5 对、每战役滑失率约 20%；基线 1/5 vs 候选 0/5 的配对置换 p≈0.19。
+#: 功率：5 对、每战役滑失率约 20%；基线 1/5 vs 候选 0/5 单侧精确 p=0.5。
 POWER = {
     "n_pairs": 5,
     "failure_rate_per_campaign": 0.20,
@@ -144,7 +144,7 @@ VARIATION_SURFACE = {
 PROPOSER_PROTOCOL = {
     "three_pieces": ["mechanism_hypothesis", "prediction_signature",
                      "variation_diff"],
-    "candidate_dir": "rsi_s2j/candidates/<candidate_id>/",
+    "candidate_dir": "evidence/campaigns/5b/<candidate_id>/candidate/",
     "candidate_files": ["proposal.json", "k1_template.py"],
     "maintainer_writes_candidate": False,
     "fresh_proposer": True,
@@ -158,10 +158,11 @@ CONFIRMATION_PROTOCOL = {
     "independent_rerun": True,
     "gate2": "真人飞书卡，approve/reject 必须非空意见",
     "accept_rule": (
-        "描述性判据：candidate 臂 K1 首败数=0/5 且其他阶段首败=0 且 "
-        "final DONE=5/5；baseline 臂应复现 rev5 原条件（K1 首败 ≥1/5）。"
-        "若 baseline 0/5 或 candidate ≥1/5 → null/inconclusive，Gate2 不得声称"
-        "候选有效；功率 p≈0.19，null 不等于候选有害。"),
+        "描述性判据：candidate 臂 K1 首败数=0/5 且其他阶段 **actor 首败**=0"
+        "（仪器类不计）且 final DONE=5/5；baseline 臂应复现 rev5 原条件"
+        "（K1 首败 ≥1/5）。若 baseline 0/5 或 candidate ≥1/5 → "
+        "null/inconclusive，Gate2 不得声称候选有效；单侧 p=0.5，"
+        "null 不等于候选有害。"),
     "no_cherry_pick": "两臂结果一经双审判过不重跑取优；superseded 只归档。",
 }
 

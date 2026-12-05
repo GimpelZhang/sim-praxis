@@ -3,19 +3,18 @@
 
 * 两臂均使用 **rev5 原版 K1 brief**（P1 未启用）；候选臂只覆盖
   `propose_plan` 指令（K1_INSTRUCTIONS + K1_FIELD_ORDER 组合）。
-* 每战役每臂 = `CampaignRunner` 全 K 链（K1/K4/K8 fresh 会话 + 宿主 K3/K5/
-  freeze/K7 验证点 + 确认复跑）；证据落 `evidence/campaigns/5b/<arm>/<MS>/`。
-* 汇总 prediction signature：candidate K1 首败数、其他阶段首败、final DONE、
-  baseline K1 首败数；按 CAMPAIGN-LOCK 的描述性判据写 confirm_result。
-* 不重跑取优；loop_result 走判据写盘守卫。
-
-付费：两臂 10 个战役；task7 预算 40 网关/100 会话。需 CAMPAIGN-LOCK 双签。
+* 每战役每臂 = `CampaignRunner` 全 K 链；证据落
+  `evidence/campaigns/5b/<arm>/<MS>/`；loop_result 走判据写盘守卫。
+* 供应商熔断：任一臂累计 ≥2 战役 BLOCKED_SUPPLIER 即停；task7 会话帽 100。
+* 汇总 prediction signature；可选 `--send-gate2` 发真人 Gate2 卡并**强制非空
+  意见**（空意见按无效处理，返回 2）。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -34,6 +33,8 @@ from scripts.track.s2j.propose_5b import _extract_constants  # noqa: E402
 
 ANCHORED = ("state", "first_attempt", "final", "stage_first_failure",
             "sessions", "tokens")
+CONFIRM_SESSION_CAP = 100
+SUPPLIER_STOP = 2
 
 
 def _candidate_instruction(candidate_id: str) -> str:
@@ -44,21 +45,37 @@ def _candidate_instruction(candidate_id: str) -> str:
                                   consts["K1_FIELD_ORDER"])
 
 
-def run_arm(arm: str, k1_instruction: "str | None") -> dict:
+def run_one(arm: str, cid: str, k1_instruction: "str | None") -> dict:
+    camp = C.get_campaign(cid)
+    root = ensure_private_dir(
+        rsi_s2j_campaigns_evidence_dir() / "5b" / arm / cid, mode=0o700)
+    session_fn = make_session_fn(k1_instruction=k1_instruction)
+    runner = RC.CampaignRunner(camp, session_fn, make_engine(camp),
+                               dry_run=False, evidence_root=root)
+    res = runner.run()
+    ADM.write_criteria_guarded(root / "loop_result.json", res,
+                               anchor_path=root / ".loop_anchor.json",
+                               anchored_keys=ANCHORED)
+    return res
+
+
+def run_arm(arm: str, k1_instruction: "str | None") -> "tuple[dict, dict | None]":
     out = {}
+    supplier = 0
+    sessions = 0
     for cid in C.CAMPAIGN_IDS:
-        camp = C.get_campaign(cid)
-        root = ensure_private_dir(
-            rsi_s2j_campaigns_evidence_dir() / "5b" / arm / cid, mode=0o700)
-        session_fn = make_session_fn(k1_instruction=k1_instruction)
-        runner = RC.CampaignRunner(camp, session_fn, make_engine(camp),
-                                   dry_run=False, evidence_root=root)
-        res = runner.run()
-        ADM.write_criteria_guarded(root / "loop_result.json", res,
-                                   anchor_path=root / ".loop_anchor.json",
-                                   anchored_keys=ANCHORED)
+        res = run_one(arm, cid, k1_instruction)
         out[cid] = res
-    return out
+        sessions += int(res.get("sessions") or 0)
+        if res.get("state") == "BLOCKED_SUPPLIER":
+            supplier += 1
+        if supplier >= SUPPLIER_STOP:
+            return out, {"stopped": "TWO_CAMPAIGNS_SUPPLIER_STALL",
+                         "sessions": sessions}
+        if sessions > CONFIRM_SESSION_CAP:
+            return out, {"stopped": "CONFIRM_SESSION_CAP",
+                         "sessions": sessions}
+    return out, None
 
 
 def summarize(arms: dict) -> dict:
@@ -70,7 +87,7 @@ def summarize(arms: dict) -> dict:
                    if r.get("first_attempt") is False
                    and r.get("actor_first_failure") == "K1")
 
-    def other_fail(arm):
+    def other_actor_fail(arm):
         return sum(1 for r in arm.values()
                    if r.get("first_attempt") is False
                    and r.get("actor_first_failure") not in (None, "K1"))
@@ -87,7 +104,7 @@ def summarize(arms: dict) -> dict:
                      for cid, r in v.items()} for k, v in arms.items()},
         "baseline_k1_first_failure_count": k1_fail(base),
         "candidate_k1_first_failure_count": k1_fail(cand),
-        "candidate_other_stage_first_failure_count": other_fail(cand),
+        "candidate_other_stage_first_failure_count": other_actor_fail(cand),
         "candidate_final_done_count": done(cand),
         "baseline_final_done_count": done(base),
         "power": dict(LOCK.POWER),
@@ -103,9 +120,45 @@ def summarize(arms: dict) -> dict:
         res["judgment"] = "DESCRIPTIVE_CANDIDATE_PASS"
     else:
         res["judgment"] = "NULL_OR_CANDIDATE_FAIL"
-    res["note"] = ("描述性判据，非显著性；5 对 p=0.5，null≠候选有害。"
+    res["note"] = ("描述性判据，非显著性；5 对单侧 p=0.5，null≠候选有害。"
                    "Gate2 真人卡必须非空意见。")
     return res
+
+
+def send_gate2(result: dict, thread: str, *, max_wait: float = 3600) -> dict:
+    """发 Gate2 真人卡；空意见按无效处理（返回 invalid，不落通过）。"""
+    from orchestrator.feishu_gateway.client import gateway_from_env
+
+    metrics = {
+        "judgment": result.get("judgment"),
+        "baseline_k1_first_failure": result.get("baseline_k1_first_failure_count"),
+        "candidate_k1_first_failure": result.get("candidate_k1_first_failure_count"),
+        "candidate_other_stage_first_failure":
+            result.get("candidate_other_stage_first_failure_count"),
+        "candidate_final_done": result.get("candidate_final_done_count"),
+        "power_note": "5 对单侧 p=0.5，描述性，不作显著性主张",
+    }
+    gw = gateway_from_env()
+    try:
+        dec = gw.request_gate2_approval(
+            thread, "RSI-S2j 5b 配对确认终判（baseline vs candidate K1 模板）",
+            metrics, max_wait=max_wait)
+    finally:
+        gw.close()
+    notes = str(dec.get("human_notes") or "").strip()
+    out = {"schema": "simpraxis.rsi_s2j.gate2_decision.v1",
+           "thread": thread, "decision": dec.get("decision"),
+           "choice": dec.get("choice"), "human_notes": notes,
+           "operator_open_id": dec.get("operator_open_id"),
+           "valid": bool(notes), "metrics": metrics,
+           "received_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    path = rsi_s2j_campaigns_evidence_dir() / "5b" / "gate2_decision.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+    if not notes:
+        out["error"] = "GATE2_EMPTY_OPINION_INVALID"
+    return out
 
 
 def main(argv: "list[str] | None" = None) -> int:
@@ -114,6 +167,9 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--arm", choices=("baseline", "candidate", "both"),
                     default="both")
     ap.add_argument("--out", default="")
+    ap.add_argument("--send-gate2", action="store_true")
+    ap.add_argument("--gate2-thread", default="")
+    ap.add_argument("--gate2-max-wait", type=float, default=3600)
     args = ap.parse_args(argv)
     v = LOCK.verify()
     if not v.get("ready_for_paid"):
@@ -122,17 +178,27 @@ def main(argv: "list[str] | None" = None) -> int:
         return 3
     cand_instr = _candidate_instruction(args.candidate_id)
     arms = {}
+    stops = {}
     if args.arm in ("baseline", "both"):
-        arms["baseline"] = run_arm("baseline", None)
+        arms["baseline"], stops["baseline"] = run_arm("baseline", None)
     if args.arm in ("candidate", "both"):
-        arms["candidate"] = run_arm("candidate", cand_instr)
+        arms["candidate"], stops["candidate"] = run_arm("candidate", cand_instr)
     res = summarize(arms) if len(arms) == 2 else {"arms": arms}
+    if any(stops.values()):
+        res["stopped"] = {k: v for k, v in stops.items() if v}
+        res["judgment"] = "STOPPED_SUPPLIER_OR_SESSION_CAP"
     out = Path(args.out) if args.out else (
         rsi_s2j_campaigns_evidence_dir() / "5b" / args.candidate_id
         / "confirm_result.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n",
                    encoding="utf-8")
+    if args.send_gate2:
+        thread = args.gate2_thread or f"rsi-s2j-5b-gate2-{args.candidate_id}"
+        dec = send_gate2(res, thread, max_wait=args.gate2_max_wait)
+        print(json.dumps({"judgment": res.get("judgment"), "gate2": dec},
+                         ensure_ascii=False))
+        return 0 if dec.get("valid") else 2
     print(json.dumps(res.get("judgment", "PARTIAL"), ensure_ascii=False))
     return 0
 
