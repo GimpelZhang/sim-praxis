@@ -129,37 +129,17 @@ def summarize(arms: dict) -> dict:
     return res
 
 
-def _instrument_notes(result: dict) -> "list[str]":
-    """从两臂结果提取仪器失败行，供卡片如实展示（非 actor/候选）。"""
-    notes = []
-    for arm, rows in (result.get("arms") or {}).items():
-        if not isinstance(rows, dict):
-            continue
-        for cid, r in rows.items():
-            if isinstance(r, dict) and r.get("state") == "BLOCKED_INSTRUMENT":
-                notes.append(
-                    f"{arm}/{cid}：阶段 {r.get('stage_first_failure') or '-'} "
-                    f"仪器失败（actor 首败={r.get('actor_first_failure')}）")
-    return notes
-
-
 def send_gate2(result: dict, thread: str, *, max_wait: float = 3600) -> dict:
     """发 Gate2 真人卡；空意见按无效处理（返回 invalid，不落通过）。"""
     from orchestrator.feishu_gateway.client import gateway_from_env
 
     metrics = {
-        "metrics_kind": "s2j_5b_confirm",
         "judgment": result.get("judgment"),
         "baseline_k1_first_failure": result.get("baseline_k1_first_failure_count"),
         "candidate_k1_first_failure": result.get("candidate_k1_first_failure_count"),
         "candidate_other_stage_first_failure":
             result.get("candidate_other_stage_first_failure_count"),
         "candidate_final_done": result.get("candidate_final_done_count"),
-        "baseline_final_done": result.get("baseline_final_done_count"),
-        "arms": result.get("arms"),
-        "instrument_notes": _instrument_notes(result),
-        "card_note": ("本卡要求非空意见：请在意见栏填写通过/打回的理由后再提交；"
-                      "空意见按无效处理（预注册）。"),
         "power_note": "5 对单侧 p=0.5，描述性，不作显著性主张",
     }
     gw = gateway_from_env()
