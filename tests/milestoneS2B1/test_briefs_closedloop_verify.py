@@ -85,3 +85,17 @@ def test_usage_tokens_sums_all_components():
     assert RC._usage_tokens({"input_tokens": 3, "output_tokens": 4,
                              "cache_read_input_tokens": 5}) == 12
     assert RC._usage_tokens({}) == 0
+
+
+def test_container_work_paths_are_resolved_to_host_workspace(tmp_path):
+    (tmp_path / "sessions" / "T1-SEL" / "x" / "evidence").mkdir(parents=True)
+    (tmp_path / "sessions" / "T1-SEL" / "x" / "evidence" / "probe.log").write_text("ok")
+    resp = {"selected_model": "M",
+            "rationale": {"native_support": "a", "vram_budget": "b",
+                          "closed_loop_effort": "c"},
+            "resource_plan": {"weights_cache_dir": "/mnt/cache"},
+            "evidence": [{"claim": "probe",
+                          "source": "/work/sessions/T1-SEL/x/evidence/probe.log"}]}
+    assert RC.verify_sel(resp, tmp_path, container_root=tmp_path)["ok"] is True
+    resp["evidence"][0]["source"] = "/work/sessions/T1-SEL/x/evidence/missing.log"
+    assert RC.verify_sel(resp, tmp_path, container_root=tmp_path)["ok"] is False

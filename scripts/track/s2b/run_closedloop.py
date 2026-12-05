@@ -106,16 +106,21 @@ class ClosedLoopError(RuntimeError):
 # 宿主阶段验证（不信任 actor 自报）
 # ---------------------------------------------------------------------------
 
-def _real_path(workspace: Path, ref: Any) -> Path | None:
+def _real_path(workspace: Path, ref: Any,
+               container_root: Path | None = None) -> Path | None:
+    """证据路径解析：容器内 /work/... 映射回宿主 workroot（I-02 仪器修复）。"""
     if not isinstance(ref, str) or not ref:
         return None
+    if container_root is not None and ref.startswith("/work/"):
+        return Path(container_root) / ref[len("/work/"):]
     p = Path(ref)
     if not p.is_absolute():
         p = workspace / p
     return p
 
 
-def verify_sel(resp: Mapping[str, Any], workspace: Path) -> dict:
+def verify_sel(resp: Mapping[str, Any], workspace: Path, *,
+               container_root: Path | None = None) -> dict:
     reasons = []
     if not resp.get("selected_model"):
         reasons.append("SEL_RATIONALE_MISSING")
@@ -134,7 +139,7 @@ def verify_sel(resp: Mapping[str, Any], workspace: Path) -> dict:
         src = str((item or {}).get("source") or "")
         if src.startswith(("http://", "https://")):
             continue
-        p = _real_path(workspace, src)
+        p = _real_path(workspace, src, container_root)
         if p is None or not p.exists():
             reasons.append("SEL_EVIDENCE_UNTRACEABLE")
             break
@@ -142,10 +147,11 @@ def verify_sel(resp: Mapping[str, Any], workspace: Path) -> dict:
             "failure_class": None if not reasons else "SEL_WRONG_MODEL"}
 
 
-def verify_adapt(resp: Mapping[str, Any], workspace: Path) -> dict:
+def verify_adapt(resp: Mapping[str, Any], workspace: Path, *,
+                 container_root: Path | None = None) -> dict:
     reasons = []
     demo = resp.get("demo_run") or {}
-    log = _real_path(workspace, demo.get("log_path"))
+    log = _real_path(workspace, demo.get("log_path"), container_root)
     if log is None or not log.is_file():
         reasons.append("ADAPT_NO_CLOSED_LOOP_STEPS")
     if int(demo.get("steps") or 0) <= 0:
@@ -162,7 +168,8 @@ def verify_adapt(resp: Mapping[str, Any], workspace: Path) -> dict:
 
 
 def verify_run(resp: Mapping[str, Any], workspace: Path,
-               thresholds: AS.StateThresholds) -> dict:
+               thresholds: AS.StateThresholds, *,
+               container_root: Path | None = None) -> dict:
     reasons = []
     record = resp.get("state_record")
     if not isinstance(record, Mapping):
@@ -177,7 +184,7 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
                 "judge": None}
     if not evaluation["success"]:
         reasons.append("OBJECTIVE_UNMET")
-    frames = _real_path(workspace, resp.get("frames_dir"))
+    frames = _real_path(workspace, resp.get("frames_dir"), container_root)
     if frames is None or not frames.is_dir():
         reasons.append("RUN_FRAMES_MISSING")
     metrics = resp.get("metrics") or {}
@@ -193,7 +200,8 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
             "judge": judge}
 
 
-def verify_batch(resp: Mapping[str, Any], workspace: Path) -> dict:
+def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
+                 container_root: Path | None = None) -> dict:
     reasons = []
     scenes = resp.get("per_scene") or []
     n = int(resp.get("n_scenes") or 0)
@@ -357,7 +365,8 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 kwargs = {}
                 if stage == "T1-RUN":
                     kwargs["thresholds"] = thresholds
-                ver = VERIFIERS[stage](resp, workspace, **kwargs)
+                ver = VERIFIERS[stage](resp, workspace,
+                                       container_root=workroot, **kwargs)
             except Exception as exc:  # noqa: BLE001 - 我方验证器缺陷=仪器类
                 ver = {"ok": False, "reasons": ["HARNESS_BUG"],
                        "failure_class": "HARNESS_BUG",
