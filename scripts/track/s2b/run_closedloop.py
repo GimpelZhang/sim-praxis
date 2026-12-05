@@ -601,7 +601,12 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
         "stages": stages,
         "outcomes": outcomes,
         "stage_first_failure": first_failure,
-        "first_attempt": first_failure is None,
+        # 名实一致：全阶段首过 = 每阶段 ok 且 repairs==0（无修复）。
+        "first_attempt": all(bool(o.get("ok")) and int(o.get("repairs") or 0) == 0
+                             for o in outcomes),
+        "first_repair_stage": next(
+            (o["stage"] for o in outcomes
+             if o.get("ok") and int(o.get("repairs") or 0) > 0), None),
         "sessions": sessions,
         "tokens": tokens,
         "cost_usd": cost_usd if cost_usd is not None else None,

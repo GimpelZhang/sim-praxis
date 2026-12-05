@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any, Mapping
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
 
+from orchestrator.common import fsutil  # noqa: E402
 from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
 from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b1_calibration_evidence_dir)
@@ -59,7 +61,8 @@ def summarize_chain(result: Mapping[str, Any]) -> dict:
         "stage_first_pass_rate": (
             sum(1 for s in stages if s["first_attempt"]) / len(stages)
             if stages else None),
-        "first_attempt_all": bool(result.get("first_attempt")),
+        "first_attempt_all": all(s["first_attempt"] for s in stages)
+                             if stages and not untested else False,
         "stage_first_failure": result.get("stage_first_failure"),
         "failure_summary": FT.summarize(attempts),
         "sessions": int(result.get("sessions") or 0),
@@ -109,7 +112,8 @@ def merge_chain_results(results: "list[Mapping[str, Any]]") -> dict:
     return merged
 
 
-def summarize(results: "list[Mapping[str, Any]]") -> dict:
+def summarize(results: "list[Mapping[str, Any]]",
+              *, sources: "list[dict[str, Any]] | None" = None) -> dict:
     if not results:
         raise ValueError("无 chain_result 输入")
     grouped: "dict[str, list]" = {}
@@ -121,8 +125,10 @@ def summarize(results: "list[Mapping[str, Any]]") -> dict:
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
         "chains": chains,
+        "sources": list(sources or []),
         "note": ("校准读数只用于难度定档（dset），不直接入 R2 基线判词；"
-                 "未执行触点记 untested，不冒充失败/首过"),
+                 "未执行触点记 untested，不冒充失败/首过；"
+                 "superseded 读数见同目录 calibration_superseded_*.json"),
     }
 
 
@@ -131,13 +137,20 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("results", nargs="+", help="chain_result.json 路径")
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
-    docs = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.results]
-    doc = summarize(docs)
+    docs = []
+    sources = []
+    for p in args.results:
+        path = Path(p)
+        raw = path.read_bytes()
+        docs.append(json.loads(raw.decode("utf-8")))
+        sources.append({"path": str(path),
+                        "sha256": hashlib.sha256(raw).hexdigest()})
+    doc = summarize(docs, sources=sources)
     out = Path(args.out) if args.out else (
         rsi_s2b1_calibration_evidence_dir() / "calibration.json")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(doc, ensure_ascii=False, indent=2,
-                              sort_keys=True) + "\n", encoding="utf-8")
+    fsutil.atomic_write_text(
+        out, json.dumps(doc, ensure_ascii=False, indent=2,
+                        sort_keys=True) + "\n", mode=0o600)
     print(json.dumps({"written": str(out), "chains": list(doc["chains"])},
                      ensure_ascii=False))
     return 0
