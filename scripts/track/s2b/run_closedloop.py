@@ -33,12 +33,14 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
 
 from orchestrator.common import fsutil  # noqa: E402
+import os  # noqa: E402
+import shlex  # noqa: E402
 from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
 from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b1_sessions_dir)
 from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
 from orchestrator.track.session_runner import (  # noqa: E402
-    TrackContainer, TrackSessionRunner)
+    TrackContainer, TrackSessionError, TrackSessionRunner, _brief)
 
 from scripts.track.s2b import acceptance_state as AS  # noqa: E402
 from scripts.track.s2b import briefs as B  # noqa: E402
@@ -269,16 +271,90 @@ class StageOutcome:
     verify: dict = field(default_factory=dict)
 
 
+class DetachedTrackSessionRunner(TrackSessionRunner):
+    """TrackSessionRunner 的 S2-B1 版：claude 输出重定向到容器内文件后读回。
+
+    I-07：工程任务常留后台策略服务器；父类用 docker exec 管道收 stdout，
+    后台进程继承管道会让 exec 在 claude 退出后仍挂到 timeout（实测 18:16
+    已撞 max_turns，19:25 才 RC=124）。重定向到文件后，exec 随 claude
+    退出返回；rc 反映 claude 自身终态。
+    """
+
+    def run(self, *, touchpoint: str, session_dir: Path,
+            request: Mapping[str, Any]) -> dict[str, Any]:
+        if touchpoint not in self.instructions:
+            raise TrackSessionError("UNKNOWN_TOUCHPOINT", touchpoint)
+        ws = Path(session_dir)
+        fsutil.ensure_private_dir(ws.parent, mode=0o700)
+        ws.mkdir(parents=True, exist_ok=True)
+        os.chmod(ws, 0o777)
+        fsutil.atomic_write_text(
+            ws / "request.json",
+            json.dumps(dict(request), ensure_ascii=False, indent=2,
+                       sort_keys=True) + "\n", mode=0o644)
+        fsutil.atomic_write_text(
+            ws / "INSTRUCTIONS.txt",
+            self.instructions[touchpoint] + "\n", mode=0o644)
+        rel = ws.resolve().relative_to(self.container.project_root.resolve())
+        container_ws = f"/work/{rel.as_posix()}"
+        brief = _brief(touchpoint, container_ws,
+                       self.instructions[touchpoint])
+        session_id = f"track-{touchpoint}-{uuid.uuid4().hex[:12]}"
+        model = os.environ.get("ANTHROPIC_MODEL", "UNKNOWN")
+        self.ledger.start(session_id=session_id, model=model, task=touchpoint,
+                          touchpoint=touchpoint)
+        out_name = f".s2b1_stream_{uuid.uuid4().hex[:10]}.jsonl"
+        out_in = f"{container_ws}/{out_name}"
+        if self.output_format == "stream-json":
+            fmt = "--output-format stream-json --verbose"
+        else:
+            fmt = "--output-format text"
+        inner = (f"/opt/claude -p {shlex.quote(brief)} "
+                 f"--model {shlex.quote(model)} {fmt} "
+                 f"--max-turns {int(self.max_turns)} "
+                 "--allowedTools Bash,Read,Write,Edit "
+                 "--permission-mode acceptEdits")
+        shell = f"{inner} > {shlex.quote(out_in)} 2>&1"
+        try:
+            proc = self.container.exec(["bash", "-lc", shell],
+                                       workdir=container_ws,
+                                       timeout=self.timeout_s)
+            rc = proc.returncode
+        except Exception:
+            self.ledger.finish(session_id=session_id,
+                               usage={"status": "UNKNOWN", "timeout": True},
+                               exit_status="TIMEOUT")
+            raise
+        out_path = ws / out_name
+        stdout = out_path.read_text(encoding="utf-8", errors="replace") \
+            if out_path.is_file() else ""
+        text, usage = self._parse_stream(stdout)
+        fsutil.atomic_write_text(ws / "transcript.jsonl", stdout, mode=0o644)
+        self.ledger.finish(session_id=session_id, usage=usage or None,
+                           exit_status="OK" if rc == 0 else f"RC={rc}")
+        response: "dict[str, Any]" = {}
+        rp = ws / "response.json"
+        if rp.is_file():
+            try:
+                response = json.loads(rp.read_text(encoding="utf-8"))
+            except ValueError:
+                response = {}
+        return {"ok": rc == 0, "rc": rc, "response": response, "text": text,
+                "usage": usage, "workspace": str(ws),
+                "session_id": session_id,
+                "transcript": str(ws / "transcript.jsonl")}
+
+
 def make_session_fn(*, container: TrackContainer,
                     sessions_root: Path | None = None,
-                    timeout_s: int = 7200, max_turns: int = 120,
+                    timeout_s: int = 7200, max_turns: int = 400,
                     output_format: str = "stream-json"):
     """返回 ``session_fn(stage, request, workspace) -> (record, attempts)``。"""
     root = Path(sessions_root or (rsi_s2b1_sessions_dir() / "calls"))
     root.mkdir(parents=True, exist_ok=True)
     ledger = SessionLedger(rsi_s2b1_sessions_dir() / "sessions.jsonl",
                            hard_cap_sessions=SESSION_CAP)
-    runner = TrackSessionRunner(container=container, ledger=ledger,
+    runner = DetachedTrackSessionRunner(container=container, ledger=ledger,
                                 timeout_s=timeout_s, max_turns=max_turns,
                                 instructions=dict(B.T1_INSTRUCTIONS),
                                 output_format=output_format)
@@ -286,13 +362,20 @@ def make_session_fn(*, container: TrackContainer,
     def session_fn(stage: str, request: Mapping[str, Any],
                    workspace: Path) -> "tuple[dict[str, Any], int]":
         last = None
+        usage_total: "dict[str, float]" = {}
         for attempt in range(1, MAX_STALL_RETRIES + 1):
             ws = Path(workspace) / f"a{attempt}-{uuid.uuid4().hex[:6]}"
             last = runner.run(touchpoint=stage, session_dir=ws,
                               request=request)
+            # I-06：所有 attempt 的 usage 都计费——逐次累加（含超时/撞帽会话）。
+            for key, value in (last.get("usage") or {}).items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    usage_total[key] = usage_total.get(key, 0) + value
             if last.get("rc") not in STALL_RC:
+                last["usage"] = usage_total
                 return last, attempt
             # 超时=供应商停滞：换新 workspace 重试；连续 3 次上抛由调用方判 BLOCKED。
+            last["usage"] = usage_total
         raise ClosedLoopError("SESSION_TIMEOUT",
                               f"{stage} 连续 {MAX_STALL_RETRIES} 次超时")
 
@@ -339,7 +422,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
               batch_n: int = 20, timeout_s: int = 7200,
               max_turns: int = 120, keep_container: bool = False,
               heartbeat_s: int = 60, resume_from: Path | None = None,
-              run_tag: str = "") -> dict:
+              run_tag: str = "", preload_stages: "list[str] | None" = None) -> dict:
     if chain_key not in CHAINS:
         raise ClosedLoopError("UNKNOWN_CHAIN", chain_key)
     chain = CHAINS[chain_key]
@@ -372,7 +455,11 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
     preloaded: "list[str]" = []
     if resume_path:
         # 仪器失效重跑：复用已验证的阶段交付件（同一 workroot 挂载，路径仍有效）。
+        allowed_preload = (set(preload_stages) if preload_stages
+                           else set(stages))
         for stage in list(stages):
+            if stage not in allowed_preload:
+                break
             cands = sorted(workroot.glob(f"{stage}_response_*.json"),
                            reverse=True)
             done = False
@@ -413,6 +500,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
             stage_sessions = 0
             stage_usage: "dict[str, Any]" = {}
             stage_ok = False
+            attempts_detail: "list[dict[str, Any]]" = []
             while True:
                 request = B.stage_brief(chain=dict(chain), stage=stage,
                                         task=dict(task), thresholds=thresholds,
@@ -454,6 +542,14 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                            "failure_class": "HARNESS_BUG",
                            "detail": f"{type(exc).__name__}: {exc}"}
                 last_ver = ver
+                attempts_detail.append({
+                    "attempt": len(attempts_detail) + 1,
+                    "repairs": repairs,
+                    "ok": bool(ver["ok"]),
+                    "failure_class": ver.get("failure_class"),
+                    "reasons": list(ver.get("reasons") or []),
+                    "session_rc": record.get("rc"),
+                })
                 fsutil.atomic_write_text(
                     workroot / (f"{stage}_response_{run_tag}_a{repairs + 1}.json"
                                 if run_tag else
@@ -469,7 +565,10 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 repairs += 1
                 previous = resp
             outcome = {"stage": stage, "ok": stage_ok,
+                       "session_rc": record.get("rc"),
+                       "hit_max_turns": (record.get("rc") == 1),
                        "attempts": stage_sessions, "repairs": repairs,
+                       "attempts_detail": attempts_detail,
                        "usage": stage_usage,
                        "reasons": [] if stage_ok else last_reasons,
                        "failure_class": None if stage_ok
@@ -528,11 +627,13 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--stages", default="T1-SEL,T1-ADAPT,T1-RUN,T1-BATCH")
     ap.add_argument("--batch-n", type=int, default=20)
     ap.add_argument("--timeout-s", type=int, default=7200)
-    ap.add_argument("--max-turns", type=int, default=120)
+    ap.add_argument("--max-turns", type=int, default=400)
     ap.add_argument("--keep-container", action="store_true")
     ap.add_argument("--resume-from", default="",
                     help="仪器失效重跑：复用该 workroot 中已验证的阶段交付件")
     ap.add_argument("--run-tag", default="")
+    ap.add_argument("--preload-stages", default="",
+                    help="逗号分隔：只预载这些阶段（其余重跑）")
     args = ap.parse_args(argv)
     task = json.loads(Path(args.task_json).read_text(encoding="utf-8"))
     res = run_chain(args.chain, task=task, workroot=Path(args.workroot),
@@ -541,7 +642,10 @@ def main(argv: "list[str] | None" = None) -> int:
                     max_turns=args.max_turns,
                     keep_container=args.keep_container,
                     resume_from=Path(args.resume_from) if args.resume_from else None,
-                    run_tag=args.run_tag)
+                    run_tag=args.run_tag,
+                    preload_stages=[s.strip() for s in
+                                    args.preload_stages.split(",") if s.strip()]
+                    or None)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["first_attempt"] else 3
 
