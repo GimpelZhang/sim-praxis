@@ -86,7 +86,8 @@ T1_INSTRUCTIONS: "dict[str, str]" = {
 def stage_brief(*, chain: Mapping[str, Any], stage: str,
                 task: Mapping[str, Any],
                 thresholds: "StateThresholds | None" = None,
-                batch_n: int = 20) -> "dict[str, Any]":
+                batch_n: int = 20,
+                upstream: "Mapping[str, Any] | None" = None) -> "dict[str, Any]":
     """构造触点 request.json（单一真值：链规格 + 任务书 + 验收树）。"""
     if stage not in STAGE_KEYS:
         raise ValueError(f"未知阶段：{stage!r}")
@@ -102,6 +103,8 @@ def stage_brief(*, chain: Mapping[str, Any], stage: str,
                      "与宿主真值不一致记 JUDGE_MISMATCH"),
         },
         "deliverable_schema": _deliverable_schema(stage),
+        # 触点级 fresh 会话：上一触点交付件由宿主随 request 送达（阶段间唯一传递物）。
+        "upstream": dict(upstream or {}),
         "hidden_variants": ("宿主另行施加，actor 不可见；不要试图猜测或读取"),
     }
     if stage == "T1-BATCH":

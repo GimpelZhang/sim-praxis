@@ -22,6 +22,9 @@ def test_stage_brief_contains_acceptance_and_schema():
         assert "难度本体" in B.T1_INSTRUCTIONS[stage]
     with pytest.raises(ValueError):
         B.stage_brief(chain=CHAIN, stage="T9", task=TASK)
+    up = B.stage_brief(chain=CHAIN, stage="T1-ADAPT", task=TASK,
+                       upstream={"T1-SEL": {"selected_model": "X"}})
+    assert up["upstream"]["T1-SEL"]["selected_model"] == "X"
 
 
 def test_verify_sel_requires_traceable_evidence(tmp_path):

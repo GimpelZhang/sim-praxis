@@ -330,6 +330,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                                  sessions_root=sessions_root,
                                  timeout_s=timeout_s, max_turns=max_turns)
     outcomes: "list[dict[str, Any]]" = []
+    deliverables: "dict[str, Any]" = {}
     sessions = 0
     tokens = 0
     cost_usd = None
@@ -343,7 +344,8 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
             hb_state["stage"] = stage
             request = B.stage_brief(chain=dict(chain), stage=stage,
                                     task=dict(task), thresholds=thresholds,
-                                    batch_n=batch_n)
+                                    batch_n=batch_n,
+                                    upstream=dict(deliverables))
             try:
                 record, attempts = session_fn(
                     stage, request, workroot / "sessions" / stage)
@@ -389,6 +391,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 mode=0o600)
             if not ver["ok"]:
                 break
+            deliverables[stage] = resp
     finally:
         if hb_stop is not None:
             hb_stop.set()
