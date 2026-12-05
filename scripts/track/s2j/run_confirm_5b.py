@@ -59,23 +59,27 @@ def run_one(arm: str, cid: str, k1_instruction: "str | None") -> dict:
     return res
 
 
-def run_arm(arm: str, k1_instruction: "str | None") -> "tuple[dict, dict | None]":
+def run_arm(arm: str, k1_instruction: "str | None",
+            budget: dict) -> "tuple[dict, dict | None]":
+    """两臂共享 budget（sessions/supplier/stopped），不按臂各算一套帽。"""
     out = {}
-    supplier = 0
-    sessions = 0
     for cid in C.CAMPAIGN_IDS:
+        if budget.get("stopped"):
+            break
         res = run_one(arm, cid, k1_instruction)
         out[cid] = res
-        sessions += int(res.get("sessions") or 0)
+        budget["sessions"] += int(res.get("sessions") or 0)
         if res.get("state") == "BLOCKED_SUPPLIER":
-            supplier += 1
-        if supplier >= SUPPLIER_STOP:
-            return out, {"stopped": "TWO_CAMPAIGNS_SUPPLIER_STALL",
-                         "sessions": sessions}
-        if sessions > CONFIRM_SESSION_CAP:
-            return out, {"stopped": "CONFIRM_SESSION_CAP",
-                         "sessions": sessions}
-    return out, None
+            budget["supplier"] += 1
+        if budget["supplier"] >= SUPPLIER_STOP:
+            budget["stopped"] = "TWO_CAMPAIGNS_SUPPLIER_STALL"
+        elif budget["sessions"] > CONFIRM_SESSION_CAP:
+            budget["stopped"] = "CONFIRM_SESSION_CAP"
+    stop = ({"stopped": budget["stopped"],
+             "sessions": budget["sessions"],
+             "supplier": budget["supplier"]}
+            if budget.get("stopped") else None)
+    return out, stop
 
 
 def summarize(arms: dict) -> dict:
@@ -146,18 +150,21 @@ def send_gate2(result: dict, thread: str, *, max_wait: float = 3600) -> dict:
     finally:
         gw.close()
     notes = str(dec.get("human_notes") or "").strip()
+    decision = dec.get("decision")
+    valid = bool(notes) and decision in ("approve", "reject")
     out = {"schema": "simpraxis.rsi_s2j.gate2_decision.v1",
-           "thread": thread, "decision": dec.get("decision"),
+           "thread": thread, "decision": decision,
            "choice": dec.get("choice"), "human_notes": notes,
            "operator_open_id": dec.get("operator_open_id"),
-           "valid": bool(notes), "metrics": metrics,
+           "valid": valid, "metrics": metrics,
            "received_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     path = rsi_s2j_campaigns_evidence_dir() / "5b" / "gate2_decision.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")
-    if not notes:
-        out["error"] = "GATE2_EMPTY_OPINION_INVALID"
+    if not valid:
+        out["error"] = ("GATE2_EMPTY_OPINION_INVALID" if not notes
+                        else "GATE2_DECISION_INVALID")
     return out
 
 
@@ -179,10 +186,12 @@ def main(argv: "list[str] | None" = None) -> int:
     cand_instr = _candidate_instruction(args.candidate_id)
     arms = {}
     stops = {}
+    budget = {"sessions": 0, "supplier": 0, "stopped": None}
     if args.arm in ("baseline", "both"):
-        arms["baseline"], stops["baseline"] = run_arm("baseline", None)
+        arms["baseline"], stops["baseline"] = run_arm("baseline", None, budget)
     if args.arm in ("candidate", "both"):
-        arms["candidate"], stops["candidate"] = run_arm("candidate", cand_instr)
+        arms["candidate"], stops["candidate"] = run_arm("candidate", cand_instr,
+                                                        budget)
     res = summarize(arms) if len(arms) == 2 else {"arms": arms}
     if any(stops.values()):
         res["stopped"] = {k: v for k, v in stops.items() if v}
