@@ -22,6 +22,8 @@ import argparse
 import json
 import re
 import sys
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,7 +49,12 @@ STALL_RC = {124}                      # TrackSessionRunner 超时回 rc=124
 STALL_CODES = ("SESSION_TIMEOUT", "SESSION_LAUNCH_FAILED")
 MAX_STALL_RETRIES = 3
 
+#: 权重共享缓存（kick-off 原设计；先查缓存再下载；删模型腾空间是 actor 决策）。
+WEIGHTS_DIR = "/mnt/artifacts/simpraxis/rsi_s2b1/weights"
+
 #: 两条校准链（阶段 1）。宿主 venv/资产在容器内同路径只读挂载。
+#: Isaac 的 venv 解释器是 uv 管理的宿主路径（/home/vipuser/.local/share/uv），
+#: 容器内必须同路径挂载，否则 bin/python 符号链接断（2026-12-05 预检实测）。
 CHAINS: "dict[str, dict[str, Any]]" = {
     "robocasa": {
         "key": "robocasa",
@@ -56,9 +63,14 @@ CHAINS: "dict[str, dict[str, Any]]" = {
         "assets": "/mnt/assets/simpraxis/robocasa",
         "container_image": "sim-praxis/track-base:1",
         "volumes": ["/mnt/venvs/robocasa:/mnt/venvs/robocasa:ro",
-                    "/mnt/assets/simpraxis/robocasa:/mnt/assets/simpraxis/robocasa:ro"],
+                    "/mnt/assets/simpraxis/robocasa:/mnt/assets/simpraxis/robocasa:ro",
+                    f"{WEIGHTS_DIR}:{WEIGHTS_DIR}:rw"],
         "gpus": True,
         "network": "host",
+        "extra_env": {"MUJOCO_GL": "egl",
+                      "HF_ENDPOINT": "https://hf-mirror.com",
+                      "HF_HOME": f"{WEIGHTS_DIR}/hf",
+                      "PYTHONUNBUFFERED": "1"},
         "task_type": "机械臂+末端执行器抓取并移动到目标区",
     },
     "isaaclab": {
@@ -69,9 +81,15 @@ CHAINS: "dict[str, dict[str, Any]]" = {
         "container_image": "sim-praxis/track-base:1",
         "volumes": [
             "/mnt/venvs/isaac-arena:/mnt/venvs/isaac-arena:ro",
-            "/mnt/assets/simpraxis/isaac:/mnt/assets/simpraxis/isaac:ro"],
+            "/home/vipuser/.local/share/uv:/home/vipuser/.local/share/uv:ro",
+            "/mnt/assets/simpraxis/isaac:/mnt/assets/simpraxis/isaac:ro",
+            f"{WEIGHTS_DIR}:{WEIGHTS_DIR}:rw"],
         "gpus": True,
         "network": "host",
+        "extra_env": {"OMNI_KIT_ACCEPT_EULA": "YES", "ACCEPT_EULA": "Y",
+                      "HF_ENDPOINT": "https://hf-mirror.com",
+                      "HF_HOME": f"{WEIGHTS_DIR}/hf",
+                      "PYTHONUNBUFFERED": "1"},
         "task_type": "Isaac 机械臂+末端执行器抓取并移动到目标区",
     },
 }
@@ -218,7 +236,7 @@ class StageOutcome:
 
 def make_session_fn(*, container: TrackContainer,
                     sessions_root: Path | None = None,
-                    timeout_s: int = 1500, max_turns: int = 80,
+                    timeout_s: int = 7200, max_turns: int = 120,
                     output_format: str = "stream-json"):
     """返回 ``session_fn(stage, request, workspace) -> (record, attempts)``。"""
     root = Path(sessions_root or (rsi_s2b1_sessions_dir() / "calls"))
@@ -266,21 +284,38 @@ def _transcript_signals(text: str) -> dict:
 # 链执行
 # ---------------------------------------------------------------------------
 
+def _start_heartbeat(state: dict, *, interval_s: int = 60) -> threading.Event:
+    """看门狗心跳：每 interval 秒向 stdout 打一行进度（进程活着且阶段可读）。"""
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(interval_s):
+            print(f"[s2b1-heartbeat] {utc_now_iso_z()} "
+                  f"chain={state.get('chain')} stage={state.get('stage')}",
+                  flush=True)
+
+    threading.Thread(target=loop, daemon=True).start()
+    return stop
+
+
 def run_chain(chain_key: str, *, task: Mapping[str, Any],
               workroot: Path, sessions_root: Path | None = None,
               stages: "list[str] | None" = None,
-              batch_n: int = 20, timeout_s: int = 1500,
-              max_turns: int = 80, keep_container: bool = False) -> dict:
+              batch_n: int = 20, timeout_s: int = 7200,
+              max_turns: int = 120, keep_container: bool = False,
+              heartbeat_s: int = 60) -> dict:
     if chain_key not in CHAINS:
         raise ClosedLoopError("UNKNOWN_CHAIN", chain_key)
     chain = CHAINS[chain_key]
     stages = list(stages or ("T1-SEL", "T1-ADAPT", "T1-RUN"))
     workroot = fsutil.ensure_private_dir(Path(workroot), mode=0o700)
+    Path(WEIGHTS_DIR).mkdir(parents=True, exist_ok=True)
     container = TrackContainer(
         name=f"s2b1-{chain_key}-{uuid.uuid4().hex[:8]}",
         project_root=workroot, image=chain["container_image"],
         network=chain["network"], gpus=chain["gpus"],
-        volumes=list(chain["volumes"]))
+        volumes=list(chain["volumes"]),
+        extra_env=dict(chain.get("extra_env") or {}))
     thresholds = AS.StateThresholds(
         **dict(task.get("state_thresholds") or {}))
     session_fn = make_session_fn(container=container,
@@ -291,9 +326,13 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
     tokens = 0
     cost_usd = None
     first_failure = None
+    hb_state = {"chain": chain_key, "stage": "init"}
+    hb_stop = _start_heartbeat(hb_state, interval_s=heartbeat_s) \
+        if heartbeat_s > 0 else None
     container.up()
     try:
         for stage in stages:
+            hb_state["stage"] = stage
             request = B.stage_brief(chain=dict(chain), stage=stage,
                                     task=dict(task), thresholds=thresholds,
                                     batch_n=batch_n)
@@ -342,6 +381,8 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
             if not ver["ok"]:
                 break
     finally:
+        if hb_stop is not None:
+            hb_stop.set()
         if not keep_container:
             try:
                 container.down()
@@ -374,10 +415,10 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--task-json", required=True,
                     help="任务规格 JSON 文件（task_id/state_thresholds/...）")
     ap.add_argument("--workroot", required=True)
-    ap.add_argument("--stages", default="T1-SEL,T1-ADAPT,T1-RUN")
+    ap.add_argument("--stages", default="T1-SEL,T1-ADAPT,T1-RUN,T1-BATCH")
     ap.add_argument("--batch-n", type=int, default=20)
-    ap.add_argument("--timeout-s", type=int, default=1500)
-    ap.add_argument("--max-turns", type=int, default=80)
+    ap.add_argument("--timeout-s", type=int, default=7200)
+    ap.add_argument("--max-turns", type=int, default=120)
     ap.add_argument("--keep-container", action="store_true")
     args = ap.parse_args(argv)
     task = json.loads(Path(args.task_json).read_text(encoding="utf-8"))
