@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from .acceptance_state import StateThresholds
+from scripts.track.s2b.acceptance_state import StateThresholds
 
 SCHEMA = "simpraxis.s2b1.brief.v1"
 STAGE_KEYS: "tuple[str, ...]" = ("T1-SEL", "T1-ADAPT", "T1-RUN", "T1-BATCH")

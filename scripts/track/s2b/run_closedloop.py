@@ -40,9 +40,9 @@ from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
 from orchestrator.track.session_runner import (  # noqa: E402
     TrackContainer, TrackSessionRunner)
 
-from . import acceptance_state as AS  # noqa: E402
-from . import briefs as B  # noqa: E402
-from . import failure_taxonomy as FT  # noqa: E402
+from scripts.track.s2b import acceptance_state as AS  # noqa: E402
+from scripts.track.s2b import briefs as B  # noqa: E402
+from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
 
 SESSION_CAP = 380
 STALL_RC = {124}                      # TrackSessionRunner 超时回 rc=124

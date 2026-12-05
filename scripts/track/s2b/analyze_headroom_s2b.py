@@ -27,7 +27,7 @@ from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b1_baseline_evidence_dir, rsi_s2b1_campaigns_evidence_dir,
     rsi_s2b1_stage_evidence_dir)
 
-from . import failure_taxonomy as FT  # noqa: E402
+from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
 
 SCHEMA = "simpraxis.s2b1.headroom_judgment.v1"
 COST_FACTOR = 1.5

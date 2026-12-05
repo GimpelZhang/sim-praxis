@@ -27,9 +27,9 @@ from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
 from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b1_baseline_prereg_dir, rsi_s2b1_calibration_evidence_dir)
 
-from . import acceptance_state as AS  # noqa: E402
-from . import failure_taxonomy as FT  # noqa: E402
-from . import hit_variants as HV  # noqa: E402
+from scripts.track.s2b import acceptance_state as AS  # noqa: E402
+from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
+from scripts.track.s2b import hit_variants as HV  # noqa: E402
 
 SCHEMA_D_SET = "simpraxis.rsi_s2b1.d_set.v1"
 SCHEMA_HIDDEN = "simpraxis.s2b1.hidden_variants.v1"
