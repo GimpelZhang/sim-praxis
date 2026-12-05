@@ -1,0 +1,143 @@
+"""难度定档、D 集、LOCK 与 READINESS 机判（AC-05/06/07/09/10/14）。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from scripts.track.s2b import dset as DS
+from scripts.track.s2b import lock_s2b as LOCK
+from scripts.track.s2b import analyze_headroom_s2b as AH
+
+
+def _calib(rate_flags: "list[bool]") -> dict:
+    stages = [{"first_attempt": flag} for flag in rate_flags]
+    return {"chains": {"robocasa": {"key": "robocasa", "stages": stages}}}
+
+
+def test_decision_thresholds():
+    assert DS.decision_from_calibration(_calib([True] * 4))["decision"] == \
+        "UPGRADE_ONE_ROUND"
+    assert DS.decision_from_calibration(
+        _calib([True] * 4), upgraded_once=True)["decision"] == \
+        "RECORD_INCUMBENT_STRONG"
+    assert DS.decision_from_calibration(
+        _calib([True, True, False, False]))["decision"] == \
+        "BUILD_AT_THIS_DIFFICULTY"
+    assert DS.decision_from_calibration(
+        _calib([True, True, True, False]))["decision"] == \
+        "BUILD_WITH_DUAL_TRIAL"
+
+
+def test_combined_rate_weights_by_stage_count():
+    calib = {"chains": {
+        "a": {"stages": [{"first_attempt": True}] * 4},
+        "b": {"stages": [{"first_attempt": False}] * 2},
+    }}
+    out = DS.combined_rate(calib)
+    assert out["passed"] == 4 and out["stages"] == 6
+    assert out["rate"] == pytest.approx(4 / 6)
+
+
+def test_dset_requires_calibration(tmp_path):
+    with pytest.raises(DS.DSetError):
+        DS.build(calibration_path=tmp_path / "missing.json",
+                 out_dir=tmp_path)
+
+
+def test_dset_builds_five_tasks_and_hidden_sealed(tmp_path, monkeypatch):
+    calib = tmp_path / "calibration.json"
+    calib.write_text(json.dumps(_calib([True, True, False, False])),
+                     encoding="utf-8")
+    out = DS.build(calibration_path=calib, out_dir=tmp_path)
+    assert out["built"] is True
+    d = json.loads((tmp_path / "d_set.json").read_text())
+    assert len(d["tasks"]) == 5
+    import hashlib
+    assert d["calibration_sha256"] == hashlib.sha256(
+        calib.read_bytes()).hexdigest()
+    assert all(t["stages"] for t in d["tasks"])
+    hidden = json.loads((tmp_path / "hidden_variants.json").read_text())
+    assert len(hidden["tasks"]) == 5
+    assert oct((tmp_path / "hidden_variants.json").stat().st_mode & 0o777) \
+        == "0o600"
+
+
+def test_dset_refuses_upgrade_without_writing(tmp_path):
+    calib = tmp_path / "calibration.json"
+    calib.write_text(json.dumps(_calib([True] * 4)), encoding="utf-8")
+    out = DS.build(calibration_path=calib, out_dir=tmp_path)
+    assert out["built"] is False
+    assert out["decision"]["decision"] == "UPGRADE_ONE_ROUND"
+    assert not (tmp_path / "d_set.json").exists()
+
+
+def test_lock_build_verify_and_reviewer_gate(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMPRAXIS_RSI_S2B1_ROOT", str(tmp_path / "root"))
+    root = tmp_path / "root"
+    (root / "evidence" / "calibration").mkdir(parents=True)
+    calib = root / "evidence" / "calibration" / "calibration.json"
+    calib.write_text(json.dumps(_calib([True, True, False, False])),
+                     encoding="utf-8")
+    prereg = root / "prereg" / "baseline"
+    prereg.mkdir(parents=True)
+    DS.build(calibration_path=calib, out_dir=prereg)
+    out = LOCK.build(rev=1)
+    assert out["d_set_sha256"] and out["h_set_sha256"]
+    v = LOCK.verify()
+    assert v["problems"] == []
+    assert v["reviewer_signed"] is False
+    assert v["ready_for_paid"] is False
+    rules = json.loads((prereg / "rules_bundle.json").read_text())
+    assert rules["difficulty_ontology"]["instrument_classes"] == ["HARNESS_BUG"]
+    assert rules["budget"]["hard_cap_gateway"] == 152
+    assert "difficulty_calibration_first" in rules["admission_controls"]
+
+
+def test_lock_build_refuses_without_dset(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMPRAXIS_RSI_S2B1_ROOT", str(tmp_path / "root2"))
+    from orchestrator.track import s2i_admission as ADM
+    with pytest.raises(ADM.CriterionDriftError):
+        LOCK.build(rev=1)
+
+
+def _result(tid, *, first=True, tokens=100, avoidable=0, attempts=()):
+    return {"task_id": tid, "first_attempt": first,
+            "stage_first_failure": None if first else "T1-ADAPT",
+            "sessions": 3, "tokens": tokens, "cost_usd": None,
+            "avoidable_retries": avoidable,
+            "attempts": list(attempts),
+            "judge_pairs": [{"agree": True}]}
+
+
+def test_headroom_first_pass_failure_is_headroom():
+    results = {f"t{i}": _result(f"t{i}", first=(i != 0)) for i in range(5)}
+    out = AH.judge(results)
+    assert out["verdict"] == "HEADROOM_AVAILABLE"
+    assert out["main_metric"] == "first_pass_rate"
+
+
+def test_headroom_cost_axis():
+    results = {f"t{i}": _result(f"t{i}", tokens=100) for i in range(5)}
+    results["t0"]["tokens"] = 1000
+    out = AH.judge(results)
+    assert out["verdict"] == "HEADROOM_AVAILABLE"
+    assert out["main_metric"] == "cost"
+    assert "t0" in out["cost"]["over_1_5x"]
+
+
+def test_headroom_saturated_and_blocked():
+    results = {f"t{i}": _result(f"t{i}") for i in range(5)}
+    out = AH.judge(results)
+    assert out["verdict"] == "SATURATED_NO_HEADROOM"
+    blocked = AH.judge(results, precheck_ok=False)
+    assert blocked["verdict"] == "BLOCKED"
+    assert "PRECHECK_NOT_GREEN" in blocked["blocked"]
+
+
+def test_headroom_failure_summary_and_judge_accuracy():
+    results = {f"t{i}": _result(f"t{i}", first=(i != 0)) for i in range(5)}
+    results["t0"]["attempts"] = [{"failure_class": "ADAPT_CRASH"}]
+    out = AH.judge(results)
+    assert out["failure_summary"]["nonzero"] == {"ADAPT_CRASH": 1}
+    assert out["judge_accuracy"] == {"n": 5, "agree": 5, "rate": 1.0}

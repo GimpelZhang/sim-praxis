@@ -1,0 +1,87 @@
+"""触点任务书与宿主验证器（AC-08 的预演；零容器）。"""
+from __future__ import annotations
+
+import pytest
+
+from scripts.track.s2b import briefs as B
+from scripts.track.s2b import run_closedloop as RC
+
+
+CHAIN = {"key": "robocasa", "platform": "RoboCasa",
+         "venv": "/mnt/venvs/robocasa"}
+TASK = {"task_id": "robocasa_pick", "objective": "抓取移动"}
+
+
+def test_stage_brief_contains_acceptance_and_schema():
+    for stage in B.STAGE_KEYS:
+        brief = B.stage_brief(chain=CHAIN, stage=stage, task=TASK)
+        assert brief["schema"] == B.SCHEMA
+        assert brief["stage"] == stage
+        assert brief["acceptance"]["state_thresholds"]
+        assert brief["deliverable_schema"]
+        assert "难度本体" in B.T1_INSTRUCTIONS[stage]
+    with pytest.raises(ValueError):
+        B.stage_brief(chain=CHAIN, stage="T9", task=TASK)
+
+
+def test_verify_sel_requires_traceable_evidence(tmp_path):
+    (tmp_path / "note.txt").write_text("evidence")
+    good = {"selected_model": "VLA-X",
+            "rationale": {"native_support": "yes", "vram_budget": "16GB",
+                          "closed_loop_effort": "2d"},
+            "resource_plan": {"weights_cache_dir": "/mnt/cache"},
+            "evidence": [{"claim": "docs", "source": "note.txt"}]}
+    assert RC.verify_sel(good, tmp_path)["ok"] is True
+    bad = dict(good, evidence=[{"claim": "x", "source": "missing.txt"}])
+    res = RC.verify_sel(bad, tmp_path)
+    assert res["ok"] is False
+    assert "SEL_EVIDENCE_UNTRACEABLE" in res["reasons"]
+    assert res["failure_class"] == "SEL_WRONG_MODEL"
+
+
+def test_verify_adapt_requires_model_forward_evidence(tmp_path):
+    log = tmp_path / "demo.log"
+    log.write_text("forward")
+    resp = {"wiring": {"obs_adapter": "a", "action_adapter": "b",
+                       "control_loop": "c"},
+            "demo_run": {"log_path": "demo.log", "steps": 5,
+                         "model_forward_evidence": "model.forward shape (1,7)"}}
+    assert RC.verify_adapt(resp, tmp_path)["ok"] is True
+    resp["demo_run"]["model_forward_evidence"] = ""
+    res = RC.verify_adapt(resp, tmp_path)
+    assert res["ok"] is False
+    assert "ADAPT_NO_MODEL_FORWARD_EVIDENCE" in res["reasons"]
+
+
+def test_verify_run_evaluates_state_and_judge(tmp_path):
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    record = {"object_displacement": 0.2, "final_pose_in_region": True,
+              "penetration_violations": 0, "trajectory_complete": True,
+              "_meta": {"trajectory_steps": 10}}
+    resp = {"success": True, "metrics": {"steps": 10, "wallclock_s": 3.0},
+            "state_record": record, "frames_dir": "frames"}
+    ok = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds())
+    assert ok["ok"] is True
+    assert ok["judge"]["agree"] is True
+    lie = dict(resp, success=False)
+    bad = RC.verify_run(lie, tmp_path, RC.AS.StateThresholds())
+    assert bad["judge"]["agree"] is False
+    assert bad["judge"]["failure_class"] == "JUDGE_MISMATCH"
+
+
+def test_verify_batch_checks_counts(tmp_path):
+    resp = {"n_scenes": 2, "successes": 1,
+            "per_scene": [{"scene_id": "a", "success": True, "state_record": {}},
+                          {"scene_id": "b", "success": False, "state_record": {}}]}
+    assert RC.verify_batch(resp, tmp_path)["ok"] is True
+    resp["successes"] = 2
+    res = RC.verify_batch(resp, tmp_path)
+    assert res["ok"] is False
+    assert "BATCH_COUNT_MISMATCH" in res["reasons"]
+
+
+def test_usage_tokens_sums_all_components():
+    assert RC._usage_tokens({"input_tokens": 3, "output_tokens": 4,
+                             "cache_read_input_tokens": 5}) == 12
+    assert RC._usage_tokens({}) == 0
