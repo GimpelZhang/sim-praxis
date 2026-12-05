@@ -163,4 +163,23 @@ def test_calibration_summary_reads_first_pass_and_untested():
     doc = SC.summarize([chain])
     assert list(doc["chains"]) == ["robocasa"]
     with pytest.raises(ValueError):
-        SC.summarize([chain, chain])
+        SC.merge_chain_results([chain, dict(chain, chain="other")])
+
+
+def test_merge_chain_results_prefers_real_over_preloaded():
+    r1 = {"chain": "robocasa", "stages": ["A", "B"], "sessions": 2,
+          "tokens": 10, "cost_usd": 1.0, "outcomes": [
+              {"stage": "A", "ok": True, "attempts": 2, "repairs": 1},
+              {"stage": "B", "ok": False, "attempts": 3, "repairs": 2}]}
+    r2 = {"chain": "robocasa", "stages": ["A", "B"], "sessions": 2,
+          "tokens": 20, "cost_usd": 2.0, "outcomes": [
+              {"stage": "A", "ok": True, "preloaded": True, "attempts": 0,
+               "repairs": 0},
+              {"stage": "B", "ok": True, "attempts": 1, "repairs": 0}]}
+    merged = SC.merge_chain_results([r1, r2])
+    assert merged["sessions"] == 4 and merged["tokens"] == 30
+    assert merged["cost_usd"] == 3.0
+    summary = SC.summarize_chain(merged)
+    assert summary["stages"][0]["repairs"] == 1   # 真实 ADAPT 修复保留
+    assert summary["stages"][1]["first_attempt"] is True
+    assert summary["stage_first_pass_rate"] == 0.5

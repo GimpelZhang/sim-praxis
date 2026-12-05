@@ -66,15 +66,55 @@ def summarize_chain(result: Mapping[str, Any]) -> dict:
     }
 
 
+def merge_chain_results(results: "list[Mapping[str, Any]]") -> dict:
+    """同一链的多次 run（如仪器失效重跑）合并为一份读数。
+
+    阶段级：优先取 ``preloaded=False`` 的真实执行记录（同阶段多条时后者胜，
+    即重跑读数覆盖预载占位）；会话/tokens/USD 逐 run 求和（消耗发生即计）。
+    """
+    if not results:
+        raise ValueError("空输入")
+    chain = str(results[0].get("chain") or "UNKNOWN")
+    if any(str(r.get("chain") or "UNKNOWN") != chain for r in results):
+        raise ValueError("merge_chain_results 只接受同链")
+    by_stage: "dict[str, dict]" = {}
+    for result in results:
+        for outcome in result.get("outcomes") or []:
+            stage = outcome.get("stage")
+            prior = by_stage.get(stage)
+            # 真实执行记录总是覆盖（后续重跑为有效读数）；preloaded 只补缺。
+            if prior is None or not outcome.get("preloaded"):
+                by_stage[stage] = dict(outcome)
+    merged = {
+        "schema": results[0].get("schema"),
+        "chain": chain,
+        "task_id": results[0].get("task_id"),
+        "stages": list(results[-1].get("stages") or []),
+        "outcomes": [by_stage[s] for s in
+                     (list(results[-1].get("stages") or []) or sorted(by_stage))
+                     if s in by_stage],
+        "first_attempt": all(bool(o.get("ok")) for o in by_stage.values()),
+        "stage_first_failure": next(
+            (o["stage"] for o in (by_stage[s] for s in by_stage)
+             if not o.get("ok")), None),
+        "sessions": sum(int(r.get("sessions") or 0) for r in results),
+        "tokens": sum(int(r.get("tokens") or 0) for r in results),
+        "cost_usd": (sum(float(r["cost_usd"]) for r in results
+                        if r.get("cost_usd") is not None)
+                     if any(r.get("cost_usd") is not None for r in results)
+                     else None),
+    }
+    return merged
+
+
 def summarize(results: "list[Mapping[str, Any]]") -> dict:
     if not results:
         raise ValueError("无 chain_result 输入")
-    chains = {}
+    grouped: "dict[str, list]" = {}
     for result in results:
-        key = str(result.get("chain") or "UNKNOWN")
-        if key in chains:
-            raise ValueError(f"重复链读数：{key}")
-        chains[key] = summarize_chain(result)
+        grouped.setdefault(str(result.get("chain") or "UNKNOWN"), []).append(result)
+    chains = {key: summarize_chain(merge_chain_results(group))
+              for key, group in grouped.items()}
     return {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
