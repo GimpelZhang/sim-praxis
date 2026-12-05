@@ -54,6 +54,7 @@ FROZEN_MODULES = (
     "scripts/track/s2b/lock_s2b.py",
     "scripts/track/s2b/analyze_headroom_s2b.py",
     "scripts/track/s2b/summarize_calibration.py",
+    "scripts/track/s2b/precheck_s2b.py",
     "scripts/verification/check_s2b1_closure.py",
     "orchestrator/track/session_runner.py",
     "orchestrator/track/s2i_admission.py",
