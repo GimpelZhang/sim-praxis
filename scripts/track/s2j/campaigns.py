@@ -255,10 +255,8 @@ def stage_brief(campaign: Mapping[str, Any], stage_key: str) -> dict[str, Any]:
         base.update({
             "inputs": ["registered_spec"],
             "outputs": ["study_plan:conditions/n_block/hypothesis/"
-                        "primary_contrast/freeze_criteria/confirm_criteria/"
-                        "plan_sha256/study"],
+                        "primary_contrast/freeze_criteria/confirm_criteria"],
             "acceptance": ["conditions 逐值等于登记规格",
-                           "plan_sha256 与 study 逐字抄录登记规格",
                            "hypothesis 非空且可反驳",
                            "freeze_criteria/confirm_criteria 非空"],
             "must_not": ["自造条件/改 plan_sha256", "改 metric/δ"],

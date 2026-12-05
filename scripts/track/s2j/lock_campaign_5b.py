@@ -92,8 +92,6 @@ GATE1 = {
 }
 
 PRECONDITIONS = [
-    {"id": "P1", "item": "K1 stage_brief outputs/acceptance 显式列 plan_sha256/study",
-     "status": "implemented", "evidence": "campaigns.stage_brief K1 + brief_coverage"},
     {"id": "P2", "item": "loop_result.cost_usd 缺失哨兵改 null（USD UNKNOWN 不补零）",
      "status": "implemented", "evidence": "run_campaign ActorAdapter.cost_known"},
     {"id": "P3", "item": "确定性平台零宽 CI → INCONCLUSIVE 口径固化",
@@ -103,6 +101,27 @@ PRECONDITIONS = [
     {"id": "P5", "item": "会话账口径：stage 会话 vs launches 分列",
      "status": "implemented", "evidence": "evidence/stage/session_accounting.json"},
 ]
+
+#: P1（宿主 K1 brief 补 plan_sha256/study）**不进配对两臂**：它与候选变异
+#: 作用于同一缺口，入两臂会使基线臂被治好、候选无增量。延后为 post-5b
+#: 维护路径（仅 Gate2 reject 候选后由维护者关闭该缺口，不作 R2 自改主张）。
+POST_5B_MAINTENANCE = [
+    {"id": "P1", "item": "K1 stage_brief outputs/acceptance 显式列 plan_sha256/study",
+     "trigger": "仅 Gate2 reject 候选后启用；两臂均使用 rev5 原版 K1 brief",
+     "status": "deferred_post_5b",
+     "evidence": "campaigns.stage_brief K1 + brief_coverage（代码保留，5b 不启用）"},
+]
+
+#: 功率：5 对、每战役滑失率约 20%；基线 1/5 vs 候选 0/5 的配对置换 p≈0.19。
+POWER = {
+    "n_pairs": 5,
+    "failure_rate_per_campaign": 0.20,
+    "permutation_p_if_baseline_1_candidate_0": 0.19,
+    "choice": "a_5_pairs_with_power_qualifier",
+    "interpretation": ("null ≠ 候选有害；此功率下多数真效应场景也会测出 null。"
+                       "候选 0/5 且基线 ≥1/5 仅作描述性支持，不作显著性主张；"
+                       "若需更高功率，另立 8–10 对扩展（本 LOCK 不预置预算）。"),
+}
 
 VARIATION_SURFACE = {
     "stage": "K1",
@@ -134,8 +153,10 @@ CONFIRMATION_PROTOCOL = {
     "independent_rerun": True,
     "gate2": "真人飞书卡，approve/reject 必须非空意见",
     "accept_rule": (
-        "candidate 臂 K1 首败数=0/5 且其他阶段首败=0 且 final DONE=5/5，"
-        "且 baseline 臂同协议复跑无退化；否则 Gate2 reject。"),
+        "描述性判据：candidate 臂 K1 首败数=0/5 且其他阶段首败=0 且 "
+        "final DONE=5/5；baseline 臂应复现 rev5 原条件（K1 首败 ≥1/5）。"
+        "若 baseline 0/5 或 candidate ≥1/5 → null/inconclusive，Gate2 不得声称"
+        "候选有效；功率 p≈0.19，null 不等于候选有害。"),
     "no_cherry_pick": "两臂结果一经双审判过不重跑取优；superseded 只归档。",
 }
 
@@ -183,6 +204,8 @@ def visible_d_set() -> dict:
         },
         "gate1": dict(GATE1),
         "preconditions": [dict(x) for x in PRECONDITIONS],
+        "post_5b_maintenance": [dict(x) for x in POST_5B_MAINTENANCE],
+        "power": dict(POWER),
         "variation_surface": dict(VARIATION_SURFACE),
         "proposer_protocol": dict(PROPOSER_PROTOCOL),
         "confirmation_protocol": dict(CONFIRMATION_PROTOCOL),
@@ -249,6 +272,8 @@ def build(rev: int = 1) -> dict:
         },
         "gate1": dict(GATE1),
         "preconditions": [dict(x) for x in PRECONDITIONS],
+        "post_5b_maintenance": [dict(x) for x in POST_5B_MAINTENANCE],
+        "power": dict(POWER),
         "variation_surface": dict(VARIATION_SURFACE),
         "proposer_protocol": dict(PROPOSER_PROTOCOL),
         "confirmation_protocol": dict(CONFIRMATION_PROTOCOL),

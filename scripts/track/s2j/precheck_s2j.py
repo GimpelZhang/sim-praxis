@@ -179,10 +179,6 @@ def _gate_answerability() -> dict[str, Any]:
             for field in ("inputs", "outputs", "acceptance", "must_not"):
                 if not brief.get(field):
                     stage_problems.append(f"{key}:{field}_MISSING")
-            cov = P.brief_coverage(camp, key)
-            if not cov["approved"]:
-                stage_problems.append(
-                    f"{key}:BRIEF_COVERAGE_MISSING:{cov['missing']}")
         # 期望请求面自审计（K1 校验完整登记规格送达）
         expected = P.expected_stage_request(camp, "K1")
         audit = P.audit_stage_request("K1", expected, dict(expected))
