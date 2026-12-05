@@ -102,3 +102,37 @@ def test_container_work_paths_are_resolved_to_host_workspace(tmp_path):
     assert RC.verify_sel(resp, tmp_path, container_root=tmp_path)["ok"] is True
     resp["evidence"][0]["source"] = "/work/sessions/T1-SEL/x/evidence/missing.log"
     assert RC.verify_sel(resp, tmp_path, container_root=tmp_path)["ok"] is False
+
+
+def test_verify_run_accepts_raw_state_fields(tmp_path):
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    raw = {"object_pos_init": [0.0, 0.0, 0.0],
+           "object_pos_final": [0.2, 0.0, 0.0],
+           "target_pos": [0.2, 0.0, 0.0],
+           "max_penetration": 0.0, "trajectory_steps": 20,
+           "trajectory_complete": True}
+    resp = {"success": True, "metrics": {"steps": 20, "wallclock_s": 1.0},
+            "state_record": raw, "frames_dir": "frames"}
+    res = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds())
+    assert res["ok"] is True
+    assert res["evaluation"]["success"] is True
+
+
+def test_verify_run_env_success_region_criterion(tmp_path):
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    raw = {"object_pos_init": [0.0, 0.0, 0.0],
+           "object_pos_final": [0.2, 0.0, 0.0],
+           "target_pos": [0.35, 0.0, 0.0],
+           "max_penetration": 0.0, "trajectory_steps": 20,
+           "trajectory_complete": True, "env_success": True}
+    resp = {"success": True, "metrics": {"steps": 20}, "state_record": raw,
+            "frames_dir": "frames"}
+    task = {"state_criteria": {"pose": "env_success"}}
+    res = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(), task=task)
+    assert res["ok"] is True and res["evaluation"]["success"] is True
+    raw.pop("env_success")
+    bad = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(), task=task)
+    assert bad["ok"] is False
+    assert bad["reasons"] == ["RUN_STATE_RECORD_MISSING"]

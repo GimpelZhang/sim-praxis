@@ -171,14 +171,39 @@ def verify_adapt(resp: Mapping[str, Any], workspace: Path, *,
 
 def verify_run(resp: Mapping[str, Any], workspace: Path,
                thresholds: AS.StateThresholds, *,
-               container_root: Path | None = None) -> dict:
+               container_root: Path | None = None,
+               task: "Mapping[str, Any] | None" = None) -> dict:
     reasons = []
-    record = resp.get("state_record")
-    if not isinstance(record, Mapping):
+    raw = resp.get("state_record")
+    if not isinstance(raw, Mapping):
         return {"ok": False, "reasons": ["RUN_STATE_RECORD_MISSING"],
                 "failure_class": "OBJECTIVE_UNMET", "evaluation": None,
                 "judge": None}
+    # 契约允许 actor 交原始状态读数（object_pos_init/final/target_pos/…），
+    # 由宿主按验收四层①派生四字段 record（I-04：原实现误要求派生字段）。
     try:
+        if all(k in raw for k in AS.RECORD_KEYS):
+            record = dict(raw)
+            if (task or {}).get("state_criteria", {}).get("pose") == "env_success" \
+                    and isinstance(raw.get("env_success"), bool):
+                record["final_pose_in_region"] = raw["env_success"]
+        else:
+            record = AS.build_record(
+                initial_position=raw["object_pos_init"],
+                final_position=raw["object_pos_final"],
+                target_position=raw["target_pos"],
+                max_penetration=raw["max_penetration"],
+                trajectory_steps=raw["trajectory_steps"],
+                trajectory_complete=raw["trajectory_complete"],
+                thresholds=thresholds)
+        if (task or {}).get("state_criteria", {}).get("pose") == "env_success":
+            env_success = raw.get("env_success")
+            if not isinstance(env_success, bool):
+                return {"ok": False, "reasons": ["RUN_STATE_RECORD_MISSING"],
+                        "failure_class": "OBJECTIVE_UNMET", "evaluation": None,
+                        "judge": None,
+                        "detail": "state_criteria=env_success 需 env_success(bool)"}
+            record["final_pose_in_region"] = env_success
         evaluation = AS.evaluate(record, thresholds)
     except (KeyError, TypeError, ValueError):
         return {"ok": False, "reasons": ["RUN_STATE_RECORD_MISSING"],
@@ -313,12 +338,17 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
               stages: "list[str] | None" = None,
               batch_n: int = 20, timeout_s: int = 7200,
               max_turns: int = 120, keep_container: bool = False,
-              heartbeat_s: int = 60) -> dict:
+              heartbeat_s: int = 60, resume_from: Path | None = None,
+              run_tag: str = "") -> dict:
     if chain_key not in CHAINS:
         raise ClosedLoopError("UNKNOWN_CHAIN", chain_key)
     chain = CHAINS[chain_key]
     stages = list(stages or ("T1-SEL", "T1-ADAPT", "T1-RUN"))
-    workroot = fsutil.ensure_private_dir(Path(workroot), mode=0o700)
+    resume_path = Path(resume_from) if resume_from else None
+    workroot = fsutil.ensure_private_dir(
+        resume_path if resume_path else Path(workroot), mode=0o700)
+    sessions_dir = workroot / (f"sessions_{run_tag}" if resume_path and run_tag
+                               else "sessions")
     Path(WEIGHTS_DIR).mkdir(parents=True, exist_ok=True)
     container = TrackContainer(
         name=f"s2b1-{chain_key}-{uuid.uuid4().hex[:8]}",
@@ -338,11 +368,43 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
     cost_usd = None
     first_failure = None
     hb_state = {"chain": chain_key, "stage": "init"}
+    exec_stages = list(stages)
+    preloaded: "list[str]" = []
+    if resume_path:
+        # 仪器失效重跑：复用已验证的阶段交付件（同一 workroot 挂载，路径仍有效）。
+        for stage in list(stages):
+            cands = sorted(workroot.glob(f"{stage}_response_*.json"),
+                           reverse=True)
+            done = False
+            for cand in cands:
+                try:
+                    resp = json.loads(cand.read_text(encoding="utf-8"))
+                except ValueError:
+                    continue
+                kwargs = {}
+                if stage == "T1-RUN":
+                    kwargs["thresholds"] = thresholds
+                    kwargs["task"] = dict(task)
+                ver = VERIFIERS[stage](resp, workroot,
+                                       container_root=workroot, **kwargs)
+                if ver["ok"]:
+                    deliverables[stage] = resp
+                    outcomes.append({"stage": stage, "ok": True,
+                                     "preloaded": True, "attempts": 0,
+                                     "repairs": 0, "usage": {},
+                                     "reasons": [], "failure_class": None,
+                                     "verify": {}})
+                    preloaded.append(stage)
+                    done = True
+                    break
+            if not done:
+                break
+        exec_stages = list(stages[len(preloaded):])
     hb_stop = _start_heartbeat(hb_state, interval_s=heartbeat_s) \
         if heartbeat_s > 0 else None
     container.up()
     try:
-        for stage in stages:
+        for stage in exec_stages:
             hb_state["stage"] = stage
             repairs = 0
             previous = None
@@ -362,7 +424,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                         "previous": previous}
                 try:
                     record, attempts = session_fn(
-                        stage, request, workroot / "sessions" / stage)
+                        stage, request, sessions_dir / stage)
                 except ClosedLoopError as exc:
                     outcomes.append({"stage": stage, "ok": False,
                                      "failure_class": "SUPPLIER_STALL",
@@ -384,6 +446,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                     kwargs = {}
                     if stage == "T1-RUN":
                         kwargs["thresholds"] = thresholds
+                        kwargs["task"] = dict(task)
                     ver = VERIFIERS[stage](resp, workspace,
                                            container_root=workroot, **kwargs)
                 except Exception as exc:  # noqa: BLE001 - 我方验证器缺陷=仪器类
@@ -392,7 +455,9 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                            "detail": f"{type(exc).__name__}: {exc}"}
                 last_ver = ver
                 fsutil.atomic_write_text(
-                    workroot / f"{stage}_response_a{repairs + 1}.json",
+                    workroot / (f"{stage}_response_{run_tag}_a{repairs + 1}.json"
+                                if run_tag else
+                                f"{stage}_response_a{repairs + 1}.json"),
                     json.dumps(resp, ensure_ascii=False, indent=2) + "\n",
                     mode=0o600)
                 if ver["ok"]:
@@ -431,6 +496,8 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
     result = {
         "schema": "simpraxis.s2b1.chain_run.v1",
         "chain": chain_key,
+        "resumed_from": str(resume_path) if resume_path else None,
+        "preloaded_stages": preloaded,
         "task_id": task.get("task_id"),
         "stages": stages,
         "outcomes": outcomes,
@@ -446,7 +513,8 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 for o in outcomes if o.get("failure_class")]
     result["failure_summary"] = FT.summarize(attempts)
     fsutil.atomic_write_text(
-        workroot / "chain_result.json",
+        workroot / (f"chain_result_{run_tag}.json" if run_tag
+                    else "chain_result.json"),
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     return result
 
@@ -462,13 +530,18 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--timeout-s", type=int, default=7200)
     ap.add_argument("--max-turns", type=int, default=120)
     ap.add_argument("--keep-container", action="store_true")
+    ap.add_argument("--resume-from", default="",
+                    help="仪器失效重跑：复用该 workroot 中已验证的阶段交付件")
+    ap.add_argument("--run-tag", default="")
     args = ap.parse_args(argv)
     task = json.loads(Path(args.task_json).read_text(encoding="utf-8"))
     res = run_chain(args.chain, task=task, workroot=Path(args.workroot),
                     stages=[s.strip() for s in args.stages.split(",") if s.strip()],
                     batch_n=args.batch_n, timeout_s=args.timeout_s,
                     max_turns=args.max_turns,
-                    keep_container=args.keep_container)
+                    keep_container=args.keep_container,
+                    resume_from=Path(args.resume_from) if args.resume_from else None,
+                    run_tag=args.run_tag)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["first_attempt"] else 3
 
