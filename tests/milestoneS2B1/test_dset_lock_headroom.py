@@ -149,15 +149,16 @@ def test_calibration_summary_reads_first_pass_and_untested():
              "stages": ["T1-SEL", "T1-ADAPT", "T1-RUN"],
              "outcomes": [
                  {"stage": "T1-SEL", "ok": True, "attempts": 1,
-                  "failure_class": None},
-                 {"stage": "T1-ADAPT", "ok": False, "attempts": 2,
-                  "failure_class": "ADAPT_CRASH"}],
+                  "repairs": 0, "failure_class": None},
+                 {"stage": "T1-ADAPT", "ok": True, "attempts": 2,
+                  "repairs": 1, "failure_class": None}],
              "first_attempt": False, "stage_first_failure": "T1-ADAPT",
              "sessions": 3, "tokens": 100, "cost_usd": None}
     s = SC.summarize_chain(chain)
     assert s["stage_first_pass_rate"] == 0.5
     assert s["untested_stages"] == ["T1-RUN"]
-    assert s["failure_summary"]["nonzero"] == {"ADAPT_CRASH": 1}
+    assert s["stages"][1]["repairs"] == 1
+    assert s["failure_summary"]["nonzero"] == {}
     assert s["cost_usd"] is None
     doc = SC.summarize([chain])
     assert list(doc["chains"]) == ["robocasa"]

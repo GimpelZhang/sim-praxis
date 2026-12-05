@@ -37,8 +37,9 @@ def summarize_chain(result: Mapping[str, Any]) -> dict:
         stages.append({
             "stage": outcome.get("stage"),
             "first_attempt": bool(outcome.get("ok"))
-                             and int(outcome.get("attempts") or 0) == 1,
+                             and int(outcome.get("repairs") or 0) == 0,
             "ok": bool(outcome.get("ok")),
+            "repairs": int(outcome.get("repairs") or 0),
             "failure_class": outcome.get("failure_class"),
             "attempts": int(outcome.get("attempts") or 0),
         })

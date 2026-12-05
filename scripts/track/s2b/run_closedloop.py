@@ -48,6 +48,8 @@ SESSION_CAP = 380
 STALL_RC = {124}                      # TrackSessionRunner 超时回 rc=124
 STALL_CODES = ("SESSION_TIMEOUT", "SESSION_LAUNCH_FAILED")
 MAX_STALL_RETRIES = 3
+#: 每触点 Gate 打回帽（计划 §3.0-0.3 / §6.5）：初始 1 次 + 最多 2 次修复。
+MAX_REPAIRS = 2
 
 #: 权重共享缓存（kick-off 原设计；先查缓存再下载；删模型腾空间是 actor 决策）。
 WEIGHTS_DIR = "/mnt/artifacts/simpraxis/rsi_s2b1/weights"
@@ -342,54 +344,79 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
     try:
         for stage in stages:
             hb_state["stage"] = stage
-            request = B.stage_brief(chain=dict(chain), stage=stage,
-                                    task=dict(task), thresholds=thresholds,
-                                    batch_n=batch_n,
-                                    upstream=dict(deliverables))
-            try:
-                record, attempts = session_fn(
-                    stage, request, workroot / "sessions" / stage)
-            except ClosedLoopError as exc:
-                outcomes.append({"stage": stage, "ok": False,
-                                 "failure_class": "SUPPLIER_STALL",
-                                 "reasons": [exc.code],
-                                 "attempts": MAX_STALL_RETRIES})
-                first_failure = first_failure or stage
-                break
-            sessions += attempts
-            usage = record.get("usage") or {}
-            tokens += _usage_tokens(usage)
-            if usage.get("total_cost_usd") is not None:
-                cost_usd = (cost_usd or 0.0) + float(usage["total_cost_usd"])
-            workspace = Path(record["workspace"])
-            resp = dict(record.get("response") or {})
-            try:
-                kwargs = {}
-                if stage == "T1-RUN":
-                    kwargs["thresholds"] = thresholds
-                ver = VERIFIERS[stage](resp, workspace,
-                                       container_root=workroot, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - 我方验证器缺陷=仪器类
-                ver = {"ok": False, "reasons": ["HARNESS_BUG"],
-                       "failure_class": "HARNESS_BUG",
-                       "detail": f"{type(exc).__name__}: {exc}"}
-            outcome = {"stage": stage, "ok": bool(ver["ok"]),
-                       "attempts": attempts, "usage": usage,
-                       "reasons": ver.get("reasons") or [],
-                       "failure_class": ver.get("failure_class"),
-                       "verify": {k: v for k, v in ver.items()
+            repairs = 0
+            previous = None
+            last_reasons: "list[str]" = []
+            last_ver: "dict[str, Any]" = {}
+            stage_sessions = 0
+            stage_usage: "dict[str, Any]" = {}
+            stage_ok = False
+            while True:
+                request = B.stage_brief(chain=dict(chain), stage=stage,
+                                        task=dict(task), thresholds=thresholds,
+                                        batch_n=batch_n,
+                                        upstream=dict(deliverables))
+                if previous is not None:
+                    request["repair"] = {
+                        "attempt": repairs, "reasons": list(last_reasons),
+                        "previous": previous}
+                try:
+                    record, attempts = session_fn(
+                        stage, request, workroot / "sessions" / stage)
+                except ClosedLoopError as exc:
+                    outcomes.append({"stage": stage, "ok": False,
+                                     "failure_class": "SUPPLIER_STALL",
+                                     "reasons": [exc.code],
+                                     "attempts": stage_sessions + MAX_STALL_RETRIES,
+                                     "repairs": repairs})
+                    first_failure = first_failure or stage
+                    break
+                stage_sessions += attempts
+                sessions += attempts
+                usage = record.get("usage") or {}
+                stage_usage = usage
+                tokens += _usage_tokens(usage)
+                if usage.get("total_cost_usd") is not None:
+                    cost_usd = (cost_usd or 0.0) + float(usage["total_cost_usd"])
+                workspace = Path(record["workspace"])
+                resp = dict(record.get("response") or {})
+                try:
+                    kwargs = {}
+                    if stage == "T1-RUN":
+                        kwargs["thresholds"] = thresholds
+                    ver = VERIFIERS[stage](resp, workspace,
+                                           container_root=workroot, **kwargs)
+                except Exception as exc:  # noqa: BLE001 - 我方验证器缺陷=仪器类
+                    ver = {"ok": False, "reasons": ["HARNESS_BUG"],
+                           "failure_class": "HARNESS_BUG",
+                           "detail": f"{type(exc).__name__}: {exc}"}
+                last_ver = ver
+                fsutil.atomic_write_text(
+                    workroot / f"{stage}_response_a{repairs + 1}.json",
+                    json.dumps(resp, ensure_ascii=False, indent=2) + "\n",
+                    mode=0o600)
+                if ver["ok"]:
+                    stage_ok = True
+                    break
+                last_reasons = list(ver.get("reasons") or [])
+                if repairs >= MAX_REPAIRS:
+                    break
+                repairs += 1
+                previous = resp
+            outcome = {"stage": stage, "ok": stage_ok,
+                       "attempts": stage_sessions, "repairs": repairs,
+                       "usage": stage_usage,
+                       "reasons": [] if stage_ok else last_reasons,
+                       "failure_class": None if stage_ok
+                                         else last_ver.get("failure_class"),
+                       "verify": {k: v for k, v in last_ver.items()
                                   if k in ("reasons", "evaluation", "judge")},
-                       "response_keys": sorted(resp)}
-            if stage == "T1-RUN" and ver.get("judge") is not None:
-                outcome["judge"] = ver["judge"]
+                       "response_keys": sorted(previous or {})}
+            if stage == "T1-RUN" and last_ver.get("judge") is not None:
+                outcome["judge"] = last_ver["judge"]
             outcomes.append(outcome)
-            if not ver["ok"] and first_failure is None:
-                first_failure = stage
-            fsutil.atomic_write_text(
-                workroot / f"{stage}_response.json",
-                json.dumps(resp, ensure_ascii=False, indent=2) + "\n",
-                mode=0o600)
-            if not ver["ok"]:
+            if not stage_ok:
+                first_failure = first_failure or stage
                 break
             deliverables[stage] = resp
     finally:

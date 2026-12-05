@@ -31,6 +31,9 @@ COMMON_RULES = (
     "（日志中的模型调用/张量形状/推理耗时均可）。\n"
     "4) 证据引用必须可循：文件路径要真实存在，链接要可访问。\n"
     "5) 完成后必须写 response.json（JSON 对象，含 ok 字段）。\n"
+    "6) 若 request.json 含 repair 字段：上一版被拒（reasons 为预注册理由码，"
+    "previous 为上一版交付件）。按 reasons 修复并重写 response.json；"
+    "每阶段最多 2 次修复，超帽即该阶段失败。\n"
 )
 
 T1_INSTRUCTIONS: "dict[str, str]" = {
