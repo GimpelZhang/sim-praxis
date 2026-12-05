@@ -84,6 +84,19 @@ class LiveActorError(RuntimeError):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
+K1_REQUIRED_FIELDS = ("conditions", "n_block", "hypothesis",
+                      "primary_contrast", "freeze_criteria",
+                      "confirm_criteria", "plan_sha256", "study")
+
+
+def compose_k1_instruction(k1_instructions: str,
+                           field_order: "list[str]") -> str:
+    """5b 候选臂：K1_INSTRUCTIONS + 按序字段自检清单（两个变异杠杆都生效）。"""
+    order = "、".join(str(x) for x in field_order)
+    return (f"{k1_instructions}\n\n"
+            f"字段清单（按序逐项自检，缺一即重写）：{order}")
+
+
 def make_session_fn(*, sessions_root: "Path | None" = None,
                     timeout_s: int = 1500, max_turns: int = 60,
                     claude_bin: "Path | None" = None,

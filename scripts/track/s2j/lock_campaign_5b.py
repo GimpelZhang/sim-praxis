@@ -47,6 +47,8 @@ FROZEN_MODULES = (
     "scripts/track/s2j/robocasa_probe.py",
     "scripts/track/s2j/engines.py",
     "scripts/track/s2j/live_actor.py",
+    "scripts/track/s2j/propose_5b.py",
+    "scripts/track/s2j/run_confirm_5b.py",
     "scripts/track/s2j/run_live.py",
     "scripts/track/s2j/analyze_headroom_s2j.py",
     "scripts/verification/check_s2j_closure.py",
@@ -116,8 +118,11 @@ POST_5B_MAINTENANCE = [
 POWER = {
     "n_pairs": 5,
     "failure_rate_per_campaign": 0.20,
-    "permutation_p_if_baseline_1_candidate_0": 0.19,
+    "permutation_p_if_baseline_1_candidate_0": 0.5,
     "choice": "a_5_pairs_with_power_qualifier",
+    "note": ("5 对下 1 vs 0 的单侧精确符号/置换 p=0.5（双侧 1.0）；"
+             "8–10 对在 20% 率下期望仅 1.6–2.0 次基线失败，仍不足显著；"
+             "任何显著性主张需新预注册更大 n。"),
     "interpretation": ("null ≠ 候选有害；此功率下多数真效应场景也会测出 null。"
                        "候选 0/5 且基线 ≥1/5 仅作描述性支持，不作显著性主张；"
                        "若需更高功率，另立 8–10 对扩展（本 LOCK 不预置预算）。"),
@@ -200,6 +205,10 @@ def visible_d_set() -> dict:
             "verdict_path": "closeout/verdict.json",
             "verdict_sha256": BASELINE_VERDICT_SHA,
             "lock_rules_sha256": BASELINE_LOCK_SHA,
+            "lock_superseded": True,
+            "superseded_reason": ("5b 前置（成本哨兵/覆盖函数/候选支持）推进了代码，"
+                                  "rev5 基线锁冻结模块漂移属预期；rev5 判词保持历史，"
+                                  "5b 两臂在当前代码 + rev5 原版 K1 brief 上配对"),
             "headroom": "HEADROOM_AVAILABLE（首过 4/5，阶段分布 K1:1）",
         },
         "gate1": dict(GATE1),
@@ -268,6 +277,10 @@ def build(rev: int = 1) -> dict:
         "baseline": {
             "verdict_sha256": BASELINE_VERDICT_SHA,
             "lock_rules_sha256": BASELINE_LOCK_SHA,
+            "lock_superseded": True,
+            "superseded_reason": ("5b 前置推进代码导致 rev5 冻结模块漂移；"
+                                  "rev5 判词历史保留，5b 两臂在当前代码 + "
+                                  "rev5 原版 K1 brief 上配对"),
             "headroom": "HEADROOM_AVAILABLE（首过 4/5，K1:1）",
         },
         "gate1": dict(GATE1),

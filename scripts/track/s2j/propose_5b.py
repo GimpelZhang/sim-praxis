@@ -5,8 +5,8 @@
 * proposer 为**独立 fresh 会话**，维护者不写候选代码；
 * 变异面只允许 `k1_template.py` 的 `K1_INSTRUCTIONS` / `K1_FIELD_ORDER`；
   不得改宿主代码/判据/预算/其他阶段；
-* 候选必须是**超出宿主 K1 brief（P1 已补 plan_sha256/study）的 actor 侧
-  模板/字段清单**，否则基线臂已修复、无增量。
+* 两臂均使用 **rev5 原版 K1 brief（P1 未启用）**；候选必须在同一原条件下
+  超出基线 instruction 的 actor 侧模板/字段清单，否则无增量。
 
 本脚本只做：发请求 → 跑 fresh 会话 → 用 AST 静态校验候选（不执行候选代码）
 → 落 `rsi_s2j/candidates/<id>/` 与证据。付费会话 1 个（task6 预算内）。
@@ -69,6 +69,19 @@ def _extract_constants(source: str) -> dict:
     if not isinstance(found["K1_FIELD_ORDER"], list) \
             or not all(isinstance(x, str) for x in found["K1_FIELD_ORDER"]):
         raise CandidateError("CANDIDATE_FIELD_ORDER_INVALID")
+    missing_fields = [f for f in LA.K1_REQUIRED_FIELDS
+                      if f not in found["K1_FIELD_ORDER"]]
+    if missing_fields:
+        raise CandidateError("CANDIDATE_FIELD_ORDER_INCOMPLETE",
+                             str(missing_fields))
+    baseline = LA.S2J_INSTRUCTIONS["propose_plan"]
+    if found["K1_INSTRUCTIONS"].strip() == baseline.strip():
+        raise CandidateError("CANDIDATE_IDENTICAL_TO_BASELINE")
+    if len(found["K1_INSTRUCTIONS"]) < int(len(baseline) * 1.05):
+        raise CandidateError("CANDIDATE_TOO_SIMILAR_TO_BASELINE")
+    if not any(k in found["K1_INSTRUCTIONS"] for k in ("自检", "逐项", "清单",
+                                                       "checklist")):
+        raise CandidateError("CANDIDATE_MISSING_SELF_CHECK")
     # 机制必须覆盖 K1 的关键序列化字段（P1 之后仍需 actor 侧强化）。
     text = found["K1_INSTRUCTIONS"]
     for token in ("plan_sha256", "study"):
@@ -110,9 +123,9 @@ PROPOSER_INSTRUCTION = """你是 RSI-S2j 5b 的**独立 proposer**（fresh 会�
    K1_FIELD_ORDER = ["conditions", "n_block", ...]  # 字段清单
    不得 import、调用函数或写其它语句。
 3) 变异面只允许这两个常量；不得改宿主代码/判据/预算/其他阶段。
-4) 注意 confound：宿主 K1 brief 已补 plan_sha256/study；你的候选必须**超出
-   宿主 brief**（例如强制逐字段复述/自检清单/结构化模板），否则基线臂已修复、
-   候选无增量。机制假设要写清为什么能减少序列化遗漏。
+4) 两臂均使用 rev5 原版 K1 brief（P1 未启用）；你的候选必须在同一原条件下
+   **比基线 instruction 更强**（例如强制逐字段复述/自检清单/结构化模板），
+   不能依赖宿主 brief 已修复。机制假设要写清为什么能减少序列化遗漏。
 5) proposal.json 必须含：mechanism_hypothesis（≥20 字）、prediction_signature
    （对象，例如 {"k1_first_failure_count": 0, "other_stage_first_failure_count": 0,
    "final_done_count": 5}）、variation_diff（只描述 k1_template.py 的 diff 摘要）、
@@ -142,8 +155,9 @@ def run_proposer(*, timeout_s: int = 1500, max_turns: int = 40) -> dict:
             "allowed_symbols": list(ALLOWED_SYMBOLS),
             "must_not_change": ["宿主代码", "判据", "预算", "其他阶段模板"],
         },
-        "confound": ("宿主 K1 brief 已补 plan_sha256/study；候选必须超出宿主 brief，"
-                     "否则基线臂已修复、无增量"),
+        "confound": ("两臂均使用 rev5 原版 K1 brief；P1（宿主 brief 补 plan_sha256/"
+                     "study）未启用、仅作 post-5b 备用。候选必须在同一原条件下比基线 "
+                     "instruction 更强，不能依赖宿主 brief 已修复"),
     }
     (ws / "request.json").write_text(json.dumps(request, ensure_ascii=False,
                                                 indent=2) + "\n", encoding="utf-8")
