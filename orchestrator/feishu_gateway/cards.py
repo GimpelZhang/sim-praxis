@@ -401,6 +401,52 @@ def _q2_report_metrics_md(metrics: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _s2j_5b_metrics_md(metrics: dict[str, Any]) -> str:
+    """RSI-S2j 5b 配对确认卡：两臂 × MS1–MS5 的真实状态与汇总。
+
+    2026-12-05 真人 Gate2 打回逐字：「我没有看到结果，验收指标是空的」——
+    旧扁平兜底只认 Task7 的 pose_error 等键，S2j 结果被渲染成一屏 '-'。
+    本渲染器只读 confirm_result 的真实字段，不写任何期望值/补白。
+    """
+    lines = ["**RSI-S2j 5b 配对确认（两臂 × MS1–MS5，fresh actor）**"]
+    judgment = metrics.get("judgment")
+    lines.append(f"- 判词：**{md_escape(str(judgment)) if judgment else '-'}**")
+    card_note = metrics.get("card_note")
+    if card_note:
+        lines.append(f"⚠️ {md_escape(str(card_note))}")
+    arms = metrics.get("arms") if isinstance(metrics.get("arms"), dict) else {}
+    for arm in ("baseline", "candidate"):
+        rows = arms.get(arm)
+        if not isinstance(rows, dict):
+            continue
+        lines.append(f"- **{arm} 臂**：")
+        for cid in sorted(rows):
+            r = rows[cid] if isinstance(rows.get(cid), dict) else {}
+            state = str(r.get("state") or "-")
+            first = "首试通过" if r.get("first_attempt") else "首试未过"
+            sff = r.get("stage_first_failure") or "-"
+            lines.append(
+                f"  - {md_escape(cid)}：{md_escape(state)}，{first}，"
+                f"阶段首败 {md_escape(str(sff))}，"
+                f"{r.get('sessions', '-')} 会话 / {r.get('tokens', '-')} tok")
+    lines.append(
+        "- **汇总**：baseline K1 首败 "
+        f"{metrics.get('baseline_k1_first_failure', '-')}；candidate K1 首败 "
+        f"{metrics.get('candidate_k1_first_failure', '-')}；candidate 他阶段 actor 首败 "
+        f"{metrics.get('candidate_other_stage_first_failure', '-')}；DONE "
+        f"baseline {metrics.get('baseline_final_done', '-')}/5、"
+        f"candidate {metrics.get('candidate_final_done', '-')}/5")
+    inst = metrics.get("instrument_notes") or []
+    if inst:
+        lines.append("- **仪器/平台（非 actor/候选）**：")
+        for note in inst:
+            lines.append(f"  - {md_escape(str(note))}")
+    power = metrics.get("power_note")
+    if power:
+        lines.append(f"- 功率：{md_escape(str(power))}")
+    return "\n".join(lines)
+
+
 def _rungs_metrics_md(metrics: dict[str, Any]) -> "str | None":
     """Task5/7 嵌套 metrics（metrics['rungs'].rungN.pass/checks）的自解释渲染。
 
@@ -416,6 +462,8 @@ def _rungs_metrics_md(metrics: dict[str, Any]) -> "str | None":
         return _task8_batch_metrics_md(metrics)
     if metrics.get("metrics_kind") == "q2_invariance_report":
         return _q2_report_metrics_md(metrics)
+    if metrics.get("metrics_kind") == "s2j_5b_confirm":
+        return _s2j_5b_metrics_md(metrics)
     rungs = metrics.get("rungs")
     if not isinstance(rungs, dict):
         return None

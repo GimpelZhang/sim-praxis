@@ -106,3 +106,35 @@ def test_gate_artifact_drift_detected(tmp_path, monkeypatch):
     p.write_text('{"tampered": true}\n')
     v = L.verify()
     assert any("闸件漂移" in x for x in v["problems"])
+
+
+def test_gate2_card_renders_s2j_metrics():
+    """2026-12-05 真人打回「验收指标是空的」回归：S2j 分支必须出真实数字。"""
+    from orchestrator.feishu_gateway.cards import _gate2_metrics_md
+
+    metrics = {
+        "metrics_kind": "s2j_5b_confirm",
+        "judgment": "NULL_BASELINE_DID_NOT_REPRODUCE",
+        "baseline_k1_first_failure": 0,
+        "candidate_k1_first_failure": 0,
+        "candidate_other_stage_first_failure": 0,
+        "candidate_final_done": 3,
+        "baseline_final_done": 4,
+        "arms": {
+            "baseline": {"MS1": {"state": "DONE", "first_attempt": True,
+                                 "stage_first_failure": None,
+                                 "sessions": 3, "tokens": 100}},
+            "candidate": {"MS1": {"state": "BLOCKED_INSTRUMENT",
+                                  "first_attempt": False,
+                                  "stage_first_failure": "confirm",
+                                  "sessions": 2, "tokens": 50}},
+        },
+        "instrument_notes": ["baseline/MS3：阶段 confirm 仪器失败（actor 首败=None）"],
+        "power_note": "5 对单侧 p=0.5",
+    }
+    md = _gate2_metrics_md("t", metrics, None)
+    assert "NULL" in md and "BLOCKED" in md and "DONE" in md
+    assert "3 会话 / 100 tok" in md and "2 会话 / 50 tok" in md
+    assert "confirm" in md and "仪器" in md and "4/5" in md and "3/5" in md
+    # 不得退化成旧扁平兜底的「全 -」屏。
+    assert "- 位姿误差：" not in md
