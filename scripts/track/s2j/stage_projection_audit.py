@@ -21,7 +21,8 @@ from typing import Any, Mapping
 
 from .campaigns import REASON_CODES, registered_spec, stage_brief
 
-__all__ = ["audit_stage_request", "expected_stage_request", "project_fields"]
+__all__ = ["audit_stage_request", "expected_stage_request", "project_fields",
+           "brief_coverage"]
 
 _MAX_PROBLEMS = 64
 
@@ -126,6 +127,24 @@ def expected_stage_request(campaign: Mapping[str, Any], stage_key: str,
             if code not in REASON_CODES:
                 raise KeyError(f"理由码未预注册：{code}")
     return body
+
+
+#: 每阶段验收函数强制、且必须在阶段任务书中显式列出的字段。
+REQUIRED_BRIEF_FIELDS = {
+    "K1": ("conditions", "n_block", "hypothesis", "primary_contrast",
+           "freeze_criteria", "confirm_criteria", "plan_sha256", "study"),
+}
+
+
+def brief_coverage(campaign: Mapping[str, Any], stage_key: str) -> dict[str, Any]:
+    """阶段任务书是否显式覆盖验收函数强制的字段（brief 完备性，非送达性）。"""
+    brief = stage_brief(campaign, stage_key)
+    text = " ".join(str(x) for x in (brief.get("outputs") or [])) + " " + \
+        " ".join(str(x) for x in (brief.get("acceptance") or []))
+    required = REQUIRED_BRIEF_FIELDS.get(stage_key, ())
+    missing = [f for f in required if f not in text]
+    return {"approved": not missing, "stage": stage_key, "missing": missing,
+            "required": list(required)}
 
 
 def project_fields(registered: Mapping[str, Any],

@@ -67,16 +67,19 @@ class ActorAdapter:
         self.sessions = 0
         self.tokens = 0
         self.cost_usd = 0.0
+        self.cost_known = False
         self.attribution: "list[dict[str, Any]]" = []
 
     def _record_usage(self, response: Mapping[str, Any]) -> None:
         usage = response.get("usage") or {}
         self.tokens += int((usage.get("input_tokens") or 0)
                            + (usage.get("output_tokens") or 0))
-        try:
-            self.cost_usd += float(usage.get("total_cost_usd") or 0.0)
-        except (TypeError, ValueError):
-            pass
+        if usage.get("total_cost_usd") is not None:
+            try:
+                self.cost_usd += float(usage["total_cost_usd"])
+                self.cost_known = True
+            except (TypeError, ValueError):
+                pass
 
     def _deliver(self, stage: str, expected: Mapping[str, Any],
                  actual: Mapping[str, Any]) -> None:
@@ -455,7 +458,8 @@ class CampaignRunner:
     def _finalize(self) -> None:
         self.result["sessions"] = self.actor.sessions
         self.result["tokens"] = self.actor.tokens
-        self.result["cost_usd"] = round(self.actor.cost_usd, 6)
+        self.result["cost_usd"] = (round(self.actor.cost_usd, 6)
+                                   if self.actor.cost_known else None)
         rej_codes = [c for g in self.result["gate_rejects"].values()
                      for row in g for c in row["codes"]]
         self.result["reject_categories"] = A.classify_reject_counts(rej_codes)

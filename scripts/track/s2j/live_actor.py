@@ -86,7 +86,8 @@ class LiveActorError(RuntimeError):
 
 def make_session_fn(*, sessions_root: "Path | None" = None,
                     timeout_s: int = 1500, max_turns: int = 60,
-                    claude_bin: "Path | None" = None):
+                    claude_bin: "Path | None" = None,
+                    k1_instruction: "str | None" = None):
     """返回 ``session_fn(name, request) -> response``（每次 1 个 fresh 会话）。"""
     root = Path(sessions_root or (rsi_s2j_sessions_dir() / "calls"))
     root.mkdir(parents=True, exist_ok=True)
@@ -95,6 +96,10 @@ def make_session_fn(*, sessions_root: "Path | None" = None,
     instructions = dict(TOUCHPOINT_INSTRUCTIONS)
     instructions.update(S2J_INSTRUCTIONS)
     instructions.update(S2J_REPAIR_INSTRUCTIONS)
+    # 5b 变异面：候选 K1 触点模板/字段清单只覆盖 propose_plan 指令；
+    # 其余阶段与宿主判据不变（维护者不写候选代码）。
+    if k1_instruction:
+        instructions["propose_plan"] = k1_instruction
     runner = HeadlessSessionRunner(
         sessions_root=root, ledger=ledger, timeout_s=timeout_s,
         max_turns=max_turns, instructions=instructions,
