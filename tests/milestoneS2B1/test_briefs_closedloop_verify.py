@@ -133,9 +133,13 @@ def test_verify_run_env_success_region_criterion(tmp_path):
     res = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(), task=task)
     assert res["ok"] is True and res["evaluation"]["success"] is True
     raw.pop("env_success")
+    resp["verification"] = {"env_success": True}
+    assert RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(),
+                         task=task)["ok"] is True
+    resp["verification"] = {}
     bad = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(), task=task)
     assert bad["ok"] is False
-    assert bad["reasons"] == ["RUN_STATE_RECORD_MISSING"]
+    assert bad["reasons"] == ["RUN_ENV_SUCCESS_MISSING"]
 
 
 def test_verify_adapt_forced_second_model(tmp_path):

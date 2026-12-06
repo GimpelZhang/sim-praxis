@@ -196,9 +196,13 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
     try:
         if all(k in raw for k in AS.RECORD_KEYS):
             record = dict(raw)
-            if (task or {}).get("state_criteria", {}).get("pose") == "env_success" \
-                    and isinstance(raw.get("env_success"), bool):
-                record["final_pose_in_region"] = raw["env_success"]
+            if (task or {}).get("state_criteria", {}).get("pose") == "env_success":
+                for src in (raw, resp.get("verification") or {},
+                            resp.get("metrics") or {}):
+                    if isinstance(src, Mapping) and isinstance(
+                            src.get("env_success"), bool):
+                        record["final_pose_in_region"] = src["env_success"]
+                        break
         else:
             record = AS.build_record(
                 initial_position=raw["object_pos_init"],
@@ -209,9 +213,17 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
                 trajectory_complete=raw["trajectory_complete"],
                 thresholds=thresholds)
         if (task or {}).get("state_criteria", {}).get("pose") == "env_success":
-            env_success = raw.get("env_success")
-            if not isinstance(env_success, bool):
-                return {"ok": False, "reasons": ["RUN_STATE_RECORD_MISSING"],
+            # env_success 可落在 state_record / verification / metrics（I-08：
+            # 任务书曾只写 state_record，actor 写在 verification 被误拒）。
+            env_success = None
+            for src in (raw, resp.get("verification") or {},
+                        resp.get("metrics") or {}):
+                if isinstance(src, Mapping) and isinstance(
+                        src.get("env_success"), bool):
+                    env_success = src["env_success"]
+                    break
+            if env_success is None:
+                return {"ok": False, "reasons": ["RUN_ENV_SUCCESS_MISSING"],
                         "failure_class": "OBJECTIVE_UNMET", "evaluation": None,
                         "judge": None,
                         "detail": "state_criteria=env_success 需 env_success(bool)"}
