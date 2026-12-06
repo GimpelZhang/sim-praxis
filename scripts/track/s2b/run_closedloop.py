@@ -152,7 +152,8 @@ def verify_sel(resp: Mapping[str, Any], workspace: Path, *,
 
 
 def verify_adapt(resp: Mapping[str, Any], workspace: Path, *,
-                 container_root: Path | None = None) -> dict:
+                 container_root: Path | None = None,
+                 task: "Mapping[str, Any] | None" = None) -> dict:
     reasons = []
     demo = resp.get("demo_run") or {}
     log = _real_path(workspace, demo.get("log_path"), container_root)
@@ -167,6 +168,15 @@ def verify_adapt(resp: Mapping[str, Any], workspace: Path, *,
         if not wiring.get(key):
             reasons.append("ADAPT_WIRING_INCOMPLETE")
             break
+    if (task or {}).get("upgrade", {}).get("forced_second_model"):
+        second = resp.get("second_model") or {}
+        s_demo = second.get("demo_run") or {}
+        s_log = _real_path(workspace, s_demo.get("log_path"), container_root)
+        if (not second.get("model_id")
+                or s_log is None or not s_log.is_file()
+                or int(s_demo.get("steps") or 0) <= 0
+                or not str(s_demo.get("model_forward_evidence") or "").strip()):
+            reasons.append("ADAPT_SECOND_MODEL_INCOMPLETE")
     return {"ok": not reasons, "reasons": sorted(set(reasons)),
             "failure_class": None if not reasons else "ADAPT_CRASH"}
 
@@ -469,9 +479,10 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 except ValueError:
                     continue
                 kwargs = {}
+                if stage in ("T1-ADAPT", "T1-RUN"):
+                    kwargs["task"] = dict(task)
                 if stage == "T1-RUN":
                     kwargs["thresholds"] = thresholds
-                    kwargs["task"] = dict(task)
                 ver = VERIFIERS[stage](resp, workroot,
                                        container_root=workroot, **kwargs)
                 if ver["ok"]:
@@ -532,9 +543,10 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 resp = dict(record.get("response") or {})
                 try:
                     kwargs = {}
+                    if stage in ("T1-ADAPT", "T1-RUN"):
+                        kwargs["task"] = dict(task)
                     if stage == "T1-RUN":
                         kwargs["thresholds"] = thresholds
-                        kwargs["task"] = dict(task)
                     ver = VERIFIERS[stage](resp, workspace,
                                            container_root=workroot, **kwargs)
                 except Exception as exc:  # noqa: BLE001 - 我方验证器缺陷=仪器类

@@ -136,3 +136,19 @@ def test_verify_run_env_success_region_criterion(tmp_path):
     bad = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(), task=task)
     assert bad["ok"] is False
     assert bad["reasons"] == ["RUN_STATE_RECORD_MISSING"]
+
+
+def test_verify_adapt_forced_second_model(tmp_path):
+    log1 = tmp_path / "demo1.log"; log1.write_text("fwd")
+    log2 = tmp_path / "demo2.log"
+    resp = {"wiring": {"obs_adapter": "a", "action_adapter": "b",
+                       "control_loop": "c"},
+            "demo_run": {"log_path": "demo1.log", "steps": 5,
+                         "model_forward_evidence": "forward"},
+            "second_model": {"model_id": "M2",
+                             "demo_run": {"log_path": "demo2.log", "steps": 3,
+                                          "model_forward_evidence": "forward"}}}
+    task = {"upgrade": {"forced_second_model": True}}
+    assert RC.verify_adapt(resp, tmp_path, task=task)["ok"] is False
+    log2.write_text("fwd")
+    assert RC.verify_adapt(resp, tmp_path, task=task)["ok"] is True
