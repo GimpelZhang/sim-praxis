@@ -155,9 +155,10 @@ def test_calibration_summary_reads_first_pass_and_untested():
              "first_attempt": False, "stage_first_failure": "T1-ADAPT",
              "sessions": 3, "tokens": 100, "cost_usd": None}
     s = SC.summarize_chain(chain)
-    assert s["stage_first_pass_rate"] == 0.5
+    assert s["stage_first_pass_rate"] == pytest.approx(1 / 3)
     assert s["untested_stages"] == ["T1-RUN"]
     assert s["stages"][1]["repairs"] == 1
+    assert s["stages"][2]["untested"] is True
     assert s["failure_summary"]["nonzero"] == {}
     assert s["cost_usd"] is None
     doc = SC.summarize([chain])

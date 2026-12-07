@@ -47,10 +47,16 @@ def summarize_chain(result: Mapping[str, Any]) -> dict:
             "failure_class": outcome.get("failure_class"),
             "attempts": int(outcome.get("attempts") or 0),
         })
-    # 未执行到的触点按"未测"处理：不冒充失败，也不算首过。
+    # 未执行到的触点（链提前失败）：按预注册口径**计为未首过**（保守），
+    # 同时在 stages 里以 untested 占位，保证分母=完整阶段集。
     executed = {s["stage"] for s in stages}
     expected = list(result.get("stages") or [])
     untested = [s for s in expected if s not in executed]
+    for stage in untested:
+        stages.append({"stage": stage, "first_attempt": False, "ok": False,
+                       "repairs": 0, "failure_class": None,
+                       "session_rc": None, "hit_max_turns": False,
+                       "untested": True})
     attempts = [{"failure_class": s["failure_class"]}
                 for s in stages if s.get("failure_class")]
     return {
@@ -61,8 +67,9 @@ def summarize_chain(result: Mapping[str, Any]) -> dict:
         "stage_first_pass_rate": (
             sum(1 for s in stages if s["first_attempt"]) / len(stages)
             if stages else None),
+        "untested_counted_as_fail": True,
         "first_attempt_all": all(s["first_attempt"] for s in stages)
-                             if stages and not untested else False,
+                             if stages else False,
         "stage_first_failure": result.get("stage_first_failure"),
         "failure_summary": FT.summarize(attempts),
         "sessions": int(result.get("sessions") or 0),
