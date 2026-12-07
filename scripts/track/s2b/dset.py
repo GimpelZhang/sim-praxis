@@ -38,15 +38,20 @@ SCHEMA_HIDDEN = "simpraxis.s2b1.hidden_variants.v1"
 CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
     "robocasa_pick": {
         "chain": "robocasa", "platform": "RoboCasa",
-        "title": "RoboCasa 抓取-移动闭环（pattern-1→2）",
-        "objective": "机械臂+末端执行器抓取物体并移动到目标区；状态判据判成功",
+        "title": "RoboCasa 复合 PrepareCoffee 随机场景闭环（pattern-1→2）",
+        "objective": "复合任务 + 随机厨房场景批量；环境成功谓词 + 状态判据",
+        "demo_scenario": {"env_name": "robocasa/PrepareCoffee",
+                          "note": "C 档校准链；随机场景由工具链生成"},
+        "state_criteria": {"pose": "env_success"},
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
     "isaaclab_pick": {
         "chain": "isaaclab", "platform": "IsaacLab-Arena",
-        "title": "IsaacLab-Arena 抓取-移动闭环（pattern-1→2）",
-        "objective": "Isaac 机械臂+末端执行器抓取物体并移动到目标区",
+        "title": "IsaacLab-Arena DROID pick-and-place 随机场景闭环（pattern-1→2）",
+        "objective": "DROID pick-and-place + 随机场景批量；状态判据",
+        "demo_scenario": {"repo": "/mnt/assets/simpraxis/isaac/IsaacLab-Arena",
+                          "scenario": "DROID pick-and-place（随机场景生成）"},
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -161,6 +166,13 @@ def _task_spec(slug: str, spec: Mapping[str, Any], *, dual_trial: bool,
         "hidden_seed": int(hidden_seed),
         "stages": ["T1-SEL", "T1-ADAPT", "T1-RUN", "T1-BATCH"],
         "batch_n": 20,
+        # C 档定档：随机场景批量 + 强制二次换模型（与校准 C 链同规格）。
+        "random_scenes": True,
+        "batch_acceptance": {"n": 20, "min_success_rate": 0.5},
+        "upgrade": {"forced_second_model": True,
+                    "note": "C 档：随机场景批量 + 强制二次换模型"},
+        "demo_scenario": dict(spec.get("demo_scenario") or {}),
+        "state_criteria": dict(spec.get("state_criteria") or {}),
         # 失败类归因映射（宿主用；actor 不可见）：信号→八枚举。
         "failure_class_map": {
             "transcript_vram_oom": "VRAM_OOM",
