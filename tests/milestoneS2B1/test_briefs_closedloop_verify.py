@@ -226,3 +226,19 @@ def test_cumulative_usage_last_result_wins():
     assert text == "last"
     assert usage["input_tokens"] == 10
     assert usage["total_cost_usd"] == 0.5
+
+
+def test_verify_run_env_success_bare_top_level(tmp_path):
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    raw = {"object_pos_init": [0.0, 0.0, 0.0],
+           "object_pos_final": [0.2, 0.0, 0.0],
+           "target_pos": [0.2, 0.0, 0.0],
+           "max_penetration": 0.0, "trajectory_steps": 20,
+           "trajectory_complete": True}
+    resp = {"success": True, "metrics": {"steps": 20},
+            "state_record": raw, "frames_dir": "frames",
+            "state_record_env_success": True}
+    task = {"state_criteria": {"pose": "env_success"}}
+    assert RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(),
+                         task=task)["ok"] is True

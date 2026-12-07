@@ -223,15 +223,18 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
                           resp.get("metrics") or {},
                           resp.get("state_record_components") or {},
                           raw.get("state_record_components") or {}]
-            for src in candidates:
-                if not isinstance(src, Mapping):
-                    continue
-                for key in ("env_success", "state_record_env_success"):
-                    if isinstance(src.get(key), bool):
-                        env_success = src[key]
+            if isinstance(resp.get("state_record_env_success"), bool):
+                env_success = resp["state_record_env_success"]
+            else:
+                for src in candidates:
+                    if not isinstance(src, Mapping):
+                        continue
+                    for key in ("env_success", "state_record_env_success"):
+                        if isinstance(src.get(key), bool):
+                            env_success = src[key]
+                            break
+                    if env_success is not None:
                         break
-                if env_success is not None:
-                    break
             if env_success is None:
                 return {"ok": False, "reasons": ["RUN_ENV_SUCCESS_MISSING"],
                         "failure_class": "OBJECTIVE_UNMET", "evaluation": None,
