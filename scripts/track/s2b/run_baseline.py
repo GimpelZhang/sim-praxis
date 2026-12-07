@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -233,6 +234,18 @@ def host_rerun(task: Mapping[str, Any], root: Path, *,
     }
 
 
+def _gpu_mib() -> "int | None":
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15)
+        return int(str(out.stdout).strip().splitlines()[0]) \
+            if out.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def run_task(task: Mapping[str, Any], *, full_rerun: bool = False,
              timeouts_s: int = 14400, max_turns: int = 400) -> dict:
     root = fsutil.ensure_private_dir(
@@ -243,6 +256,9 @@ def run_task(task: Mapping[str, Any], *, full_rerun: bool = False,
         batch_n=int(task.get("batch_n") or 20),
         timeout_s=timeouts_s, max_turns=max_turns)
     summary = summarize_result(task, result)
+    gpu_after = _gpu_mib()
+    summary["gpu_used_mib_after"] = gpu_after
+    summary["gpu_cleanup_ok"] = (gpu_after is not None and gpu_after <= 200)
     rerun = host_rerun(task, root, full=full_rerun)
     fsutil.atomic_write_text(
         root / "host_rerun.json",
