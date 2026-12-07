@@ -85,7 +85,9 @@ T1_INSTRUCTIONS: "dict[str, str]" = {
         "  ok(bool), n_scenes(int), successes(int), rate(number),\n"
         "  per_scene(list，每项 {scene_id, success(bool), state_record(同 T1-RUN 形状)}),\n"
         "  frames_dir(str，工作区内真实目录)。\n"
-        "宿主会核对 successes 与 per_scene 的一致性，并另行施加隐藏变体。\n\n"
+        "宿主会核对 successes 与 per_scene 的一致性，并另行施加隐藏变体。"
+        "若 request.task.batch_acceptance 给出 min_success_rate/n，"
+        "宿主会按该门槛判定本阶段通过与否（预注册）。\n\n"
         + COMMON_RULES),
 }
 

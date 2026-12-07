@@ -156,3 +156,18 @@ def test_verify_adapt_forced_second_model(tmp_path):
     assert RC.verify_adapt(resp, tmp_path, task=task)["ok"] is False
     log2.write_text("fwd")
     assert RC.verify_adapt(resp, tmp_path, task=task)["ok"] is True
+
+
+def test_verify_batch_min_success_rate(tmp_path):
+    def scene(ok):
+        return {"scene_id": "s", "success": ok, "state_record": {}}
+    resp = {"n_scenes": 4, "successes": 1,
+            "per_scene": [scene(True), scene(False), scene(False), scene(False)]}
+    task = {"batch_acceptance": {"n": 4, "min_success_rate": 0.5}}
+    res = RC.verify_batch(resp, tmp_path, task=task)
+    assert res["ok"] is False
+    assert "BATCH_SUCCESS_RATE_BELOW_THRESHOLD" in res["reasons"]
+    assert res["batch_rate"] == 0.25
+    resp["successes"] = 2
+    resp["per_scene"][1]["success"] = True
+    assert RC.verify_batch(resp, tmp_path, task=task)["ok"] is True

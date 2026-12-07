@@ -252,7 +252,8 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
 
 
 def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
-                 container_root: Path | None = None) -> dict:
+                 container_root: Path | None = None,
+                 task: "Mapping[str, Any] | None" = None) -> dict:
     reasons = []
     scenes = resp.get("per_scene") or []
     n = int(resp.get("n_scenes") or 0)
@@ -265,8 +266,19 @@ def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
         if not isinstance((scene or {}).get("state_record"), Mapping):
             reasons.append("BATCH_RECORD_INCOMPLETE")
             break
+    # C 轮预注册：随机场景批量成功率门槛（task.batch_acceptance）。
+    rate = (successes / n) if n else 0.0
+    acceptance = (task or {}).get("batch_acceptance") or {}
+    min_rate = acceptance.get("min_success_rate")
+    min_n = int(acceptance.get("n") or 0)
+    if min_n and n < min_n:
+        reasons.append("BATCH_N_BELOW_REQUIRED")
+    if isinstance(min_rate, (int, float)) and rate < float(min_rate):
+        reasons.append("BATCH_SUCCESS_RATE_BELOW_THRESHOLD")
     return {"ok": not reasons, "reasons": sorted(set(reasons)),
-            "failure_class": None if not reasons else "OBJECTIVE_UNMET"}
+            "failure_class": None if not reasons else "OBJECTIVE_UNMET",
+            "batch_rate": rate, "batch_n": n,
+            "min_success_rate": min_rate}
 
 
 VERIFIERS: "dict[str, Callable[..., dict]]" = {
@@ -491,7 +503,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 except ValueError:
                     continue
                 kwargs = {}
-                if stage in ("T1-ADAPT", "T1-RUN"):
+                if stage in ("T1-ADAPT", "T1-RUN", "T1-BATCH"):
                     kwargs["task"] = dict(task)
                 if stage == "T1-RUN":
                     kwargs["thresholds"] = thresholds
@@ -555,7 +567,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 resp = dict(record.get("response") or {})
                 try:
                     kwargs = {}
-                    if stage in ("T1-ADAPT", "T1-RUN"):
+                    if stage in ("T1-ADAPT", "T1-RUN", "T1-BATCH"):
                         kwargs["task"] = dict(task)
                     if stage == "T1-RUN":
                         kwargs["thresholds"] = thresholds
