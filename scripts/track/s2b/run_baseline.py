@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""S2-B1 阶段 4：付费基线执行器（LOCK ready_for_paid 后）。
+
+5 个 D 集任务 × pattern-1→2 全流程（``run_closedloop`` 容器 actor），GPU 串行；
+每任务写 ``loop_result.json``（判据写盘守卫）；宿主对批量场景做**逐场景位姿
+复算抽样**（design 硬前置：读数不依赖 actor 自报）：
+
+* ≥2 个任务全场景复算（``--full-rerun-tasks`` 可指定），其余抽样前 5 场景；
+* 复算与 actor 自报不一致 → loop_result 标 ``host_rerun_divergence=true``，
+  按 design 要求先报再解读；
+* 供应商停滞 ≥2 任务 → 停基线并报 ``TWO_TASKS_SUPPLIER_STALL``。
+
+用法：
+  scripts/track/s2b/run_baseline.py [--task TASK_ID ...] [--dry] [--full-rerun-task TASK_ID ...]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Mapping
+
+REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO))
+
+from orchestrator.common import fsutil  # noqa: E402
+from orchestrator.common.runtime_paths import (  # noqa: E402
+    rsi_s2b1_baseline_evidence_dir, rsi_s2b1_baseline_prereg_dir)
+from orchestrator.track import s2i_admission as ADM  # noqa: E402
+
+from scripts.track.s2b import acceptance_state as AS  # noqa: E402
+from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
+from scripts.track.s2b import lock_s2b as LOCK  # noqa: E402
+from scripts.track.s2b import run_closedloop as RC  # noqa: E402
+
+#: 判据写盘守卫锚定键（首写后不得静默翻转）。
+ANCHORED = ("first_attempt", "stage_first_failure", "sessions", "tokens",
+            "failure_summary", "judge_accuracy")
+
+
+def load_d_set(path: Path | None = None) -> dict:
+    p = Path(path or (rsi_s2b1_baseline_prereg_dir() / "d_set.json"))
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict:
+    outcomes = list(result.get("outcomes") or [])
+    stages = list(result.get("stages") or [])
+    attempts = []
+    judge_pairs = []
+    repairs = 0
+    for outcome in outcomes:
+        repairs += int(outcome.get("repairs") or 0)
+        for att in outcome.get("attempts_detail") or []:
+            if att.get("failure_class"):
+                attempts.append({"failure_class": att["failure_class"]})
+        if outcome.get("judge"):
+            judge_pairs.append(outcome["judge"])
+    done = all(bool(o.get("ok")) for o in outcomes) and \
+        {o.get("stage") for o in outcomes} == set(stages)
+    return {
+        "schema": "simpraxis.s2b1.loop_result.v1",
+        "task_id": task.get("task_id"),
+        "chain": task.get("chain"),
+        "difficulty_band": task.get("difficulty_band"),
+        "state": "DONE" if done else
+                 ("BLOCKED_SUPPLIER" if result.get("stage_first_failure") is None
+                  and not done else "FAILED"),
+        "first_attempt": bool(result.get("first_attempt")),
+        "stage_first_failure": result.get("stage_first_failure"),
+        "sessions": int(result.get("sessions") or 0),
+        "tokens": int(result.get("tokens") or 0),
+        "cost_usd": result.get("cost_usd"),
+        "avoidable_retries": repairs,
+        "attempts": attempts,
+        "failure_summary": FT.summarize(attempts),
+        "judge_accuracy": AS.judge_accuracy(judge_pairs),
+        "outcomes": outcomes,
+    }
+
+
+def _scene_records(response: Mapping[str, Any]) -> "list[dict[str, Any]]":
+    for key in ("per_scene", "per_scenario", "scenes"):
+        if isinstance(response.get(key), list):
+            return [s for s in response[key] if isinstance(s, Mapping)]
+    batch = response.get("batch")
+    if isinstance(batch, Mapping):
+        for key in ("per_scene", "per_scenario", "scenes"):
+            if isinstance(batch.get(key), list):
+                return [s for s in batch[key] if isinstance(s, Mapping)]
+    return []
+
+
+def _recompute_scene(scene: Mapping[str, Any],
+                     thresholds: AS.StateThresholds) -> "bool | None":
+    sr = scene.get("state_record")
+    if not isinstance(sr, Mapping):
+        return None
+    try:
+        if all(k in sr for k in AS.RECORD_KEYS):
+            record = dict(sr)
+        else:
+            record = AS.build_record(
+                initial_position=sr["object_pos_init"],
+                final_position=sr["object_pos_final"],
+                target_position=sr["target_pos"],
+                max_penetration=sr["max_penetration"],
+                trajectory_steps=sr["trajectory_steps"],
+                trajectory_complete=sr["trajectory_complete"],
+                thresholds=thresholds)
+        return bool(AS.evaluate(record, thresholds)["success"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def host_rerun(task: Mapping[str, Any], root: Path, *,
+               full: bool = False, sample: int = 5) -> dict:
+    """从 actor 交付的 per-scene 位姿做宿主复算抽样（不是重跑模拟器）。"""
+    responses = []
+    for stage in ("T1-BATCH", "T1-RUN"):
+        responses.extend(sorted(root.glob(f"{stage}_response_*.json")))
+    scenes = []
+    source = None
+    for path in responses:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        found = _scene_records(doc)
+        if found:
+            scenes = found
+            source = path.name
+            break
+    if not scenes:
+        return {"schema": "simpraxis.s2b1.host_rerun.v1", "task_id": task.get("task_id"),
+                "available": False, "reason": "NO_PER_SCENE_RECORDS"}
+    th = AS.StateThresholds(**(dict(task.get("state_thresholds") or {})))
+    chosen = scenes if full else scenes[:max(1, sample)]
+    recomputed = 0
+    recomputable = 0
+    actor_successes = 0
+    mismatches = 0
+    for scene in chosen:
+        ok = _recompute_scene(scene, th)
+        actor = bool(scene.get("success"))
+        if ok is None:
+            continue
+        recomputable += 1
+        recomputed += int(ok)
+        actor_successes += int(actor)
+        mismatches += int(ok != actor)
+    return {
+        "schema": "simpraxis.s2b1.host_rerun.v1",
+        "task_id": task.get("task_id"),
+        "available": recomputable > 0,
+        "source": source,
+        "mode": "full" if full else f"sample_first_{sample}",
+        "n_total": len(scenes),
+        "n_checked": recomputable,
+        "recomputed_successes": recomputed,
+        "actor_successes": actor_successes,
+        "mismatches": mismatches,
+        "agreement": (mismatches == 0),
+        "note": "宿主按四字段/原始位姿复算；不是模拟器重跑",
+    }
+
+
+def run_task(task: Mapping[str, Any], *, full_rerun: bool = False,
+             timeouts_s: int = 14400, max_turns: int = 400) -> dict:
+    root = fsutil.ensure_private_dir(
+        rsi_s2b1_baseline_evidence_dir() / task["task_id"], mode=0o700)
+    result = RC.run_chain(
+        task["chain"], task=task, workroot=root,
+        stages=list(task.get("stages") or RC.B.STAGE_KEYS),
+        batch_n=int(task.get("batch_n") or 20),
+        timeout_s=timeouts_s, max_turns=max_turns)
+    summary = summarize_result(task, result)
+    rerun = host_rerun(task, root, full=full_rerun)
+    fsutil.atomic_write_text(
+        root / "host_rerun.json",
+        json.dumps(rerun, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    if rerun.get("available") and not rerun.get("agreement", True):
+        summary["host_rerun_divergence"] = True
+    ADM.write_criteria_guarded(
+        root / "loop_result.json", summary, anchor_path=root / ".loop_anchor.json",
+        anchored_keys=ANCHORED)
+    return summary
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="S2-B1 阶段 4 付费基线")
+    ap.add_argument("--task", action="append", default=[])
+    ap.add_argument("--full-rerun-task", action="append", default=[])
+    ap.add_argument("--timeout-s", type=int, default=14400)
+    ap.add_argument("--max-turns", type=int, default=400)
+    ap.add_argument("--dry", action="store_true",
+                    help="只列任务与 LOCK 状态，不跑")
+    args = ap.parse_args(argv)
+    lock = LOCK.verify()
+    if args.dry:
+        print(json.dumps({"ready_for_paid": lock.get("ready_for_paid"),
+                          "rules_sha256": lock.get("rules_sha256")},
+                         ensure_ascii=False))
+        return 0 if lock.get("ready_for_paid") else 3
+    if not lock.get("ready_for_paid"):
+        print(json.dumps({"refused": "LOCK_NOT_READY", "verify": lock},
+                         ensure_ascii=False), file=sys.stderr)
+        return 3
+    d_set = load_d_set()
+    tasks = d_set.get("tasks") or []
+    if args.task:
+        tasks = [t for t in tasks if t["task_id"] in set(args.task)]
+    if not tasks:
+        print("no tasks", file=sys.stderr)
+        return 2
+    full = set(args.full_rerun_task)
+    results = []
+    supplier_stalled = 0
+    for task in tasks:
+        summary = run_task(task, full_rerun=(task["task_id"] in full),
+                           timeouts_s=args.timeout_s, max_turns=args.max_turns)
+        results.append({k: summary.get(k) for k in
+                        ("task_id", "state", "first_attempt",
+                         "stage_first_failure", "sessions", "tokens",
+                         "cost_usd", "avoidable_retries",
+                         "host_rerun_divergence")})
+        if summary.get("state") == "BLOCKED_SUPPLIER":
+            supplier_stalled += 1
+            if supplier_stalled >= 2:
+                print(json.dumps({"stopped": "TWO_TASKS_SUPPLIER_STALL",
+                                  "done": [r["task_id"] for r in results]},
+                                 ensure_ascii=False))
+                break
+    print(json.dumps({"results": results}, ensure_ascii=False, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
