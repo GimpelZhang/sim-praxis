@@ -34,6 +34,55 @@ from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
 from scripts.track.s2b import lock_s2b as LOCK  # noqa: E402
 from scripts.track.s2b import run_closedloop as RC  # noqa: E402
 
+#: 阶段 4 追加链（不修改 LOCK 冻结的 run_closedloop.py；运行时并入其 CHAINS）。
+EXTRA_CHAINS = {
+    "maniskill": {
+        "key": "maniskill", "platform": "ManiSkill",
+        "venv": "/mnt/venvs/simpraxis", "assets": "/mnt/assets/simpraxis",
+        "container_image": "sim-praxis/track-base:1",
+        "volumes": ["/mnt/venvs/simpraxis:/mnt/venvs/simpraxis:ro",
+                    "/mnt/assets/simpraxis:/mnt/assets/simpraxis:ro",
+                    f"{RC.WEIGHTS_DIR}:{RC.WEIGHTS_DIR}:rw"],
+        "gpus": True, "network": "host",
+        "extra_env": {"MUJOCO_GL": "egl",
+                      "HF_ENDPOINT": "https://hf-mirror.com",
+                      "HF_HOME": f"{RC.WEIGHTS_DIR}/hf",
+                      "PYTHONUNBUFFERED": "1"},
+        "task_type": "ManiSkill 机械臂抓取/推动到目标区",
+    },
+    "mujoco": {
+        "key": "mujoco", "platform": "MuJoCo",
+        "venv": "/mnt/venvs/simpraxis", "assets": "/mnt/assets/simpraxis",
+        "container_image": "sim-praxis/track-base:1",
+        "volumes": ["/mnt/venvs/simpraxis:/mnt/venvs/simpraxis:ro",
+                    "/mnt/assets/simpraxis:/mnt/assets/simpraxis:ro",
+                    f"{RC.WEIGHTS_DIR}:{RC.WEIGHTS_DIR}:rw"],
+        "gpus": True, "network": "host",
+        "extra_env": {"MUJOCO_GL": "egl",
+                      "HF_ENDPOINT": "https://hf-mirror.com",
+                      "HF_HOME": f"{RC.WEIGHTS_DIR}/hf",
+                      "PYTHONUNBUFFERED": "1"},
+        "task_type": "MuJoCo 接触推动/抓取闭环",
+    },
+    "libero": {
+        "key": "libero", "platform": "LIBERO",
+        "venv": "/mnt/venvs/simpraxis-vla",
+        "assets": "/mnt/assets/simpraxis/tours/LIBERO_tour",
+        "container_image": "sim-praxis/track-base:1",
+        "volumes": ["/mnt/venvs/simpraxis:/mnt/venvs/simpraxis:ro",
+                    "/mnt/venvs/simpraxis-vla:/mnt/venvs/simpraxis-vla:ro",
+                    "/mnt/assets/simpraxis/tours:/mnt/assets/simpraxis/tours:ro",
+                    f"{RC.WEIGHTS_DIR}:{RC.WEIGHTS_DIR}:rw"],
+        "gpus": True, "network": "host",
+        "extra_env": {"MUJOCO_GL": "egl",
+                      "HF_ENDPOINT": "https://hf-mirror.com",
+                      "HF_HOME": f"{RC.WEIGHTS_DIR}/hf",
+                      "PYTHONUNBUFFERED": "1"},
+        "task_type": "LIBERO 任务族抓取-放置闭环",
+    },
+}
+RC.CHAINS.update(EXTRA_CHAINS)
+
 #: 判据写盘守卫锚定键（首写后不得静默翻转）。
 ANCHORED = ("first_attempt", "stage_first_failure", "sessions", "tokens",
             "failure_summary", "judge_accuracy")
