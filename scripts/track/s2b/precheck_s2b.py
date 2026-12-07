@@ -86,9 +86,13 @@ def gate_answerability(d_set: Mapping[str, Any]) -> dict:
     for task in tasks:
         tid = task.get("task_id")
         for key in ("objective", "state_thresholds", "base_scene",
-                    "stages", "batch_n", "hidden_band"):
+                    "stages", "batch_n", "hidden_band", "demo_scenario",
+                    "state_criteria", "batch_acceptance"):
             if not task.get(key):
                 problems.append(f"{tid}:MISSING_{key.upper()}")
+        thresholds = task.get("state_thresholds") or {}
+        if int(thresholds.get("min_trajectory_steps") or 0) < 20:
+            problems.append(f"{tid}:MIN_TRAJECTORY_STEPS_LT_20")
         for stage in task.get("stages") or []:
             if stage not in B.STAGE_KEYS:
                 problems.append(f"{tid}:UNKNOWN_STAGE_{stage}")

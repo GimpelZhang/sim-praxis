@@ -55,6 +55,7 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "objective": "DROID pick-and-place + 随机场景批量；状态判据",
         "demo_scenario": {"repo": "/mnt/assets/simpraxis/isaac/IsaacLab-Arena",
                           "scenario": "DROID pick-and-place（随机场景生成）"},
+        "state_criteria": {"pose": "point"},
         "difficulty_band": "hard", "randomization_level": "strong",
         "min_success_rate": 0.5, "hidden_band_scale": 1.0,
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
@@ -66,6 +67,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "objective": "抓取/推动到目标区，状态判据过阈",
         "difficulty_band": "mild", "randomization_level": "mild",
         "min_success_rate": 0.35, "hidden_band_scale": 0.5,
+        "demo_scenario": {"platform": "ManiSkill", "note": "历史复现包升级为 pattern-1→2 闭环"},
+        "state_criteria": {"pose": "point"},
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -75,6 +78,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "objective": "接触推动物体到目标区，状态判据过阈",
         "difficulty_band": "mild", "randomization_level": "mild",
         "min_success_rate": 0.35, "hidden_band_scale": 0.5,
+        "demo_scenario": {"platform": "MuJoCo", "note": "历史复现包升级为 pattern-1→2 闭环"},
+        "state_criteria": {"pose": "point"},
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -84,6 +89,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "objective": "LIBERO 任务族闭环 + 随机场景批量成功率",
         "difficulty_band": "center", "randomization_level": "medium",
         "min_success_rate": 0.45, "hidden_band_scale": 0.75,
+        "demo_scenario": {"platform": "LIBERO", "note": "历史复现包升级为 pattern-1→2 闭环"},
+        "state_criteria": {"pose": "point"},
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -93,12 +100,14 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "objective": "Gazebo 机械臂抓取-移动闭环",
         "difficulty_band": "center", "randomization_level": "medium",
         "min_success_rate": 0.45, "hidden_band_scale": 0.75,
+        "demo_scenario": {"platform": "Gazebo", "note": "历史复现包升级为 pattern-1→2 闭环"},
+        "state_criteria": {"pose": "point"},
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
 }
 
-DEFAULT_THRESHOLDS = AS.StateThresholds().as_dict()
+DEFAULT_THRESHOLDS = AS.StateThresholds(min_trajectory_steps=20).as_dict()
 
 
 class DSetError(ValueError):

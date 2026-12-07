@@ -216,11 +216,17 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
             # env_success 可落在 state_record / verification / metrics（I-08：
             # 任务书曾只写 state_record，actor 写在 verification 被误拒）。
             env_success = None
-            for src in (raw, resp.get("verification") or {},
-                        resp.get("metrics") or {}):
-                if isinstance(src, Mapping) and isinstance(
-                        src.get("env_success"), bool):
-                    env_success = src["env_success"]
+            candidates = [raw, resp.get("verification") or {},
+                          resp.get("metrics") or {},
+                          raw.get("state_record_components") or {}]
+            for src in candidates:
+                if not isinstance(src, Mapping):
+                    continue
+                for key in ("env_success", "state_record_env_success"):
+                    if isinstance(src.get(key), bool):
+                        env_success = src[key]
+                        break
+                if env_success is not None:
                     break
             if env_success is None:
                 return {"ok": False, "reasons": ["RUN_ENV_SUCCESS_MISSING"],
@@ -305,6 +311,41 @@ class StageOutcome:
     verify: dict = field(default_factory=dict)
 
 
+def _parse_cumulative(stdout: str) -> "tuple[str, dict[str, Any]]":
+    """解析 stream-json，优先用 result 事件的 ``modelUsage``（累计、双计）而非
+    末条 ``usage``（常为 0）——I-09：tokens 曾低估约 2 倍。"""
+    text, usage = DetachedTrackSessionRunner._parse_stream(stdout)
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            evt = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict) or evt.get("type") != "result":
+            continue
+        model_usage = evt.get("modelUsage") or {}
+        if isinstance(model_usage, dict) and model_usage:
+            total = {"input_tokens": 0, "output_tokens": 0,
+                     "cache_read_input_tokens": 0,
+                     "cache_creation_input_tokens": 0,
+                     "total_cost_usd": 0.0}
+            for _model, u in model_usage.items():
+                if not isinstance(u, dict):
+                    continue
+                total["input_tokens"] += int(u.get("inputTokens") or 0)
+                total["output_tokens"] += int(u.get("outputTokens") or 0)
+                total["cache_read_input_tokens"] += int(
+                    u.get("cacheReadInputTokens") or 0)
+                total["cache_creation_input_tokens"] += int(
+                    u.get("cacheCreationInputTokens") or 0)
+                total["total_cost_usd"] += float(u.get("costUSD") or 0.0)
+            usage = total
+        break
+    return text, usage
+
+
 class DetachedTrackSessionRunner(TrackSessionRunner):
     """TrackSessionRunner 的 S2-B1 版：claude 输出重定向到容器内文件后读回。
 
@@ -313,6 +354,8 @@ class DetachedTrackSessionRunner(TrackSessionRunner):
     已撞 max_turns，19:25 才 RC=124）。重定向到文件后，exec 随 claude
     退出返回；rc 反映 claude 自身终态。
     """
+
+    _parse_stream_cumulative = staticmethod(_parse_cumulative)
 
     def run(self, *, touchpoint: str, session_dir: Path,
             request: Mapping[str, Any]) -> dict[str, Any]:
@@ -362,7 +405,7 @@ class DetachedTrackSessionRunner(TrackSessionRunner):
         out_path = ws / out_name
         stdout = out_path.read_text(encoding="utf-8", errors="replace") \
             if out_path.is_file() else ""
-        text, usage = self._parse_stream(stdout)
+        text, usage = self._parse_stream_cumulative(stdout)
         fsutil.atomic_write_text(ws / "transcript.jsonl", stdout, mode=0o644)
         self.ledger.finish(session_id=session_id, usage=usage or None,
                            exit_status="OK" if rc == 0 else f"RC={rc}")
@@ -648,9 +691,14 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
         "cost_usd": cost_usd if cost_usd is not None else None,
         "finished_iso": utc_now_iso_z(),
     }
-    # 失败类分布（每 attempt 必归一类；全过则空分布）。
-    attempts = [{"failure_class": o["failure_class"]}
-                for o in outcomes if o.get("failure_class")]
+    # 失败类分布（逐 attempt；AC-03）。
+    attempts = []
+    for outcome in outcomes:
+        for att in outcome.get("attempts_detail") or []:
+            if att.get("failure_class"):
+                attempts.append({"failure_class": att["failure_class"]})
+        if not outcome.get("attempts_detail") and outcome.get("failure_class"):
+            attempts.append({"failure_class": outcome["failure_class"]})
     result["failure_summary"] = FT.summarize(attempts)
     fsutil.atomic_write_text(
         workroot / (f"chain_result_{run_tag}.json" if run_tag

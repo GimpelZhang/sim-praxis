@@ -171,3 +171,33 @@ def test_verify_batch_min_success_rate(tmp_path):
     resp["successes"] = 2
     resp["per_scene"][1]["success"] = True
     assert RC.verify_batch(resp, tmp_path, task=task)["ok"] is True
+
+
+def test_cumulative_model_usage_parse():
+    line = ('{"type":"result","result":"ok","usage":{"input_tokens":0,'
+            '"output_tokens":0},"modelUsage":{"m":{"inputTokens":10,'
+            '"outputTokens":20,"cacheReadInputTokens":30,'
+            '"cacheCreationInputTokens":5,"costUSD":0.5}}}')
+    text, usage = RC._parse_cumulative(line)
+    assert text == "ok"
+    assert usage["input_tokens"] == 10
+    assert usage["output_tokens"] == 20
+    assert usage["cache_read_input_tokens"] == 30
+    assert usage["cache_creation_input_tokens"] == 5
+    assert usage["total_cost_usd"] == 0.5
+
+
+def test_verify_run_env_success_in_components(tmp_path):
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    raw = {"object_pos_init": [0.0, 0.0, 0.0],
+           "object_pos_final": [0.2, 0.0, 0.0],
+           "target_pos": [0.2, 0.0, 0.0],
+           "max_penetration": 0.0, "trajectory_steps": 20,
+           "trajectory_complete": True,
+           "state_record_components": {"state_record_env_success": True}}
+    resp = {"success": True, "metrics": {"steps": 20},
+            "state_record": raw, "frames_dir": "frames"}
+    task = {"state_criteria": {"pose": "env_success"}}
+    res = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(), task=task)
+    assert res["ok"] is True and res["evaluation"]["success"] is True
