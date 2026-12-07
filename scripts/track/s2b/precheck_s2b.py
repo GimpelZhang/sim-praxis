@@ -129,8 +129,9 @@ def gate_load(samples: int = 3, interval_s: float = 1.0) -> dict:
             "note": "宿主空闲基线；阶段末另测 ≤200MiB 收尾"}
 
 
-def gate_calibration() -> dict:
-    calib = rsi_s2b1_calibration_evidence_dir() / "calibration.json"
+def gate_calibration(calibration_path: Path | None = None) -> dict:
+    calib = Path(calibration_path) if calibration_path else (
+        rsi_s2b1_calibration_evidence_dir() / "calibration.json")
     if not calib.is_file():
         return {"ok": False, "problems": ["CALIBRATION_MISSING"]}
     doc = json.loads(calib.read_text(encoding="utf-8"))
@@ -144,11 +145,12 @@ def gate_calibration() -> dict:
             "chains": sorted((doc.get("chains") or {}))}
 
 
-def precheck(*, d_set_path: Path | None = None) -> dict:
+def precheck(*, d_set_path: Path | None = None,
+             calibration_path: Path | None = None) -> dict:
     d_path = Path(d_set_path or (rsi_s2b1_baseline_prereg_dir() / "d_set.json"))
     d_set = json.loads(d_path.read_text(encoding="utf-8")) if d_path.is_file() else {}
     gates = {
-        "calibration_first": gate_calibration(),
+        "calibration_first": gate_calibration(calibration_path),
         "state_criteria": gate_state_criteria(),
         "acceptance_dryrun": gate_acceptance_dryrun(),
         "answerability": gate_answerability(d_set),
@@ -166,8 +168,10 @@ def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="S2-B1 四闸预检")
     ap.add_argument("--d-set", default="")
     ap.add_argument("--report", default="")
+    ap.add_argument("--calibration", default="")
     args = ap.parse_args(argv)
-    res = precheck(d_set_path=Path(args.d_set) if args.d_set else None)
+    res = precheck(d_set_path=Path(args.d_set) if args.d_set else None,
+                   calibration_path=Path(args.calibration) if args.calibration else None)
     out = Path(args.report) if args.report else (
         rsi_s2b1_stage_evidence_dir() / "precheck.json")
     out.parent.mkdir(parents=True, exist_ok=True)
