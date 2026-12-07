@@ -23,8 +23,14 @@ REQUIRED = {
 
 
 def visible_task(task: Mapping[str, Any]) -> "dict[str, Any]":
-    """剥掉隐藏面字段（actor 可见的 task 视图）。"""
-    return {k: v for k, v in dict(task).items() if k not in HIDDEN_KEYS}
+    """剥掉隐藏面字段（actor 可见的 task 视图）。
+
+    规则：任何 ``hidden*`` 前缀键 + ``failure_class_map`` 一律不下发
+    （含 hidden_band_scale / hidden_seed；仅保留公开的难度带与随机化等级）。
+    """
+    return {k: v for k, v in dict(task).items()
+            if not str(k).startswith("hidden")
+            and k not in ("failure_class_map",)}
 
 
 def audit_stage_request(stage: str, request: Mapping[str, Any]) -> dict:

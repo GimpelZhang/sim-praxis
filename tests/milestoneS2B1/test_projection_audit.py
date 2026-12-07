@@ -11,6 +11,7 @@ def _task(**extra):
     base = {"task_id": "t", "objective": "o",
             "state_thresholds": {"min_trajectory_steps": 20},
             "hidden_band": {"xy_m": 0.02}, "hidden_seed": 1000,
+            "hidden_band_scale": 0.5,
             "failure_class_map": {"x": "y"}}
     base.update(extra)
     return base
@@ -19,6 +20,7 @@ def _task(**extra):
 def test_visible_task_strips_hidden_fields():
     v = AUDIT.visible_task(_task())
     assert "hidden_band" not in v and "hidden_seed" not in v
+    assert "hidden_band_scale" not in v
     assert "failure_class_map" not in v
     assert v["task_id"] == "t"
 
