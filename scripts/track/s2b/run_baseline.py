@@ -234,6 +234,48 @@ def host_rerun(task: Mapping[str, Any], root: Path, *,
     }
 
 
+MAX_STEP_DISPLACEMENT_M = 0.02   # 轨迹合理性上界：2 cm/步（保守）
+
+
+def plausibility_check(scene: Mapping[str, Any]) -> dict:
+    """轨迹合理性门（零仿真成本）：位移上界/NaN/瞬移。"""
+    sr = scene.get("state_record")
+    if not isinstance(sr, Mapping):
+        return {"ok": False, "reason": "NO_STATE"}
+    try:
+        init = [float(x) for x in sr["object_pos_init"]]
+        final = [float(x) for x in sr["object_pos_final"]]
+        steps = int(sr["trajectory_steps"])
+    except (KeyError, TypeError, ValueError):
+        return {"ok": False, "reason": "BAD_STATE"}
+    if steps <= 0:
+        return {"ok": False, "reason": "BAD_STEPS"}
+    if any(x != x or abs(x) == float("inf") for x in init + final):
+        return {"ok": False, "reason": "NON_FINITE"}
+    disp = sum((a - b) ** 2 for a, b in zip(init, final)) ** 0.5
+    cap = steps * MAX_STEP_DISPLACEMENT_M
+    return {"ok": disp <= cap, "displacement_m": round(disp, 6),
+            "cap_m": round(cap, 6), "steps": steps,
+            "reason": None if disp <= cap else "DISPLACEMENT_OVER_CAP"}
+
+
+def frame_samples(root: Path, response: Mapping[str, Any],
+                  sample: int = 3) -> dict:
+    """帧证据抽样登记（供人类/后续目检交叉核对；不作判词）。"""
+    frames_dir = response.get("frames_dir")
+    candidates = []
+    for path in sorted(root.rglob("*")):
+        if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".mp4", ".webm"):
+            candidates.append(path)
+            if len(candidates) >= sample:
+                break
+    return {"frames_dir": str(frames_dir) if frames_dir else None,
+            "n_frame_files_found": len(candidates),
+            "samples": [str(p.relative_to(root)) for p in candidates],
+            "judged": False,
+            "note": "帧证据仅交叉核对留档，不作判词"}
+
+
 def _gpu_mib() -> "int | None":
     try:
         out = subprocess.run(
@@ -260,6 +302,33 @@ def run_task(task: Mapping[str, Any], *, full_rerun: bool = False,
     summary["gpu_used_mib_after"] = gpu_after
     summary["gpu_cleanup_ok"] = (gpu_after is not None and gpu_after <= 200)
     rerun = host_rerun(task, root, full=full_rerun)
+    # 反伪造：轨迹合理性（对复算的每个场景）+ 帧证据抽样
+    responses = sorted(root.glob("T1-BATCH_response_*.json")) or \
+        sorted(root.glob("T1-RUN_response_*.json"))
+    batch_resp = {}
+    if responses:
+        try:
+            batch_resp = json.loads(responses[-1].read_text(encoding="utf-8"))
+        except ValueError:
+            batch_resp = {}
+    scenes = _scene_records(batch_resp)
+    plaus = [plausibility_check(s) for s in scenes] if scenes else []
+    summary["plausibility"] = {
+        "n": len(plaus),
+        "ok": all(p.get("ok") for p in plaus) if plaus else None,
+        "failures": [p for p in plaus if not p.get("ok")],
+    }
+    summary["frame_samples"] = frame_samples(root, batch_resp)
+    # 定向真复跑触发器（design 2026-12-08）：边缘读数（门槛 ±15%）须真复跑
+    threshold = (task.get("batch_acceptance") or {}).get("min_success_rate")
+    rate = None
+    if rerun.get("available") and rerun.get("n_checked"):
+        rate = rerun["recomputed_successes"] / rerun["n_checked"]
+    if rate is not None and isinstance(threshold, (int, float)):
+        summary["true_rerun_triggered"] = abs(rate - float(threshold)) <= 0.15
+        summary["true_rerun_reason"] = (
+            f"边缘读数 rate={rate:.2f} vs 门槛 {threshold}"
+            if summary["true_rerun_triggered"] else None)
     fsutil.atomic_write_text(
         root / "host_rerun.json",
         json.dumps(rerun, ensure_ascii=False, indent=2) + "\n", mode=0o600)

@@ -104,3 +104,20 @@ def test_host_rerun_marks_criteria_recompute(tmp_path):
     out = RB.host_rerun({"task_id": "t"}, tmp_path, full=True)
     assert out["criteria_recompute"] is True
     assert out["independent_state_rerun"] is False
+
+
+def test_plausibility_gate():
+    ok = {"state_record": {"object_pos_init": [0, 0, 0],
+                           "object_pos_final": [0.2, 0, 0],
+                           "trajectory_steps": 100}}
+    assert RB.plausibility_check(ok)["ok"] is True
+    over = {"state_record": {"object_pos_init": [0, 0, 0],
+                             "object_pos_final": [5.0, 0, 0],
+                             "trajectory_steps": 10}}
+    res = RB.plausibility_check(over)
+    assert res["ok"] is False
+    assert res["reason"] == "DISPLACEMENT_OVER_CAP"
+    nan = {"state_record": {"object_pos_init": [0, 0, float("nan")],
+                            "object_pos_final": [0, 0, 0],
+                            "trajectory_steps": 10}}
+    assert RB.plausibility_check(nan)["reason"] == "NON_FINITE"
