@@ -73,10 +73,19 @@ def test_verify_run_evaluates_state_and_judge(tmp_path):
     assert bad["judge"]["failure_class"] == "JUDGE_MISMATCH"
 
 
+def _state(ok):
+    return {"object_pos_init": [0.0, 0.0, 0.0],
+            "object_pos_final": [0.2, 0.0, 0.0] if ok else [0.0, 0.0, 0.0],
+            "target_pos": [0.2, 0.0, 0.0], "max_penetration": 0.0,
+            "trajectory_steps": 20, "trajectory_complete": True}
+
+
 def test_verify_batch_checks_counts(tmp_path):
     resp = {"n_scenes": 2, "successes": 1,
-            "per_scene": [{"scene_id": "a", "success": True, "state_record": {}},
-                          {"scene_id": "b", "success": False, "state_record": {}}]}
+            "per_scene": [{"scene_id": "a", "success": True,
+                           "state_record": _state(True)},
+                          {"scene_id": "b", "success": False,
+                           "state_record": _state(False)}]}
     assert RC.verify_batch(resp, tmp_path)["ok"] is True
     resp["successes"] = 2
     res = RC.verify_batch(resp, tmp_path)
@@ -160,7 +169,7 @@ def test_verify_adapt_forced_second_model(tmp_path):
 
 def test_verify_batch_min_success_rate(tmp_path):
     def scene(ok):
-        return {"scene_id": "s", "success": ok, "state_record": {}}
+        return {"scene_id": "s", "success": ok, "state_record": _state(ok)}
     resp = {"n_scenes": 4, "successes": 1,
             "per_scene": [scene(True), scene(False), scene(False), scene(False)]}
     task = {"batch_acceptance": {"n": 4, "min_success_rate": 0.5}}
@@ -170,6 +179,7 @@ def test_verify_batch_min_success_rate(tmp_path):
     assert res["batch_rate"] == 0.25
     resp["successes"] = 2
     resp["per_scene"][1]["success"] = True
+    resp["per_scene"][1]["state_record"] = _state(True)
     assert RC.verify_batch(resp, tmp_path, task=task)["ok"] is True
 
 

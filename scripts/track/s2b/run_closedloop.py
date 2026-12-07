@@ -155,6 +155,9 @@ def verify_adapt(resp: Mapping[str, Any], workspace: Path, *,
                  container_root: Path | None = None,
                  task: "Mapping[str, Any] | None" = None) -> dict:
     reasons = []
+    status = resp.get("status")
+    if isinstance(status, str) and status.upper() != "OK":
+        reasons.append("ADAPT_STATUS_FAILED")
     demo = resp.get("demo_run") or {}
     log = _real_path(workspace, demo.get("log_path"), container_root)
     if log is None or not log.is_file():
@@ -268,12 +271,40 @@ def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
     successes = int(resp.get("successes") or 0)
     if successes != sum(1 for s in scenes if (s or {}).get("success")):
         reasons.append("BATCH_COUNT_MISMATCH")
+    # 宿主逐场景复算：要求每个 scene.state_record 含可判定字段；不复用 actor 自报。
+    th = AS.StateThresholds(**(dict((task or {}).get("state_thresholds") or {})))
+    recomputed = 0
+    recomputable = 0
     for scene in scenes:
-        if not isinstance((scene or {}).get("state_record"), Mapping):
+        sr = (scene or {}).get("state_record")
+        if not isinstance(sr, Mapping):
             reasons.append("BATCH_RECORD_INCOMPLETE")
             break
+        try:
+            if all(k in sr for k in AS.RECORD_KEYS):
+                record = dict(sr)
+            else:
+                record = AS.build_record(
+                    initial_position=sr["object_pos_init"],
+                    final_position=sr["object_pos_final"],
+                    target_position=sr["target_pos"],
+                    max_penetration=sr["max_penetration"],
+                    trajectory_steps=sr["trajectory_steps"],
+                    trajectory_complete=sr["trajectory_complete"],
+                    thresholds=th)
+            ev = AS.evaluate(record, th)
+        except (KeyError, TypeError, ValueError):
+            reasons.append("BATCH_RECORD_INCOMPLETE")
+            break
+        recomputable += 1
+        recomputed += int(bool(ev["success"]))
+    if recomputable != len(scenes):
+        reasons.append("BATCH_RECORD_INCOMPLETE")
+    if recomputable == len(scenes) and successes != recomputed:
+        reasons.append("BATCH_RECOMPUTE_MISMATCH")
+    verified_successes = recomputed if recomputable == len(scenes) else successes
     # C 轮预注册：随机场景批量成功率门槛（task.batch_acceptance）。
-    rate = (successes / n) if n else 0.0
+    rate = (verified_successes / n) if n else 0.0
     acceptance = (task or {}).get("batch_acceptance") or {}
     min_rate = acceptance.get("min_success_rate")
     min_n = int(acceptance.get("n") or 0)
@@ -284,6 +315,8 @@ def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
     return {"ok": not reasons, "reasons": sorted(set(reasons)),
             "failure_class": None if not reasons else "OBJECTIVE_UNMET",
             "batch_rate": rate, "batch_n": n,
+            "actor_successes": successes,
+            "verified_successes": verified_successes,
             "min_success_rate": min_rate}
 
 

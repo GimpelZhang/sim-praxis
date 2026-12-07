@@ -249,7 +249,7 @@ def build(*, calibration_path: Path | None = None,
         variants = HV.generate_variants(spec["base_scene"], band=band,
                                         n=20, seed=seed)
         hidden.append({"task_id": slug,
-                       "hidden_variant": {"band": dict(HV.DEFAULT_BAND),
+                       "hidden_variant": {"band": dict(band),
                                           "variants": variants}})
     d_doc = {
         "schema": SCHEMA_D_SET,
