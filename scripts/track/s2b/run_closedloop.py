@@ -348,6 +348,7 @@ def _parse_cumulative(stdout: str) -> "tuple[str, dict[str, Any]]":
     """解析 stream-json，优先用 result 事件的 ``modelUsage``（累计、双计）而非
     末条 ``usage``（常为 0）——I-09：tokens 曾低估约 2 倍。"""
     text, usage = DetachedTrackSessionRunner._parse_stream(stdout)
+    last_model_usage = None
     for line in (stdout or "").splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -358,8 +359,12 @@ def _parse_cumulative(stdout: str) -> "tuple[str, dict[str, Any]]":
             continue
         if not isinstance(evt, dict) or evt.get("type") != "result":
             continue
-        model_usage = evt.get("modelUsage") or {}
-        if isinstance(model_usage, dict) and model_usage:
+        mu = evt.get("modelUsage") or {}
+        if isinstance(mu, dict) and mu:
+            last_model_usage = mu
+    if last_model_usage is not None:
+        model_usage = last_model_usage
+        if True:
             total = {"input_tokens": 0, "output_tokens": 0,
                      "cache_read_input_tokens": 0,
                      "cache_creation_input_tokens": 0,
@@ -375,7 +380,6 @@ def _parse_cumulative(stdout: str) -> "tuple[str, dict[str, Any]]":
                     u.get("cacheCreationInputTokens") or 0)
                 total["total_cost_usd"] += float(u.get("costUSD") or 0.0)
             usage = total
-        break
     return text, usage
 
 

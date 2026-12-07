@@ -211,3 +211,18 @@ def test_verify_run_env_success_in_components(tmp_path):
     task = {"state_criteria": {"pose": "env_success"}}
     res = RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(), task=task)
     assert res["ok"] is True and res["evaluation"]["success"] is True
+
+
+def test_cumulative_usage_last_result_wins():
+    lines = [
+        '{"type":"result","result":"first","modelUsage":{"m":{"inputTokens":1,'
+        '"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,'
+        '"costUSD":0.1}}}',
+        '{"type":"result","result":"last","modelUsage":{"m":{"inputTokens":10,'
+        '"outputTokens":20,"cacheReadInputTokens":30,"cacheCreationInputTokens":5,'
+        '"costUSD":0.5}}}',
+    ]
+    text, usage = RC._parse_cumulative("\n".join(lines))
+    assert text == "last"
+    assert usage["input_tokens"] == 10
+    assert usage["total_cost_usd"] == 0.5

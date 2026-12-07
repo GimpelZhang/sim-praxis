@@ -264,8 +264,16 @@ def build(rev: int = 1) -> dict:
             "aux_role": ("两个新副轴不作主判，供 5b 变异面定向（S2j 阶段级分布经验）"),
         },
         "limitations": [
-            "校准跑（阶段 1）读数只用于定档，不直接入 R2 基线判词",
-            "USD 若供应商未回 total_cost_usd 则记 UNKNOWN（不补零）；tokens 双记",
+            "校准跑（阶段 1/C 轮）读数只用于定档，不直接入 R2 基线判词",
+            ("校准期 0/20 为 actor 自报（a2/a3 经复核通道几何复算佐证，a1 无位姿）；"
+             "verify_run 只核单场景。阶段 4 基线必须 host_rerun 抽样复算"
+             "（≥2 任务全复跑，其余抽样），否则判词携带该限定"),
+            ("maniskill/mujoco/libero 三任务未经 C 档校准；门槛 0.35/0.45 为"
+             "难度带位次选择而非实测，读数按未校准链解读"),
+            ("Isaac C a3 期间容器 GPU 丢失（CPU-only）、20 场景批未完成；"
+             "相应读数按该条件限定（D-08）"),
+            "USD 若供应商未回 total_cost_usd 则记 UNKNOWN（不补零）；"
+            "tokens 用 result.modelUsage 累计口径（I-09）",
             "隐藏变体只对宿主可见；actor 侧不设读取口（sealed 0600 + 守卫）",
         ],
     }
