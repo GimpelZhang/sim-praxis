@@ -57,6 +57,7 @@ FROZEN_MODULES = (
     "scripts/track/s2b/summarize_calibration.py",
     "scripts/track/s2b/precheck_s2b.py",
     "scripts/track/s2b/reachability.py",
+    "scripts/track/s2b/stage_projection_audit.py",
     "scripts/verification/check_s2b1_closure.py",
     "orchestrator/track/session_runner.py",
     "orchestrator/track/s2i_admission.py",
@@ -254,6 +255,8 @@ def build(rev: int = 1) -> dict:
             "GPU 串行；每阶段末显存 ≤200MiB 实测；不杀他方进程",
         ],
         "readiness_rule": {
+            "cost_factor": 1.5,
+            "avoidable_retry_limit": 2,
             "order": [
                 "BLOCKED（归因绑定：仪器/供应商/硬停）",
                 "首过率<1 → HEADROOM_AVAILABLE（主指标=首过率）",
@@ -274,7 +277,14 @@ def build(rev: int = 1) -> dict:
              "相应读数按该条件限定（D-08）"),
             "USD 若供应商未回 total_cost_usd 则记 UNKNOWN（不补零）；"
             "tokens 用 result.modelUsage 累计口径（I-09）",
-            "隐藏变体只对宿主可见；actor 侧不设读取口（sealed 0600 + 守卫）",
+            "隐藏变体只对宿主可见；actor 侧不设读取口（sealed 0600 + 守卫）；"
+            "stage_projection_audit 在每次发请求前剥离 hidden_* 并对泄漏 fail-closed",
+            ("5 任务 state_thresholds 当前同用默认值（位移 0.05/穿透 0.005/"
+             "轨迹 20），未按链实测钉死；三未校准链门槛 0.35/0.45 为难度带"
+             "位次选择而非实测"),
+            ("LOCK 闸件 evidence/calibration/calibration.json 的 tokens 为 I-09 前"
+             "legacy 读数；更正真值见 evidence/calibration/"
+             "calibration_c_recounted.json（299,534,763 / USD 192.69）"),
         ],
     }
     r_path = base / "rules_bundle.json"

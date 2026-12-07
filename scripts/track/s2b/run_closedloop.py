@@ -45,6 +45,7 @@ from orchestrator.track.session_runner import (  # noqa: E402
 from scripts.track.s2b import acceptance_state as AS  # noqa: E402
 from scripts.track.s2b import briefs as B  # noqa: E402
 from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
+from scripts.track.s2b import stage_projection_audit as AUDIT  # noqa: E402
 
 SESSION_CAP = 380
 STALL_RC = {124}                      # TrackSessionRunner 超时回 rc=124
@@ -621,10 +622,20 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
             stage_ok = False
             attempts_detail: "list[dict[str, Any]]" = []
             while True:
-                request = B.stage_brief(chain=dict(chain), stage=stage,
-                                        task=dict(task), thresholds=thresholds,
-                                        batch_n=batch_n,
-                                        upstream=dict(deliverables))
+                request = B.stage_brief(
+                    chain=dict(chain), stage=stage,
+                    task=AUDIT.visible_task(task), thresholds=thresholds,
+                    batch_n=batch_n, upstream=dict(deliverables))
+                audit = AUDIT.audit_stage_request(stage, request)
+                if not audit["ok"]:
+                    outcomes.append({"stage": stage, "ok": False,
+                                     "failure_class": "HARNESS_BUG",
+                                     "reasons": ["STAGE_PROJECTION_AUDIT"],
+                                     "detail": audit["problems"],
+                                     "attempts": stage_sessions,
+                                     "repairs": repairs})
+                    first_failure = first_failure or stage
+                    break
                 if previous is not None:
                     request["repair"] = {
                         "attempt": repairs, "reasons": list(last_reasons),
