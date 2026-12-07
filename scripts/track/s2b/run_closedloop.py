@@ -221,6 +221,7 @@ def verify_run(resp: Mapping[str, Any], workspace: Path,
             env_success = None
             candidates = [raw, resp.get("verification") or {},
                           resp.get("metrics") or {},
+                          resp.get("state_record_components") or {},
                           raw.get("state_record_components") or {}]
             for src in candidates:
                 if not isinstance(src, Mapping):
