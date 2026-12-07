@@ -30,6 +30,7 @@ from orchestrator.common.runtime_paths import (  # noqa: E402
 from scripts.track.s2b import acceptance_state as AS  # noqa: E402
 from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
 from scripts.track.s2b import hit_variants as HV  # noqa: E402
+from scripts.track.s2b import reachability as REACH  # noqa: E402
 
 SCHEMA_D_SET = "simpraxis.rsi_s2b1.d_set.v1"
 SCHEMA_HIDDEN = "simpraxis.s2b1.hidden_variants.v1"
@@ -43,6 +44,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "demo_scenario": {"env_name": "robocasa/PrepareCoffee",
                           "note": "C 档校准链；随机场景由工具链生成"},
         "state_criteria": {"pose": "env_success"},
+        "difficulty_band": "hard", "randomization_level": "strong",
+        "min_success_rate": 0.5, "hidden_band_scale": 1.0,
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -52,6 +55,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "objective": "DROID pick-and-place + 随机场景批量；状态判据",
         "demo_scenario": {"repo": "/mnt/assets/simpraxis/isaac/IsaacLab-Arena",
                           "scenario": "DROID pick-and-place（随机场景生成）"},
+        "difficulty_band": "hard", "randomization_level": "strong",
+        "min_success_rate": 0.5, "hidden_band_scale": 1.0,
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -59,6 +64,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "chain": "maniskill", "platform": "ManiSkill",
         "title": "ManiSkill 闭环升级（历史复现包 → pattern-1）",
         "objective": "抓取/推动到目标区，状态判据过阈",
+        "difficulty_band": "mild", "randomization_level": "mild",
+        "min_success_rate": 0.35, "hidden_band_scale": 0.5,
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -66,6 +73,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "chain": "mujoco", "platform": "MuJoCo",
         "title": "MuJoCo 接触推动闭环（历史复现包 → pattern-1）",
         "objective": "接触推动物体到目标区，状态判据过阈",
+        "difficulty_band": "mild", "randomization_level": "mild",
+        "min_success_rate": 0.35, "hidden_band_scale": 0.5,
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -73,6 +82,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "chain": "libero", "platform": "LIBERO",
         "title": "LIBERO 变体（参考实现基础上 pattern-2 加深）",
         "objective": "LIBERO 任务族闭环 + 随机场景批量成功率",
+        "difficulty_band": "center", "randomization_level": "medium",
+        "min_success_rate": 0.45, "hidden_band_scale": 0.75,
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -80,6 +91,8 @@ CANDIDATE_POOL: "dict[str, dict[str, Any]]" = {
         "chain": "gazebo", "platform": "Gazebo",
         "title": "Gazebo 闭环升级（历史复现包 → pattern-1）",
         "objective": "Gazebo 机械臂抓取-移动闭环",
+        "difficulty_band": "center", "randomization_level": "medium",
+        "min_success_rate": 0.45, "hidden_band_scale": 0.75,
         "base_scene": {"xy_m": 0.0, "yaw_rad": 0.0, "size_scale": 1.0,
                        "friction": 1.0},
     },
@@ -168,7 +181,11 @@ def _task_spec(slug: str, spec: Mapping[str, Any], *, dual_trial: bool,
         "batch_n": 20,
         # C 档定档：随机场景批量 + 强制二次换模型（与校准 C 链同规格）。
         "random_scenes": True,
-        "batch_acceptance": {"n": 20, "min_success_rate": 0.5},
+        "difficulty_band": spec.get("difficulty_band", "center"),
+        "randomization_level": spec.get("randomization_level", "medium"),
+        "batch_acceptance": {"n": 20,
+                             "min_success_rate": float(spec.get("min_success_rate", 0.5))},
+        "hidden_band_scale": float(spec.get("hidden_band_scale", 1.0)),
         "upgrade": {"forced_second_model": True,
                     "note": "C 档：随机场景批量 + 强制二次换模型"},
         "demo_scenario": dict(spec.get("demo_scenario") or {}),
@@ -218,7 +235,10 @@ def build(*, calibration_path: Path | None = None,
         seed = 1000 + i
         task = _task_spec(slug, spec, dual_trial=dual_trial, hidden_seed=seed)
         tasks.append(task)
-        variants = HV.generate_variants(spec["base_scene"], n=20, seed=seed)
+        scale = float(spec.get("hidden_band_scale", 1.0))
+        band = {k: v * scale for k, v in HV.DEFAULT_BAND.items()}
+        variants = HV.generate_variants(spec["base_scene"], band=band,
+                                        n=20, seed=seed)
         hidden.append({"task_id": slug,
                        "hidden_variant": {"band": dict(HV.DEFAULT_BAND),
                                           "variants": variants}})
@@ -230,8 +250,16 @@ def build(*, calibration_path: Path | None = None,
         "scope": ("原型任务域 pattern-1→2（闭环 VLA×工具链适配 + 自主判断准确率）；"
                   "隐藏变体由宿主施加，actor 不可见"),
         "tasks": tasks,
+        "mutation_surface": {"policy": dict(REACH.POLICY),
+                             "per_class": REACH.per_class()},
+        "difficulty_bands": {slug: {
+            "band": CANDIDATE_POOL[slug].get("difficulty_band", "center"),
+            "randomization_level": CANDIDATE_POOL[slug].get("randomization_level", "medium"),
+            "min_success_rate": CANDIDATE_POOL[slug].get("min_success_rate", 0.5),
+            "hidden_band_scale": CANDIDATE_POOL[slug].get("hidden_band_scale", 1.0),
+        } for slug in chosen},
         "edge": ("failure taxonomy 八枚举 + 自主判断准确率副轴；"
-                 "5b 变异面按失败类分布定向"),
+                 "5b 变异面按失败类分布定向；可达性见 mutation_surface"),
     }
     out = Path(out_dir or rsi_s2b1_baseline_prereg_dir())
     out.mkdir(parents=True, exist_ok=True)

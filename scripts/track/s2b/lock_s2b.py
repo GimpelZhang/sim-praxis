@@ -36,6 +36,7 @@ from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b1_root, rsi_s2b1_stage_evidence_dir)
 from orchestrator.track import s2i_admission as ADM  # noqa: E402
 from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
+from scripts.track.s2b import reachability as REACH  # noqa: E402
 
 SCHEMA_RULES = "simpraxis.rsi_s2b1.baseline_rules.v1"
 SCHEMA_LOCK = "simpraxis.rsi_s2b1.baseline_lock.v1"
@@ -55,6 +56,7 @@ FROZEN_MODULES = (
     "scripts/track/s2b/analyze_headroom_s2b.py",
     "scripts/track/s2b/summarize_calibration.py",
     "scripts/track/s2b/precheck_s2b.py",
+    "scripts/track/s2b/reachability.py",
     "scripts/verification/check_s2b1_closure.py",
     "orchestrator/track/session_runner.py",
     "orchestrator/track/s2i_admission.py",
@@ -159,6 +161,8 @@ def sealed_h_set(d_set_sha: str, *, d_set: dict) -> dict:
         "schema": SCHEMA_H_SET,
         "d_set_sha256": d_set_sha,
         "tasks": {},
+        "mutation_surface": {"policy": dict(REACH.POLICY),
+                             "per_class": REACH.per_class()},
         "failure_taxonomy": {
             "classes": list(FT.FAILURE_CLASSES),
             "instrument": sorted(FT.INSTRUMENT_CLASSES),
@@ -223,6 +227,8 @@ def build(rev: int = 1) -> dict:
         "budget": BUDGET,
         "gate_reason_codes": GATE_REASON_CODES,
         "reject_cap_per_gate": 2,
+        "mutation_surface": {"policy": dict(REACH.POLICY),
+                             "per_class": REACH.per_class()},
         "failure_taxonomy": {
             "classes": list(FT.FAILURE_CLASSES),
             "instrument": sorted(FT.INSTRUMENT_CLASSES),

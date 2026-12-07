@@ -8,6 +8,7 @@ import pytest
 from scripts.track.s2b import dset as DS
 from scripts.track.s2b import lock_s2b as LOCK
 from scripts.track.s2b import analyze_headroom_s2b as AH
+from scripts.track.s2b import reachability as REACH
 from scripts.track.s2b import summarize_calibration as SC
 
 
@@ -184,3 +185,33 @@ def test_merge_chain_results_prefers_real_over_preloaded():
     assert summary["stages"][0]["repairs"] == 1   # 真实 ADAPT 修复保留
     assert summary["stages"][1]["first_attempt"] is True
     assert summary["stage_first_pass_rate"] == 0.5
+
+
+def test_reachability_gate():
+    model_side = REACH.analyze({"counts": {"OBJECTIVE_UNMET": 3}})
+    assert model_side["five_b_eligible"] is False
+    assert model_side["harness_reachable_share"] == 0.0
+    harness = REACH.analyze({"counts": {"ADAPT_CRASH": 2, "OBJECTIVE_UNMET": 1}})
+    assert harness["five_b_eligible"] is True
+    assert harness["harness_reachable_share"] == pytest.approx(2 / 3)
+    eq = REACH.analyze({"counts": {"SEL_WRONG_MODEL": 1, "VRAM_OOM": 0,
+                                   "OBJECTIVE_UNMET": 1}})
+    assert eq["five_b_eligible"] is True  # share=0.5 边界
+    empty = REACH.analyze({"counts": {}})
+    assert empty["five_b_eligible"] is False and empty["note"].startswith("无失败")
+
+
+def test_dset_difficulty_bands(tmp_path):
+    calib = tmp_path / "calibration.json"
+    calib.write_text(json.dumps(_calib([True, True, False, False])),
+                     encoding="utf-8")
+    out = DS.build(calibration_path=calib, out_dir=tmp_path)
+    d = json.loads((tmp_path / "d_set.json").read_text())
+    bands = d["difficulty_bands"]
+    assert bands["robocasa_pick"]["band"] == "hard"
+    assert bands["maniskill_closedloop"]["min_success_rate"] == 0.35
+    assert bands["libero_variant"]["hidden_band_scale"] == 0.75
+    assert d["mutation_surface"]["policy"]["five_b_open_condition"]
+    for task in d["tasks"]:
+        assert task["difficulty_band"] in ("hard", "mild", "center")
+        assert task["batch_acceptance"]["n"] == 20

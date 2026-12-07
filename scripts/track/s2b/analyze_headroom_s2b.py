@@ -28,6 +28,7 @@ from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b1_stage_evidence_dir)
 
 from scripts.track.s2b import failure_taxonomy as FT  # noqa: E402
+from scripts.track.s2b import reachability as REACH  # noqa: E402
 
 SCHEMA = "simpraxis.s2b1.headroom_judgment.v1"
 COST_FACTOR = 1.5
@@ -91,12 +92,14 @@ def judge(results: Mapping[str, Mapping[str, Any]], *,
           lock_ok: bool = True) -> "dict[str, Any]":
     blocked = _blocked(results, precheck_ok=precheck_ok,
                        h_set_ok=h_set_ok, lock_ok=lock_ok)
+    fail_summary = _failure_summary(results)
     out: "dict[str, Any]" = {
         "schema": SCHEMA,
         "n_tasks": len(results),
         "blocked": blocked,
-        "failure_summary": _failure_summary(results),
+        "failure_summary": fail_summary,
         "judge_accuracy": _judge_accuracy(results),
+        "reachability": REACH.analyze(fail_summary),
     }
     if blocked:
         out.update(verdict="BLOCKED", reason="归因绑定：预检/仪器/供应商/样本不全",
