@@ -99,8 +99,11 @@ def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict
     attempts = []
     judge_pairs = []
     repairs = 0
+    supplier_blocked = False
     for outcome in outcomes:
         repairs += int(outcome.get("repairs") or 0)
+        if outcome.get("failure_class") == "SUPPLIER_STALL":
+            supplier_blocked = True
         for att in outcome.get("attempts_detail") or []:
             if att.get("failure_class"):
                 attempts.append({"failure_class": att["failure_class"]})
@@ -108,14 +111,25 @@ def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict
             judge_pairs.append(outcome["judge"])
     done = all(bool(o.get("ok")) for o in outcomes) and \
         {o.get("stage") for o in outcomes} == set(stages)
+    # run_chain 的 failure_summary 已逐 attempt 且含无 attempts_detail 的兜底；
+    # 直接复用，避免类别丢失（复核 B 阻断项 1）。
+    failure_summary = dict(result.get("failure_summary") or FT.summarize(attempts))
+    instrument_blocked = int(failure_summary.get("instrument_count") or 0) > 0
+    if done:
+        state = "DONE"
+    elif instrument_blocked:
+        state = "BLOCKED_INSTRUMENT"
+    elif supplier_blocked:
+        state = "BLOCKED_SUPPLIER"
+    else:
+        state = "FAILED"
     return {
         "schema": "simpraxis.s2b1.loop_result.v1",
         "task_id": task.get("task_id"),
         "chain": task.get("chain"),
         "difficulty_band": task.get("difficulty_band"),
-        "state": "DONE" if done else
-                 ("BLOCKED_SUPPLIER" if result.get("stage_first_failure") is None
-                  and not done else "FAILED"),
+        "state": state,
+        "instrument_blocked": instrument_blocked,
         "first_attempt": bool(result.get("first_attempt")),
         "stage_first_failure": result.get("stage_first_failure"),
         "sessions": int(result.get("sessions") or 0),
@@ -123,7 +137,7 @@ def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict
         "cost_usd": result.get("cost_usd"),
         "avoidable_retries": repairs,
         "attempts": attempts,
-        "failure_summary": FT.summarize(attempts),
+        "failure_summary": failure_summary,
         "judge_accuracy": AS.judge_accuracy(judge_pairs),
         "outcomes": outcomes,
     }
@@ -203,6 +217,10 @@ def host_rerun(task: Mapping[str, Any], root: Path, *,
         "schema": "simpraxis.s2b1.host_rerun.v1",
         "task_id": task.get("task_id"),
         "available": recomputable > 0,
+        # 独立复跑=在宿主重新执行仿真；本件只做**判据复算**（actor 记录的位姿
+        # → 四字段）。VLA 推理含未播种采样，同 seed 状态复跑本就不逐位可复现。
+        "criteria_recompute": True,
+        "independent_state_rerun": False,
         "source": source,
         "mode": "full" if full else f"sample_first_{sample}",
         "n_total": len(scenes),

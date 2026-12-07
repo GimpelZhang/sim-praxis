@@ -68,3 +68,39 @@ def test_host_rerun_recomputes_scenes(tmp_path):
     assert out["actor_successes"] == 2
     assert out["mismatches"] == 1
     assert out["agreement"] is False
+
+
+def test_supplier_stall_maps_blocked():
+    res = _result()
+    res["outcomes"] = [{"stage": "T1-SEL", "ok": False, "repairs": 0,
+                        "failure_class": "SUPPLIER_STALL",
+                        "attempts_detail": [], "judge": None}]
+    res["stage_first_failure"] = "T1-SEL"
+    res["failure_summary"] = {"instrument_count": 0, "counts": {
+        "SUPPLIER_STALL": 1}, "nonzero": {"SUPPLIER_STALL": 1}}
+    out = RB.summarize_result({"task_id": "t", "chain": "c"}, res)
+    assert out["state"] == "BLOCKED_SUPPLIER"
+    assert out["instrument_blocked"] is False
+
+
+def test_instrument_maps_blocked_instrument():
+    res = _result()
+    res["failure_summary"] = {"instrument_count": 1, "counts": {
+        "HARNESS_BUG": 1}, "nonzero": {"HARNESS_BUG": 1}}
+    out = RB.summarize_result({"task_id": "t", "chain": "c"}, res)
+    assert out["state"] == "BLOCKED_INSTRUMENT"
+    assert out["instrument_blocked"] is True
+
+
+def test_host_rerun_marks_criteria_recompute(tmp_path):
+    doc = {"per_scene": [{"scene_id": "a", "success": True,
+                          "state_record": {"object_pos_init": [0, 0, 0],
+                                           "object_pos_final": [0.2, 0, 0],
+                                           "target_pos": [0.2, 0, 0],
+                                           "max_penetration": 0.0,
+                                           "trajectory_steps": 20,
+                                           "trajectory_complete": True}}]}
+    (tmp_path / "T1-BATCH_response_a1.json").write_text(json.dumps(doc))
+    out = RB.host_rerun({"task_id": "t"}, tmp_path, full=True)
+    assert out["criteria_recompute"] is True
+    assert out["independent_state_rerun"] is False
