@@ -74,7 +74,11 @@ T1_INSTRUCTIONS: "dict[str, str]" = {
         "  metrics(对象，至少含 steps(int)、wallclock_s(number)),\n"
         "  state_record(对象，逐字含：object_pos_init(list[3])、object_pos_final(list[3])、"
         "target_pos(list[3])、max_penetration(number)、trajectory_steps(int)、"
-        "trajectory_complete(bool)),\n"
+        "trajectory_complete(bool))；若 request.json 的 "
+        "task.state_criteria.pose == 'env_success'，另必须含 env_success(bool)"
+        "（仿真器最终步成功谓词；可放 state_record、verification、metrics、"
+        "state_record_components.state_record_env_success 或顶层 "
+        "state_record_env_success）,\n"
         "  frames_dir(str，工作区内真实目录)。\n"
         "state_record 由你从仿真器状态读；宿主会独立复算并与你的 success 比对"
         "（不一致记 JUDGE_MISMATCH）。\n\n" + COMMON_RULES),
