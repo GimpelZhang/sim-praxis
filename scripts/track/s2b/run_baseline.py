@@ -86,7 +86,8 @@ RC.CHAINS.update(EXTRA_CHAINS)
 
 #: 判据写盘守卫锚定键（首写后不得静默翻转）。
 ANCHORED = ("first_attempt", "stage_first_failure", "sessions", "tokens",
-            "failure_summary", "judge_accuracy")
+            "failure_summary", "judge_accuracy", "state",
+            "instrument_blocked")
 
 
 def load_d_set(path: Path | None = None) -> dict:
@@ -263,15 +264,29 @@ def frame_samples(root: Path, response: Mapping[str, Any],
                   sample: int = 3) -> dict:
     """帧证据抽样登记（供人类/后续目检交叉核对；不作判词）。"""
     frames_dir = response.get("frames_dir")
+    # 优先按场景取帧（≥3 个不同场景）；不足再退回文件扫描。
+    per_scene = []
+    for scene in _scene_records(response):
+        for key in ("frames", "frame_paths", "frame", "video", "video_path"):
+            val = scene.get(key)
+            if isinstance(val, str) and val:
+                per_scene.append(val)
+                break
+            if isinstance(val, list) and val:
+                per_scene.append(str(val[0]))
+                break
+        if len(per_scene) >= sample:
+            break
     candidates = []
     for path in sorted(root.rglob("*")):
         if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".mp4", ".webm"):
             candidates.append(path)
-            if len(candidates) >= sample:
-                break
+    samples = (per_scene[:sample] if per_scene else
+               [str(p.relative_to(root)) for p in candidates[:sample]])
     return {"frames_dir": str(frames_dir) if frames_dir else None,
+            "n_scenes_sampled": len(per_scene),
             "n_frame_files_found": len(candidates),
-            "samples": [str(p.relative_to(root)) for p in candidates],
+            "samples": samples,
             "judged": False,
             "note": "帧证据仅交叉核对留档，不作判词"}
 
@@ -377,6 +392,12 @@ def main(argv: "list[str] | None" = None) -> int:
                          "stage_first_failure", "sessions", "tokens",
                          "cost_usd", "avoidable_retries",
                          "host_rerun_divergence")})
+        if summary.get("state") == "BLOCKED_INSTRUMENT":
+            print(json.dumps({"stopped": "BLOCKED_INSTRUMENT",
+                              "task": summary.get("task_id"),
+                              "done": [r["task_id"] for r in results]},
+                             ensure_ascii=False))
+            break
         if summary.get("state") == "BLOCKED_SUPPLIER":
             supplier_stalled += 1
             if supplier_stalled >= 2:
