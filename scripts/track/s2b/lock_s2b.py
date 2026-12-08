@@ -236,6 +236,19 @@ def build(rev: int = 1) -> dict:
             "difficulty": sorted(FT.DIFFICULTY_CLASSES),
             "summary": {k: FT.CLASS_DESCRIPTIONS[k] for k in FT.FAILURE_CLASSES},
         },
+        "supplier_quota": {
+            "code": "SUPPLIER_QUOTA",
+            "class": "SUPPLIER_STALL",
+            "retry": False,
+            "action": ("命中即干净中止当前基线 run；零 token 会话如实记录；"
+                       "不占 actor 首败、不进难度分母；等限额重置后恢复"),
+            "note": "区别于瞬时停滞（SESSION_TIMEOUT/LAUNCH 才重试 3 次）",
+        },
+        "batch_pose_criterion": {
+            "env_success": ("state_criteria.pose=env_success 的任务，批量复算以"
+                            "逐场景 env_success（工具链原生谓词）为真值"),
+            "point": ("点判据任务用位移/穿透/轨迹；env_success 任务仅作补充检查"),
+        },
         "stall_retry": {
             "timeout_s": 1500,
             "max_attempts": 3,

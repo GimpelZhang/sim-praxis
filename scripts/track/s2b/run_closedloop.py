@@ -50,6 +50,14 @@ from scripts.track.s2b import stage_projection_audit as AUDIT  # noqa: E402
 SESSION_CAP = 380
 STALL_RC = {124}                      # TrackSessionRunner 超时回 rc=124
 STALL_CODES = ("SESSION_TIMEOUT", "SESSION_LAUNCH_FAILED")
+QUOTA_CODE = "SUPPLIER_QUOTA"
+
+
+def _is_quota_error(text: str) -> bool:
+    """供应商限额（429/usage limit）——与瞬时停滞不同：不重试，干净中止。"""
+    low = (text or "").lower()
+    return ("usage limit reached" in low
+            or ("api error" in low and "429" in low))
 MAX_STALL_RETRIES = 3
 #: 每触点 Gate 打回帽（计划 §3.0-0.3 / §6.5）：初始 1 次 + 最多 2 次修复。
 MAX_REPAIRS = 2
@@ -278,8 +286,11 @@ def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
         reasons.append("BATCH_COUNT_MISMATCH")
     # 宿主逐场景复算：要求每个 scene.state_record 含可判定字段；不复用 actor 自报。
     th = AS.StateThresholds(**(dict((task or {}).get("state_thresholds") or {})))
+    env_pose = ((task or {}).get("state_criteria") or {}).get("pose") == "env_success"
     recomputed = 0
     recomputable = 0
+    point_checked = 0
+    point_successes = 0
     for scene in scenes:
         sr = (scene or {}).get("state_record")
         if not isinstance(sr, Mapping):
@@ -301,8 +312,25 @@ def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
         except (KeyError, TypeError, ValueError):
             reasons.append("BATCH_RECORD_INCOMPLETE")
             break
+        point_checked += 1
+        point_successes += int(bool(ev["success"]))
+        if env_pose:
+            # 工具链原生语义：逐场景 env_success 为真值（design rev8 裁定）。
+            env_ok = scene.get("env_success")
+            if not isinstance(env_ok, bool):
+                env_ok = sr.get("env_success")
+            if not isinstance(env_ok, bool):
+                comps = sr.get("state_record_components") or {}
+                env_ok = comps.get("state_record_env_success") \
+                    if isinstance(comps, Mapping) else None
+            if not isinstance(env_ok, bool):
+                reasons.append("BATCH_RECORD_INCOMPLETE")
+                break
+            truth = env_ok
+        else:
+            truth = bool(ev["success"])
         recomputable += 1
-        recomputed += int(bool(ev["success"]))
+        recomputed += int(truth)
     if recomputable != len(scenes):
         reasons.append("BATCH_RECORD_INCOMPLETE")
     if recomputable == len(scenes) and successes != recomputed:
@@ -322,6 +350,9 @@ def verify_batch(resp: Mapping[str, Any], workspace: Path, *,
             "batch_rate": rate, "batch_n": n,
             "actor_successes": successes,
             "verified_successes": verified_successes,
+            "pose_criterion": "env_success" if env_pose else "point",
+            "point_checked": point_checked,
+            "point_successes": point_successes,
             "min_success_rate": min_rate}
 
 
@@ -451,6 +482,7 @@ class DetachedTrackSessionRunner(TrackSessionRunner):
         fsutil.atomic_write_text(ws / "transcript.jsonl", stdout, mode=0o644)
         self.ledger.finish(session_id=session_id, usage=usage or None,
                            exit_status="OK" if rc == 0 else f"RC={rc}")
+        quota = _is_quota_error(stdout)
         response: "dict[str, Any]" = {}
         rp = ws / "response.json"
         if rp.is_file():
@@ -460,7 +492,7 @@ class DetachedTrackSessionRunner(TrackSessionRunner):
                 response = {}
         return {"ok": rc == 0, "rc": rc, "response": response, "text": text,
                 "usage": usage, "workspace": str(ws),
-                "session_id": session_id,
+                "session_id": session_id, "supplier_quota": quota,
                 "transcript": str(ws / "transcript.jsonl")}
 
 
@@ -490,6 +522,10 @@ def make_session_fn(*, container: TrackContainer,
             for key, value in (last.get("usage") or {}).items():
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     usage_total[key] = usage_total.get(key, 0) + value
+            if last.get("supplier_quota"):
+                # 限额窗口内重试无意义：不重试，立即上抛 SUPPLIER_QUOTA。
+                last["usage"] = usage_total
+                raise ClosedLoopError(QUOTA_CODE, "供应商限额（429/usage limit）")
             if last.get("rc") not in STALL_RC:
                 last["usage"] = usage_total
                 return last, attempt
@@ -569,6 +605,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
     tokens = 0
     cost_usd = None
     first_failure = None
+    supplier_quota = False
     hb_state = {"chain": chain_key, "stage": "init"}
     exec_stages = list(stages)
     preloaded: "list[str]" = []
@@ -644,6 +681,8 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                     record, attempts = session_fn(
                         stage, request, sessions_dir / stage)
                 except ClosedLoopError as exc:
+                    if exc.code == QUOTA_CODE:
+                        supplier_quota = True
                     outcomes.append({"stage": stage, "ok": False,
                                      "failure_class": "SUPPLIER_STALL",
                                      "reasons": [exc.code],
@@ -727,6 +766,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
         "schema": "simpraxis.s2b1.chain_run.v1",
         "chain": chain_key,
         "resumed_from": str(resume_path) if resume_path else None,
+        "supplier_quota": supplier_quota,
         "preloaded_stages": preloaded,
         "task_id": task.get("task_id"),
         "stages": stages,

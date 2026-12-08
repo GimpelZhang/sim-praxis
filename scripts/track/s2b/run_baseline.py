@@ -117,6 +117,7 @@ def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict
     # 直接复用，避免类别丢失（复核 B 阻断项 1）。
     failure_summary = dict(result.get("failure_summary") or FT.summarize(attempts))
     instrument_blocked = int(failure_summary.get("instrument_count") or 0) > 0
+    supplier_quota = bool(result.get("supplier_quota"))
     if done:
         state = "DONE"
     elif instrument_blocked:
@@ -132,6 +133,7 @@ def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict
         "difficulty_band": task.get("difficulty_band"),
         "state": state,
         "instrument_blocked": instrument_blocked,
+        "supplier_quota": supplier_quota,
         "first_attempt": bool(result.get("first_attempt")),
         "stage_first_failure": result.get("stage_first_failure"),
         "sessions": int(result.get("sessions") or 0),
@@ -392,6 +394,12 @@ def main(argv: "list[str] | None" = None) -> int:
                          "stage_first_failure", "sessions", "tokens",
                          "cost_usd", "avoidable_retries",
                          "host_rerun_divergence")})
+        if summary.get("supplier_quota"):
+            print(json.dumps({"stopped": "SUPPLIER_QUOTA",
+                              "task": summary.get("task_id"),
+                              "done": [r["task_id"] for r in results]},
+                             ensure_ascii=False))
+            break
         if summary.get("state") == "BLOCKED_INSTRUMENT":
             print(json.dumps({"stopped": "BLOCKED_INSTRUMENT",
                               "task": summary.get("task_id"),

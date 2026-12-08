@@ -242,3 +242,30 @@ def test_verify_run_env_success_bare_top_level(tmp_path):
     task = {"state_criteria": {"pose": "env_success"}}
     assert RC.verify_run(resp, tmp_path, RC.AS.StateThresholds(),
                          task=task)["ok"] is True
+
+
+def test_quota_error_detection():
+    assert RC._is_quota_error("API Error: Request rejected (429) · "
+                              "OpenCode Go usage limit reached") is True
+    assert RC._is_quota_error("API Error: 429") is True
+    assert RC._is_quota_error("normal traceback") is False
+
+
+def test_verify_batch_env_success_semantics(tmp_path):
+    def scene(env_ok, pose_ok):
+        sr = {"object_pos_init": [0, 0, 0],
+              "object_pos_final": [0.2, 0, 0] if pose_ok else [0.0, 0, 0],
+              "target_pos": [0.2, 0, 0], "max_penetration": 0.0,
+              "trajectory_steps": 20, "trajectory_complete": True}
+        return {"scene_id": "s", "success": env_ok, "env_success": env_ok,
+                "state_record": sr}
+    # env_success 为真值：位姿点判据可过但 env_success=False 仍算失败
+    resp = {"n_scenes": 2, "successes": 1,
+            "per_scene": [scene(True, True), scene(False, True)]}
+    task = {"state_criteria": {"pose": "env_success"},
+            "state_thresholds": {"min_trajectory_steps": 20},
+            "batch_acceptance": {"n": 2, "min_success_rate": 0.5}}
+    res = RC.verify_batch(resp, tmp_path, task=task)
+    assert res["ok"] is True
+    assert res["verified_successes"] == 1
+    assert res["pose_criterion"] == "env_success"
