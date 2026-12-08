@@ -159,6 +159,21 @@ def _scene_records(response: Mapping[str, Any]) -> "list[dict[str, Any]]":
     return []
 
 
+def _scene_env_success(scene: Mapping[str, Any]) -> "bool | None":
+    val = scene.get("env_success")
+    if isinstance(val, bool):
+        return val
+    sr = scene.get("state_record")
+    if isinstance(sr, Mapping):
+        if isinstance(sr.get("env_success"), bool):
+            return sr["env_success"]
+        comps = sr.get("state_record_components")
+        if isinstance(comps, Mapping) and isinstance(
+                comps.get("state_record_env_success"), bool):
+            return comps["state_record_env_success"]
+    return None
+
+
 def _recompute_scene(scene: Mapping[str, Any],
                      thresholds: AS.StateThresholds) -> "bool | None":
     sr = scene.get("state_record")
@@ -203,13 +218,24 @@ def host_rerun(task: Mapping[str, Any], root: Path, *,
         return {"schema": "simpraxis.s2b1.host_rerun.v1", "task_id": task.get("task_id"),
                 "available": False, "reason": "NO_PER_SCENE_RECORDS"}
     th = AS.StateThresholds(**(dict(task.get("state_thresholds") or {})))
+    env_pose = ((task.get("state_criteria") or {}).get("pose")
+                == "env_success")
     chosen = scenes if full else scenes[:max(1, sample)]
     recomputed = 0
     recomputable = 0
     actor_successes = 0
     mismatches = 0
+    point_checked = 0
+    point_successes = 0
     for scene in chosen:
-        ok = _recompute_scene(scene, th)
+        point_ok = _recompute_scene(scene, th)
+        if point_ok is not None:
+            point_checked += 1
+            point_successes += int(point_ok)
+        if env_pose:
+            ok = _scene_env_success(scene)
+        else:
+            ok = point_ok
         actor = bool(scene.get("success"))
         if ok is None:
             continue
@@ -233,6 +259,9 @@ def host_rerun(task: Mapping[str, Any], root: Path, *,
         "actor_successes": actor_successes,
         "mismatches": mismatches,
         "agreement": (mismatches == 0),
+        "pose_criterion": "env_success" if env_pose else "point",
+        "point_checked": point_checked,
+        "point_successes": point_successes,
         "note": "宿主按四字段/原始位姿复算；不是模拟器重跑",
     }
 
