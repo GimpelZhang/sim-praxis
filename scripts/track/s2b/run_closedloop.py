@@ -52,6 +52,7 @@ SESSION_CAP = 380
 STALL_RC = {124}                      # TrackSessionRunner 超时回 rc=124
 STALL_CODES = ("SESSION_TIMEOUT", "SESSION_LAUNCH_FAILED")
 QUOTA_CODE = "SUPPLIER_QUOTA"
+WALL_CODE = "WALL_CLOCK_EXCEEDED"
 
 
 def _is_quota_error(text: str) -> bool:
@@ -538,6 +539,10 @@ def make_session_fn(*, container: TrackContainer,
                 # 限额窗口内重试无意义：不重试，立即上抛 SUPPLIER_QUOTA。
                 last["usage"] = usage_total
                 raise ClosedLoopError(QUOTA_CODE, "供应商限额（429/usage limit）")
+            if last.get("rc") in STALL_RC:
+                # 4h 墙帽：流证显示 agent 仍在工作（非供应商），不重试。
+                last["usage"] = usage_total
+                raise ClosedLoopError(WALL_CODE, "单会话 4h 墙帽耗尽")
             if last.get("rc") not in STALL_RC:
                 last["usage"] = usage_total
                 return last, attempt
@@ -697,16 +702,19 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 except ClosedLoopError as exc:
                     if exc.code == QUOTA_CODE:
                         supplier_quota = True
-                    # 每次停滞重试都是一次真实会话；如实计入并逐条归因。
-                    stage_sessions += MAX_STALL_RETRIES
-                    sessions += MAX_STALL_RETRIES
-                    for i in range(MAX_STALL_RETRIES):
+                    wall = exc.code == WALL_CODE
+                    # 墙帽不重试（一次会话）；供应商停滞按 3 次计。
+                    n_sessions = 1 if wall else MAX_STALL_RETRIES
+                    cls = WALL_CODE if wall else "SUPPLIER_STALL"
+                    stage_sessions += n_sessions
+                    sessions += n_sessions
+                    for i in range(n_sessions):
                         attempts_detail.append({
                             "attempt": i + 1, "repairs": repairs, "ok": False,
-                            "failure_class": "SUPPLIER_STALL",
+                            "failure_class": cls,
                             "reasons": [exc.code], "session_rc": None})
                     outcomes.append({"stage": stage, "ok": False,
-                                     "failure_class": "SUPPLIER_STALL",
+                                     "failure_class": cls,
                                      "reasons": [exc.code],
                                      "attempts": stage_sessions,
                                      "repairs": repairs,

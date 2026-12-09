@@ -36,6 +36,8 @@ CLASS_REACHABILITY: "dict[str, tuple[bool, str, str]]" = {
                        "供应商停滞与驾驭层变异无关"),
     "HARNESS_BUG": (False, "仪器修复（走 LOCK 链）",
                     "仪器类不作为 proposer 靶面；应先修"),
+    "WALL_CLOCK_EXCEEDED": (True, "批量编排/预算内收尾",
+                            "驾驭层可改进批量与收尾以在墙内完成；墙本身是仪器参数"),
 }
 
 DIFFICULTY_CLASSES = tuple(CLASS_REACHABILITY)

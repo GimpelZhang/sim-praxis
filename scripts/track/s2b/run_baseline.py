@@ -118,10 +118,15 @@ def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict
     failure_summary = dict(result.get("failure_summary") or FT.summarize(attempts))
     instrument_blocked = int(failure_summary.get("instrument_count") or 0) > 0
     supplier_quota = bool(result.get("supplier_quota"))
+    wall_clock = any(o.get("failure_class") == "WALL_CLOCK_EXCEEDED"
+                     for o in outcomes) or bool(
+        (failure_summary.get("counts") or {}).get("WALL_CLOCK_EXCEEDED"))
     if done:
         state = "DONE"
     elif instrument_blocked:
         state = "BLOCKED_INSTRUMENT"
+    elif wall_clock:
+        state = "BLOCKED_WALL_CLOCK"
     elif supplier_blocked:
         state = "BLOCKED_SUPPLIER"
     else:
@@ -134,6 +139,7 @@ def summarize_result(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict
         "state": state,
         "instrument_blocked": instrument_blocked,
         "supplier_quota": supplier_quota,
+        "wall_clock": wall_clock,
         "first_attempt": bool(result.get("first_attempt")),
         "stage_first_failure": result.get("stage_first_failure"),
         "sessions": int(result.get("sessions") or 0),

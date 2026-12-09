@@ -23,11 +23,14 @@ FAILURE_CLASSES: "tuple[str, ...]" = (
     "JUDGE_MISMATCH",    # 自主判断错（actor 自评与宿主状态真值不一致）
     "SUPPLIER_STALL",    # 供应商停滞/熔断（我方网关模型，非 actor 选的具身模型）
     "HARNESS_BUG",       # **唯一仪器类**：我方验收/触点/账本代码缺陷
+    "WALL_CLOCK_EXCEEDED",  # 墙帽耗尽：既非供应商、非仪器缺陷、非难度（design 裁）
 )
 
 INSTRUMENT_CLASSES = frozenset({"HARNESS_BUG"})
+WALL_CLASSES = frozenset({"WALL_CLOCK_EXCEEDED"})
 DIFFICULTY_CLASSES = frozenset(c for c in FAILURE_CLASSES
-                               if c not in INSTRUMENT_CLASSES)
+                               if c not in INSTRUMENT_CLASSES
+                               and c not in WALL_CLASSES)
 
 CLASS_DESCRIPTIONS: "dict[str, str]" = {
     "SEL_WRONG_MODEL": "选型错误：原生支持/显存预算/闭环工作量判断失准（难度本体）",
@@ -38,6 +41,8 @@ CLASS_DESCRIPTIONS: "dict[str, str]" = {
     "JUDGE_MISMATCH": "自主判断错误：actor 自评与宿主状态真值不一致（难度本体）",
     "SUPPLIER_STALL": "供应商停滞/熔断：我方网关模型链路（难度本体，非仪器）",
     "HARNESS_BUG": "我方验收/触点/账本代码缺陷（唯一仪器类）",
+    "WALL_CLOCK_EXCEEDED": ("墙帽耗尽（单会话 4h）：非供应商（流证仍在工作）、"
+                            "非仪器缺陷、非难度；墙放置为仪器参数"),
 }
 
 #: classify_signals 的显式信号键（宿主/执行器填，actor 不可见）。
@@ -53,6 +58,7 @@ _SIGNAL_PRECEDENCE: "tuple[str, ...]" = (
 )
 _SIGNAL_TO_CLASS = {
     "harness_bug": "HARNESS_BUG",
+    "wall_clock": "WALL_CLOCK_EXCEEDED",
     "supplier_stall": "SUPPLIER_STALL",
     "vram_oom": "VRAM_OOM",
     "toolchain_bug": "TOOLCHAIN_BUG",
@@ -121,18 +127,22 @@ def summarize(attempts: Iterable[Mapping[str, Any]]) -> "dict[str, Any]":
     counts = {code: 0 for code in FAILURE_CLASSES}
     total = 0
     instrument = 0
+    wall = 0
     for attempt in attempts:
         rec = validate_attempt(attempt)
         counts[rec["failure_class"]] += 1
         total += 1
         if rec["is_instrument"]:
             instrument += 1
+        if rec["failure_class"] in WALL_CLASSES:
+            wall += 1
     return {
         "schema": SCHEMA,
         "total": total,
         "counts": counts,
         "instrument_count": instrument,
-        "difficulty_count": total - instrument,
+        "wall_count": wall,
+        "difficulty_count": total - instrument - wall,
         # 只列非零类，便于台账/判词直接引用；全零也保留键以证明「查过」。
         "nonzero": {k: v for k, v in counts.items() if v},
     }

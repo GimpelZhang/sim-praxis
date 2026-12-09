@@ -121,3 +121,18 @@ def test_plausibility_gate():
                             "object_pos_final": [0, 0, 0],
                             "trajectory_steps": 10}}
     assert RB.plausibility_check(nan)["reason"] == "NON_FINITE"
+
+
+def test_summarize_wall_state():
+    res = _result()
+    res["outcomes"] = [{"stage": "T1-RUN", "ok": False, "repairs": 0,
+                        "failure_class": "WALL_CLOCK_EXCEEDED",
+                        "attempts_detail": [], "judge": None}]
+    res["stage_first_failure"] = "T1-RUN"
+    res["failure_summary"] = {"instrument_count": 0, "wall_count": 1,
+                              "counts": {"WALL_CLOCK_EXCEEDED": 1},
+                              "nonzero": {"WALL_CLOCK_EXCEEDED": 1}}
+    out = RB.summarize_result({"task_id": "t", "chain": "c"}, res)
+    assert out["state"] == "BLOCKED_WALL_CLOCK"
+    assert out["wall_clock"] is True
+    assert out["instrument_blocked"] is False

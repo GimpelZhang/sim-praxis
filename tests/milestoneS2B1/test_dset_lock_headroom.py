@@ -215,3 +215,9 @@ def test_dset_difficulty_bands(tmp_path):
     for task in d["tasks"]:
         assert task["difficulty_band"] in ("hard", "mild", "center")
         assert task["batch_acceptance"]["n"] == 20
+
+
+def test_reachability_wall_is_harness_reachable():
+    out = REACH.analyze({"counts": {"WALL_CLOCK_EXCEEDED": 1}})
+    assert out["five_b_eligible"] is True
+    assert out["harness_reachable_share"] == 1.0

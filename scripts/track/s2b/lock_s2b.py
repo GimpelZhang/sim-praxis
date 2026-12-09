@@ -167,6 +167,7 @@ def sealed_h_set(d_set_sha: str, *, d_set: dict) -> dict:
         "failure_taxonomy": {
             "classes": list(FT.FAILURE_CLASSES),
             "instrument": sorted(FT.INSTRUMENT_CLASSES),
+            "wall": sorted(FT.WALL_CLASSES),
             "difficulty": sorted(FT.DIFFICULTY_CLASSES),
         },
         "judge_accuracy_note": ("自主判断准确率 = actor 自评 success vs 宿主状态真值；"
@@ -233,8 +234,18 @@ def build(rev: int = 1) -> dict:
         "failure_taxonomy": {
             "classes": list(FT.FAILURE_CLASSES),
             "instrument": sorted(FT.INSTRUMENT_CLASSES),
+            "wall": sorted(FT.WALL_CLASSES),
             "difficulty": sorted(FT.DIFFICULTY_CLASSES),
             "summary": {k: FT.CLASS_DESCRIPTIONS[k] for k in FT.FAILURE_CLASSES},
+        },
+        "wall_clock": {
+            "code": "WALL_CLOCK_EXCEEDED",
+            "param_s": 14400,
+            "retry": False,
+            "class": "wall（非供应商/非仪器缺陷/非难度；design 2026-12-09 裁）",
+            "reachability": "harness 可达（批量编排/预算内收尾）",
+            "note": ("墙放置是仪器参数；任务记「墙内未完成」，判词 scope 注明"
+                     "真实时长未测得；墙参数冻结不动，放宽须用户裁决"),
         },
         "supplier_quota": {
             "code": "SUPPLIER_QUOTA",

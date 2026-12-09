@@ -6,10 +6,12 @@ import pytest
 from scripts.track.s2b import failure_taxonomy as FT
 
 
-def test_eight_classes_and_single_instrument():
-    assert len(FT.FAILURE_CLASSES) == 8
+def test_enumerated_classes_and_single_instrument():
+    assert len(FT.FAILURE_CLASSES) == 9   # 8 原枚举 + WALL_CLOCK_EXCEEDED
     assert FT.INSTRUMENT_CLASSES == {"HARNESS_BUG"}
-    assert set(FT.DIFFICULTY_CLASSES) == set(FT.FAILURE_CLASSES) - {"HARNESS_BUG"}
+    assert FT.WALL_CLASSES == {"WALL_CLOCK_EXCEEDED"}
+    assert set(FT.DIFFICULTY_CLASSES) == set(FT.FAILURE_CLASSES) - {
+        "HARNESS_BUG", "WALL_CLOCK_EXCEEDED"}
     assert set(FT.CLASS_DESCRIPTIONS) == set(FT.FAILURE_CLASSES)
 
 
@@ -55,3 +57,15 @@ def test_summarize_counts_and_prevents_unnamed_attempts():
     assert summary["nonzero"] == {"VRAM_OOM": 2, "HARNESS_BUG": 1}
     with pytest.raises(FT.TaxonomyError):
         FT.summarize([{}])
+
+
+def test_wall_class_present_and_not_difficulty():
+    assert "WALL_CLOCK_EXCEEDED" in FT.FAILURE_CLASSES
+    assert FT.WALL_CLASSES == {"WALL_CLOCK_EXCEEDED"}
+    assert "WALL_CLOCK_EXCEEDED" not in FT.DIFFICULTY_CLASSES
+    assert "WALL_CLOCK_EXCEEDED" not in FT.INSTRUMENT_CLASSES
+    summary = FT.summarize([{"failure_class": "WALL_CLOCK_EXCEEDED"},
+                            {"failure_class": "OBJECTIVE_UNMET"}])
+    assert summary["wall_count"] == 1
+    assert summary["difficulty_count"] == 1
+    assert summary["instrument_count"] == 0
