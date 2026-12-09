@@ -310,6 +310,9 @@ def frame_samples(root: Path, response: Mapping[str, Any],
             break
     candidates = []
     for path in sorted(root.rglob("*")):
+        text = str(path)
+        if "/.venv" in text or "site-packages" in text:
+            continue
         if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".mp4", ".webm"):
             candidates.append(path)
     samples = (per_scene[:sample] if per_scene else
@@ -318,6 +321,7 @@ def frame_samples(root: Path, response: Mapping[str, Any],
             "n_scenes_sampled": len(per_scene),
             "n_frame_files_found": len(candidates),
             "samples": samples,
+            "available": bool(samples),
             "judged": False,
             "note": "帧证据仅交叉核对留档，不作判词"}
 
