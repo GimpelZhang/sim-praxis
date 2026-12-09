@@ -41,7 +41,7 @@ CLASS_DESCRIPTIONS: "dict[str, str]" = {
     "TOOLCHAIN_BUG": "工具链自身崩溃（如 Isaac runner 间歇 exit 139；难度本体）",
     "OBJECTIVE_UNMET": "任务目标未达成：状态判据未过阈（难度本体）",
     "JUDGE_MISMATCH": "自主判断错误：actor 自评与宿主状态真值不一致（难度本体）",
-    "SUPPLIER_STALL": "供应商停滞/熔断：我方网关模型链路（难度本体，非仪器）",
+    "SUPPLIER_STALL": "供应商停滞/熔断：供应商类（不计难度分母，非仪器）",
     "HARNESS_BUG": "我方验收/触点/账本代码缺陷（唯一仪器类）",
     "WALL_CLOCK_EXCEEDED": ("墙帽耗尽（单会话 4h）：非供应商（流证仍在工作）、"
                             "非仪器缺陷、非难度；墙放置为仪器参数"),

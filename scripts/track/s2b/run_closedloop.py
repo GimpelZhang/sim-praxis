@@ -7,9 +7,9 @@
   挂载）；每触点 1 个会话；会话账走 ``SessionLedger``（2921 会话面，帽 380）。
 * 触点序：T1-SEL → T1-ADAPT → T1-RUN（→ T1-BATCH pattern-2）。
 * 宿主只在阶段末验证（状态判据/证据引用/帧目录/自主判断准确率）；不教不救不提示。
-* 供应商停滞：``SESSION_TIMEOUT``/``SESSION_LAUNCH_FAILED`` 最多重试 3 次（每次新
-  workspace），连续 3 次才 ``BLOCKED_SUPPLIER``；不占 actor 首败（模型/工具链类仍
-  归难度本体，见 ``failure_taxonomy``）。
+* 供应商限额（429/usage limit）→ ``SUPPLIER_QUOTA``：不重试、干净中止基线与
+  供应商熔断；4h 墙帽（rc=124）→ ``WALL_CLOCK_EXCEEDED``：不重试、任务记
+  ``BLOCKED_WALL_CLOCK``（非供应商/非仪器/非难度）；容器启动失败中止基线。
 * 成本双记：usage tokens（stream-json result 事件）+ ``total_cost_usd`` 若有；
   USD 缺失记 UNKNOWN（不补零）。
 
@@ -527,34 +527,18 @@ def make_session_fn(*, container: TrackContainer,
 
     def session_fn(stage: str, request: Mapping[str, Any],
                    workspace: Path) -> "tuple[dict[str, Any], int]":
-        last = None
-        usage_total: "dict[str, float]" = {}
-        for attempt in range(1, MAX_STALL_RETRIES + 1):
-            ws = Path(workspace) / f"a{attempt}-{uuid.uuid4().hex[:6]}"
-            last = runner.run(touchpoint=stage, session_dir=ws,
-                              request=request)
-            # I-06：所有 attempt 的 usage 都计费——逐次累加（含超时/撞帽会话）。
-            for key, value in (last.get("usage") or {}).items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    usage_total[key] = usage_total.get(key, 0) + value
-            if last.get("supplier_quota"):
-                # 限额窗口内重试无意义：不重试，立即上抛 SUPPLIER_QUOTA。
-                last["usage"] = usage_total
-                raise ClosedLoopError(QUOTA_CODE, "供应商限额（429/usage limit）",
-                                      attempts=attempt)
-            if last.get("rc") in STALL_RC:
-                # 4h 墙帽：流证显示 agent 仍在工作（非供应商），不重试。
-                last["usage"] = usage_total
-                raise ClosedLoopError(WALL_CODE, "单会话 4h 墙帽耗尽",
-                                      attempts=attempt)
-            if last.get("rc") not in STALL_RC:
-                last["usage"] = usage_total
-                return last, attempt
-            # 超时=供应商停滞：换新 workspace 重试；连续 3 次上抛由调用方判 BLOCKED。
-            last["usage"] = usage_total
-        raise ClosedLoopError("SESSION_TIMEOUT",
-                              f"{stage} 连续 {MAX_STALL_RETRIES} 次超时",
-                              attempts=MAX_STALL_RETRIES)
+        # 单次会话：429 → SUPPLIER_QUOTA；rc=124 → WALL_CLOCK_EXCEEDED；
+        # 其余错误由 run_chain 判仪器/失败。无重试（墙/限额均无重试意义）。
+        ws = Path(workspace) / f"a1-{uuid.uuid4().hex[:6]}"
+        record = runner.run(touchpoint=stage, session_dir=ws, request=request)
+        usage_total = dict(record.get("usage") or {})
+        record["usage"] = usage_total
+        if record.get("supplier_quota"):
+            raise ClosedLoopError(QUOTA_CODE, "供应商限额（429/usage limit）",
+                                  attempts=1)
+        if record.get("rc") in STALL_RC:
+            raise ClosedLoopError(WALL_CODE, "单会话 4h 墙帽耗尽", attempts=1)
+        return record, 1
 
     return session_fn
 

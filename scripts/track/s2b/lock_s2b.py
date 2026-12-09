@@ -265,10 +265,11 @@ def build(rev: int = 1) -> dict:
         "stall_retry": {
             "timeout_s": 1500,
             "max_attempts": 3,
-            "retry_codes": ["SESSION_TIMEOUT", "SESSION_LAUNCH_FAILED"],
-            "rule": ("供应商停滞逐次重试（每次新 workspace），连续 3 次才 "
-                     "BLOCKED_SUPPLIER；不占 actor 首败（模型/工具链失败仍记"
-                     "难度本体类，不混入供应商类）"),
+            "retry_codes": [],
+            "rule": ("单次会话、不重试：429/usage limit → SUPPLIER_QUOTA 干净中止；"
+                     "rc=124 → WALL_CLOCK_EXCEEDED（墙帽单次即止）；容器启动失败"
+                     "（CONTAINER_UP）= 中止基线 run（不记难度）。供应商/墙类"
+                     "均不占 actor 首败、不进难度分母"),
         },
         "stop_rules": [
             "难度本体红线：模型/适配/工具链失败不修不救不提示；唯一可修=HARNESS_BUG",
