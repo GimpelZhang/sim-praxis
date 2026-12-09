@@ -55,10 +55,16 @@ def analyze(failure_summary: Mapping[str, Any]) -> "dict[str, Any]":
     ``failure_summary`` 为 ``failure_taxonomy.summarize`` 输出（counts）。
     """
     counts = (failure_summary or {}).get("counts") or {}
+    # 仪器/供应商类不计入 5b 分母（它们不是难度样本）。
+    def _excluded(cls):
+        return cls in ("HARNESS_BUG", "SUPPLIER_STALL")
+
     reachable = sum(int(n) for cls, n in counts.items()
-                    if CLASS_REACHABILITY.get(cls, (False,))[0])
+                    if not _excluded(cls)
+                    and CLASS_REACHABILITY.get(cls, (False,))[0])
     model_side = sum(int(n) for cls, n in counts.items()
-                     if not CLASS_REACHABILITY.get(cls, (False,))[0])
+                     if not _excluded(cls)
+                     and not CLASS_REACHABILITY.get(cls, (False,))[0])
     total = reachable + model_side
     share = (reachable / total) if total else None
     eligible = bool(reachable > 0 and share is not None and share >= 0.5)

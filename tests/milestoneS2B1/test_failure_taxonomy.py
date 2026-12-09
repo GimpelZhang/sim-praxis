@@ -10,8 +10,9 @@ def test_enumerated_classes_and_single_instrument():
     assert len(FT.FAILURE_CLASSES) == 9   # 8 原枚举 + WALL_CLOCK_EXCEEDED
     assert FT.INSTRUMENT_CLASSES == {"HARNESS_BUG"}
     assert FT.WALL_CLASSES == {"WALL_CLOCK_EXCEEDED"}
+    assert FT.SUPPLIER_CLASSES == {"SUPPLIER_STALL"}
     assert set(FT.DIFFICULTY_CLASSES) == set(FT.FAILURE_CLASSES) - {
-        "HARNESS_BUG", "WALL_CLOCK_EXCEEDED"}
+        "HARNESS_BUG", "WALL_CLOCK_EXCEEDED", "SUPPLIER_STALL"}
     assert set(FT.CLASS_DESCRIPTIONS) == set(FT.FAILURE_CLASSES)
 
 
@@ -43,6 +44,13 @@ def test_classify_requires_true_signal_and_bool():
     with pytest.raises(FT.TaxonomyError) as exc:
         FT.classify_signals({"vram_oom": "yes"})
     assert exc.value.code == "SIGNAL_NOT_BOOL"
+
+
+def test_supplier_not_in_difficulty_count():
+    summary = FT.summarize([{"failure_class": "SUPPLIER_STALL"},
+                            {"failure_class": "VRAM_OOM"}])
+    assert summary["supplier_count"] == 1
+    assert summary["difficulty_count"] == 1
 
 
 def test_summarize_counts_and_prevents_unnamed_attempts():

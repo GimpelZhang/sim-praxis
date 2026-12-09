@@ -28,9 +28,11 @@ FAILURE_CLASSES: "tuple[str, ...]" = (
 
 INSTRUMENT_CLASSES = frozenset({"HARNESS_BUG"})
 WALL_CLASSES = frozenset({"WALL_CLOCK_EXCEEDED"})
+SUPPLIER_CLASSES = frozenset({"SUPPLIER_STALL"})
 DIFFICULTY_CLASSES = frozenset(c for c in FAILURE_CLASSES
                                if c not in INSTRUMENT_CLASSES
-                               and c not in WALL_CLASSES)
+                               and c not in WALL_CLASSES
+                               and c not in SUPPLIER_CLASSES)
 
 CLASS_DESCRIPTIONS: "dict[str, str]" = {
     "SEL_WRONG_MODEL": "选型错误：原生支持/显存预算/闭环工作量判断失准（难度本体）",
@@ -128,6 +130,7 @@ def summarize(attempts: Iterable[Mapping[str, Any]]) -> "dict[str, Any]":
     total = 0
     instrument = 0
     wall = 0
+    supplier = 0
     for attempt in attempts:
         rec = validate_attempt(attempt)
         counts[rec["failure_class"]] += 1
@@ -136,13 +139,16 @@ def summarize(attempts: Iterable[Mapping[str, Any]]) -> "dict[str, Any]":
             instrument += 1
         if rec["failure_class"] in WALL_CLASSES:
             wall += 1
+        if rec["failure_class"] in SUPPLIER_CLASSES:
+            supplier += 1
     return {
         "schema": SCHEMA,
         "total": total,
         "counts": counts,
         "instrument_count": instrument,
         "wall_count": wall,
-        "difficulty_count": total - instrument - wall,
+        "supplier_count": supplier,
+        "difficulty_count": total - instrument - wall - supplier,
         # 只列非零类，便于台账/判词直接引用；全零也保留键以证明「查过」。
         "nonzero": {k: v for k, v in counts.items() if v},
     }

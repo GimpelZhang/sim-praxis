@@ -322,3 +322,29 @@ def test_run_chain_wall_clock_path(tmp_path, monkeypatch):
     assert res["outcomes"][0]["failure_class"] == "WALL_CLOCK_EXCEEDED"
     assert res["sessions"] == 1     # 墙不重试
     assert res["failure_summary"]["wall_count"] == 1
+
+
+def test_run_chain_quota_attempt_count(tmp_path, monkeypatch):
+    class DummyContainer:
+        def __init__(self, *a, **k):
+            pass
+
+        def up(self):
+            pass
+
+        def down(self):
+            pass
+
+    def fake_make_session_fn(**kwargs):
+        def fn(stage, request, workspace):
+            raise RC.ClosedLoopError("SUPPLIER_QUOTA", "429", attempts=2)
+        return fn
+
+    monkeypatch.setattr(RC, "TrackContainer", DummyContainer)
+    monkeypatch.setattr(RC, "make_session_fn", fake_make_session_fn)
+    res = RC.run_chain("robocasa", task={"task_id": "t"},
+                       workroot=tmp_path, stages=["T1-SEL"], heartbeat_s=0)
+    assert res["sessions"] == 2
+    assert res["failure_summary"]["counts"]["SUPPLIER_STALL"] == 2
+    assert res["failure_summary"]["supplier_count"] == 2
+    assert res["failure_summary"]["difficulty_count"] == 0

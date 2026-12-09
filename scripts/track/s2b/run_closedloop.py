@@ -111,9 +111,11 @@ CHAINS: "dict[str, dict[str, Any]]" = {
 
 
 class ClosedLoopError(RuntimeError):
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "",
+                 attempts: "int | None" = None) -> None:
         self.code = code
         self.detail = detail
+        self.attempts = attempts
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
@@ -538,18 +540,21 @@ def make_session_fn(*, container: TrackContainer,
             if last.get("supplier_quota"):
                 # 限额窗口内重试无意义：不重试，立即上抛 SUPPLIER_QUOTA。
                 last["usage"] = usage_total
-                raise ClosedLoopError(QUOTA_CODE, "供应商限额（429/usage limit）")
+                raise ClosedLoopError(QUOTA_CODE, "供应商限额（429/usage limit）",
+                                      attempts=attempt)
             if last.get("rc") in STALL_RC:
                 # 4h 墙帽：流证显示 agent 仍在工作（非供应商），不重试。
                 last["usage"] = usage_total
-                raise ClosedLoopError(WALL_CODE, "单会话 4h 墙帽耗尽")
+                raise ClosedLoopError(WALL_CODE, "单会话 4h 墙帽耗尽",
+                                      attempts=attempt)
             if last.get("rc") not in STALL_RC:
                 last["usage"] = usage_total
                 return last, attempt
             # 超时=供应商停滞：换新 workspace 重试；连续 3 次上抛由调用方判 BLOCKED。
             last["usage"] = usage_total
         raise ClosedLoopError("SESSION_TIMEOUT",
-                              f"{stage} 连续 {MAX_STALL_RETRIES} 次超时")
+                              f"{stage} 连续 {MAX_STALL_RETRIES} 次超时",
+                              attempts=MAX_STALL_RETRIES)
 
     return session_fn
 
@@ -703,8 +708,9 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                     if exc.code == QUOTA_CODE:
                         supplier_quota = True
                     wall = exc.code == WALL_CODE
-                    # 墙帽不重试（一次会话）；供应商停滞按 3 次计。
-                    n_sessions = 1 if wall else MAX_STALL_RETRIES
+                    # 实际会话数以异常携带为准（quota 可能 1..3，墙=1）。
+                    n_sessions = getattr(exc, "attempts", None) or (
+                        1 if wall else MAX_STALL_RETRIES)
                     cls = WALL_CODE if wall else "SUPPLIER_STALL"
                     stage_sessions += n_sessions
                     sessions += n_sessions
