@@ -35,6 +35,7 @@ sys.path.insert(0, str(REPO))
 from orchestrator.common import fsutil  # noqa: E402
 import os  # noqa: E402
 import shlex  # noqa: E402
+import subprocess  # noqa: E402
 from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
 from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b1_sessions_dir)
@@ -470,6 +471,17 @@ class DetachedTrackSessionRunner(TrackSessionRunner):
                                        workdir=container_ws,
                                        timeout=self.timeout_s)
             rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            # I-13：exec 超时不得炸穿整条基线；合成 rc=124 交由 session_fn
+            # 的停滞重试语义处理（连续 3 次 → SESSION_TIMEOUT/BLOCKED_SUPPLIER）。
+            self.ledger.finish(session_id=session_id,
+                               usage={"status": "UNKNOWN", "timeout": True},
+                               exit_status="TIMEOUT")
+            return {"ok": False, "rc": 124, "response": {},
+                    "text": "", "usage": {"status": "UNKNOWN"},
+                    "workspace": str(ws), "session_id": session_id,
+                    "supplier_quota": False,
+                    "transcript": str(ws / "transcript.jsonl")}
         except Exception:
             self.ledger.finish(session_id=session_id,
                                usage={"status": "UNKNOWN", "timeout": True},

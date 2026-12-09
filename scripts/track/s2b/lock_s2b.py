@@ -288,6 +288,8 @@ def build(rev: int = 1) -> dict:
              "难度带位次选择而非实测，读数按未校准链解读"),
             ("Isaac C a3 期间容器 GPU 丢失（CPU-only）、20 场景批未完成；"
              "相应读数按该条件限定（D-08）"),
+            ("exec 超时（subprocess.TimeoutExpired）合成 rc=124，走停滞重试语义"
+             "（连续 3 次 → SESSION_TIMEOUT/BLOCKED_SUPPLIER），不再炸穿基线（I-13）"),
             "USD 若供应商未回 total_cost_usd 则记 UNKNOWN（不补零）；"
             "tokens 用 result.modelUsage 累计口径（I-09）",
             "隐藏变体只对宿主可见；actor 侧不设读取口（sealed 0600 + 守卫）；"
