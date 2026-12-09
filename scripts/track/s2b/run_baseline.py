@@ -345,9 +345,11 @@ def _gpu_mib() -> "int | None":
 
 
 def run_task(task: Mapping[str, Any], *, full_rerun: bool = False,
-             timeouts_s: int = 14400, max_turns: int = 400) -> dict:
-    root = fsutil.ensure_private_dir(
-        rsi_s2b1_baseline_evidence_dir() / task["task_id"], mode=0o700)
+             timeouts_s: int = 14400, max_turns: int = 400,
+             evidence_root: Path | None = None) -> dict:
+    base = Path(evidence_root) if evidence_root else \
+        rsi_s2b1_baseline_evidence_dir()
+    root = fsutil.ensure_private_dir(base / task["task_id"], mode=0o700)
     result = RC.run_chain(
         task["chain"], task=task, workroot=root,
         stages=list(task.get("stages") or RC.B.STAGE_KEYS),
@@ -402,6 +404,8 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--full-rerun-task", action="append", default=[])
     ap.add_argument("--timeout-s", type=int, default=14400)
     ap.add_argument("--max-turns", type=int, default=400)
+    ap.add_argument("--evidence-root", default="",
+                    help="覆盖证据根（触发器真复跑用，避免覆盖原读数）")
     ap.add_argument("--dry", action="store_true",
                     help="只列任务与 LOCK 状态，不跑")
     args = ap.parse_args(argv)
@@ -426,8 +430,10 @@ def main(argv: "list[str] | None" = None) -> int:
     results = []
     supplier_stalled = 0
     for task in tasks:
-        summary = run_task(task, full_rerun=(task["task_id"] in full),
-                           timeouts_s=args.timeout_s, max_turns=args.max_turns)
+        summary = run_task(
+            task, full_rerun=(task["task_id"] in full),
+            timeouts_s=args.timeout_s, max_turns=args.max_turns,
+            evidence_root=Path(args.evidence_root) if args.evidence_root else None)
         results.append({k: summary.get(k) for k in
                         ("task_id", "state", "first_attempt",
                          "stage_first_failure", "sessions", "tokens",
