@@ -669,6 +669,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
             stage_sessions = 0
             stage_usage: "dict[str, Any]" = {}
             stage_ok = False
+            stage_aborted = False
             attempts_detail: "list[dict[str, Any]]" = []
             while True:
                 request = B.stage_brief(
@@ -684,6 +685,7 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                                      "attempts": stage_sessions,
                                      "repairs": repairs})
                     first_failure = first_failure or stage
+                    stage_aborted = True
                     break
                 if previous is not None:
                     request["repair"] = {
@@ -695,12 +697,26 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                 except ClosedLoopError as exc:
                     if exc.code == QUOTA_CODE:
                         supplier_quota = True
+                    # 每次停滞重试都是一次真实会话；如实计入并逐条归因。
+                    stage_sessions += MAX_STALL_RETRIES
+                    sessions += MAX_STALL_RETRIES
+                    for i in range(MAX_STALL_RETRIES):
+                        attempts_detail.append({
+                            "attempt": i + 1, "repairs": repairs, "ok": False,
+                            "failure_class": "SUPPLIER_STALL",
+                            "reasons": [exc.code], "session_rc": None})
                     outcomes.append({"stage": stage, "ok": False,
                                      "failure_class": "SUPPLIER_STALL",
                                      "reasons": [exc.code],
-                                     "attempts": stage_sessions + MAX_STALL_RETRIES,
-                                     "repairs": repairs})
+                                     "attempts": stage_sessions,
+                                     "repairs": repairs,
+                                     "attempts_detail": attempts_detail,
+                                     "session_rc": None,
+                                     "hit_max_turns": False,
+                                     "usage": {},
+                                     "verify": {}})
                     first_failure = first_failure or stage
+                    stage_aborted = True
                     break
                 stage_sessions += attempts
                 sessions += attempts
@@ -746,6 +762,8 @@ def run_chain(chain_key: str, *, task: Mapping[str, Any],
                     break
                 repairs += 1
                 previous = resp
+            if stage_aborted:
+                break
             outcome = {"stage": stage, "ok": stage_ok,
                        "session_rc": record.get("rc"),
                        "hit_max_turns": (record.get("rc") == 1),

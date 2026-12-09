@@ -269,3 +269,30 @@ def test_verify_batch_env_success_semantics(tmp_path):
     assert res["ok"] is True
     assert res["verified_successes"] == 1
     assert res["pose_criterion"] == "env_success"
+
+
+def test_run_chain_first_stage_stall_does_not_crash(tmp_path, monkeypatch):
+    class DummyContainer:
+        def __init__(self, *a, **k):
+            pass
+
+        def up(self):
+            pass
+
+        def down(self):
+            pass
+
+    def fake_make_session_fn(**kwargs):
+        def fn(stage, request, workspace):
+            raise RC.ClosedLoopError("SESSION_TIMEOUT", "stalled")
+        return fn
+
+    monkeypatch.setattr(RC, "TrackContainer", DummyContainer)
+    monkeypatch.setattr(RC, "make_session_fn", fake_make_session_fn)
+    res = RC.run_chain("robocasa", task={"task_id": "t"},
+                       workroot=tmp_path, stages=["T1-SEL"], heartbeat_s=0)
+    assert res["stage_first_failure"] == "T1-SEL"
+    assert res["outcomes"][0]["failure_class"] == "SUPPLIER_STALL"
+    assert res["sessions"] == RC.MAX_STALL_RETRIES
+    assert res["failure_summary"]["nonzero"] == {
+        "SUPPLIER_STALL": RC.MAX_STALL_RETRIES}

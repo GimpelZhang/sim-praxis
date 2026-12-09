@@ -132,7 +132,9 @@ def check() -> dict:
     if gw > GATEWAY_CAP:
         problems.append(f"网关实呼 {gw} > 硬帽 {GATEWAY_CAP}")
     sessions = _count_jsonl(rsi_s2b1_sessions_dir() / "sessions.jsonl",
-                            predicate=lambda r: r.get("event") == "start")
+                            predicate=lambda r: r.get("kind")
+                            in ("session_start", "start")
+                            or r.get("event") == "start")
     if sessions > SESSION_CAP:
         problems.append(f"会话数 {sessions} > 帽 {SESSION_CAP}")
 
