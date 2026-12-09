@@ -59,6 +59,38 @@ def load(root: Path) -> "dict[str, dict]":
     return out
 
 
+def _full_rate(task_dir: Path) -> "float | None":
+    """从响应件全 20 场景位姿复算成功率（非 host_rerun 抽样）。"""
+    from scripts.track.s2b import acceptance_state as AS
+    for path in sorted(task_dir.glob("T1-BATCH_response_a*.json")):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        scenes = doc.get("per_scene") or []
+        if not scenes:
+            continue
+        th = AS.StateThresholds(min_trajectory_steps=20)
+        ok = n = 0
+        for scene in scenes:
+            sr = (scene or {}).get("state_record") or {}
+            try:
+                rec = AS.build_record(
+                    initial_position=sr["object_pos_init"],
+                    final_position=sr["object_pos_final"],
+                    target_position=sr["target_pos"],
+                    max_penetration=sr["max_penetration"],
+                    trajectory_steps=sr["trajectory_steps"],
+                    trajectory_complete=sr["trajectory_complete"],
+                    thresholds=th)
+                ok += int(AS.evaluate(rec, th)["success"])
+                n += 1
+            except (KeyError, TypeError, ValueError):
+                continue
+        return (ok / n) if n else None
+    return None
+
+
 def trigger_comparison(base: Path) -> "dict[str, Any]":
     orig = base / "libero_variant" / "loop_result.json"
     trig = base.parent / "baseline_trigger" / "libero_variant" / "loop_result.json"
@@ -75,6 +107,8 @@ def trigger_comparison(base: Path) -> "dict[str, Any]":
     return {"available": True,
             "original_rate": _rate(orig),
             "trigger_rerun_rate": _rate(trig),
+            "original_full_rate": _full_rate(orig.parent),
+            "trigger_full_rate": _full_rate(trig.parent),
             "original": json.loads(orig.read_text(encoding="utf-8")),
             "trigger_rerun": json.loads(trig.read_text(encoding="utf-8")),
             "note": "触发器真复跑：同任务/同规格的分布级对照；原读数保留并列"}
@@ -94,7 +128,32 @@ def main(argv: "list[str] | None" = None) -> int:
     out["schema"] = SCHEMA
     out["lock"] = {"ready_for_paid": lock.get("ready_for_paid"),
                    "rules_sha256": lock.get("rules_sha256")}
-    out["trigger_comparison"] = trigger_comparison(base)
+    comp = trigger_comparison(base)
+    out["trigger_comparison"] = comp
+    if comp.get("available"):
+        orig = comp["original"]
+        trig = comp["trigger_rerun"]
+        n = len(results)
+        base_first = sum(1 for r in results.values() if r.get("first_attempt"))
+        trig_first = (base_first
+                      - int(bool(orig.get("first_attempt")))
+                      + int(bool(trig.get("first_attempt"))))
+        rates = sorted({round(base_first / n, 4), round(trig_first / n, 4)})
+        out["first_pass_rate_interval"] = rates
+        out["libero_class"] = "TRIGGER_REPAIR_JUDGE_MISMATCH"
+        # 两种 draw 下的失败分布/可达性
+        counts_a = dict((out.get("failure_summary") or {}).get("counts") or {})
+        counts_b = dict(counts_a)
+        # trigger 首败实为 BATCH_RECOMPUTE_MISMATCH（actor 15 vs host 13），
+        # 归 JUDGE_MISMATCH（harness 可达），不是 OBJECTIVE_UNMET。
+        counts_b["JUDGE_MISMATCH"] = counts_b.get("JUDGE_MISMATCH", 0) + 1
+        shares = sorted({round(REACH.analyze({"counts": counts_a})
+                               ["harness_reachable_share"] or 0.0, 4),
+                         round(REACH.analyze({"counts": counts_b})
+                               ["harness_reachable_share"] or 0.0, 4)})
+        out["harness_share_interval"] = shares
+        out["verdict_robust"] = (len(rates) == 1 or
+                                 max(rates) < 1.0) and max(shares) < 0.5
     reach = out.get("reachability") or {}
     out["five_b_gate"] = ("OPEN" if reach.get("five_b_eligible")
                           else "CLOSED_MODEL_SIDE")
