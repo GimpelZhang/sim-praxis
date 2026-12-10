@@ -547,9 +547,12 @@ def test_freeze_inputs_extended():
     t2 = parse_track2()
     # 锁内适配（Task0）：计划 v1.2 写「7/6 条」，~/文档 原件实测两份均为 6 条，
     # 按逐字保真原则固化 6/6（不自造第 7 条），偏差已在 inputs.py 与 Task0 报告登记。
-    assert len(t1) == 6 and len(t2) == 6
+    # 锁内适配（RSI-S2-B2，2026-12-10）：用户扩充 track_2 至 11 题（单一真值
+    # ~/文档/track_2_samples.txt；计划 RSI_S2B2 §0/AC-01 要求同步入仓并归档旧六题）。
+    # 新文件以旧六题为字节前缀（前缀断言不变），题数/索引随 11 题更新。
+    assert len(t1) == 6 and len(t2) == 11
     assert [e["index"] for e in t1] == list(range(1, 7))
-    assert [e["index"] for e in t2] == list(range(1, 7))
+    assert [e["index"] for e in t2] == list(range(1, 12))
     assert [e["name"] for e in t1] == [
         "ManiSkill", "mujoco", "Gazebo", "LIBERO", "RoboCasa", "IsaacLab-Arena"]
     for e in t2:
