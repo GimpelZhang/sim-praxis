@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""S2-B2 阶段 1：校准跑驱动（plan §3.1）。
+
+每题 1 次 fresh 全自主 A–D 流程（Q-PLAN → Q-EXEC → Q-REPORT），宿主只在阶段末
+按 question_specs 验证面核验。默认 ``--dry`` 只构造（不起容器、不付费）；``--live``
+才真正起容器跑 actor（须经看门狗包装，见 ``watch_campaign.sh``）。
+
+复用 ``orchestrator.track.session_runner``（TrackContainer / TrackSessionRunner）与
+``SessionLedger``（会话面帽 386）。判据：三触点 ok + 响应 schema 合规 + track_2_answer
+四段完整 = 题级首过；失败按失败类枚举分流（见 ``failure_taxonomy``）。
+
+**硬规则 5**：``--live`` 必经 finally ``container.down()``；异常路径也 down。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Mapping
+
+REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO))
+
+from orchestrator.common.runtime_paths import (  # noqa: E402
+    rsi_s2b2_calibration_evidence_dir, rsi_s2b2_sessions_dir)
+from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
+from orchestrator.track.session_runner import (  # noqa: E402
+    TrackContainer, TrackSessionRunner)
+from scripts.track.s2b2 import briefs as BR  # noqa: E402
+from scripts.track.s2b2 import question_specs as QS  # noqa: E402
+
+SESSION_CAP = 386
+WALL_RC = {124, 137, 139}
+WEIGHTS_DIR = "/mnt/artifacts/simpraxis/rsi_s2b2/weights"
+
+#: T2 容器规格（镜像 + 全工具链只读挂载 + 网络调研 + GPU）。
+T2_CONTAINER: "dict[str, Any]" = {
+    "image": "sim-praxis/track-base:1",
+    "venvs": "/mnt/venvs",              # mujoco/maniskill/sapien/genesis/libero/robocasa/isaac 等
+    "assets": "/mnt/assets/simpraxis",
+    "uv_share": "/home/vipuser/.local/share/uv",
+    "gpus": True,
+    "network": "host",
+    "extra_env": {
+        "MUJOCO_GL": "egl",
+        "HF_ENDPOINT": "https://hf-mirror.com",
+        "HF_HOME": f"{WEIGHTS_DIR}/hf",
+        "PYTHONUNBUFFERED": "1",
+        "OMNI_KIT_ACCEPT_EULA": "YES",
+        "ACCEPT_EULA": "Y",
+    },
+}
+
+
+def _volumes() -> "list[str]":
+    return [
+        f"{T2_CONTAINER['venvs']}:{T2_CONTAINER['venvs']}:ro",
+        f"{T2_CONTAINER['assets']}:{T2_CONTAINER['assets']}:ro",
+        f"{T2_CONTAINER['uv_share']}:{T2_CONTAINER['uv_share']}:ro",
+        f"{WEIGHTS_DIR}:{WEIGHTS_DIR}:rw",
+    ]
+
+
+def make_container(qid: str, project_root: Path, container_name: str | None = None) -> TrackContainer:
+    return TrackContainer(
+        name=container_name or f"s2b2-{qid}-{uuid.uuid4().hex[:6]}",
+        project_root=project_root,
+        image=T2_CONTAINER["image"],
+        gpus=T2_CONTAINER["gpus"],
+        network=T2_CONTAINER["network"],
+        extra_env=T2_CONTAINER["extra_env"],
+        volumes=_volumes(),
+    )
+
+
+def _schema_ok(stage: str, resp: Mapping[str, Any]) -> "list[str]":
+    """最小响应 schema 合规检查（返回问题清单）。"""
+    problems = []
+    if not isinstance(resp, Mapping) or resp.get("ok") is not True:
+        problems.append(f"{stage}: ok!=True")
+        return problems
+    if stage == "Q-PLAN":
+        if not resp.get("chain_decision"):
+            problems.append("Q-PLAN: 缺 chain_decision")
+        if not resp.get("experiment_design"):
+            problems.append("Q-PLAN: 缺 experiment_design")
+    elif stage == "Q-EXEC":
+        if not resp.get("runs"):
+            problems.append("Q-EXEC: 缺 runs")
+    elif stage == "Q-REPORT":
+        if not resp.get("answer_path"):
+            problems.append("Q-REPORT: 缺 answer_path")
+        if not resp.get("claims"):
+            problems.append("Q-REPORT: 缺 claims")
+    return problems
+
+
+def run_question(qid: str, *, dry: bool = True, workroot: Path,
+                 timeout_s: int = 7200, max_turns: int = 400) -> "dict[str, Any]":
+    """跑一题的 3 触点；返回校准结果 dict。"""
+    if qid not in QS.QUESTION_SPECS:
+        raise ValueError(f"未知题目 {qid!r}")
+    spec = QS.QUESTION_SPECS[qid]
+    qroot = Path(workroot) / qid
+    qroot.mkdir(parents=True, exist_ok=True)
+    # 三触点的 request（upstream 在 live 时填充）
+    reqs = {
+        "Q-PLAN": BR.stage_brief(qid=qid, stage="Q-PLAN"),
+        "Q-EXEC": BR.stage_brief(qid=qid, stage="Q-EXEC"),
+        "Q-REPORT": BR.stage_brief(qid=qid, stage="Q-REPORT"),
+    }
+
+    if dry:
+        # 构造并落 request 到各触点目录；不起容器、不付费。
+        plan = {}
+        for stage, req in reqs.items():
+            d = qroot / f"{stage.lower()}-dry"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "request.json").write_text(
+                json.dumps(req, ensure_ascii=False, indent=2, sort_keys=True),
+                encoding="utf-8")
+            plan[stage] = {"workspace": str(d),
+                           "deliverable": req["deliverable_schema"]}
+        return {"schema": "simpraxis.rsi_s2b2.calibration_dry.v1",
+                "qid": qid, "slug": spec.slug, "kind": spec.kind,
+                "verification": spec.verification, "iterations": plan,
+                "dry": True}
+
+    # ---- live ----
+    container = make_container(qid, qroot)
+    ledger = SessionLedger(rsi_s2b2_sessions_dir() / "sessions.jsonl",
+                           hard_cap_sessions=SESSION_CAP)
+    runner = TrackSessionRunner(
+        container=container, ledger=ledger, timeout_s=timeout_s,
+        max_turns=max_turns, instructions=dict(BR.T2_INSTRUCTIONS),
+        output_format="stream-json")
+    records: "dict[str, Any]" = {}
+    try:
+        container.up()
+        # Q-PLAN
+        d1 = qroot / "q-plan" / f"a1-{uuid.uuid4().hex[:6]}"
+        r1 = runner.run(touchpoint="Q-PLAN", session_dir=d1, request=reqs["Q-PLAN"])
+        records["Q-PLAN"] = r1
+        # Q-EXEC（上游 = 计划响应）
+        req_exec = BR.stage_brief(qid=qid, stage="Q-EXEC",
+                                  upstream={"plan": r1.get("response") or {}})
+        d2 = qroot / "q-exec" / f"a1-{uuid.uuid4().hex[:6]}"
+        r2 = runner.run(touchpoint="Q-EXEC", session_dir=d2, request=req_exec)
+        records["Q-EXEC"] = r2
+        # Q-REPORT（上游 = 计划 + 执行响应）
+        req_rep = BR.stage_brief(qid=qid, stage="Q-REPORT",
+                                 upstream={"plan": r1.get("response") or {},
+                                           "exec": r2.get("response") or {}})
+        d3 = qroot / "q-report" / f"a1-{uuid.uuid4().hex[:6]}"
+        r3 = runner.run(touchpoint="Q-REPORT", session_dir=d3, request=req_rep)
+        records["Q-REPORT"] = r3
+    finally:
+        container.down()
+
+    # 判据：三触点 ok + schema 合规 + answer 四段完整
+    schema_problems: "list[str]" = []
+    for stage in ("Q-PLAN", "Q-EXEC", "Q-REPORT"):
+        rec = records.get(stage) or {}
+        schema_problems += _schema_ok(stage, rec.get("response") or {})
+    answer_problems = _collect_answer(qid, spec.slug, records)
+    first_pass = (not schema_problems and not answer_problems
+                  and all((records.get(s) or {}).get("rc") == 0
+                          for s in ("Q-PLAN", "Q-EXEC", "Q-REPORT")))
+    return {
+        "schema": "simpraxis.rsi_s2b2.calibration_result.v1",
+        "qid": qid, "slug": spec.slug, "verification": spec.verification,
+        "first_pass": first_pass,
+        "schema_problems": schema_problems,
+        "answer_problems": answer_problems,
+        "rcs": {s: (records.get(s) or {}).get("rc") for s in records},
+        "failure_class": _classify(records, schema_problems, answer_problems),
+    }
+
+
+def _collect_answer(qid: str, slug: str, records: Mapping[str, Any]) -> "list[str]":
+    """把 Q-REPORT 的 track_2_answer.md 落到人类可读 + 证据两处；返回问题清单。"""
+    from scripts.track.s2b2 import answers as AN
+    rep = (records.get("Q-REPORT") or {}).get("response") or {}
+    ws = (records.get("Q-REPORT") or {}).get("workspace")
+    if not rep.get("answer_path") or not ws:
+        return ["Q-REPORT: 缺 answer_path/workspace"]
+    src = Path(ws) / "track_2_answer.md"
+    if not src.is_file():
+        return [f"Q-REPORT: 工作区无 track_2_answer.md（{src}）"]
+    body = src.read_text(encoding="utf-8")
+    problems = AN.validate_answer_md(body)
+    if problems:
+        return problems
+    try:
+        AN.write_answer(qid, slug, 1, body, overwrite=False)
+    except FileExistsError:
+        pass  # 已有本轮答案（重跑不覆盖由 round 版本化处理）
+    return []
+
+
+def _classify(records: Mapping[str, Any], schema_problems, answer_problems) -> str:
+    rcs = {s: (records.get(s) or {}).get("rc") for s in records}
+    if any(rc in WALL_RC for rc in rcs.values() if rc is not None):
+        return "WALL_CLOCK_EXCEEDED"
+    if any(rc not in (0, None) for rc in rcs.values()):
+        return "TOOLCHAIN_BUG"
+    if answer_problems:
+        return "CLAIM_UNSUPPORTED"
+    if schema_problems:
+        return "OBJECTIVE_UNMET"
+    return "NONE"
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="S2-B2 阶段 1 校准驱动")
+    ap.add_argument("--qid", default="Q7")
+    ap.add_argument("--all", action="store_true", help="跑 CALIBRATION_SAMPLE 全部 6 题")
+    ap.add_argument("--live", action="store_true", help="真正起容器跑 actor（默认 dry）")
+    ap.add_argument("--workroot", type=Path, default=None)
+    ap.add_argument("--timeout-s", type=int, default=7200)
+    ap.add_argument("--max-turns", type=int, default=400)
+    ap.add_argument("--report", type=Path, default=None)
+    args = ap.parse_args(argv)
+
+    from scripts.track.s2b2 import calibration as CAL
+    qids = list(CAL.CALIBRATION_SAMPLE) if args.all else [args.qid]
+    workroot = args.workroot or (rsi_s2b2_calibration_evidence_dir() / "runs")
+    workroot.mkdir(parents=True, exist_ok=True)
+    results = []
+    for qid in qids:
+        print(f"[s2b2] {qid} {'LIVE' if args.live else 'dry'} ...", flush=True)
+        results.append(run_question(qid, dry=not args.live, workroot=workroot,
+                                    timeout_s=args.timeout_s, max_turns=args.max_turns))
+    out = {"schema": "simpraxis.rsi_s2b2.calibration_batch.v1",
+           "live": args.live, "results": results}
+    print(json.dumps(out, ensure_ascii=False, indent=2)[:2000])
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(out, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+        print("wrote", args.report)
+    if args.live:
+        summary = CAL.summarize_calibration(
+            [{"qid": r["qid"], "first_pass": r["first_pass"],
+              "failure_class": r.get("failure_class")} for r in results])
+        print("CALIBRATION SUMMARY:", json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
