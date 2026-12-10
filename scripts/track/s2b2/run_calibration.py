@@ -26,8 +26,10 @@ sys.path.insert(0, str(REPO))
 from orchestrator.common.runtime_paths import (  # noqa: E402
     rsi_s2b2_calibration_evidence_dir, rsi_s2b2_sessions_dir)
 from orchestrator.rsi_bridge.session_ledger import SessionLedger  # noqa: E402
-from orchestrator.track.session_runner import (  # noqa: E402
-    TrackContainer, TrackSessionRunner)
+from orchestrator.track.session_runner import TrackContainer  # noqa: E402
+# 复用 S2-B1 的 DetachedTrackSessionRunner（I-07：输出重定向到容器内文件，
+# 解决后台进程继承管道致 exec 挂到 timeout 的问题；比基类稳）。
+from scripts.track.s2b.run_closedloop import DetachedTrackSessionRunner  # noqa: E402
 from scripts.track.s2b2 import briefs as BR  # noqa: E402
 from scripts.track.s2b2 import question_specs as QS  # noqa: E402
 
@@ -98,10 +100,15 @@ def _schema_ok(stage: str, resp: Mapping[str, Any]) -> "list[str]":
 
 
 def run_question(qid: str, *, dry: bool = True, workroot: Path,
-                 timeout_s: int = 7200, max_turns: int = 400) -> "dict[str, Any]":
-    """跑一题的 3 触点；返回校准结果 dict。"""
+                 timeout_s: int = 7200, max_turns: int = 400,
+                 stages: "tuple[str, ...]" = ("Q-PLAN", "Q-EXEC", "Q-REPORT")
+                 ) -> "dict[str, Any]":
+    """跑一题的触点（默认三触点，可用 stages 限定做付费冒烟）；返回结果 dict。"""
     if qid not in QS.QUESTION_SPECS:
         raise ValueError(f"未知题目 {qid!r}")
+    for s in stages:
+        if s not in BR.STAGE_KEYS:
+            raise ValueError(f"未知触点 {s!r}")
     spec = QS.QUESTION_SPECS[qid]
     qroot = Path(workroot) / qid
     qroot.mkdir(parents=True, exist_ok=True)
@@ -132,42 +139,42 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
     container = make_container(qid, qroot)
     ledger = SessionLedger(rsi_s2b2_sessions_dir() / "sessions.jsonl",
                            hard_cap_sessions=SESSION_CAP)
-    runner = TrackSessionRunner(
+    runner = DetachedTrackSessionRunner(
         container=container, ledger=ledger, timeout_s=timeout_s,
         max_turns=max_turns, instructions=dict(BR.T2_INSTRUCTIONS),
         output_format="stream-json")
     records: "dict[str, Any]" = {}
     try:
         container.up()
-        # Q-PLAN
-        d1 = qroot / "q-plan" / f"a1-{uuid.uuid4().hex[:6]}"
-        r1 = runner.run(touchpoint="Q-PLAN", session_dir=d1, request=reqs["Q-PLAN"])
-        records["Q-PLAN"] = r1
-        # Q-EXEC（上游 = 计划响应）
-        req_exec = BR.stage_brief(qid=qid, stage="Q-EXEC",
-                                  upstream={"plan": r1.get("response") or {}})
-        d2 = qroot / "q-exec" / f"a1-{uuid.uuid4().hex[:6]}"
-        r2 = runner.run(touchpoint="Q-EXEC", session_dir=d2, request=req_exec)
-        records["Q-EXEC"] = r2
-        # Q-REPORT（上游 = 计划 + 执行响应）
-        req_rep = BR.stage_brief(qid=qid, stage="Q-REPORT",
-                                 upstream={"plan": r1.get("response") or {},
-                                           "exec": r2.get("response") or {}})
-        d3 = qroot / "q-report" / f"a1-{uuid.uuid4().hex[:6]}"
-        r3 = runner.run(touchpoint="Q-REPORT", session_dir=d3, request=req_rep)
-        records["Q-REPORT"] = r3
+        r1 = r2 = None
+        if "Q-PLAN" in stages:
+            d1 = qroot / "q-plan" / f"a1-{uuid.uuid4().hex[:6]}"
+            r1 = runner.run(touchpoint="Q-PLAN", session_dir=d1, request=reqs["Q-PLAN"])
+            records["Q-PLAN"] = r1
+        if "Q-EXEC" in stages:
+            req_exec = BR.stage_brief(qid=qid, stage="Q-EXEC",
+                                      upstream={"plan": (r1 or {}).get("response") or {}})
+            d2 = qroot / "q-exec" / f"a1-{uuid.uuid4().hex[:6]}"
+            r2 = runner.run(touchpoint="Q-EXEC", session_dir=d2, request=req_exec)
+            records["Q-EXEC"] = r2
+        if "Q-REPORT" in stages:
+            req_rep = BR.stage_brief(qid=qid, stage="Q-REPORT",
+                                     upstream={"plan": (r1 or {}).get("response") or {},
+                                               "exec": (r2 or {}).get("response") or {}})
+            d3 = qroot / "q-report" / f"a1-{uuid.uuid4().hex[:6]}"
+            r3 = runner.run(touchpoint="Q-REPORT", session_dir=d3, request=req_rep)
+            records["Q-REPORT"] = r3
     finally:
         container.down()
 
-    # 判据：三触点 ok + schema 合规 + answer 四段完整
     schema_problems: "list[str]" = []
-    for stage in ("Q-PLAN", "Q-EXEC", "Q-REPORT"):
+    for stage in stages:
         rec = records.get(stage) or {}
         schema_problems += _schema_ok(stage, rec.get("response") or {})
-    answer_problems = _collect_answer(qid, spec.slug, records)
-    first_pass = (not schema_problems and not answer_problems
-                  and all((records.get(s) or {}).get("rc") == 0
-                          for s in ("Q-PLAN", "Q-EXEC", "Q-REPORT")))
+    answer_problems = _collect_answer(qid, spec.slug, records) if "Q-REPORT" in stages else []
+    full = tuple(stages) == ("Q-PLAN", "Q-EXEC", "Q-REPORT")
+    first_pass = (full and not schema_problems and not answer_problems
+                  and all((records.get(s) or {}).get("rc") == 0 for s in stages))
     return {
         "schema": "simpraxis.rsi_s2b2.calibration_result.v1",
         "qid": qid, "slug": spec.slug, "verification": spec.verification,
@@ -218,6 +225,8 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--qid", default="Q7")
     ap.add_argument("--all", action="store_true", help="跑 CALIBRATION_SAMPLE 全部 6 题")
     ap.add_argument("--live", action="store_true", help="真正起容器跑 actor（默认 dry）")
+    ap.add_argument("--stages", default="Q-PLAN,Q-EXEC,Q-REPORT",
+                    help="限定触点（逗号分隔；冒烟用 Q-PLAN）")
     ap.add_argument("--workroot", type=Path, default=None)
     ap.add_argument("--timeout-s", type=int, default=7200)
     ap.add_argument("--max-turns", type=int, default=400)
@@ -226,22 +235,24 @@ def main(argv: "list[str] | None" = None) -> int:
 
     from scripts.track.s2b2 import calibration as CAL
     qids = list(CAL.CALIBRATION_SAMPLE) if args.all else [args.qid]
+    stages = tuple(s.strip() for s in args.stages.split(",") if s.strip())
     workroot = args.workroot or (rsi_s2b2_calibration_evidence_dir() / "runs")
     workroot.mkdir(parents=True, exist_ok=True)
     results = []
     for qid in qids:
-        print(f"[s2b2] {qid} {'LIVE' if args.live else 'dry'} ...", flush=True)
+        print(f"[s2b2] {qid} {'LIVE' if args.live else 'dry'} stages={stages} ...", flush=True)
         results.append(run_question(qid, dry=not args.live, workroot=workroot,
-                                    timeout_s=args.timeout_s, max_turns=args.max_turns))
+                                    timeout_s=args.timeout_s, max_turns=args.max_turns,
+                                    stages=stages))
     out = {"schema": "simpraxis.rsi_s2b2.calibration_batch.v1",
-           "live": args.live, "results": results}
+           "live": args.live, "stages": list(stages), "results": results}
     print(json.dumps(out, ensure_ascii=False, indent=2)[:2000])
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(out, ensure_ascii=False, indent=2),
                                encoding="utf-8")
         print("wrote", args.report)
-    if args.live:
+    if args.live and stages == ("Q-PLAN", "Q-EXEC", "Q-REPORT"):
         summary = CAL.summarize_calibration(
             [{"qid": r["qid"], "first_pass": r["first_pass"],
               "failure_class": r.get("failure_class")} for r in results])
