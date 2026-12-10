@@ -205,16 +205,24 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
     full = tuple(stages) == ("Q-PLAN", "Q-EXEC", "Q-REPORT")
     exec_ok = ("Q-EXEC" not in stages) or (bool(exec_records) and _exec_complete(exec_records[-1]))
     stage_rc_ok = all((records.get(s) or {}).get("rc") == 0 for s in stages if s != "Q-EXEC")
+    plan_rec = records.get("Q-PLAN") or {}
+    if "Q-PLAN" in stages and plan_rec.get("rc") == 0:
+        design_ok, design_detail = _design_feasible(plan_rec.get("response") or {})
+    else:
+        design_ok, design_detail = True, "plan_not_evaluated"
     first_pass = (full and not schema_problems and not answer_problems
-                  and stage_rc_ok and exec_ok)
+                  and stage_rc_ok and exec_ok and design_ok)
     return {
         "schema": "simpraxis.rsi_s2b2.calibration_result.v1",
         "qid": qid, "slug": spec.slug, "verification": spec.verification,
         "first_pass": first_pass,
         "schema_problems": schema_problems,
         "answer_problems": answer_problems,
+        "design_feasible": design_ok, "design_detail": design_detail,
         "rcs": {s: (records.get(s) or {}).get("rc") for s in records},
-        "failure_class": _classify(records, schema_problems, answer_problems),
+        "exec_sessions": len(exec_records),
+        "failure_class": _classify(records, schema_problems, answer_problems,
+                                   design_ok=design_ok, exec_ok=exec_ok),
     }
 
 
@@ -239,10 +247,38 @@ def _collect_answer(qid: str, slug: str, records: Mapping[str, Any]) -> "list[st
     return []
 
 
-def _classify(records: Mapping[str, Any], schema_problems, answer_problems) -> str:
+def _design_feasible(plan_resp: Mapping[str, Any]) -> "tuple[bool, str]":
+    """Q-PLAN 资源计划是否在 12h 预算内可行（design 2026-12-11 裁决①a）。
+
+    设计超出预算 = EXPERIMENT_DESIGN_FLAWED（actor 类：设计可行实验是被测能力）。
+    """
+    rp = (plan_resp or {}).get("resource_plan") or {}
+    est = rp.get("estimated_wall_h")
+    sessions = rp.get("sessions_planned")
+    try:
+        est_f = float(est)
+    except (TypeError, ValueError):
+        return False, "resource_plan.estimated_wall_h 缺失/非数（设计要求 12h 内可行）"
+    if est_f > 12.0001:
+        return False, f"estimated_wall_h={est_f}>12（设计超预算）"
+    if sessions is not None:
+        try:
+            if int(sessions) > 3:
+                return False, f"sessions_planned={sessions}>3（超 4h×3 帽）"
+        except (TypeError, ValueError):
+            pass
+    return True, ""
+
+
+def _classify(records: Mapping[str, Any], schema_problems, answer_problems,
+              *, design_ok: bool = True, exec_ok: bool = True) -> str:
     rcs = {s: (records.get(s) or {}).get("rc") for s in records}
+    # 单会话触点（Q-PLAN/Q-REPORT）墙 / Q-EXEC 未在 12h 帽内完成 → WALL 类（仪器/预算）
     if any(rc in WALL_RC for rc in rcs.values() if rc is not None):
-        return "WALL_CLOCK_EXCEEDED"
+        qexec_not_done = ("Q-EXEC" in records) and not exec_ok
+        return "WALL_12H" if qexec_not_done else "WALL_CLOCK_EXCEEDED"
+    if not design_ok:
+        return "EXPERIMENT_DESIGN_FLAWED"
     if any(rc not in (0, None) for rc in rcs.values()):
         return "TOOLCHAIN_BUG"
     if answer_problems:

@@ -38,3 +38,29 @@ def test_exec_complete_semantics():
     assert not RC._exec_complete({"rc": 0, "response": {"ok": True, "status": "PARTIAL"}})
     assert not RC._exec_complete({"rc": 0, "response": {"ok": False}})
     assert not RC._exec_complete(None)
+
+
+def test_design_feasibility():
+    # 可行：estimates present and within budget
+    assert RC._design_feasible({"resource_plan": {"estimated_wall_h": 8, "sessions_planned": 2}})[0]
+    # 超预算 / 缺字段 / 会话过多
+    assert not RC._design_feasible({"resource_plan": {"estimated_wall_h": 20}})[0]
+    assert not RC._design_feasible({"resource_plan": {}})[0]
+    assert not RC._design_feasible({"resource_plan": {"estimated_wall_h": 8, "sessions_planned": 5}})[0]
+
+
+def test_classify_design_and_wall():
+    # 设计失当 → EXPERIMENT_DESIGN_FLAWED（Q-EXEC 无 wall rc）
+    recs = {"Q-PLAN": {"rc": 0}, "Q-EXEC": {"rc": 0}, "Q-REPORT": {"rc": 0}}
+    assert RC._classify(recs, [], [], design_ok=False) == "EXPERIMENT_DESIGN_FLAWED"
+    # Q-EXEC 未在帽内完成且有墙 → WALL_12H
+    recs2 = {"Q-PLAN": {"rc": 0}, "Q-EXEC": {"rc": 124}, "Q-REPORT": {"rc": 0}}
+    assert RC._classify(recs2, [], [], exec_ok=False) == "WALL_12H"
+    # 全好 → NONE
+    assert RC._classify(recs, [], []) == "NONE"
+
+
+def test_wall_budget_in_public_question():
+    vis = BR.public_question("Q10")
+    wb = vis["constraints"]["wall_budget"]
+    assert wb["total_wall_h"] == 12 and wb["max_sessions"] == 3

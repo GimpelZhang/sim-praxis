@@ -34,11 +34,22 @@ STAGE_KEYS: "tuple[str, ...]" = ("Q-PLAN", "Q-EXEC", "Q-REPORT")
 REPO = Path(__file__).resolve().parents[3]
 _QUESTIONS_FILE = REPO / "inputs" / "tracks" / "track_2_samples.txt"
 
-#: 供 actor 看到的题面之外的公共约束（效率三项 + 资源包络）。
+#: 供 actor 看到的题面之外的公共约束（效率三项 + 资源包络 + 墙预算）。
 DEFAULT_RESOURCE_ENVELOPE = {
     "gpu": "A800 40GB（单任务串行；显存 ≤200MiB 收尾纪律）",
     "weights_cache": "/mnt（共享缓存目录）",
     "network": "允许互联网调研（选型/查文档/取开源实现）；不得 push，不得读宿主敏感路径",
+}
+
+#: Q-EXEC 墙预算（design 2026-12-11 裁决：4h×3=12h/题总帽，多会话续跑）。
+#: 这是**任务声明的约束**——actor 的实验设计须在预算内可行；设计超预算 =
+#: EXPERIMENT_DESIGN_FLAWED（actor 类，难度含「设计可行实验」的能力）。
+WALL_BUDGET = {
+    "total_wall_h": 12,
+    "per_session_h": 4,
+    "max_sessions": 3,
+    "note": ("Q-EXEC 总墙预算 12h（4h×最多 3 会话，多会话共享工作区续跑）；"
+             "你的实验设计必须在此预算内可行，否则算设计失当（EXPERIMENT_DESIGN_FLAWED）。"),
 }
 
 COMMON_RULES = (
@@ -90,6 +101,7 @@ def public_question(qid: str, resource_envelope: Mapping[str, Any] | None = None
             "frame_evidence": s.frame_evidence,
             "max_steps": s.max_steps,
             "episodic": s.episodic,
+            "wall_budget": dict(WALL_BUDGET),
         },
         "resource_envelope": dict(resource_envelope or DEFAULT_RESOURCE_ENVELOPE),
     }
@@ -124,16 +136,22 @@ T2_INSTRUCTIONS: "dict[str, str]" = {
         "  - resource_plan：预计显存/时间/下载。\n"
         "response.json 必须含：ok(bool), chain_decision(list[str]), approach(str), "
         "experiment_design(对象：measurements(list[str])、success_criteria(list[str])、"
-        "runs(list[对象])), resource_plan(对象), evidence(list[{claim,source}])。\n"
+        "runs(list[对象])), resource_plan(对象，**必须含 estimated_wall_h(number) 与 "
+        "sessions_planned(int)**), evidence(list[{claim,source}])。\n"
+        "**墙预算**：Q-EXEC 总计 12h（4h×最多 3 会话，见 question.constraints.wall_budget）。"
+        "你的实验设计**必须在此预算内可行**；若设计在 12h 内做不完，就缩小实验规模"
+        "（减场景/减种子的可行子集）——「设计可行实验」是被测能力的一部分，"
+        "**设计超出预算即设计失当（EXPERIMENT_DESIGN_FLAWED，算你的失败）**。\n"
         "先调研工具链文档再定，不得引用同题旧解。\n\n" + COMMON_RULES),
     "Q-EXEC": (
         "任务 Q-EXEC（执行）：按你在 Q-PLAN 的 experiment_design 实现并执行仿真实验。\n"
         "  - 真实仿真步进 + 真实推理/计算痕迹；不得脚本回放冒充；\n"
         "  - 逐运行落人类可查看的帧证据（frame_evidence 约束见 question.constraints）；\n"
         "  - 遵守 max_steps 上界与并行 env 路数上限。\n"
-        "  **可多会话**（request.json 的 exec.attempt/exec.max）：本触点可能因会话墙被"
-        "中断，下一会话在**同一工作区**继续。开始前先 `ls` 检查工作区已有产物（代码/"
-        "日志/runs）——前序会话可能已做了大量工作，务必接着做而非重来。\n"
+        "  **可多会话**（request.json 的 exec.attempt/exec.max）：Q-EXEC 总墙预算 **12h**"
+        "（4h×最多 3 会话）。本触点可能因会话墙被中断，下一会话在**同一工作区**继续。"
+        "开始前先 `ls` 检查工作区已有产物（代码/日志/runs）——前序会话可能已做了大量"
+        "工作，务必接着做而非重来。\n"
         "  本会话若能在墙前收尾：写 response.json 且 `status=\"DONE\"`；若明知做不完，"
         "先写 `ok=true, status=\"PARTIAL\", done_so_far=..., next_steps=...` 再结束，"
         "便于下一会话续。\n"
