@@ -241,9 +241,15 @@ def main(argv: "list[str] | None" = None) -> int:
     results = []
     for qid in qids:
         print(f"[s2b2] {qid} {'LIVE' if args.live else 'dry'} stages={stages} ...", flush=True)
-        results.append(run_question(qid, dry=not args.live, workroot=workroot,
-                                    timeout_s=args.timeout_s, max_turns=args.max_turns,
-                                    stages=stages))
+        try:
+            results.append(run_question(qid, dry=not args.live, workroot=workroot,
+                                        timeout_s=args.timeout_s, max_turns=args.max_turns,
+                                        stages=stages))
+        except Exception as e:  # 单题异常不中止整批（长跑无人值守）；记 HARNESS_BUG
+            results.append({"schema": "simpraxis.rsi_s2b2.calibration_result.v1",
+                            "qid": qid, "first_pass": False,
+                            "failure_class": "HARNESS_BUG",
+                            "error": f"{type(e).__name__}: {str(e)[:500]}"})
     out = {"schema": "simpraxis.rsi_s2b2.calibration_batch.v1",
            "live": args.live, "stages": list(stages), "results": results}
     print(json.dumps(out, ensure_ascii=False, indent=2)[:2000])
