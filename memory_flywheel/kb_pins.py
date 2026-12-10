@@ -77,7 +77,12 @@ KNOWLEDGE_BASELINE_FILES: dict[str, str] = {
 
 # 只增不改登记表：Task0b 时为空。未来新增 knowledge md 必须经用户书面签收，
 # 并把 "knowledge/...md": "<sha256>" 显式加到此表；未登记的额外 md 一律判失败。
-KNOWLEDGE_ADDITIONS: dict[str, str] = {}
+KNOWLEDGE_ADDITIONS: dict[str, str] = {
+    # 2026-12-10 用户书面签收（RSI-S2-B1 双链 pattern-1 经验包；staging
+    # kb_pins 纪律：新增 md 必须显式登记，改动既有文件仍 fail-closed）。
+    "knowledge/robocasa_closedloop_vla.md": "48d95d3efeccb5fe997e954d84c7a5261eba05722e5d2659defa8fe4a530c15e",
+    "knowledge/isaaclab_closedloop_vla.md": "b34aae9c340b8e0756cd4359e0efac2535254d123366d9d71fe2d0fa9c09662e",
+}
 
 # Task0b QA（M2）：solution_chunks 规范方案全集（单真值）。
 # Task0b 时 4 方案；Task7 攒批85 后追加 track1_tools/03_libero（Gate2 accept
