@@ -223,6 +223,8 @@ def _classify(records: Mapping[str, Any], schema_problems, answer_problems) -> s
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description="S2-B2 阶段 1 校准驱动")
     ap.add_argument("--qid", default="Q7")
+    ap.add_argument("--qids", default=None,
+                    help="逗号分隔题目列表（优先于 --qid/--all；用于只跑剩余题）")
     ap.add_argument("--all", action="store_true", help="跑 CALIBRATION_SAMPLE 全部 6 题")
     ap.add_argument("--live", action="store_true", help="真正起容器跑 actor（默认 dry）")
     ap.add_argument("--stages", default="Q-PLAN,Q-EXEC,Q-REPORT",
@@ -234,7 +236,12 @@ def main(argv: "list[str] | None" = None) -> int:
     args = ap.parse_args(argv)
 
     from scripts.track.s2b2 import calibration as CAL
-    qids = list(CAL.CALIBRATION_SAMPLE) if args.all else [args.qid]
+    if args.qids:
+        qids = [q.strip() for q in args.qids.split(",") if q.strip()]
+    elif args.all:
+        qids = list(CAL.CALIBRATION_SAMPLE)
+    else:
+        qids = [args.qid]
     stages = tuple(s.strip() for s in args.stages.split(",") if s.strip())
     workroot = args.workroot or (rsi_s2b2_calibration_evidence_dir() / "runs")
     workroot.mkdir(parents=True, exist_ok=True)
