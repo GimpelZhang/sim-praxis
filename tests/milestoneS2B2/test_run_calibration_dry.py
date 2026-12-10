@@ -27,3 +27,14 @@ def test_dry_all_six(tmp_path):
     for qid in CAL.CALIBRATION_SAMPLE:
         res = RC.run_question(qid, dry=True, workroot=tmp_path)
         assert res["qid"] == qid and res["dry"]
+
+
+def test_exec_complete_semantics():
+    # 完成：rc0 + ok + status DONE/None
+    assert RC._exec_complete({"rc": 0, "response": {"ok": True, "status": "DONE"}})
+    assert RC._exec_complete({"rc": 0, "response": {"ok": True}})
+    # 未完成：墙 / PARTIAL / ok false
+    assert not RC._exec_complete({"rc": 124, "response": {}})
+    assert not RC._exec_complete({"rc": 0, "response": {"ok": True, "status": "PARTIAL"}})
+    assert not RC._exec_complete({"rc": 0, "response": {"ok": False}})
+    assert not RC._exec_complete(None)

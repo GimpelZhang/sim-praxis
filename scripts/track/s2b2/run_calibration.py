@@ -77,6 +77,23 @@ def make_container(qid: str, project_root: Path, container_name: str | None = No
     )
 
 
+def _exec_complete(record: Mapping[str, Any] | None) -> bool:
+    """Q-EXEC 一会话是否把执行做「完」（用于多会话续跑终止判定）。
+
+    完成 = rc==0 且 response.ok 且 status 非 PARTIAL/CONTINUE/INCOMPLETE。
+    墙中断（rc=124）或显式 PARTIAL 不算完成 → 续下一会话。
+    """
+    if not record:
+        return False
+    if record.get("rc") != 0:
+        return False
+    resp = record.get("response") or {}
+    if resp.get("ok") is not True:
+        return False
+    status = str(resp.get("status", "")).upper()
+    return status not in ("PARTIAL", "CONTINUE", "INCOMPLETE")
+
+
 def _schema_ok(stage: str, resp: Mapping[str, Any]) -> "list[str]":
     """最小响应 schema 合规检查（返回问题清单）。"""
     problems = []
@@ -100,7 +117,8 @@ def _schema_ok(stage: str, resp: Mapping[str, Any]) -> "list[str]":
 
 
 def run_question(qid: str, *, dry: bool = True, workroot: Path,
-                 timeout_s: int = 7200, max_turns: int = 400,
+                 timeout_s: int = 14400, max_turns: int = 600,
+                 max_exec_sessions: int = 3,
                  stages: "tuple[str, ...]" = ("Q-PLAN", "Q-EXEC", "Q-REPORT")
                  ) -> "dict[str, Any]":
     """跑一题的触点（默认三触点，可用 stages 限定做付费冒烟）；返回结果 dict。"""
@@ -146,21 +164,33 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
     records: "dict[str, Any]" = {}
     try:
         container.up()
-        r1 = r2 = None
+        r1 = None
+        exec_records: "list[dict[str, Any]]" = []
         if "Q-PLAN" in stages:
             d1 = qroot / "q-plan" / f"a1-{uuid.uuid4().hex[:6]}"
             r1 = runner.run(touchpoint="Q-PLAN", session_dir=d1, request=reqs["Q-PLAN"])
             records["Q-PLAN"] = r1
         if "Q-EXEC" in stages:
-            req_exec = BR.stage_brief(qid=qid, stage="Q-EXEC",
-                                      upstream={"plan": (r1 or {}).get("response") or {}})
-            d2 = qroot / "q-exec" / f"a1-{uuid.uuid4().hex[:6]}"
-            r2 = runner.run(touchpoint="Q-EXEC", session_dir=d2, request=req_exec)
-            records["Q-EXEC"] = r2
+            # 可多会话：共享工作区，墙中断后下一会话续（计划 §3.0.5「可多会话」）。
+            exec_dir = qroot / "q-exec"
+            exec_dir.mkdir(parents=True, exist_ok=True)
+            for k in range(1, max_exec_sessions + 1):
+                req_exec = BR.stage_brief(
+                    qid=qid, stage="Q-EXEC",
+                    upstream={"plan": (r1 or {}).get("response") or {},
+                              "exec": {"attempt": k, "max": max_exec_sessions}})
+                rk = runner.run(touchpoint="Q-EXEC", session_dir=exec_dir, request=req_exec)
+                exec_records.append(rk)
+                if _exec_complete(rk):
+                    break
+                # 未完成：墙/静默 → 续；明确 ok=false 终止 → 不再续
+                if rk.get("rc") not in WALL_RC and (rk.get("response") or {}).get("ok") is False:
+                    break
+            records["Q-EXEC"] = exec_records[-1] if exec_records else {}
         if "Q-REPORT" in stages:
             req_rep = BR.stage_brief(qid=qid, stage="Q-REPORT",
                                      upstream={"plan": (r1 or {}).get("response") or {},
-                                               "exec": (r2 or {}).get("response") or {}})
+                                               "exec": (records.get("Q-EXEC") or {}).get("response") or {}})
             d3 = qroot / "q-report" / f"a1-{uuid.uuid4().hex[:6]}"
             r3 = runner.run(touchpoint="Q-REPORT", session_dir=d3, request=req_rep)
             records["Q-REPORT"] = r3
@@ -173,8 +203,10 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
         schema_problems += _schema_ok(stage, rec.get("response") or {})
     answer_problems = _collect_answer(qid, spec.slug, records) if "Q-REPORT" in stages else []
     full = tuple(stages) == ("Q-PLAN", "Q-EXEC", "Q-REPORT")
+    exec_ok = ("Q-EXEC" not in stages) or (bool(exec_records) and _exec_complete(exec_records[-1]))
+    stage_rc_ok = all((records.get(s) or {}).get("rc") == 0 for s in stages if s != "Q-EXEC")
     first_pass = (full and not schema_problems and not answer_problems
-                  and all((records.get(s) or {}).get("rc") == 0 for s in stages))
+                  and stage_rc_ok and exec_ok)
     return {
         "schema": "simpraxis.rsi_s2b2.calibration_result.v1",
         "qid": qid, "slug": spec.slug, "verification": spec.verification,
@@ -230,8 +262,11 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--stages", default="Q-PLAN,Q-EXEC,Q-REPORT",
                     help="限定触点（逗号分隔；冒烟用 Q-PLAN）")
     ap.add_argument("--workroot", type=Path, default=None)
-    ap.add_argument("--timeout-s", type=int, default=7200)
-    ap.add_argument("--max-turns", type=int, default=400)
+    ap.add_argument("--timeout-s", type=int, default=14400,
+                    help="单会话墙（缺省 4h，对齐 S2-B1/计划墙语义）")
+    ap.add_argument("--max-turns", type=int, default=600)
+    ap.add_argument("--exec-sessions", type=int, default=3,
+                    help="Q-EXEC 最多会话数（墙中断后共享工作区续跑）")
     ap.add_argument("--report", type=Path, default=None)
     args = ap.parse_args(argv)
 
@@ -251,6 +286,7 @@ def main(argv: "list[str] | None" = None) -> int:
         try:
             results.append(run_question(qid, dry=not args.live, workroot=workroot,
                                         timeout_s=args.timeout_s, max_turns=args.max_turns,
+                                        max_exec_sessions=args.exec_sessions,
                                         stages=stages))
         except Exception as e:  # 单题异常不中止整批（长跑无人值守）；记 HARNESS_BUG
             results.append({"schema": "simpraxis.rsi_s2b2.calibration_result.v1",
