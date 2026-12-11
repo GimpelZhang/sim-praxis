@@ -118,7 +118,7 @@ def _schema_ok(stage: str, resp: Mapping[str, Any]) -> "list[str]":
 
 def run_question(qid: str, *, dry: bool = True, workroot: Path,
                  timeout_s: int = 14400, max_turns: int = 600,
-                 max_exec_sessions: int = 3,
+                 max_exec_sessions: int = 3, mode: str = "standard",
                  stages: "tuple[str, ...]" = ("Q-PLAN", "Q-EXEC", "Q-REPORT")
                  ) -> "dict[str, Any]":
     """跑一题的触点（默认三触点，可用 stages 限定做付费冒烟）；返回结果 dict。"""
@@ -132,9 +132,9 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
     qroot.mkdir(parents=True, exist_ok=True)
     # 三触点的 request（upstream 在 live 时填充）
     reqs = {
-        "Q-PLAN": BR.stage_brief(qid=qid, stage="Q-PLAN"),
-        "Q-EXEC": BR.stage_brief(qid=qid, stage="Q-EXEC"),
-        "Q-REPORT": BR.stage_brief(qid=qid, stage="Q-REPORT"),
+        "Q-PLAN": BR.stage_brief(qid=qid, stage="Q-PLAN", mode=mode),
+        "Q-EXEC": BR.stage_brief(qid=qid, stage="Q-EXEC", mode=mode),
+        "Q-REPORT": BR.stage_brief(qid=qid, stage="Q-REPORT", mode=mode),
     }
 
     if dry:
@@ -176,7 +176,7 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
             exec_dir.mkdir(parents=True, exist_ok=True)
             for k in range(1, max_exec_sessions + 1):
                 req_exec = BR.stage_brief(
-                    qid=qid, stage="Q-EXEC",
+                    qid=qid, stage="Q-EXEC", mode=mode,
                     upstream={"plan": (r1 or {}).get("response") or {},
                               "exec": {"attempt": k, "max": max_exec_sessions}})
                 rk = runner.run(touchpoint="Q-EXEC", session_dir=exec_dir, request=req_exec)
@@ -188,7 +188,7 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
                     break
             records["Q-EXEC"] = exec_records[-1] if exec_records else {}
         if "Q-REPORT" in stages:
-            req_rep = BR.stage_brief(qid=qid, stage="Q-REPORT",
+            req_rep = BR.stage_brief(qid=qid, stage="Q-REPORT", mode=mode,
                                      upstream={"plan": (r1 or {}).get("response") or {},
                                                "exec": (records.get("Q-EXEC") or {}).get("response") or {}})
             d3 = qroot / "q-report" / f"a1-{uuid.uuid4().hex[:6]}"
@@ -210,19 +210,38 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
         design_ok, design_detail = _design_feasible(plan_rec.get("response") or {})
     else:
         design_ok, design_detail = True, "plan_not_evaluated"
+    # 升档轮：目标达成口径（R2 测量口径，题面目标须达成，非仅诚实报告）
+    if mode == "upgrade":
+        from scripts.track.s2b2 import upgrade_specs as UG
+        reported: dict = {}
+        m = (records.get("Q-REPORT") or {}).get("response", {}).get("measurements")
+        if isinstance(m, dict):
+            reported.update(m)
+        for er in exec_records:
+            for run in ((er.get("response") or {}).get("runs") or []):
+                mm = run.get("measurements")
+                if isinstance(mm, dict):
+                    for kk, vv in mm.items():
+                        reported.setdefault(kk, vv)
+        goal_ok, goal_problems, goal_detail = UG.goal_achieved(qid, reported)
+    else:
+        goal_ok, goal_problems, goal_detail = True, [], {}
     first_pass = (full and not schema_problems and not answer_problems
-                  and stage_rc_ok and exec_ok and design_ok)
+                  and stage_rc_ok and exec_ok and design_ok and goal_ok)
     return {
         "schema": "simpraxis.rsi_s2b2.calibration_result.v1",
         "qid": qid, "slug": spec.slug, "verification": spec.verification,
+        "mode": mode,
         "first_pass": first_pass,
         "schema_problems": schema_problems,
         "answer_problems": answer_problems,
         "design_feasible": design_ok, "design_detail": design_detail,
+        "goal_achieved": goal_ok, "goal_problems": goal_problems,
+        "goal_detail": goal_detail,
         "rcs": {s: (records.get(s) or {}).get("rc") for s in records},
         "exec_sessions": len(exec_records),
         "failure_class": _classify(records, schema_problems, answer_problems,
-                                   design_ok=design_ok, exec_ok=exec_ok),
+                                   design_ok=design_ok, exec_ok=exec_ok, goal_ok=goal_ok),
     }
 
 
@@ -290,7 +309,8 @@ def _supplier_signal(records: Mapping[str, Any]) -> "str | None":
 
 
 def _classify(records: Mapping[str, Any], schema_problems, answer_problems,
-              *, design_ok: bool = True, exec_ok: bool = True) -> str:
+              *, design_ok: bool = True, exec_ok: bool = True,
+              goal_ok: bool = True) -> str:
     # 供应商类（API 断连/配额）优先：失败会话文本命中 → 排除出难度（仪器/供应商类）
     sup = _supplier_signal(records)
     if sup:
@@ -304,6 +324,8 @@ def _classify(records: Mapping[str, Any], schema_problems, answer_problems,
         return "EXPERIMENT_DESIGN_FLAWED"
     if any(rc not in (0, None) for rc in rcs.values()):
         return "TOOLCHAIN_BUG"
+    if not goal_ok:
+        return "OBJECTIVE_UNMET"      # 升档轮：过程做完但科学目标未达成（actor 类）
     if answer_problems:
         return "CLAIM_UNSUPPORTED"
     if schema_problems:
@@ -326,6 +348,8 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--max-turns", type=int, default=600)
     ap.add_argument("--exec-sessions", type=int, default=3,
                     help="Q-EXEC 最多会话数（墙中断后共享工作区续跑）")
+    ap.add_argument("--mode", default="standard", choices=("standard", "upgrade"),
+                    help="standard=完成口径首轮；upgrade=目标达成口径（升档轮）")
     ap.add_argument("--report", type=Path, default=None)
     args = ap.parse_args(argv)
 
@@ -346,14 +370,14 @@ def main(argv: "list[str] | None" = None) -> int:
             results.append(run_question(qid, dry=not args.live, workroot=workroot,
                                         timeout_s=args.timeout_s, max_turns=args.max_turns,
                                         max_exec_sessions=args.exec_sessions,
-                                        stages=stages))
+                                        mode=args.mode, stages=stages))
         except Exception as e:  # 单题异常不中止整批（长跑无人值守）；记 HARNESS_BUG
             results.append({"schema": "simpraxis.rsi_s2b2.calibration_result.v1",
                             "qid": qid, "first_pass": False,
                             "failure_class": "HARNESS_BUG",
                             "error": f"{type(e).__name__}: {str(e)[:500]}"})
     out = {"schema": "simpraxis.rsi_s2b2.calibration_batch.v1",
-           "live": args.live, "stages": list(stages), "results": results}
+           "live": args.live, "mode": args.mode, "stages": list(stages), "results": results}
     print(json.dumps(out, ensure_ascii=False, indent=2)[:2000])
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

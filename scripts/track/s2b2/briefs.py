@@ -80,10 +80,12 @@ def load_question_text() -> "dict[str, str]":
 
 
 def public_question(qid: str, resource_envelope: Mapping[str, Any] | None = None,
-                    question_text: "dict[str, str] | None" = None) -> "dict[str, Any]":
+                    question_text: "dict[str, str] | None" = None,
+                    mode: str = "standard") -> "dict[str, Any]":
     """构造 actor 可见的题面投影：剥离 host_measure/hidden_variant/kb_reference。
 
-    隐藏键（宿主核验用）绝不进 actor 面——AC-09 投影审计的单真值。
+    mode="upgrade" 时追加升档目标条（题面自取的目标 + 宿主测量协议），供 actor
+    在升档轮按目标达成口径去测/报。隐藏键绝不进 actor 面——AC-09 投影审计单真值。
     """
     if qid not in QS.QUESTION_SPECS:
         raise ValueError(f"未知题目 {qid!r}")
@@ -105,6 +107,20 @@ def public_question(qid: str, resource_envelope: Mapping[str, Any] | None = None
         },
         "resource_envelope": dict(resource_envelope or DEFAULT_RESOURCE_ENVELOPE),
     }
+    if mode == "upgrade":
+        from scripts.track.s2b2 import upgrade_specs as UG
+        us = UG.UPGRADE_SPECS.get(qid)
+        if us is not None:
+            visible["mode"] = "upgrade"
+            visible["goal_achievement"] = {
+                "note": ("升档轮按 R2 测量口径：题面声明的科学目标**须达成**（不只是诚实报告）。"
+                         "宿主只定义测量协议与阈值，目标来自题面本身。"),
+                "goal_quote": us.goal_quote,
+                "measurement_protocol": us.measurement_protocol,
+                "criteria": [{"key": c.key, "op": c.op, "threshold": c.threshold,
+                              "unit": c.unit, "basis": c.basis} for c in us.criteria],
+                "robustness_band": dict(us.robustness_band),
+            }
     return visible
 
 
@@ -187,7 +203,8 @@ def _deliverable_schema(stage: str) -> "dict[str, str]":
 def stage_brief(*, qid: str, stage: str,
                 resource_envelope: Mapping[str, Any] | None = None,
                 question_text: "dict[str, str] | None" = None,
-                upstream: Mapping[str, Any] | None = None) -> "dict[str, Any]":
+                upstream: Mapping[str, Any] | None = None,
+                mode: str = "standard") -> "dict[str, Any]":
     """构造触点 request.json（单真值：题面投影 + 上游交付 + 交付 schema）。
 
     投影严格剥离隐藏键（host_measure/hidden_variant/kb_reference）；调用末段
@@ -198,7 +215,7 @@ def stage_brief(*, qid: str, stage: str,
     brief: "dict[str, Any]" = {
         "schema": SCHEMA,
         "stage": stage,
-        "question": public_question(qid, resource_envelope, question_text),
+        "question": public_question(qid, resource_envelope, question_text, mode),
         "deliverable_schema": _deliverable_schema(stage),
         # 触点级 fresh 会话：上一触点交付件由宿主随 request 送达（阶段间唯一传递物）。
         "upstream": dict(upstream or {}),
