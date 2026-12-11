@@ -270,8 +270,31 @@ def _design_feasible(plan_resp: Mapping[str, Any]) -> "tuple[bool, str]":
     return True, ""
 
 
+_SUPPLIER_STALL_MARKERS = ("connection lost", "server_error", "api error",
+                           "mid-response", "overloaded", "502", "503", "504")
+_SUPPLIER_QUOTA_MARKERS = ("usage limit", "429", "quota", "rate limit")
+
+
+def _supplier_signal(records: Mapping[str, Any]) -> "str | None":
+    """失败会话（rc≠0）文本里是否出现供应商类信号（API 断连/配额）。"""
+    for r in records.values():
+        r = r or {}
+        if r.get("rc") in (0, None):
+            continue
+        low = (r.get("text") or "").lower()
+        if any(m in low for m in _SUPPLIER_QUOTA_MARKERS):
+            return "SUPPLIER_QUOTA"
+        if any(m in low for m in _SUPPLIER_STALL_MARKERS):
+            return "SUPPLIER_STALL"
+    return None
+
+
 def _classify(records: Mapping[str, Any], schema_problems, answer_problems,
               *, design_ok: bool = True, exec_ok: bool = True) -> str:
+    # 供应商类（API 断连/配额）优先：失败会话文本命中 → 排除出难度（仪器/供应商类）
+    sup = _supplier_signal(records)
+    if sup:
+        return sup
     rcs = {s: (records.get(s) or {}).get("rc") for s in records}
     # 单会话触点（Q-PLAN/Q-REPORT）墙 / Q-EXEC 未在 12h 帽内完成 → WALL 类（仪器/预算）
     if any(rc in WALL_RC for rc in rcs.values() if rc is not None):

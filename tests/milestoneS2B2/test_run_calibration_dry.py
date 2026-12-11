@@ -64,3 +64,11 @@ def test_wall_budget_in_public_question():
     vis = BR.public_question("Q10")
     wb = vis["constraints"]["wall_budget"]
     assert wb["total_wall_h"] == 12 and wb["max_sessions"] == 3
+
+
+def test_classify_supplier_excluded():
+    recs = {"Q-PLAN": {"rc": 1, "text": "API Error: Connection lost mid-response. server_error"},
+            "Q-EXEC": {"rc": 0}, "Q-REPORT": {"rc": 0}}
+    assert RC._classify(recs, [], []) == "SUPPLIER_STALL"
+    recs2 = {"Q-PLAN": {"rc": 1, "text": "usage limit reached 429"}, "Q-EXEC": {"rc": 0}}
+    assert RC._classify(recs2, [], []) == "SUPPLIER_QUOTA"
