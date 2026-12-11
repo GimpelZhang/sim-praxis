@@ -387,7 +387,8 @@ def main(argv: "list[str] | None" = None) -> int:
     if args.live and stages == ("Q-PLAN", "Q-EXEC", "Q-REPORT"):
         summary = CAL.summarize_calibration(
             [{"qid": r["qid"], "first_pass": r["first_pass"],
-              "failure_class": r.get("failure_class")} for r in results])
+              "failure_class": r.get("failure_class")} for r in results],
+            upgrade_already_done=(args.mode == "upgrade"))
         print("CALIBRATION SUMMARY:", json.dumps(summary, ensure_ascii=False))
     return 0
 

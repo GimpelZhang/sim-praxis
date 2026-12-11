@@ -26,6 +26,25 @@ SCHEMA = "simpraxis.rsi_s2b2.upgrade_goals.v1"
 _OPS = {">=": lambda a, b: a >= b, "<=": lambda a, b: a <= b,
         ">": lambda a, b: a > b, "<": lambda a, b: a < b, "==": lambda a, b: a == b}
 
+#: 单位 → (下界, 上界)；用于拒绝「单位错报导致的假过」（如 SSIM 报成百分数）。
+_UNIT_RANGE: "dict[str, tuple[float | None, float | None]]" = {
+    "fraction": (0.0, 1.0), "ratio": (0.0, None), "percent": (0.0, 100.0),
+    "ssim": (0.0, 1.0), "mm": (0.0, None), "m": (0.0, None),
+    "index": (0.0, 3.0), "count": (0.0, None),
+}
+
+
+def _valid_unit(unit: str, val: Any) -> bool:
+    """值是否数值且落在该单位合法区间（拒绝 bool/字符串/越界）。"""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    lo, hi = _UNIT_RANGE.get(unit, (None, None))
+    if lo is not None and val < lo:
+        return False
+    if hi is not None and val > hi:
+        return False
+    return True
+
 
 @dataclass(frozen=True)
 class GoalCriterion:
@@ -118,7 +137,7 @@ UPGRADE_SPECS: "dict[str, UpgradeSpec]" = {
         ),
         measurement_protocol=("定义脉冲测试集（工具-物体强脉冲），逐例测是否 NaN/Inf 或起飞、"
                               "最大穿透；报 n_exploded、max_penetration_mm。"),
-        robustness_band={"pulse_overshoot_pen_mm": 3.0,
+        robustness_band={"ood_n_exploded": 0, "pulse_overshoot_pen_mm": 3.0,
                          "note": "脉冲幅度 ×1.25 时穿透 ≤3mm、仍零爆炸（②层）"},
     ),
     "Q11": UpgradeSpec(
@@ -130,7 +149,8 @@ UPGRADE_SPECS: "dict[str, UpgradeSpec]" = {
         ),
         measurement_protocol=("每条论断附可复现命令+指标；宿主按命令复跑，指标在容差内即复现；"
                               "报 claims_reproduced_rate。"),
-        robustness_band={"note": "论断复现不依赖单一 seed（②层：换 seed 仍复现）"},
+        robustness_band={"cross_seed_reproduced_rate_min": 0.8,
+                         "note": "论断复现不依赖单一 seed（②层：换 seed 仍复现 ≥0.8）"},
     ),
 }
 
@@ -162,6 +182,10 @@ def goal_achieved(qid: str, reported: dict) -> "tuple[bool, list[str], dict]":
         if val is None:
             problems.append(f"{qid}.{c.key}: actor 未报告（需按测量协议报）")
             continue
+        if not _valid_unit(c.unit, val):
+            problems.append(f"{qid}.{c.key}: 值 {val!r} 不在单位 {c.unit} 合法区间"
+                            f"（未按协议单位报告，拒绝比较）")
+            continue
         op = _OPS.get(c.op)
         if op is None:
             problems.append(f"{qid}.{c.key}: 非法算子 {c.op}")
@@ -188,8 +212,16 @@ def validate() -> "list[str]":
         for c in spec.criteria:
             if c.op not in _OPS:
                 problems.append(f"{qid}.{c.key}: 非法算子 {c.op}")
+            if c.op != "==" and (isinstance(c.threshold, bool)
+                                 or not isinstance(c.threshold, (int, float))):
+                problems.append(f"{qid}.{c.key}: 比较算子阈值须为数值")
         if not spec.measurement_protocol:
             problems.append(f"{qid}: 缺测量协议")
+        # ② 层：鲁棒带须至少一个具体数值键（否则 ② 层形同虚设、无法判）
+        numeric_band = any(isinstance(v, (int, float)) and not isinstance(v, bool)
+                           for k, v in spec.robustness_band.items() if k != "note")
+        if not numeric_band:
+            problems.append(f"{qid}: robustness_band 无具体数值键（②层需预注册带值）")
     return problems
 
 

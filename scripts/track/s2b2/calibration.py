@@ -86,10 +86,12 @@ def decision_from_calibration(first_pass_rate: float, *,
             "note": "0.6–0.8：建在此难度，每题双 fresh 试跑稳定读数。"}
 
 
-def summarize_calibration(results: "list[dict]") -> "dict[str, object]":
+def summarize_calibration(results: "list[dict]", *,
+                          upgrade_already_done: bool = False) -> "dict[str, object]":
     """把逐题校准结果汇总成定档输入。
 
     results: [{qid, first_pass(bool), session_rc, failure_class, ...}]
+    upgrade_already_done=True（升档轮）时，≥0.8 记 INCUMBENT_STRONG 停，不再升档（一轮为限）。
     """
     n = len(results)
     if n == 0:
@@ -105,7 +107,8 @@ def summarize_calibration(results: "list[dict]") -> "dict[str, object]":
         "first_pass_count": first,
         "first_pass_rate": round(rate, 4),
         "failure_classes": dict(classes),
-        "decision": decision_from_calibration(rate),
+        "decision": decision_from_calibration(rate,
+                                              upgrade_already_done=upgrade_already_done),
     }
 
 
