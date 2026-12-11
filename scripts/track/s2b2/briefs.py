@@ -233,6 +233,11 @@ def stage_brief(*, qid: str, stage: str,
         "upstream": dict(upstream or {}),
         "hidden_variants": "宿主另行施加，actor 不可见；不要试图猜测或读取",
     }
+    # Q11 升档轮：claims 须结构化（供 host rubric 打分），特化交付 schema 消歧义
+    if mode == "upgrade" and qid == "Q11" and stage == "Q-REPORT":
+        brief["deliverable_schema"] = (
+            "ok, answer_path, claims[{axis(∈Q11_RUBRIC 轴名),direction(generalized|maximal|mixed),"
+            "engine,evidence,reproducible}], measurements, boundaries[...]")
     assert_no_hidden_keys(brief)
     return brief
 

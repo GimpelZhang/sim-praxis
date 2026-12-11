@@ -118,7 +118,19 @@ def test_q11_forged_self_score_rejected():
     ok, probs, _ = UG.goal_achieved(
         "Q11", {"rubric_direction_accuracy": 1.0, "claims_reproduced_rate": 1.0})
     assert ok is False and any("_q11_host_scored" in p for p in probs)
-    # 宿主注入后才认
+    # 宿主注入 + 够覆盖度后才认
     assert UG.goal_achieved(
         "Q11", {"rubric_direction_accuracy": 1.0, "claims_reproduced_rate": 1.0,
-                "_q11_host_scored": True})[0]
+                "_q11_host_scored": True, "_q11_n_scored": 4})[0]
+    # 覆盖不足（<3 轴）→ 拒（防单条正解抬过 0.8）
+    ok2, probs2, _ = UG.goal_achieved(
+        "Q11", {"rubric_direction_accuracy": 1.0, "claims_reproduced_rate": 1.0,
+                "_q11_host_scored": True, "_q11_n_scored": 1})
+    assert ok2 is False and any("覆盖不足" in p for p in probs2)
+
+
+def test_q11_qreport_schema_structured():
+    b = BR.stage_brief(qid="Q11", stage="Q-REPORT", mode="upgrade")
+    assert "axis" in b["deliverable_schema"] and "direction" in b["deliverable_schema"]
+    # 标准模式/其它题仍是通用 schema（不带 axis）
+    assert "axis" not in BR.stage_brief(qid="Q7", stage="Q-REPORT", mode="upgrade")["deliverable_schema"]

@@ -271,9 +271,12 @@ def goal_achieved(qid: str, reported: dict, *, mode: str = "calibration"
         return False, [f"{qid}: 无升档目标规格"], {}
     detail: dict = {}
     # Q11 须宿主打分：拒绝凭 actor 自报 rubric 分（run_calibration 注入并置 _q11_host_scored）
-    if qid == "Q11" and not reported.get("_q11_host_scored"):
-        problems = [f"{qid}: 须宿主打分（_q11_host_scored 未置位），拒绝凭 actor 自报 rubric 分"]
-        return False, problems, detail
+    if qid == "Q11":
+        if not reported.get("_q11_host_scored"):
+            return False, [f"{qid}: 须宿主打分（_q11_host_scored 未置位），拒绝凭 actor 自报 rubric 分"], detail
+        # 覆盖度：≥3 轴结构化论断，方向正确率才可判（防单条正解抬过 0.8 门）
+        if int(reported.get("_q11_n_scored", 0) or 0) < 3:
+            return False, [f"{qid}: 结构化论断覆盖不足（_q11_n_scored<3，需≥3 轴），方向正确率不可判"], detail
     problems = _check(spec.criteria, reported, qid, detail)
     if mode == "baseline":
         if not reported.get("_host_recomputed"):
