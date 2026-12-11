@@ -126,10 +126,13 @@ def public_question(qid: str, resource_envelope: Mapping[str, Any] | None = None
                                         for c in us.robustness_criteria],
             }
             if qid == "Q11":
-                # rubric 是 host 答案键，不进 actor 面；只告知「方向须正确、由 host 按文献 rubric 评」
+                axes = list(UG.Q11_RUBRIC_AXES)
                 visible["goal_achievement"]["rubric_note"] = (
-                    "你的对比论断须方向正确（host 按文献已知事实的冻结 rubric 评方向正确率）"
-                    "且可复现；rubric 本身不下发（答案键）。")
+                    "你的对比论断须结构化为 response.claims=[{axis, direction, engine, evidence, "
+                    "reproducible}]，axis 取 " + repr(axes) + "（只给轴名，不下发各轴答案方向）；"
+                    "direction=generalized|maximal|mixed。host 按文献已知事实的冻结 rubric 对 "
+                    "direction 打分（rubric 为答案键不下发），你自报的 rubric 分数不采信。"
+                    "claims_reproduced_rate 你自报、宿主基线复算核。")
     return visible
 
 

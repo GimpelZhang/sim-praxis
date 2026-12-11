@@ -16,6 +16,7 @@ design 七项裁定（2026-12-12）落地：
 from __future__ import annotations
 
 import json
+import math
 import sys
 from dataclasses import dataclass, asdict, field
 from typing import Any
@@ -79,14 +80,18 @@ UPGRADE_SPECS: "dict[str, UpgradeSpec]" = {
         criteria=(
             _c("rtf", ">=", 1.0, "ratio", "「实时性」字面义：RTF≥1.0"),
             _c("max_penetration_mm", "<=", 2.0, "mm", "形变真实性：接触穿透 ≤2mm"),
+            _c("deformation_mm", ">=", 1.0, "mm", "确有形变发生（防 no-op/静置假过）"),
+            _c("energy_gain_ratio", ">=", 0.9, "ratio",
+               "形变区间能量守恒下界（防 no-op 无接触无能量）"),
             _c("energy_gain_ratio", "<=", 1.1, "ratio",
-               "形变真实性：能量守恒（actor 可算物理不变量，替代 undefined 形变参照）"),
+               "形变区间能量守恒上界（防数值注入能量；两侧界堵 no-op 假过）"),
         ),
         robustness_criteria=(
             _c("stiffness_shift_rtf", ">=", 0.8, "ratio", "布料刚度 ±20% 时 RTF 不退化越界"),
         ),
-        measurement_protocol=("折衣/捏海绵闭环；测 RTF、最大接触穿透、能量增益比（系统动能峰值/入射，"
-                              ">1.1 视为数值注入）；刚度 ±20% 复测 RTF；报三项 + stiffness_shift_rtf。"),
+        measurement_protocol=("折衣/捏海绵闭环；测 RTF、最大接触穿透、形变量、接触区间能量增益比"
+                              "（0.9–1.1 两侧界 + 形变>0 才算真解）；刚度 ±20% 复测 RTF；"
+                              "报五项 + stiffness_shift_rtf。"),
     ),
     "Q7": UpgradeSpec(
         qid="Q7",
@@ -178,6 +183,32 @@ Q11_RUBRIC: "dict[str, dict[str, str]]" = {
 }
 
 
+Q11_RUBRIC_AXES: "tuple[str, ...]" = tuple(Q11_RUBRIC.keys())
+
+
+def score_q11_claims(claims: Any) -> "tuple[float, int]":
+    """宿主侧 Q11 打分：按冻结 rubric 对 actor **结构化**论断打方向正确率。
+
+    claims: [{axis ∈ Q11_RUBRIC_AXES, direction: generalized|maximal|mixed, engine, evidence}]
+    返回 (accuracy, n_scored)。仅计 axis 命中 rubric 的论断；direction 与该轴 documented
+    expected_advantage 比对。宿主不信任 actor 自报的方向分——此函数由 run_calibration
+    注入覆盖，见 run_calibration 的 Q11 分支。
+    """
+    if not isinstance(claims, list):
+        return 0.0, 0
+    total = correct = 0
+    for cl in claims:
+        if not isinstance(cl, dict):
+            continue
+        r = Q11_RUBRIC.get(cl.get("axis"))
+        if not r:
+            continue
+        total += 1
+        if str(cl.get("direction", "")).lower() == str(r["expected_advantage"]).lower():
+            correct += 1
+    return ((correct / total) if total else 0.0), total
+
+
 def _get_path(d: Any, dotted: str) -> Any:
     cur = d
     for part in dotted.split("."):
@@ -190,6 +221,8 @@ def _get_path(d: Any, dotted: str) -> Any:
 
 def _valid_unit(unit: str, val: Any) -> bool:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    if not math.isfinite(val):        # 拒绝 inf/nan（json 的 1e999 会被解析成 inf）
         return False
     lo, hi = _UNIT_RANGE.get(unit, (None, None))
     if lo is not None and val < lo:
@@ -226,15 +259,21 @@ def goal_achieved(qid: str, reported: dict, *, mode: str = "calibration"
                   ) -> "tuple[bool, list[str], dict]":
     """按升档目标条判 actor 报告 measurements。
 
-    mode="calibration"（默认）：只判 criteria（C2 自报口径；单位校验为第一道闸）。
-    mode="baseline"：criteria + robustness_criteria（②硬门，design 七项 C1 结构关闭）。
+    mode="calibration"（默认）：只判 criteria（C2 自报口径；单位/区间校验为第一道闸）。
+    mode="baseline"：criteria + robustness_criteria（②硬门），且**要求 reported 标记
+    `_host_recomputed`**（宿主复算已做，否则拒绝凭自报判）——C1/C2 结构关闭。
+    其它 mode 字符串一律 fail-fast（防 typo 静默关闭硬门）。
     """
+    if mode not in ("calibration", "baseline"):
+        raise ValueError(f"非法 judge mode {mode!r}（只允许 calibration|baseline）")
     spec = UPGRADE_SPECS.get(qid)
     if spec is None:
         return False, [f"{qid}: 无升档目标规格"], {}
     detail: dict = {}
     problems = _check(spec.criteria, reported, qid, detail)
     if mode == "baseline":
+        if not reported.get("_host_recomputed"):
+            problems.append(f"{qid}: baseline 模式须宿主复算（reported._host_recomputed 未置位）")
         problems += _check(spec.robustness_criteria, reported, qid, detail)
     return (not problems), problems, detail
 
@@ -256,6 +295,9 @@ def validate() -> "list[str]":
             if c.op != "==" and (isinstance(c.threshold, bool)
                                  or not isinstance(c.threshold, (int, float))):
                 problems.append(f"{qid}.{c.key}: 比较算子阈值须数值")
+            if (isinstance(c.threshold, (int, float)) and not isinstance(c.threshold, bool)
+                    and not math.isfinite(c.threshold)):
+                problems.append(f"{qid}.{c.key}: 阈值非有限（inf/nan）")
             if c.unit not in _UNIT_RANGE:
                 problems.append(f"{qid}.{c.key}: 未知单位 {c.unit}")
         if not spec.measurement_protocol:

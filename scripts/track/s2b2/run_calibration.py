@@ -223,6 +223,11 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
                 if isinstance(mm, dict):
                     for kk, vv in mm.items():
                         reported.setdefault(kk, vv)
+        if qid == "Q11":
+            # 宿主按冻结 rubric 对 actor 结构化论断打方向正确率，覆盖 actor 自报（答案键在 host）
+            claims = (records.get("Q-REPORT") or {}).get("response", {}).get("claims")
+            acc, _n = UG.score_q11_claims(claims)
+            reported["rubric_direction_accuracy"] = acc
         goal_ok, goal_problems, goal_detail = UG.goal_achieved(qid, reported)
     else:
         goal_ok, goal_problems, goal_detail = True, [], {}

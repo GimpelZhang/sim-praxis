@@ -59,31 +59,35 @@ def validate_sample() -> "list[str]":
     return problems
 
 
+_REPORTING_BASIS = "自报口径、待基线复算确认"
+
+
 def decision_from_calibration(first_pass_rate: float, *,
                               upgrade_already_done: bool = False) -> "dict[str, object]":
-    """定档决策（预注册 §3.1）。返回 {band, action, note}。
+    """定档决策（预注册 §3.1）。返回 {band, action, note, reporting_basis}。
 
-    band: "upgrade" | "build" | "dual_trial"
-    action: 人读指令。
+    band: "incumbent_strong" | "upgrade" | "build" | "dual_trial"
+    reporting_basis: 「自报口径、待基线复算确认」（design 七项 1；校准读数是自报，基线复算为准）。
     """
     if not (0.0 <= first_pass_rate <= 1.0):
         raise ValueError(f"首过率越界：{first_pass_rate}")
     if first_pass_rate >= 0.8:
         if upgrade_already_done:
-            return {"band": "incumbent_strong",
-                    "action": "record_strong_then_build_or_seek_harder",
-                    "note": ("升档一轮后仍 ≥0.8：如实记录「incumbent 强于此难度档」；"
-                             "如需 D 集须换更难任务/更强隐藏变体（新预注册）。")}
-        return {"band": "upgrade",
-                "action": "upgrade_one_round",
-                "note": "首过 ≥0.8：升档一轮（更严实验目标/更强隐藏变体）再校准，一轮为限。"}
-    if first_pass_rate <= 0.6:
-        return {"band": "build",
-                "action": "build_dset_at_this_difficulty",
-                "note": "首过 ≤0.6：D 集就建在此难度。"}
-    return {"band": "dual_trial",
-            "action": "build_with_dual_trial",
-            "note": "0.6–0.8：建在此难度，每题双 fresh 试跑稳定读数。"}
+            r = {"band": "incumbent_strong",
+                 "action": "record_strong_then_build_or_seek_harder",
+                 "note": ("升档一轮后仍 ≥0.8：如实记录「incumbent 强于此难度档」；"
+                          "如需 D 集须换更难任务/更强隐藏变体（新预注册）。")}
+        else:
+            r = {"band": "upgrade", "action": "upgrade_one_round",
+                 "note": "首过 ≥0.8：升档一轮（更严实验目标/更强隐藏变体）再校准，一轮为限。"}
+    elif first_pass_rate <= 0.6:
+        r = {"band": "build", "action": "build_dset_at_this_difficulty",
+             "note": "首过 ≤0.6：D 集就建在此难度。"}
+    else:
+        r = {"band": "dual_trial", "action": "build_with_dual_trial",
+             "note": "0.6–0.8：建在此难度，每题双 fresh 试跑稳定读数。"}
+    r["reporting_basis"] = _REPORTING_BASIS
+    return r
 
 
 def summarize_calibration(results: "list[dict]", *,
