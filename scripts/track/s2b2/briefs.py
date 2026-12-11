@@ -113,14 +113,23 @@ def public_question(qid: str, resource_envelope: Mapping[str, Any] | None = None
         if us is not None:
             visible["mode"] = "upgrade"
             visible["goal_achievement"] = {
-                "note": ("升档轮按 R2 测量口径：题面声明的科学目标**须达成**（不只是诚实报告）。"
-                         "宿主只定义测量协议与阈值，目标来自题面本身。"),
+                "note": ("升档轮按 R2 测量口径：题面声明的科学目标须达成（不只是诚实报告）。"
+                         "目标来自题面本身、宿主只定测量协议。**校准轮按你报告的读数判主目标**"
+                         "（自报口径，待基线复算确认）；鲁棒条一并测量报告，作为基线硬门。"),
                 "goal_quote": us.goal_quote,
+                "boundary": us.boundary,
                 "measurement_protocol": us.measurement_protocol,
                 "criteria": [{"key": c.key, "op": c.op, "threshold": c.threshold,
                               "unit": c.unit, "basis": c.basis} for c in us.criteria],
-                "robustness_band": dict(us.robustness_band),
+                "robustness_criteria": [{"key": c.key, "op": c.op, "threshold": c.threshold,
+                                         "unit": c.unit, "basis": c.basis}
+                                        for c in us.robustness_criteria],
             }
+            if qid == "Q11":
+                # rubric 是 host 答案键，不进 actor 面；只告知「方向须正确、由 host 按文献 rubric 评」
+                visible["goal_achievement"]["rubric_note"] = (
+                    "你的对比论断须方向正确（host 按文献已知事实的冻结 rubric 评方向正确率）"
+                    "且可复现；rubric 本身不下发（答案键）。")
     return visible
 
 

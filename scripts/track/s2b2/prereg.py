@@ -58,25 +58,35 @@ def build() -> dict:
         "wall_budget": {"total_wall_h": 12, "per_session_h": 4, "max_sessions": 3},
         "decision_rule": {
             "source": "plan §3.1（预注册写死）",
-            "bands": {"first_pass_rate>=0.8": "upgrade_one_round（一轮为限；仍全过→INCUMBENT_STRONG 停）",
+            "bands": {"first_pass_rate>=0.8": "INCUMBENT_STRONG（升档轮一轮为限，停；不再升档）",
                       "first_pass_rate<=0.6": "build_dset_at_this_difficulty",
                       "0.6<rate<0.8": "build_with_dual_trial"},
+            "判定口径标注": "自报口径、待基线复算确认（design 七项 1）；自报与基线复算实质矛盾时以复算为准并升级报 design",
+        },
+        "judge_mode": {
+            "calibration": "只判 criteria（自报口径；单位/区间校验为第一道闸）",
+            "baseline": "criteria + robustness_criteria 硬门（②层；design 七项 2 结构关闭 C1）",
         },
         "volume_dual_sentence": {
             "measurement": "升档轮目标达成=R2 测量口径：题面声明的科学目标须达成，"
                            "宿主只定义测量协议与阈值（目标从题面自取，不由宿主发明）",
             "product": "不改用户已批的 Track 2 产品完成口径：答案文档仍按「实证+如实边界」产出",
+            "self_report": "校准轮按 actor 自报读数判主目标，基线复算为准（design 七项 1）",
         },
         "verification_freeze": QS.verification_freeze(),
         "efficiency_freeze": QS.efficiency_freeze(),
         "upgrade_goals": {q: {
             "goal_quote": UG.UPGRADE_SPECS[q].goal_quote,
+            "boundary": UG.UPGRADE_SPECS[q].boundary,
             "criteria": [{"key": c.key, "op": c.op, "threshold": c.threshold,
                           "unit": c.unit, "basis": c.basis}
                          for c in UG.UPGRADE_SPECS[q].criteria],
+            "robustness_criteria": [{"key": c.key, "op": c.op, "threshold": c.threshold,
+                                     "unit": c.unit, "basis": c.basis}
+                                    for c in UG.UPGRADE_SPECS[q].robustness_criteria],
             "measurement_protocol": UG.UPGRADE_SPECS[q].measurement_protocol,
-            "robustness_band": UG.UPGRADE_SPECS[q].robustness_band,
         } for q in qids if q in UG.UPGRADE_SPECS},
+        "q11_rubric": UG.Q11_RUBRIC,
         "validation_problems": problems,
     }
     doc["sha256"] = hashlib.sha256(
