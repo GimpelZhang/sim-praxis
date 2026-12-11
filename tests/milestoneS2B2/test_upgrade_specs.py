@@ -111,3 +111,14 @@ def test_decision_carries_reporting_basis():
         assert d["reporting_basis"] == "自报口径、待基线复算确认"
     s = CAL.summarize_calibration([{"qid": "Q10", "first_pass": True, "failure_class": None}])
     assert s["decision"]["reporting_basis"] == "自报口径、待基线复算确认"
+
+
+def test_q11_forged_self_score_rejected():
+    # actor 在 measurements 里伪造 rubric_direction_accuracy，但无 _q11_host_scored → 拒
+    ok, probs, _ = UG.goal_achieved(
+        "Q11", {"rubric_direction_accuracy": 1.0, "claims_reproduced_rate": 1.0})
+    assert ok is False and any("_q11_host_scored" in p for p in probs)
+    # 宿主注入后才认
+    assert UG.goal_achieved(
+        "Q11", {"rubric_direction_accuracy": 1.0, "claims_reproduced_rate": 1.0,
+                "_q11_host_scored": True})[0]

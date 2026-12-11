@@ -228,6 +228,7 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
             claims = (records.get("Q-REPORT") or {}).get("response", {}).get("claims")
             acc, _n = UG.score_q11_claims(claims)
             reported["rubric_direction_accuracy"] = acc
+            reported["_q11_host_scored"] = True
         goal_ok, goal_problems, goal_detail = UG.goal_achieved(qid, reported)
     else:
         goal_ok, goal_problems, goal_detail = True, [], {}
