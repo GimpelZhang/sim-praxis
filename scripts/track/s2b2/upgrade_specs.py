@@ -232,13 +232,39 @@ def _valid_unit(unit: str, val: Any) -> bool:
     return True
 
 
+_SCALAR_FIELDS = ("value", "value_median", "value_mean", "mean", "median",
+                  "cost_s", "value_min", "value_max", "value_mean_s")
+
+
+def _scalarize(v: Any) -> Any:
+    """把 actor 常报的富结构 measurement 抽成标量（I2：judge 曾只认标量致假负）。
+
+    dict 里按常见值字段抽取（value/value_median/mean/median/cost_s…）；
+    已是标量直接返回；抽不到返回 None（视为未按协议报标量）。
+    """
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, dict):
+        for f in _SCALAR_FIELDS:
+            x = v.get(f)
+            if isinstance(x, (int, float)) and not isinstance(x, bool):
+                return x
+    return None
+
+
 def _check(criteria, reported: dict, qid: str, detail: dict) -> "list[str]":
     problems: "list[str]" = []
     for c in criteria:
-        val = _get_path(reported, c.key)
-        detail[c.key] = val
-        if val is None:
+        raw = _get_path(reported, c.key)
+        detail[c.key] = raw
+        if raw is None:
             problems.append(f"{qid}.{c.key}: actor 未报告（需按测量协议报）")
+            continue
+        val = _scalarize(raw)
+        if val is None:
+            problems.append(f"{qid}.{c.key}: 报告为富结构但抽不到标量（需报 goal_metrics 标量值）")
             continue
         if not _valid_unit(c.unit, val):
             problems.append(f"{qid}.{c.key}: 值 {val!r} 不在单位 {c.unit} 合法区间（拒绝比较）")

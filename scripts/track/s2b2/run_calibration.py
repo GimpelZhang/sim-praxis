@@ -217,6 +217,9 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
         m = (records.get("Q-REPORT") or {}).get("response", {}).get("measurements")
         if isinstance(m, dict):
             reported.update(m)
+            gm = m.get("goal_metrics")   # actor 按 report_flat_required 报的扁平标量
+            if isinstance(gm, dict):
+                reported.update(gm)
         for er in exec_records:
             for run in ((er.get("response") or {}).get("runs") or []):
                 mm = run.get("measurements")

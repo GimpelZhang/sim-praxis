@@ -124,6 +124,13 @@ def public_question(qid: str, resource_envelope: Mapping[str, Any] | None = None
                 "robustness_criteria": [{"key": c.key, "op": c.op, "threshold": c.threshold,
                                          "unit": c.unit, "basis": c.basis}
                                         for c in us.robustness_criteria],
+                # I2（judge/格式）：要求把目标条映射成扁平标量，避免富结构致假负
+                "report_flat_required": {
+                    c.key: {"unit": c.unit, "op": c.op, "threshold": c.threshold}
+                    for c in us.criteria},
+                "report_flat_note": ("请在 response.measurements.goal_metrics 里为下列每个键报"
+                                     "**标量**数值（对应单位），不要只放富结构对象；"
+                                     "宿主按此判目标达成。"),
             }
             if qid == "Q11":
                 axes = list(UG.Q11_RUBRIC_AXES)
