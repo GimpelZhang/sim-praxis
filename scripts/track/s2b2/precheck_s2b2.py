@@ -110,12 +110,31 @@ def gate_load(qid: str) -> "list[str]":
     return p
 
 
+def gate_acceptance_baseline(qid: str) -> "list[str]":
+    """baseline 模式 dry-run：须 _host_recomputed + robustness 硬门；缺标记应拒。"""
+    p = []
+    us = UG.UPGRADE_SPECS[qid]
+    r = {c.key: _pass_value(c) for c in us.criteria}
+    r.update({c.key: _pass_value(c) for c in us.robustness_criteria})
+    r["_host_recomputed"] = True
+    if qid == "Q11":
+        r["_q11_host_scored"] = True
+        r["_q11_n_scored"] = 3
+    if not UG.goal_achieved(qid, dict(r), mode="baseline")[0]:
+        p.append(f"{qid}: baseline 正控未过（含 _host_recomputed+robustness 应 True）")
+    r2 = {k: v for k, v in r.items() if k != "_host_recomputed"}
+    if UG.goal_achieved(qid, r2, mode="baseline")[0]:
+        p.append(f"{qid}: baseline 缺 _host_recomputed 仍过（复算守卫失效）")
+    return p
+
+
 def precheck() -> dict:
     gates = {}
     for qid in CAL.CALIBRATION_SAMPLE:
         gates[qid] = {
             "state_criteria": gate_state_criteria(qid),
             "acceptance": gate_acceptance(qid),
+            "acceptance_baseline": gate_acceptance_baseline(qid),
             "answerability": gate_answerability(qid),
             "load": gate_load(qid),
         }

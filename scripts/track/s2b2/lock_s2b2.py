@@ -33,12 +33,18 @@ def _git(*a) -> str:
 
 
 def _rules_bundle() -> dict:
-    return {"verification_freeze": QS.verification_freeze(),
-            "efficiency_freeze": QS.efficiency_freeze(),
-            "upgrade_goals": {q: {"criteria": [c.key for c in s.criteria],
-                                  "robustness": [c.key for c in s.robustness_criteria]}
-                              for q, s in UG.UPGRADE_SPECS.items()},
-            "q11_rubric": UG.Q11_RUBRIC}
+    # F1：目标条**含 op/threshold/unit** 冻结（只存 key 名会被改阈值绕过 verify）；
+    # F4：verification_freeze 去掉 hidden_variant（答案键不入可读 lock；带值仅封存件+sha）。
+    vf = {q: {k: v for k, v in d.items() if k != "hidden_variant"}
+          for q, d in QS.verification_freeze().items()}
+
+    def _crit(cs):
+        return [{"key": c.key, "op": c.op, "threshold": c.threshold, "unit": c.unit}
+                for c in cs]
+    ug = {q: {"criteria": _crit(s.criteria), "robustness": _crit(s.robustness_criteria)}
+          for q, s in UG.UPGRADE_SPECS.items()}
+    return {"verification_freeze": vf, "efficiency_freeze": QS.efficiency_freeze(),
+            "upgrade_goals": ug, "q11_rubric": UG.Q11_RUBRIC}
 
 
 def build(*, ready_for_paid: bool = False) -> dict:
@@ -102,6 +108,10 @@ def main(argv: "list[str] | None" = None) -> int:
         doc = build(ready_for_paid=args.ready_for_paid)
         out = rsi_s2b2_baseline_prereg_dir() / "lock.json"
         out.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            out.chmod(0o600)   # F4：lock 含 rubric 等宿主键，0600 不可世界读
+        except OSError:
+            pass
         print(f"wrote {out} sha256={doc['sha256'][:16]}… ready_for_paid={doc['ready_for_paid']}")
         return 0
     problems = verify()

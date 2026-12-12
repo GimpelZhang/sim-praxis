@@ -213,19 +213,24 @@ def run_question(qid: str, *, dry: bool = True, workroot: Path,
     # 升档轮：目标达成口径（R2 测量口径，题面目标须达成，非仅诚实报告）
     if mode == "upgrade":
         from scripts.track.s2b2 import upgrade_specs as UG
+
+        def _clean(d):
+            # F3：剥离 actor 可写的 `_` 前缀键（_host_recomputed/_q11_host_scored 只能宿主置）
+            return {k: v for k, v in d.items() if not str(k).startswith("_")}
+
         reported: dict = {}
         m = (records.get("Q-REPORT") or {}).get("response", {}).get("measurements")
         if isinstance(m, dict):
-            reported.update(m)
+            reported.update(_clean(m))
             gm = m.get("goal_metrics")   # actor 按 report_flat_required 报的扁平标量
             if isinstance(gm, dict):
-                for kk, vv in gm.items():
+                for kk, vv in _clean(gm).items():
                     reported.setdefault(kk, vv)   # 不覆盖已测量键（防 shadowing 假过）
         for er in exec_records:
             for run in ((er.get("response") or {}).get("runs") or []):
                 mm = run.get("measurements")
                 if isinstance(mm, dict):
-                    for kk, vv in mm.items():
+                    for kk, vv in _clean(mm).items():
                         reported.setdefault(kk, vv)
         if qid == "Q11":
             # 宿主按冻结 rubric 对 actor 结构化论断打方向正确率，覆盖 actor 自报（答案键在 host）

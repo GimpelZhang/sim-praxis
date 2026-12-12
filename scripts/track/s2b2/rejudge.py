@@ -26,6 +26,10 @@ def _newest(pattern: str) -> "str | None":
     return max(files, key=os.path.getmtime) if files else None
 
 
+def _clean(d: dict) -> dict:
+    return {k: v for k, v in d.items() if not str(k).startswith("_")}
+
+
 def _reported(qid: str, runs_root: Path) -> "tuple[dict, dict]":
     qroot = runs_root / qid
     reported: dict = {}
@@ -35,10 +39,10 @@ def _reported(qid: str, runs_root: Path) -> "tuple[dict, dict]":
         rep = json.load(open(rep_f, encoding="utf-8"))
         m = rep.get("measurements")
         if isinstance(m, dict):
-            reported.update(m)
+            reported.update(_clean(m))
             gm = m.get("goal_metrics")
             if isinstance(gm, dict):
-                for kk, vv in gm.items():
+                for kk, vv in _clean(gm).items():
                     reported.setdefault(kk, vv)
     # Q-EXEC runs
     for exe_f in sorted(glob.glob(str(qroot / "q-exec" / "**" / "response.json"), recursive=True),
@@ -50,7 +54,7 @@ def _reported(qid: str, runs_root: Path) -> "tuple[dict, dict]":
         for run in (exe.get("runs") or []):
             mm = run.get("measurements")
             if isinstance(mm, dict):
-                for k, v in mm.items():
+                for k, v in _clean(mm).items():
                     reported.setdefault(k, v)
     if qid == "Q11":
         acc, n = UG.score_q11_claims(rep.get("claims"))

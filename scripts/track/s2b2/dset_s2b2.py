@@ -24,6 +24,10 @@ from scripts.track.s2b2 import upgrade_specs as UG  # noqa: E402
 SCHEMA = "simpraxis.rsi_s2b2.d_set.v1"
 SCHEMA_H = "simpraxis.s2b2.hidden_variants.v1"
 
+#: 难度核（校准破题）；其余为对照。Q7 待复跑定（I2 受染：precision 未报，Channel A 指出）。
+#: 复跑后若 Q7 过 → CORE 仅 Q1；若仍破 → Q1/Q7。
+CORE_QIDS: "tuple[str, ...]" = ("Q1", "Q7")
+
 
 def _sha_file(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "MISSING"
@@ -45,6 +49,7 @@ def build() -> "dict[str, object]":
         us = UG.UPGRADE_SPECS[qid]
         tasks.append({
             "qid": qid, "slug": s.slug, "verification": s.verification,
+            "role": "core" if qid in CORE_QIDS else "control",
             "goal_quote": us.goal_quote,
             "criteria": [{"key": c.key, "op": c.op, "threshold": c.threshold,
                           "unit": c.unit, "basis": c.basis} for c in us.criteria],
