@@ -95,6 +95,11 @@ def verify(lock_path: Path | None = None) -> "list[str]":
     pc = rsi_s2b2_stage_evidence_dir() / "precheck.json"
     if not (pc.is_file() and json.loads(pc.read_text(encoding="utf-8")).get("ok")):
         p.append("四闸预检未 ok")
+    else:
+        # F9：precheck 须绑定同一 d_set sha（防 stale precheck 对别的 d_set 通过）
+        pcd = json.loads(pc.read_text(encoding="utf-8"))
+        if pcd.get("d_set_sha256") and pcd["d_set_sha256"] != lock.get("d_set_sha256"):
+            p.append("precheck 绑定的 d_set sha 与 lock 不符（stale precheck）")
     return p
 
 

@@ -19,7 +19,8 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
 
 from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
-from orchestrator.common.runtime_paths import rsi_s2b2_stage_evidence_dir  # noqa: E402
+from orchestrator.common.runtime_paths import (  # noqa: E402
+    rsi_s2b2_stage_evidence_dir, rsi_s2b2_baseline_prereg_dir)
 from scripts.track.s2b2 import calibration as CAL  # noqa: E402
 from scripts.track.s2b2 import question_specs as QS  # noqa: E402
 from scripts.track.s2b2 import upgrade_specs as UG  # noqa: E402
@@ -73,13 +74,15 @@ def gate_state_criteria(qid: str) -> "list[str]":
 
 
 def gate_acceptance(qid: str) -> "list[str]":
+    """负控逐条：破**每一条** criteria 都应判负（不只第一条）。"""
     p = []
-    ok_pass = UG.goal_achieved(qid, _reported_pass(qid))[0]
-    if not ok_pass:
+    if not UG.goal_achieved(qid, _reported_pass(qid))[0]:
         p.append(f"{qid}: 正控未过（合成全达标应 True）")
-    ok_fail = UG.goal_achieved(qid, _reported_fail(qid))[0]
-    if ok_fail:
-        p.append(f"{qid}: 负控未拒（合成破一条应 False）")
+    for i, c in enumerate(UG.UPGRADE_SPECS[qid].criteria):
+        r = _reported_pass(qid)
+        r[c.key] = _fail_value(c)
+        if UG.goal_achieved(qid, r)[0]:
+            p.append(f"{qid}: 负控未拒（破 criteria[{i}].{c.key} 应 False）")
     return p
 
 
@@ -125,6 +128,19 @@ def gate_acceptance_baseline(qid: str) -> "list[str]":
     r2 = {k: v for k, v in r.items() if k != "_host_recomputed"}
     if UG.goal_achieved(qid, r2, mode="baseline")[0]:
         p.append(f"{qid}: baseline 缺 _host_recomputed 仍过（复算守卫失效）")
+    # 逐条破鲁棒条 → baseline 应拒（②层硬门真正生效）
+    for c in us.robustness_criteria:
+        r3 = dict(r)
+        r3[c.key] = _fail_value(c)
+        if UG.goal_achieved(qid, r3, mode="baseline")[0]:
+            p.append(f"{qid}: baseline 破鲁棒 {c.key} 仍过（②硬门失效）")
+    if qid == "Q11":  # host 打分/覆盖度守卫
+        r4 = {k: v for k, v in r.items() if k != "_q11_host_scored"}
+        if UG.goal_achieved(qid, r4, mode="baseline")[0]:
+            p.append("Q11: baseline 缺 _q11_host_scored 仍过")
+        r5 = dict(r); r5["_q11_n_scored"] = 1
+        if UG.goal_achieved(qid, r5, mode="baseline")[0]:
+            p.append("Q11: baseline 覆盖度<3 仍过")
     return p
 
 
@@ -139,8 +155,13 @@ def precheck() -> dict:
             "load": gate_load(qid),
         }
     problems = [f"{q}.{g}: {m}" for q, gs in gates.items() for g, ms in gs.items() for m in ms]
+    # F9：把 precheck 绑到 d_set sha（防 stale precheck 对别的 d_set 通过 verify）
+    import hashlib
+    dset = rsi_s2b2_baseline_prereg_dir() / "d_set.json"
+    dsha = hashlib.sha256(dset.read_bytes()).hexdigest() if dset.is_file() else None
     return {"schema": SCHEMA, "created_at_iso": utc_now_iso_z(),
-            "n": len(gates), "gates": gates, "ok": not problems, "problems": problems}
+            "n": len(gates), "gates": gates, "ok": not problems, "problems": problems,
+            "d_set_sha256": dsha}
 
 
 def main(argv: "list[str] | None" = None) -> int:

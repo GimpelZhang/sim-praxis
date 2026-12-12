@@ -72,6 +72,8 @@ def build() -> "dict[str, object]":
         "dual_trial": True,
         "prereg_upgrade_sha256": up_sha,
         "decision_rule": "plan §3.1 + design 2026-12-13（dual_trial；首过<1→HEADROOM 附可达性）",
+        "power_caveat": ("2破4过档：二元配对功效先天不足（≤2 discordant pair，McNemar p≈0.25）；"
+                         "5b 设计必须走率基比较（每题多 trial 成功率）或扩 n，二元配对禁用"),
         "baseline_judge": "goal_achieved(mode='baseline')（criteria+robustness+_host_recomputed）",
         "tasks": tasks,
         "validation_problems": problems,
