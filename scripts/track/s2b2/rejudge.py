@@ -38,7 +38,8 @@ def _reported(qid: str, runs_root: Path) -> "tuple[dict, dict]":
             reported.update(m)
             gm = m.get("goal_metrics")
             if isinstance(gm, dict):
-                reported.update(gm)
+                for kk, vv in gm.items():
+                    reported.setdefault(kk, vv)
     # Q-EXEC runs
     for exe_f in sorted(glob.glob(str(qroot / "q-exec" / "**" / "response.json"), recursive=True),
                         key=os.path.getmtime):

@@ -233,25 +233,34 @@ def _valid_unit(unit: str, val: Any) -> bool:
 
 
 _SCALAR_FIELDS = ("value", "value_median", "value_mean", "mean", "median",
-                  "cost_s", "value_min", "value_max", "value_mean_s")
+                  "cost_s", "value_min", "value_max", "value_mean_s", "min", "max")
 
 
-def _scalarize(v: Any) -> Any:
-    """把 actor 常报的富结构 measurement 抽成标量（I2：judge 曾只认标量致假负）。
+def _scalarize(v: Any, op: str | None = None) -> Any:
+    """把 actor 常报的富结构 measurement 抽成标量（I2；op-aware 取最坏值，防假过）。
 
-    dict 里按常见值字段抽取（value/value_median/mean/median/cost_s…）；
-    已是标量直接返回；抽不到返回 None（视为未按协议报标量）。
+    - 标量直接返回；bool → None。
+    - dict：取所有已知值字段为候选。`<=/<`（上界）取**最大**候选（最坏），
+      `>=/>`（下界）取**最小**候选（最坏）——保证隐藏的越界值不被均值掩盖。
+      `==`/未知 op：仅当候选去重后唯一才返回，否则 None（富结构歧义，要求扁平标量）。
+    - 无候选 → None。
     """
     if isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         return v
-    if isinstance(v, dict):
-        for f in _SCALAR_FIELDS:
-            x = v.get(f)
-            if isinstance(x, (int, float)) and not isinstance(x, bool):
-                return x
-    return None
+    if not isinstance(v, dict):
+        return None
+    cands = [v[f] for f in _SCALAR_FIELDS
+             if isinstance(v.get(f), (int, float)) and not isinstance(v.get(f), bool)]
+    if not cands:
+        return None
+    if op in ("<=", "<"):
+        return max(cands)          # 上界：最坏=最大
+    if op in (">=", ">"):
+        return min(cands)          # 下界：最坏=最小
+    distinct = {round(x, 9) for x in cands}
+    return cands[0] if len(distinct) == 1 else None
 
 
 def _check(criteria, reported: dict, qid: str, detail: dict) -> "list[str]":
@@ -262,9 +271,9 @@ def _check(criteria, reported: dict, qid: str, detail: dict) -> "list[str]":
         if raw is None:
             problems.append(f"{qid}.{c.key}: actor 未报告（需按测量协议报）")
             continue
-        val = _scalarize(raw)
+        val = _scalarize(raw, c.op)
         if val is None:
-            problems.append(f"{qid}.{c.key}: 报告为富结构但抽不到标量（需报 goal_metrics 标量值）")
+            problems.append(f"{qid}.{c.key}: 报告为富结构但抽不到唯一标量（需报扁平标量值）")
             continue
         if not _valid_unit(c.unit, val):
             problems.append(f"{qid}.{c.key}: 值 {val!r} 不在单位 {c.unit} 合法区间（拒绝比较）")

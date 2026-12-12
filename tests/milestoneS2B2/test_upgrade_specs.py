@@ -140,7 +140,10 @@ def test_scalarize_rich_measurement():
     # I2：富结构 measurement 抽标量（value/value_median/mean/median/cost_s）
     assert UG._scalarize({"value_median": 2.33, "p95": 2.9, "pass": True}) == 2.33
     assert UG._scalarize({"value": 1205.0, "n_frames": 3000}) == 1205.0
-    assert UG._scalarize({"mean": 0.966, "min": 0.94}) == 0.966
+    # op=None + 多候选歧义 → None（要求扁平/带 op）
+    assert UG._scalarize({"mean": 0.966, "min": 0.94}) is None
+    assert UG._scalarize({"mean": 0.966, "min": 0.94}, ">=") == 0.94
+    assert UG._scalarize({"mean": 0.966, "min": 0.94}, "<=") == 0.966
     assert UG._scalarize(0.5) == 0.5
     assert UG._scalarize({"foo": 1}) is None       # 抽不到
     assert UG._scalarize(True) is None             # bool 不当标量
@@ -150,3 +153,15 @@ def test_scalarize_rich_measurement():
         "frames_per_hour": {"value": 1205.0},
         "ssim_vs_reference": {"mean": 0.966}})
     assert ok, probs
+
+
+def test_scalarize_op_aware_no_hidden_max():
+    # C1 回归：<= 上界取最大候选，{mean:1.0,max:5.0} 不得被均值掩成 pass
+    assert UG._scalarize({"mean": 1.0, "max": 5.0}, "<=") == 5.0
+    assert not UG.goal_achieved(
+        "Q10", {"n_exploded": 0, "max_penetration_mm": {"mean": 1.0, "max": 5.0}})[0]
+    # >= 下界取最小候选（Q9 ssim {mean:0.966,min:0.937} 仍应过 0.9）
+    assert UG._scalarize({"mean": 0.966, "min": 0.937}, ">=") == 0.937
+    assert UG.goal_achieved("Q9", {
+        "sec_per_frame": 2.33, "frames_per_hour": 1205.0,
+        "ssim_vs_reference": {"mean": 0.966, "min": 0.937}})[0]
