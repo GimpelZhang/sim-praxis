@@ -134,3 +134,19 @@ def test_q11_qreport_schema_structured():
     assert "axis" in b["deliverable_schema"] and "direction" in b["deliverable_schema"]
     # 标准模式/其它题仍是通用 schema（不带 axis）
     assert "axis" not in BR.stage_brief(qid="Q7", stage="Q-REPORT", mode="upgrade")["deliverable_schema"]
+
+
+def test_scalarize_rich_measurement():
+    # I2：富结构 measurement 抽标量（value/value_median/mean/median/cost_s）
+    assert UG._scalarize({"value_median": 2.33, "p95": 2.9, "pass": True}) == 2.33
+    assert UG._scalarize({"value": 1205.0, "n_frames": 3000}) == 1205.0
+    assert UG._scalarize({"mean": 0.966, "min": 0.94}) == 0.966
+    assert UG._scalarize(0.5) == 0.5
+    assert UG._scalarize({"foo": 1}) is None       # 抽不到
+    assert UG._scalarize(True) is None             # bool 不当标量
+    # 富结构经 _check 判过（Q9 假负修复的回归）
+    ok, probs, _ = UG.goal_achieved("Q9", {
+        "sec_per_frame": {"value_median": 2.33},
+        "frames_per_hour": {"value": 1205.0},
+        "ssim_vs_reference": {"mean": 0.966}})
+    assert ok, probs

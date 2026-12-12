@@ -67,6 +67,14 @@ def build() -> dict:
             "calibration": "只判 criteria（自报口径；单位/区间校验为第一道闸）",
             "baseline": "criteria + robustness_criteria 硬门（②层；design 七项 2 结构关闭 C1）",
         },
+        # I2 轻修订（design 2026-12-13 批）：纯抽值修正，零目标条/阈值改动
+        "i2_amendment": {
+            "desc": "I2：judge 抽值修正（_scalarize 从富结构 measurement 抽标量）+ brief 下发"
+                    "扁平键 report_flat_required / measurements.goal_metrics。",
+            "bar_changed": False,
+            "report_flat_keys": {q: [c.key for c in UG.UPGRADE_SPECS[q].criteria]
+                                 for q in qids if q in UG.UPGRADE_SPECS},
+        },
         "volume_dual_sentence": {
             "measurement": "升档轮目标达成=R2 测量口径：题面声明的科学目标须达成，"
                            "宿主只定义测量协议与阈值（目标从题面自取，不由宿主发明）",
