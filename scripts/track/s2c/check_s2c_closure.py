@@ -222,11 +222,22 @@ def check(*, prereg_path: Path, lock_path: Path, sessions_dir: Path,
         cold_text = cold_log.read_text(encoding="utf-8", errors="replace")
         cold_ok = ("passed" in cold_text
                    and " failed" not in cold_text.rsplit("\n", 3)[-3])
+    final_signs_path = closeout_dir / "signs.json"
+    final_signs = (_read(final_signs_path)
+                   if final_signs_path.is_file() else {})
+    final_rows = [s for s in final_signs.get("signs", [])
+                  if s.get("head") == head
+                  and s.get("verdict", "").startswith("APPROVE")]
+    roles = {s.get("role") for s in final_rows}
     sign_heads = {s.get("head") for s in signs.get("signs", [])}
     checks["AC-13"] = {"head": head, "sign_heads": sorted(sign_heads),
+                       "final_roles": sorted(roles),
+                       "final_signs": len(final_rows),
                        "cold_run_ok": cold_ok}
     if head and sign_heads and head not in sign_heads:
-        problems.append("AC-13 signs not bound to final HEAD")
+        problems.append("AC-13 lock signs not bound to final HEAD")
+    if not {"executor", "reviewer", "verifier"} <= roles:
+        problems.append("AC-13 final three-role signs missing/not on HEAD")
     if not cold_ok:
         problems.append("AC-13 cold run log missing/no pass")
 
