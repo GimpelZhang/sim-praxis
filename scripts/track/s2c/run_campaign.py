@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""S2-C 战役驱动：按预注册顺序串行跑 14 个单元（GPU 单任务纪律）。
+
+每单元 = 一个 fresh actor 单会话（墙到无闭环时可续跑，最多 3 会话）。
+驱动可重入：已有终态 ``<unit>_result.json`` 的单元跳过；供应商配额/磁盘不足
+立即停并写状态。长跑必须由 ``watch_campaign.sh`` 包装（工程看门狗）。
+
+输出：
+* ``sessions/<unit_id>/``（工作区）
+* ``sessions/<unit_id>_result.json``（单元结果）
+* ``sessions/<unit_id>_sessions.jsonl``（会话面账，全战役共享）
+* ``sessions/campaign_state.json``（驱动状态）
+"""
+
+from __future__ import annotations
+
+import sys as _sys
+from pathlib import Path as _Path
+_REPO = _Path(__file__).resolve().parents[3]
+if str(_REPO) not in _sys.path:
+    _sys.path.insert(0, str(_REPO))
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Mapping
+
+from orchestrator.common import fsutil
+from orchestrator.common.clock import utc_now_iso_z
+from orchestrator.common.runtime_paths import (
+    rsi_s2c_accum_arms_dir, rsi_s2c_accum_prereg_dir,
+    rsi_s2c_accum_sessions_dir)
+from orchestrator.rsi_bridge.session_ledger import SessionLedger, SessionLedgerError
+
+from scripts.track.s2c import prereg as PR
+from scripts.track.s2c.run_arm_session import UnitRunner
+
+MIN_FREE_BYTES = 5 * 1024 ** 3
+
+
+def _arm_file_for(unit: Mapping[str, Any], arms_dir: Path,
+                  workroot: Path) -> "Path | None":
+    arm = unit["arm"]
+    if arm == "N":
+        return None
+    name = (f"{unit['chain']}_experiment.md" if arm == "P"
+            else f"{unit['chain']}_negative.md")
+    src = arms_dir / name
+    if not src.is_file():
+        raise FileNotFoundError(f"缺经验包：{src}（先跑 make_arms.py）")
+    dst_dir = fsutil.ensure_private_dir(workroot / "_arm", mode=0o755)
+    dst = dst_dir / "experience_pack.md"
+    shutil.copyfile(src, dst)
+    dst.chmod(0o644)
+    return dst
+
+
+def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
+                 units: "list[str] | None" = None, wall_s: int,
+                 max_sessions: int, dry_run: bool = False) -> "dict[str, Any]":
+    prereg = PR.load_prereg(prereg_path)
+    problems = PR.validate_prereg(prereg)
+    if problems:
+        raise ValueError("PREREG_INVALID: " + "; ".join(problems))
+    by_id = {u["unit_id"]: u for u in prereg["units"]}
+    order = [u for u in prereg["run_order"] if not units or u in units]
+    ledger = SessionLedger(sessions_dir / "sessions.jsonl",
+                           hard_cap_sessions=int(prereg["budget"]["session_cap"]))
+    state: "dict[str, Any]" = {
+        "schema": "simpraxis.rsi_s2c.campaign_state.v1",
+        "started_iso": utc_now_iso_z(),
+        "order": order, "completed": [], "stopped": None, "results": {},
+    }
+    if dry_run:
+        state["dry_run"] = True
+        return state
+    for unit_id in order:
+        unit = by_id[unit_id]
+        result_path = sessions_dir / f"{unit_id}_result.json"
+        if result_path.is_file():
+            try:
+                old = json.loads(result_path.read_text(encoding="utf-8"))
+                state["completed"].append(unit_id)
+                state["results"][unit_id] = {"skipped": True,
+                                             "delivered": old.get("delivered")}
+                continue
+            except ValueError:
+                pass
+        free = shutil.disk_usage("/mnt").free
+        if free < MIN_FREE_BYTES:
+            state["stopped"] = f"DISK_LOW:{free}"
+            break
+        workroot = sessions_dir / unit_id
+        if workroot.exists():
+            shutil.rmtree(workroot)   # 只动 simpraxis 自有字面路径；重跑重建
+        workroot.mkdir(parents=True, exist_ok=True)
+        arm_file = _arm_file_for(unit, arms_dir, workroot)
+        runner = UnitRunner(chain=unit["chain"],
+                            chain_spec=prereg["chains"][unit["chain"]],
+                            task=prereg["chains"][unit["chain"]]["task"],
+                            workroot=workroot, ledger=ledger,
+                            arm_file=arm_file, wall_s=wall_s,
+                            max_sessions=max_sessions)
+        print(f"[s2c] {utc_now_iso_z()} start {unit_id} order={unit['order']}",
+              flush=True)
+        try:
+            result = runner.run(unit_id=unit_id, blind_id=unit["blind_id"],
+                                arm=unit["arm"])
+        except SessionLedgerError as exc:
+            state["stopped"] = f"SESSION_CAP:{exc.code}"
+            break
+        state["completed"].append(unit_id)
+        state["results"][unit_id] = {
+            "delivered": result.get("delivered"),
+            "session_count": result.get("session_count"),
+            "e2": (result.get("e2") or {}).get("status"),
+            "supplier_quota": result.get("supplier_quota"),
+        }
+        if result.get("supplier_quota"):
+            state["stopped"] = "SUPPLIER_QUOTA"
+            break
+        fsutil.atomic_write_text(
+            sessions_dir / "campaign_state.json",
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    state["finished_iso"] = utc_now_iso_z()
+    fsutil.atomic_write_text(
+        sessions_dir / "campaign_state.json",
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    return state
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="S2-C 战役驱动（付费 actor 会话）")
+    ap.add_argument("--prereg", default=str(
+        Path(rsi_s2c_accum_prereg_dir()) / "S2C-PREREG.json"))
+    ap.add_argument("--arms-dir", default=str(rsi_s2c_accum_arms_dir()))
+    ap.add_argument("--sessions-dir", default=str(rsi_s2c_accum_sessions_dir()))
+    ap.add_argument("--units", default="", help="逗号分隔的子集（默认全部）")
+    ap.add_argument("--wall-s", type=int, default=14400)
+    ap.add_argument("--max-sessions-per-unit", type=int, default=3)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    state = run_campaign(
+        prereg_path=Path(args.prereg), arms_dir=Path(args.arms_dir),
+        sessions_dir=Path(args.sessions_dir),
+        units=[u.strip() for u in args.units.split(",") if u.strip()] or None,
+        wall_s=args.wall_s, max_sessions=args.max_sessions_per_unit,
+        dry_run=args.dry_run)
+    print(json.dumps(state, ensure_ascii=False, indent=2))
+    return 0 if state.get("stopped") in (None, "") else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

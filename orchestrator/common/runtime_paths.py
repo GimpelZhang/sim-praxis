@@ -3818,3 +3818,112 @@ def assert_rsi_s2b2_roots_isolated() -> None:
         message=(f"RSI-S2-B2 根必须与封存期根及 S0…S2j/R2/S2-B1 族根互异且互不嵌套（解析后）："
                  f"rsi_s2b2={rsi_s2b2_root().resolve(strict=False)} "
                  f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
+
+
+# ---------------------------------------------------------------------------
+# RSI-S2-C（2026-12-13，路线图第二版 R3 经验积累判定；新账 2923）。
+# **锁内适配（计划 §3.0-0.1 vs 现实）**：计划原文要求
+# ``QuotaLedger.rsi_s2c()`` 与根 ``/mnt/artifacts/simpraxis/rsi_s2c``，但该
+# 访问器与根已被 2026-11-26 历史 S2c 战役（账 2912）占用且仍有活账。为避免
+# 改写封存期实体、保持历史账只读，本战役用独立命名 ``rsi_s2c_accum``：
+# 账 2923 / 根 ``$DATA_ROOT/rsi_s2c_accum``；历史 2912 原样封存。
+# 计划语义（阶段 0–3、经验包双臂、R3 判定）不变，仅标识符改名。
+# ---------------------------------------------------------------------------
+_RSI_S2C_ACCUM_ROOT_ENV = "SIMPRAXIS_RSI_S2C_ACCUM_ROOT"
+
+_RSI_S2C_ACCUM_SUBDIRS = frozenset({
+    "quota", "quota/approvals", "quota/gateway_state",
+    "prereg", "arms", "sessions", "evidence", "review", "closeout",
+})
+
+
+def rsi_s2c_accum_root() -> Path:
+    """RSI-S2-C（R3）根：显式 env 优先；否则 ``$DATA_ROOT/rsi_s2c_accum``。"""
+    root = os.environ.get(_RSI_S2C_ACCUM_ROOT_ENV)
+    if root:
+        return Path(root)
+    return Path(DEFAULT_DATA_ROOT) / "rsi_s2c_accum"
+
+
+def _s2c_accum_dir(name: str) -> Path:
+    if name not in _RSI_S2C_ACCUM_SUBDIRS:
+        raise ValueError(f"未知 RSI-S2-C 子目录：{name!r}")
+    return ensure_private_dir(rsi_s2c_accum_root() / name)
+
+
+def rsi_s2c_accum_quota_dir() -> Path:
+    return _s2c_accum_dir("quota")
+
+
+def rsi_s2c_accum_ledger_path() -> Path:
+    return rsi_s2c_accum_quota_dir() / "ledger.jsonl"
+
+
+def rsi_s2c_accum_counters_path() -> Path:
+    return rsi_s2c_accum_quota_dir() / "counters.json"
+
+
+def rsi_s2c_accum_approvals_dir() -> Path:
+    return _s2c_accum_dir("quota/approvals")
+
+
+def rsi_s2c_accum_gateway_state_dir() -> Path:
+    return _s2c_accum_dir("quota/gateway_state")
+
+
+def rsi_s2c_accum_gateway_state_path() -> Path:
+    return rsi_s2c_accum_gateway_state_dir() / "gateway_state.json"
+
+
+def rsi_s2c_accum_prereg_dir() -> Path:
+    return _s2c_accum_dir("prereg")
+
+
+def rsi_s2c_accum_arms_dir() -> Path:
+    return _s2c_accum_dir("arms")
+
+
+def rsi_s2c_accum_sessions_dir() -> Path:
+    return _s2c_accum_dir("sessions")
+
+
+def rsi_s2c_accum_evidence_dir() -> Path:
+    return _s2c_accum_dir("evidence")
+
+
+def rsi_s2c_accum_review_dir() -> Path:
+    return _s2c_accum_dir("review")
+
+
+def rsi_s2c_accum_closeout_dir() -> Path:
+    return _s2c_accum_dir("closeout")
+
+
+def assert_rsi_s2c_accum_roots_isolated() -> None:
+    """RSI-S2-C 根与封存期根、S0…S2j、R2 族、S2-B1/B2 及历史 S2c 根互异且互不嵌套。"""
+    protected = rsi_r1n_protected_write_roots()
+    roots = dict(protected)
+    roots["rsi_r1n"] = rsi_r1n_root()
+    roots["rsi_s0"] = rsi_s0_root()
+    roots["rsi_s1"] = rsi_s1_root()
+    roots["rsi_s2"] = rsi_s2_root()
+    roots["rsi_s2b"] = rsi_s2b_root()
+    roots["rsi_s2c"] = rsi_s2c_root()
+    roots["rsi_s2d"] = rsi_s2d_root()
+    roots["rsi_s2e"] = rsi_s2e_root()
+    roots["rsi_s2f"] = rsi_s2f_root()
+    roots["rsi_s2g"] = rsi_s2g_root()
+    roots["rsi_r2"] = rsi_r2_root()
+    roots["rsi_s2h"] = rsi_s2h_root()
+    roots["rsi_s2i"] = rsi_s2i_root()
+    roots["rsi_s2j"] = rsi_s2j_root()
+    roots["rsi_s2b1"] = rsi_s2b1_root()
+    roots["rsi_s2b2"] = rsi_s2b2_root()
+    _assert_roots_isolated(
+        rsi_s2c_accum_root(),
+        tuple(roots.values()),
+        label=_RSI_S2C_ACCUM_ROOT_ENV,
+        message=("RSI-S2-C 根必须与封存期根及 S0…S2j/R2/S2-B1/B2/历史 S2c 族根"
+                 "互异且互不嵌套（解析后）："
+                 f"rsi_s2c_accum={rsi_s2c_accum_root().resolve(strict=False)} "
+                 f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
