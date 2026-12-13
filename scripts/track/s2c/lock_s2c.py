@@ -210,17 +210,14 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev6",
-        "revision_reason": ("rev6（2026-12-13）：修复评审 rev5 的 HIGH/MEDIUM——"
-                            "① _finalize 未定义 marker_session（付费会话后必崩）；"
-                            "② 遥测旁证改为双边界窗口+iso 窗口（下界防预打印、"
-                            "上界防后补写，10s 容差吸收 5s 轮询）；③ transcript "
-                            "半行 carry-over；④ E1 双通道按 (class,root_cause) 集合"
-                            "比对；⑤ 盲包剥离臂相关字段；⑥ instrument_sha256 扩到"
-                            "kb_pins/s2b 传递依赖/.sh 启动闸，并按 engine_head git "
-                            "blob 校验；⑦ EARLY_GIVEUP 逐单元披露；⑧ actor 会话帽 "
-                            "18（28-10 评审）；⑨ 判词码顺序。rev5 为 E2 定义替换。"
-                            "rev1–rev5 均无会话读过数。"),
+        "version": "rev7",
+        "revision_reason": ("rev7（2026-12-13）：C/D/E rev6 复审 MEDIUM 收口——"
+                            "naive ISO 按 UTC、iso 不可解析→TELEMETRY_INVALID（tool_calls "
+                            "报实际累计）、盲包剥离 session_count/marker_session、"
+                            "有效评审 9 + actor 19 = 28、预算 main 23/reserve 5。"
+                            "rev6 为 rev5 HIGH 修复（_finalize NameError/遥测双界/"
+                            "半行/E1 集合比对/instrument git blob）。"
+                            "rev1–rev6 均无会话读过数。"),
         "plan_path": str(PLAN_PATH),
         "plan_sha256": plan_sha,
         "engine_head": _git_head(),

@@ -129,7 +129,7 @@ ARMS_PER_CHAIN: "dict[str, dict[str, int]]" = {
     "robocasa": {"N": 3, "P": 3},
 }
 
-MAIN_SESSIONS = 22          # 含阶段 0 评审 4 + 阶段 3 评审 4（外部会话面）
+MAIN_SESSIONS = 23          # 14 actor + 阶段 0 评审 7 + 阶段 3 评审 2（外部会话面）
 RESERVE_SESSIONS = 5
 SESSION_CAP = 28            # 计划总帽（含评审）
 #: 评审会话预算（*已交付裁决*的会话）：阶段 0 共 7（A/B/A2/B2 rev4 四份 +
