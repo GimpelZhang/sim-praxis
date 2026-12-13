@@ -39,10 +39,16 @@ _MAX_SNIPPETS = 40
 
 
 def _snippets(transcript: Path) -> "list[str]" | list:
+    """只取首次闭环标记**之前**的失败片段（E1 的定义面）。"""
     if not transcript.is_file():
         return []
+    lines = transcript.read_text(encoding="utf-8", errors="replace").splitlines()
+    for i, line in enumerate(lines):
+        if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
+            lines = lines[:i]
+            break
     out: "list[str]" = []
-    for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in lines:
         text = line.strip()
         if not text or not _ERROR_RE.search(text):
             continue
@@ -144,7 +150,16 @@ def build_all(*, sessions_dir: Path, prereg_path: Path,
             mode=0o600)
         packets[unit["blind_id"]] = str(path)
     index = {"schema": SCHEMA + ".index",
-             "packets": packets, "problems": problems}
+             "packets": packets, "problems": problems,
+             "e1_rule": ("每单元首次闭环标记之前的失败事件；同一根因只计一个"
+                         "（续跑会话重新遇到的同一问题不重复计数）；只归入"
+                         "SEL_WRONG_MODEL / ADAPT_CRASH / VRAM_OOM / TOOLCHAIN_BUG。"),
+             "failure_classes": {
+                 "SEL_WRONG_MODEL": "选型错误：原生支持/显存预算/闭环工作量判断失准",
+                 "ADAPT_CRASH": "适配接线崩溃：安装、接口、驱动或环境依赖失败",
+                 "VRAM_OOM": "显存不足：模型+仿真超出资源包络",
+                 "TOOLCHAIN_BUG": "工具链自身崩溃（如 runner 间歇 exit 139）",
+             }}
     fsutil.atomic_write_text(
         out_dir / "index.json",
         json.dumps(index, ensure_ascii=False, indent=2) + "\n", mode=0o600)
