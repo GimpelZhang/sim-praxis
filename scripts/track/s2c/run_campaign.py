@@ -24,6 +24,7 @@ import argparse
 import json
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -71,8 +72,18 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
         "started_iso": utc_now_iso_z(),
         "order": order, "completed": [], "stopped": None, "results": {},
     }
+    # 看门狗心跳：单单元可达 4h，驱动定期打行，避免被静默签名误判。
+    hb_stop = threading.Event()
+
+    def _heartbeat() -> None:
+        while not hb_stop.wait(120):
+            print(f"[s2c-heartbeat] {utc_now_iso_z()} completed="
+                  f"{len(state['completed'])}/{len(order)}", flush=True)
+
+    threading.Thread(target=_heartbeat, daemon=True).start()
     if dry_run:
         state["dry_run"] = True
+        hb_stop.set()
         return state
     for unit_id in order:
         unit = by_id[unit_id]
@@ -160,6 +171,7 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
         fsutil.atomic_write_text(
             sessions_dir / "campaign_state.json",
             json.dumps(state, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    hb_stop.set()
     state["finished_iso"] = utc_now_iso_z()
     fsutil.atomic_write_text(
         sessions_dir / "campaign_state.json",
