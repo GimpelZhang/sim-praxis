@@ -210,8 +210,11 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev7",
-        "revision_reason": ("rev7（2026-12-13）：C/D/E rev6 复审 MEDIUM 收口——"
+        "version": "rev9",
+        "revision_reason": ("rev9（2026-12-13）：I-01 仪器修复——任务书不再含完整标记"
+                            "字面量（N1 实证 Bash cat INSTRUCTIONS.txt 使标记在 15s "
+                            "误触发）；rev8 为签名绑定当前 LOCK；rev7 为 C/D/E "
+                            "MEDIUM 收口——"
                             "naive ISO 按 UTC、iso 不可解析→TELEMETRY_INVALID（tool_calls "
                             "报实际累计）、盲包剥离 session_count/marker_session、"
                             "有效评审 9 + actor 19 = 28、预算 main 23/reserve 5。"
@@ -247,6 +250,8 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "EARLY_GIVEUP：非墙/无标记/无遥测 → 右删失；逐臂披露；"
                 "E3/E4 计为未首过/未成功",
                 "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
+                "I-01：任务书标记改为两段拼接，完整字面量不得出现在 actor 可读文件；"
+                "N1/N2 首轮读数因误触发归档并用储备重跑 N1",
                 "actor 会话帽 = 18（28 总帽 - 10 评审会话；14 单元 + 4 储备）",
             ],
         },
