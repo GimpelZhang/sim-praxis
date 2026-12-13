@@ -37,6 +37,7 @@ from orchestrator.rsi_bridge.session_ledger import SessionLedger, SessionLedgerE
 
 from scripts.track.s2c import prereg as PR
 from scripts.track.s2c.run_arm_session import UnitRunner
+from orchestrator.track.session_runner import TrackSessionError
 
 MIN_FREE_BYTES = 5 * 1024 ** 3
 
@@ -51,11 +52,7 @@ def _arm_file_for(unit: Mapping[str, Any], arms_dir: Path,
     src = arms_dir / name
     if not src.is_file():
         raise FileNotFoundError(f"缺经验包：{src}（先跑 make_arms.py）")
-    dst_dir = fsutil.ensure_private_dir(workroot / "_arm", mode=0o755)
-    dst = dst_dir / "experience_pack.md"
-    shutil.copyfile(src, dst)
-    dst.chmod(0o644)
-    return dst
+    return src
 
 
 def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
@@ -83,10 +80,14 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
         if result_path.is_file():
             try:
                 old = json.loads(result_path.read_text(encoding="utf-8"))
-                state["completed"].append(unit_id)
-                state["results"][unit_id] = {"skipped": True,
-                                             "delivered": old.get("delivered")}
-                continue
+                if ((old.get("isolation") or {}).get("verdict")
+                        != "INVALID_CONTAMINATED"
+                        and not old.get("supplier_quota")):
+                    state["completed"].append(unit_id)
+                    state["results"][unit_id] = {"skipped": True,
+                                                 "delivered": old.get("delivered")}
+                    continue
+                # 受污染结果不得跳过；走下面的重跑（会在受污染分支留档）。
             except ValueError:
                 pass
         free = shutil.disk_usage("/mnt").free
@@ -113,11 +114,38 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                             max_sessions=max_sessions)
         print(f"[s2c] {utc_now_iso_z()} start {unit_id} order={unit['order']}",
               flush=True)
-        try:
-            result = runner.run(unit_id=unit_id, blind_id=unit["blind_id"],
-                                arm=unit["arm"])
-        except SessionLedgerError as exc:
-            state["stopped"] = f"SESSION_CAP:{exc.code}"
+        retried = False
+        while True:
+            try:
+                result = runner.run(unit_id=unit_id, blind_id=unit["blind_id"],
+                                    arm=unit["arm"])
+            except SessionLedgerError as exc:
+                state["stopped"] = f"SESSION_CAP:{exc.code}"
+                break
+            except TrackSessionError as exc:
+                state["stopped"] = f"LAUNCH_FAILED:{exc.code}"
+                break
+            iso = (result.get("isolation") or {}).get("verdict")
+            if iso == "INVALID_CONTAMINATED" and not retried:
+                # 计划 §3.0-0.6/§4.3：受污染即从储备重跑一次；旧工作区与
+                # 结果留档（不删除），新会话从头开始。
+                ts = utc_now_iso_z().replace(":", "")
+                result_path.rename(sessions_dir /
+                                   f"{unit_id}_result.contaminated_{ts}.json")
+                workroot.rename(sessions_dir / f"{unit_id}.contaminated_{ts}")
+                workroot.mkdir(parents=True, exist_ok=True)
+                arm_file = _arm_file_for(unit, arms_dir, workroot)
+                runner = UnitRunner(chain=unit["chain"],
+                                    chain_spec=prereg["chains"][unit["chain"]],
+                                    task=prereg["chains"][unit["chain"]]["task"],
+                                    workroot=workroot, ledger=ledger,
+                                    arm_file=arm_file, wall_s=wall_s,
+                                    max_sessions=max_sessions)
+                retried = True
+                print(f"[s2c] {unit_id} contaminated -> reserve rerun", flush=True)
+                continue
+            break
+        if state.get("stopped"):
             break
         state["completed"].append(unit_id)
         state["results"][unit_id] = {

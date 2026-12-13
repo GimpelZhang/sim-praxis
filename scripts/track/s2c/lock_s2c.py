@@ -82,6 +82,7 @@ RULES: "dict[str, Any]" = {
         "wall_seconds_per_session": B.SESSION_WALL_S,
         "handoff_lead_seconds": B.HANDOFF_LEAD_S,
         "max_sessions_per_unit": B.MAX_SESSIONS_PER_UNIT,
+        "max_turns_per_session": B.MAX_TURNS_PER_SESSION,
         "rule": ("墙到仍无首次闭环标记 → 同一工作区全新续跑会话读 HANDOFF.md；"
                  "续跑不是修复，不计 E1、不影响 E3；E1/E2 跨该单元全部会话累计；"
                  "续跑先耗储备，储备耗尽仍未完成即停并报 design/用户"),
@@ -145,13 +146,12 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev3",
-        "revision_reason": ("rev3（2026-12-13）：隔离加固——权重缓存改为中性宿主"
-                            "路径 rsi_s2c_accum/weights 的同盘硬链接镜像（容器内仍挂"
-                            "/weights），避免 /proc/mounts 暴露 rsi_s2b1；隔离哨兵"
-                            "移除过宽的 /home/vipuser 通用标记。rev2 为 D-02 修订"
-                            "（HANDOFF 全程维护/deadline_iso/E1 同根因去重/披露项）。"
-                            "rev1、rev2 均无任何会话读过数。"),
+        "version": "rev4",
+        "revision_reason": ("rev4（2026-12-13）：单会话 turns 帽 400→2000。单会话要"
+                            "跑完 SEL→ADAPT→RUN，S2-B1 单触点即用 400；让 14400s 墙钟"
+                            "成为真正约束，轮帽只防失控。rev3 为隔离加固（中性权重"
+                            "硬链接镜像/移除过宽 home 标记）。rev1/rev2/rev3 均无"
+                            "会话读过数。"),
         "plan_path": str(PLAN_PATH),
         "plan_sha256": plan_sha,
         "engine_head": _git_head(),
@@ -176,6 +176,7 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "HANDOFF.md 存在性逐单元披露，只作披露项、不进检验",
                 "隔离加固：权重缓存用 rsi_s2c_accum/weights 中性硬链接镜像；"
                 "隔离哨兵不对 /home/vipuser 做通用命中",
+                "单会话 turns 帽 400→2000（三阶段合并；墙钟 14400s 为真正约束）",
             ],
         },
         "frozen": True,

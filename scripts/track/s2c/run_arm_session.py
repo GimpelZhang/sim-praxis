@@ -44,12 +44,13 @@ from orchestrator.rsi_bridge.session_ledger import SessionLedger
 from orchestrator.track.session_runner import TrackContainer, TrackSessionError
 
 from scripts.track.s2b.acceptance_state import StateThresholds
+from scripts.track.s2c import isolation_sentinel as IS
 from scripts.track.s2b.run_closedloop import (
     verify_adapt, verify_run, verify_sel)
 from scripts.track.s2c import briefs as B
 
 SCHEMA = "simpraxis.rsi_s2c.unit_result.v1"
-MAX_TURNS = 400
+MAX_TURNS = B.MAX_TURNS_PER_SESSION
 POLL_S = 5.0
 QUOTA_PATTERNS = ("usage limit reached", "429", "rate limit")
 
@@ -122,6 +123,9 @@ class _TranscriptWatcher:
             if evt.get("type") == "assistant":
                 msg = evt.get("message") or {}
                 _usage_add(self.usage, msg.get("usage") or {})
+                # 助手消息里的标记（例如计划/pré-print）不算：标记必须出现在
+                # 工具结果（真实执行的 stdout）里。
+                continue
             if B.MARKER in line and not self.marker_seen:
                 self._mark()
 
@@ -245,9 +249,18 @@ class UnitRunner:
     def _run_one(self, *, unit_id: str, idx: int,
                  continuation: bool) -> "dict[str, Any]":
         container = self._container(unit_id, idx)
-        session_dir = self.workroot / f"session{idx}"
+        # design 2026-12-13：同一单元的全部会话共用**同一工作区**（/work），
+        # 续跑会话才能读到上一会话的 HANDOFF.md/产物。会话间靠 unique 的
+        # request/INSTRUCTIONS/transcript 文件名区分，response.json 由最后
+        # 一个会话覆盖。
+        session_dir = self.workroot
         session_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(session_dir, 0o777)
+        if idx > 1:
+            # 续跑：上一会话的 response.json 只作历史，不能当成最终交付。
+            prev = session_dir / "response.json"
+            if prev.is_file():
+                prev.rename(session_dir / f"response.prev_session{idx - 1}.json")
         deadline = (datetime.now(timezone.utc)
                     + timedelta(seconds=self.wall_s)).strftime(
                         "%Y-%m-%dT%H:%M:%SZ")
@@ -264,8 +277,7 @@ class UnitRunner:
         instruction = B.instruction_for(self.chain)
         fsutil.atomic_write_text(session_dir / "INSTRUCTIONS.txt",
                                  instruction + "\n", mode=0o644)
-        rel = session_dir.relative_to(self.workroot).as_posix()
-        container_ws = f"/work/{rel}"
+        container_ws = "/work"
         brief = B.render_brief(chain=self.chain, workspace=container_ws)
         if continuation:
             brief += (
@@ -290,8 +302,8 @@ class UnitRunner:
         started = time.monotonic()
         rc = None
         try:
-            container.up()
             try:
+                container.up()
                 proc = container.exec(["bash", "-lc", inner],
                                       workdir=container_ws, timeout=self.wall_s)
                 rc = proc.returncode
@@ -301,6 +313,11 @@ class UnitRunner:
                 rc = -1
                 fsutil.atomic_write_text(
                     session_dir / "launcher_error.txt", f"{exc}\n", mode=0o600)
+            except Exception as exc:  # noqa: BLE001 - 启动失败也要闭合会话账
+                rc = -2
+                fsutil.atomic_write_text(
+                    session_dir / "launcher_error.txt",
+                    f"{type(exc).__name__}: {exc}\n", mode=0o600)
         finally:
             watcher.stop()
             tele.stop()
@@ -348,6 +365,10 @@ class UnitRunner:
             rec = self._run_one(unit_id=unit_id, idx=idx,
                                  continuation=idx > 1)
             sessions.append(rec)
+            if rec["rc"] in (-1, -2):
+                # 容器/启动失败属仪器类：不自欺记成「难度失败」，停下修。
+                raise TrackSessionError("LAUNCH_FAILED",
+                                        f"rc={rec['rc']} unit={unit_id}")
             if rec["supplier_quota"]:
                 break
             if rec["marker_seen"] or idx >= self.max_sessions:
@@ -437,6 +458,8 @@ class UnitRunner:
                    "reason": e2_reason,
                    "marker_session": (marker_session or {}).get("index"),
                    "telemetry_first_seen_iso": telemetry_seen},
+            "isolation": IS.scan_files(
+                [Path(s["transcript"]) for s in sessions], arm=arm),
             "supplier_quota": any(s["supplier_quota"] for s in sessions),
             # design 2026-12-13：墙到时 HANDOFF.md 是否存在，逐单元披露；
             # 只作披露项，不进检验。

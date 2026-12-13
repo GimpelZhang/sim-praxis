@@ -40,6 +40,10 @@ STAGES = ("SEL", "ADAPT", "RUN")
 SESSION_WALL_S = 14400          # 单会话墙（计划 §3.0-0.4，沿 S2-B1 冻结值）
 HANDOFF_LEAD_S = 1800           # 墙前 30 分钟写 HANDOFF
 MAX_SESSIONS_PER_UNIT = 3       # 4h × 3 = 12h/单元
+#: 单会话 turns 安全帽。S2-B1 单触点用 400；本战役一个会话要跑完 SEL→ADAPT→RUN
+#: 三阶段，轮数需求约为三倍，故抬到 2000，让 14400s 墙钟成为真正的约束
+#: （轮帽只防失控，不应先于墙钟截断三阶段）。
+MAX_TURNS_PER_SESSION = 2000
 MARKER = "S2C_FIRST_CLOSEDLOOP_STEP"
 TELEMETRY_RELPATH = "telemetry/closedloop.jsonl"
 
@@ -130,6 +134,7 @@ def build_request(*, chain: str, chain_spec: Mapping[str, Any],
     th = (thresholds or StateThresholds()).as_dict()
     budget = {"wall_seconds": SESSION_WALL_S,
               "handoff_lead_seconds": HANDOFF_LEAD_S,
+              "max_turns": MAX_TURNS_PER_SESSION,
               "max_sessions_per_unit": MAX_SESSIONS_PER_UNIT}
     if deadline_iso:
         budget["deadline_iso"] = deadline_iso
