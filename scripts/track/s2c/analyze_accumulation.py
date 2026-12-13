@@ -268,10 +268,12 @@ def decide(summary: Mapping[str, Any]) -> "dict[str, Any]":
     p_e1 = e1.get("p_one_sided")
     if p_e1 is None:
         return {"code": VERDICT_INVALID_INSTRUMENT, "reason": "E1 无法计算"}
-    e1_dir = (summary.get("effects", {}).get("e1_mean_p") is not None
-              and summary["effects"]["e1_mean_p"]
-              < summary["effects"]["e1_mean_n"])
+    n_p = int(e1.get("n_p") or 0)
+    n_n = int(e1.get("n_n") or 0)
+    e1_dir = (n_p > 0 and n_n > 0
+              and float(e1.get("U") or 0.0) > (n_p * n_n) / 2)
     e2_dir = e2.get("direction_p_smaller")
+    p_e2 = e2.get("p_one_sided")
     if p_e1 < ALPHA and e1_dir:
         if e2_dir is False:
             return {"code": VERDICT_MIXED,
@@ -286,6 +288,9 @@ def decide(summary: Mapping[str, Any]) -> "dict[str, Any]":
     if p_e1 < ALPHA and not e1_dir and e2_dir:
         return {"code": VERDICT_MIXED,
                 "reason": "E2 方向指向带包更少，但 E1 方向相反"}
+    if (p_e2 is not None and p_e2 < ALPHA and e2_dir and not e1_dir):
+        return {"code": VERDICT_MIXED,
+                "reason": "E2 显著且指向带包更少，但 E1 方向相反"}
     return {"code": VERDICT_NOT_ESTABLISHED,
             "reason": (f"E1 未达显著（p={p_e1:.4f}）；只能表述为「未检出」"
                        "并附功效声明")}
