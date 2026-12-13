@@ -97,7 +97,9 @@ RULES: "dict[str, Any]" = {
     },
     "isolation": {
         "N_arm_forbidden": ["KB 仓库路径", "两份经验包文件名/内容哈希",
-                            "S2-B1 证据目录", "宿主 home"],
+                            "S2-B1 证据目录"],
+        "weights_mount": ("中性宿主路径 rsi_s2c_accum/weights（S2-B1 权重的同盘"
+                          "硬链接镜像）；容器内 /weights"),
         "P_NC_arm_mount": "/opt/experience/experience_pack.md（只读）",
         "hit_action": "INVALID_CONTAMINATED，从储备重跑",
     },
@@ -143,11 +145,13 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev2",
-        "revision_reason": ("rev2（2026-12-13，design 裁决）：D-02 接受——"
-                            "HANDOFF.md 改为全程维护并写明 deadline_iso；"
-                            "E1 同根因去重规则入 LOCK；HANDOFF 存在性仅披露。"
-                            "rev1 无任何会话读过数。"),
+        "version": "rev3",
+        "revision_reason": ("rev3（2026-12-13）：隔离加固——权重缓存改为中性宿主"
+                            "路径 rsi_s2c_accum/weights 的同盘硬链接镜像（容器内仍挂"
+                            "/weights），避免 /proc/mounts 暴露 rsi_s2b1；隔离哨兵"
+                            "移除过宽的 /home/vipuser 通用标记。rev2 为 D-02 修订"
+                            "（HANDOFF 全程维护/deadline_iso/E1 同根因去重/披露项）。"
+                            "rev1、rev2 均无任何会话读过数。"),
         "plan_path": str(PLAN_PATH),
         "plan_sha256": plan_sha,
         "engine_head": _git_head(),
@@ -170,6 +174,8 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "E1 同根因去重：同单元同根因只计一个事件，续跑重复遇到不重复计数",
                 "E2 机器截点 + 遥测旁证；未标记/标记虚假不插补；未标记超限或两臂不等 → INVALID_INSTRUMENT",
                 "HANDOFF.md 存在性逐单元披露，只作披露项、不进检验",
+                "隔离加固：权重缓存用 rsi_s2c_accum/weights 中性硬链接镜像；"
+                "隔离哨兵不对 /home/vipuser 做通用命中",
             ],
         },
         "frozen": True,

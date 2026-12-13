@@ -34,8 +34,11 @@ SCHEMA = "simpraxis.rsi_s2c.prereg.v1"
 SEED = 20261213
 
 #: 模型权重共享缓存（两臂同一目录；容器内挂到中性路径 /weights，避免路径名
-#: 泄漏历史战役标识）。沿用 S2-B1 已缓存权重可省下载，且两臂完全相同。
-WEIGHTS_HOST = "/mnt/artifacts/simpraxis/rsi_s2b1/weights"
+#: 泄漏历史战役标识）。实体是 S2-B1 权重的硬链接镜像（同盘 `cp -al`，不占额外
+#: 空间），挂在**中性宿主路径** rsi_s2c_accum/weights 下——否则容器
+#: /proc/mounts 会暴露 rsi_s2b1 路径，可能被隔离哨兵误判（也避免给 N 臂任何
+#: 历史战役线索）。两臂完全相同。
+WEIGHTS_HOST = str(Path("/mnt/artifacts/simpraxis/rsi_s2c_accum/weights"))
 WEIGHTS_CONTAINER = "/weights"
 
 CHAINS: "dict[str, dict[str, Any]]" = {

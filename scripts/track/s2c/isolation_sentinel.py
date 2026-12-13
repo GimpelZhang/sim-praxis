@@ -29,12 +29,14 @@ KB_REPO_NAME = "embodied-ai-sim-knowledge-base"
 PACK_RELPATHS = ("knowledge/isaaclab_closedloop_vla.md",
                  "knowledge/robocasa_closedloop_vla.md")
 S2B1_EVIDENCE = "/mnt/artifacts/simpraxis/rsi_s2b1/"
-HOST_HOME = "/home/vipuser"
 
 #: 无包臂额外禁止：经验包文件名与其内容哈希（KB 登记值）。
 _PACK_MARKERS = list(PACK_RELPATHS) + list(kb_pins.KNOWLEDGE_ADDITIONS.values())
-#: 所有臂共同禁止：KB 仓库与 S2-B1 证据面、宿主 home 路径。
-_COMMON_MARKERS = [KB_ROOT, KB_REPO_NAME, S2B1_EVIDENCE, HOST_HOME]
+#: 所有臂共同禁止：KB 仓库与 S2-B1 证据面。
+#: 注：不把 `/home/vipuser` 当通用标记——IsaacLab venv 的解释器符号链接需要
+#: 同路径挂载 uv 目录（/home/vipuser/.local/share/uv），容器 /proc/mounts 会
+#: 合法出现该前缀；KB 与 S2-B1 证据面才是隔离红线。
+_COMMON_MARKERS = [KB_ROOT, KB_REPO_NAME, S2B1_EVIDENCE]
 
 INVALID = "INVALID_CONTAMINATED"
 CLEAN = "CLEAN"
