@@ -48,9 +48,9 @@ RULES: "dict[str, Any]" = {
             "why_not_tokens": ("本供应商+CLI 逐消息 usage 恒 0，只有终局 result 有值"
                                "（S2-B1 I-09）；tokens 截点在机制上不可测"),
             "marker": B.MARKER,
-            "marker_location": ("必须出现在 Bash 工具结果（tool_result）里；"
-                                "读 INSTRUCTIONS.txt/经验包读到标记字样不算，"
-                                "助手预打印也不算"),
+            "marker_location": ("必须作为**独占一行**出现在 Bash 工具结果"
+                                "（tool_result）里；文件内容/脚本源码里嵌入的"
+                                "标记子串不算（I-01），助手预打印也不算"),
             "telemetry": B.TELEMETRY_RELPATH,
             "corroboration": ("遥测首次写入与首条 iso 必须落在窗口 [标记命令"
                               "tool_use 观察时刻-10s, 标记结果观察时刻+10s]；"
@@ -210,8 +210,11 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev9",
-        "revision_reason": ("rev9（2026-12-13）：I-01 仪器修复——任务书不再含完整标记"
+        "version": "rev10",
+        "revision_reason": ("rev10（2026-12-13）：I-01 加固——标记检测改为「独占一行"
+                            "严格等于标记」，文件内容/脚本源码嵌入子串一律不算；任务书"
+                            "写明单独一行。rev9 为任务书去字面量——"
+                            "任务书不再含完整标记"
                             "字面量（N1 实证 Bash cat INSTRUCTIONS.txt 使标记在 15s "
                             "误触发）；rev8 为签名绑定当前 LOCK；rev7 为 C/D/E "
                             "MEDIUM 收口——"

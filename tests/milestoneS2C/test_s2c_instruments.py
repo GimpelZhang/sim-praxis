@@ -444,3 +444,42 @@ def test_signs_bind_current_lock_sha(tmp_path):
     assert sha2 != sha1
     assert d2["lock_sha256"] == sha2
     assert d2["signs"][-1]["lock_sha256"] == sha2
+
+
+def test_marker_embedded_in_file_content_not_triggered(tmp_path):
+    """Bash `cat` 文件内容里嵌入标记子串不得触发（I-01 加固）。"""
+    path = tmp_path / "stream.jsonl"
+    events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash"}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1",
+             "content": [{"type": "text", "text":
+                          "规则：打印一行 " + B.MARKER + " 作为标记"}]}]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t2", "name": "Bash"}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t2",
+             "content": [{"type": "text", "text":
+                          "echo " + B.MARKER + "\n"}]}]}},
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    w = RS._TranscriptWatcher(path)
+    w._consume(final=True)
+    assert w.marker_seen is False
+
+
+def test_marker_standalone_line_triggers(tmp_path):
+    path = tmp_path / "stream.jsonl"
+    events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash"}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1",
+             "content": [{"type": "text",
+                          "text": "some step log\n" + B.MARKER + "\n"}]}]}},
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    w = RS._TranscriptWatcher(path)
+    w._consume(final=True)
+    assert w.marker_seen is True

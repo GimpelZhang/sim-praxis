@@ -64,17 +64,26 @@ def bash_result_texts(evt: Mapping[str, Any],
     return out
 
 
+def _has_marker_line(text: str, marker: str) -> bool:
+    """标记必须**独占一行**（strip 后严格等于 marker）。
+
+    防 I-01 一类误触发：文件内容/脚本源码里嵌入的标记子串（例如
+    `cat INSTRUCTIONS.txt` 或 `cat mark.sh` 的输出 `echo S2C_...`）不算。
+    """
+    return any(line.strip() == marker for line in (text or "").splitlines())
+
+
 def bash_marker_tool_id(evt: Mapping[str, Any],
                         tools: Mapping[str, str],
                         marker: str = MARKER) -> "str | None":
-    """若该事件的某个 Bash tool_result 含标记，返回对应 tool_use_id。"""
+    """若该事件的某个 Bash tool_result 有**独占一行**的标记，返回 tool_use_id。"""
     if evt.get("type") != "user":
         return None
     for b in _blocks(evt):
         if b.get("type") != "tool_result":
             continue
         tid = str(b.get("tool_use_id"))
-        if tools.get(tid) == "Bash" and marker in _result_text(b):
+        if tools.get(tid) == "Bash" and _has_marker_line(_result_text(b), marker):
             return tid
     return None
 
