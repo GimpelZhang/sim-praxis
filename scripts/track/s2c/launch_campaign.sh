@@ -20,10 +20,13 @@ lock = json.loads((Path(rsi_s2c_accum_prereg_dir())
                    / "S2C-PREREG-LOCK.json").read_text(encoding="utf-8"))
 if not p.is_file():
     sys.exit("NO_LOCK_SIGNS")
+import hashlib
 doc = json.loads(p.read_text(encoding="utf-8"))
+lock_path = Path(rsi_s2c_accum_prereg_dir()) / "S2C-PREREG-LOCK.json"
+current = hashlib.sha256(lock_path.read_bytes()).hexdigest()
 ok = [s for s in doc.get("signs", [])
       if s.get("verdict", "").startswith("APPROVE")
-      and s.get("lock_sha256") == doc.get("lock_sha256")
+      and s.get("lock_sha256") == current
       and s.get("head") == lock.get("engine_head")]
 if len(ok) < 2:
     sys.exit(f"LOCK_NOT_DOUBLE_SIGNED: {len(ok)}")

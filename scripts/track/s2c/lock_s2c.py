@@ -314,10 +314,13 @@ def append_sign(path: Path, *, channel: str, signer: str, verdict: str,
     if verdict not in ("APPROVE", "APPROVE_WITH_COMMENTS", "REJECT"):
         raise ValueError(f"未知签名结论：{verdict!r}")
     signs_path = Path(path).parent / "signs.json"
+    current = lock_sha(path)
     doc: "dict[str, Any]" = {"schema": "simpraxis.rsi_s2c.signs.v1",
-                             "lock_sha256": lock_sha(path), "signs": []}
+                             "lock_sha256": current, "signs": []}
     if signs_path.is_file():
         doc = json.loads(signs_path.read_text(encoding="utf-8"))
+    # 重要：signs.json 顶层始终绑定**当前** LOCK（重建 LOCK 后不得沿用旧 sha）。
+    doc["lock_sha256"] = current
     doc["signs"].append({"channel": channel, "signer": signer,
                          "verdict": verdict, "comments": list(comments),
                          "head": head, "signed_iso": utc_now_iso_z(),

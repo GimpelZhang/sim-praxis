@@ -423,3 +423,21 @@ def test_finalize_marker_truthy_branch(tmp_path):
     assert res["e2"]["status"] == "observed"
     assert res["e2"]["tool_calls"] == 2
     assert res["e2"]["marker_session"] == 1
+
+
+def test_signs_bind_current_lock_sha(tmp_path):
+    from scripts.track.s2c import lock_s2c as LK
+    lock = tmp_path / "LOCK.json"
+    lock.write_text("{\"v\":1}\n")
+    d1 = LK.append_sign(lock, channel="A", signer="a", verdict="APPROVE",
+                        comments=[], head="h")
+    sha1 = LK.lock_sha(lock)
+    assert d1["lock_sha256"] == sha1
+    # 重建 LOCK 后追加的签名必须绑定新 sha，而不是沿用 signs.json 顶层旧值
+    lock.write_text("{\"v\":2}\n")
+    d2 = LK.append_sign(lock, channel="B", signer="b", verdict="APPROVE",
+                        comments=[], head="h")
+    sha2 = LK.lock_sha(lock)
+    assert sha2 != sha1
+    assert d2["lock_sha256"] == sha2
+    assert d2["signs"][-1]["lock_sha256"] == sha2
