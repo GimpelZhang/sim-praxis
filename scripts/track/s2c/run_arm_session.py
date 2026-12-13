@@ -458,7 +458,7 @@ class UnitRunner:
                    "reason": e2_reason,
                    "marker_session": (marker_session or {}).get("index"),
                    "telemetry_first_seen_iso": telemetry_seen},
-            "isolation": IS.scan_files(
+            "isolation": IS.scan_files_streaming(
                 [Path(s["transcript"]) for s in sessions], arm=arm),
             "supplier_quota": any(s["supplier_quota"] for s in sessions),
             # design 2026-12-13：墙到时 HANDOFF.md 是否存在，逐单元披露；

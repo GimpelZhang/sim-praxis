@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""记录阶段 0 LOCK 双通道评审：写 review/lock_review_<ch>.json + signs.json。
+
+用法（stdin 传评审 JSON）：
+```
+python scripts/track/s2c/record_lock_sign.py --channel A --signer s2c-review-a2 \\
+  --head $(git rev-parse HEAD) < review_a.json
+```
+评审 JSON 形状：{"channel":"A","verdict":"...","findings":[...],"summary":"..."}
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from orchestrator.common import fsutil  # noqa: E402
+from orchestrator.common.runtime_paths import (  # noqa: E402
+    rsi_s2c_accum_prereg_dir, rsi_s2c_accum_review_dir)
+
+from scripts.track.s2c import lock_s2c as LK  # noqa: E402
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="记录 S2-C LOCK 评审签名")
+    ap.add_argument("--channel", required=True, choices=("A", "B"))
+    ap.add_argument("--signer", required=True)
+    ap.add_argument("--head", default="")
+    ap.add_argument("--lock", default=str(
+        Path(rsi_s2c_accum_prereg_dir()) / "S2C-PREREG-LOCK.json"))
+    args = ap.parse_args(argv)
+    doc = json.load(sys.stdin)
+    verdict = doc.get("verdict")
+    if verdict not in ("APPROVE", "APPROVE_WITH_COMMENTS", "REJECT"):
+        raise SystemExit(f"BAD_VERDICT:{verdict}")
+    review_dir = fsutil.ensure_private_dir(Path(rsi_s2c_accum_review_dir()),
+                                           mode=0o700)
+    out = review_dir / f"lock_review_{args.channel}.json"
+    fsutil.atomic_write_text(
+        out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    comments = [f"[{f.get('severity')}] {f.get('item')}"
+                for f in (doc.get("findings") or [])]
+    signs = LK.append_sign(Path(args.lock), channel=args.channel,
+                           signer=args.signer, verdict=verdict,
+                           comments=comments, head=args.head)
+    print(json.dumps({"review": str(out),
+                      "signs": len(signs.get("signs") or []),
+                      "lock_sha256": signs.get("lock_sha256")},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

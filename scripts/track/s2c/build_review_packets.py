@@ -39,35 +39,46 @@ _MAX_SNIPPETS = 40
 
 
 def _snippets(transcript: Path) -> "list[str]" | list:
-    """只取首次闭环标记**之前**的失败片段（E1 的定义面）。"""
+    """只取首次闭环标记**之前**的失败片段（E1 的定义面；流式读，防巨文件）。"""
     if not transcript.is_file():
         return []
-    lines = transcript.read_text(encoding="utf-8", errors="replace").splitlines()
-    for i, line in enumerate(lines):
-        if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
-            lines = lines[:i]
-            break
     out: "list[str]" = []
-    for line in lines:
-        text = line.strip()
-        if not text or not _ERROR_RE.search(text):
-            continue
-        out.append(text[:400])
-        if len(out) >= _MAX_SNIPPETS:
-            break
+    with transcript.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
+                break
+            text = line.strip()
+            if not text or not _ERROR_RE.search(text):
+                continue
+            out.append(text[:400])
+            if len(out) >= _MAX_SNIPPETS:
+                break
     return out
 
 
 def _marker_context(transcript: Path, *, radius: int = 4) -> "list[str]":
-    """标记行前后各 radius 行（供盲评核对标记是否在真实闭环步上）。"""
+    """标记行前后各 radius 行（流式；供盲评核对标记是否在真实闭环步上）。"""
     if not transcript.is_file():
         return []
-    lines = transcript.read_text(encoding="utf-8", errors="replace").splitlines()
-    for i, line in enumerate(lines):
-        if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
-            lo, hi = max(0, i - radius), min(len(lines), i + radius + 1)
-            return [x[:400] for x in lines[lo:hi]]
-    return []
+    from collections import deque
+    before: "deque[str]" = deque(maxlen=radius)
+    after: "list[str]" = []
+    in_ctx = False
+    with transcript.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if in_ctx:
+                after.append(line[:400])
+                if len(after) > radius:
+                    break
+                continue
+            if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
+                in_ctx = True
+                after.append(line[:400])
+            else:
+                before.append(line[:400])
+    if not in_ctx:
+        return []
+    return list(before) + after[:-1] + ([after[-1]] if after else [])
 
 
 def _telemetry_first_line(closedloop_file: str) -> "str | None":

@@ -88,6 +88,42 @@ def scan_files(paths: Iterable[Path], *, arm: str,
             "hits": hits, "scanned": scanned}
 
 
+def scan_files_streaming(paths: Iterable[Path], *, arm: str,
+                         chunk: int = 1 << 20,
+                         max_bytes: int = 4 << 30) -> "dict[str, Any]":
+    """分块扫描（巨 transcript 不整读）；命中即停。用于 runner 收尾。"""
+    marks = marker_set(arm)
+    hits: "list[dict[str, str]]" = []
+    scanned: "list[str]" = []
+    for path in paths:
+        p = Path(path)
+        if not p.is_file():
+            continue
+        scanned.append(str(p))
+        read = 0
+        tail = ""
+        with p.open("rb") as fh:
+            while read < max_bytes:
+                data = fh.read(chunk)
+                if not data:
+                    break
+                read += len(data)
+                text = tail + data.decode("utf-8", errors="replace")
+                for label, marker in marks:
+                    if marker and marker in text:
+                        hits.append({"label": label, "marker": marker,
+                                     "path": str(p)})
+                        break
+                if hits:
+                    break
+                tail = text[-256:]
+        if hits:
+            break
+    return {"schema": SCHEMA, "arm": arm,
+            "verdict": INVALID if hits else CLEAN,
+            "hits": hits, "scanned": scanned}
+
+
 def main(argv: "list[str] | None" = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="S2-C 隔离哨兵")
