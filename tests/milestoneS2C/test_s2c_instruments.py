@@ -76,7 +76,10 @@ def test_request_differs_only_by_mount():
 def test_brief_contains_marker_and_handoff_rules():
     for chain in ("isaaclab", "robocasa"):
         text = B.instruction_for(chain)
-        assert B.MARKER in text
+        # 任务书不得含完整标记字面量（否则 Bash `cat INSTRUCTIONS.txt`
+        # 会让标记在工具结果里提前触发，2026-12-13 I-01）。
+        assert B.MARKER not in text
+        assert "S2C_" in text and "FIRST_CLOSEDLOOP_STEP" in text
         assert B.TELEMETRY_RELPATH in text
         assert "全程维护" in text
         assert "HANDOFF.md" in text
