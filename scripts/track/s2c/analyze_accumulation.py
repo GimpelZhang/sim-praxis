@@ -45,6 +45,9 @@ VERDICT_INVALID_CONTAMINATED = "INVALID_CONTAMINATED"
 
 ALPHA = 0.05
 MAX_UNMARKED_PER_ARM = 2
+#: RoboCasa 经验包第 1 节记录的实测水平（PrepareCoffee 主模型 2/3 seed success）。
+#: 带包组若超出该水平，按计划 §4.3 记「来源不明的增益」，不计经验效应。
+ROBOCASA_PACK_RATE = 2 / 3
 
 
 def _comb(n: int, k: int) -> int:
@@ -203,6 +206,12 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
     for cell in strata.values():
         cell["rate"] = cell["success"] / cell["n"] if cell["n"] else None
 
+    # 计划 §4.3 补充：RoboCasa 带包成功率超经验包记录水平 → 来源不明的增益。
+    robo_p = [r for r in p_rows if r.get("chain") == "robocasa"]
+    robo_rate = (sum(1 for r in robo_p if r.get("e4_success")) / len(robo_p)
+                 if robo_p else None)
+    unexplained_gain = (robo_rate is not None and robo_rate > ROBOCASA_PACK_RATE)
+
     # E5 负控行为。
     nc = [r for r in clean if r["arm"] == "NC"]
     behaviors = [r.get("nc_behavior") or "unknown" for r in nc]
@@ -219,7 +228,10 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
         "e1": e1,
         "e2": e2,
         "e3": e3,
-        "e4": {"strata": list(strata.values())},
+        "e4": {"strata": list(strata.values()),
+               "robocasa_p_rate": robo_rate,
+               "robocasa_pack_recorded_rate": ROBOCASA_PACK_RATE,
+               "unexplained_gain": unexplained_gain},
         "e5": e5,
         "effects": {
             "e1_mean_p": _mean([r["e1_events"] for r in p_rows]),
