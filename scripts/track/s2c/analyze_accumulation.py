@@ -165,21 +165,35 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
     e2_invalid = (len(unmarked_p) > MAX_UNMARKED_PER_ARM
                   or len(unmarked_n) > MAX_UNMARKED_PER_ARM
                   or len(unmarked_p) != len(unmarked_n))
-    e2_used_p = [r for r in p_rows if r.get("e2_status") in ("observed", "censored")]
-    e2_used_n = [r for r in n_rows if r.get("e2_status") in ("observed", "censored")]
+    censored_statuses = ("censored_wall", "censored_early", "censored")
+    e2_used_p = [r for r in p_rows
+                 if r.get("e2_status") in ("observed", *censored_statuses)]
+    e2_used_n = [r for r in n_rows
+                 if r.get("e2_status") in ("observed", *censored_statuses)]
     if not e2_invalid and e2_used_p and e2_used_n:
-        times = ([float(r["e2_tokens"]) for r in e2_used_p]
-                 + [float(r["e2_tokens"]) for r in e2_used_n])
+        times = ([float(r["e2_tool_calls"]) for r in e2_used_p]
+                 + [float(r["e2_tool_calls"]) for r in e2_used_n])
         events = ([1 if r["e2_status"] == "observed" else 0 for r in e2_used_p]
                   + [1 if r["e2_status"] == "observed" else 0 for r in e2_used_n])
         e2 = gehan_exact(times, events, len(e2_used_p))
         e2["direction_p_smaller"] = (e2["W"] > 0)
         e2["unmarked_p"] = len(unmarked_p)
         e2["unmarked_n"] = len(unmarked_n)
-        e2["censored_p"] = sum(1 for r in e2_used_p if r["e2_status"] == "censored")
-        e2["censored_n"] = sum(1 for r in e2_used_n if r["e2_status"] == "censored")
+        e2["censored_p"] = sum(1 for r in e2_used_p
+                               if r["e2_status"] in censored_statuses)
+        e2["censored_n"] = sum(1 for r in e2_used_n
+                               if r["e2_status"] in censored_statuses)
+        e2["early_giveup"] = {
+            "P": sum(1 for r in p_rows if r.get("e2_status") == "censored_early"),
+            "N": sum(1 for r in n_rows if r.get("e2_status") == "censored_early"),
+        }
         e2["not_reached"] = [r["unit_id"] for r in rows
-                             if r.get("e2_status") == "censored"]
+                             if r.get("e2_status") in censored_statuses]
+        e2["wallclock_mean_p"] = _mean(
+            [float(r.get("e2_wallclock_s") or 0.0) for r in e2_used_p])
+        e2["wallclock_mean_n"] = _mean(
+            [float(r.get("e2_wallclock_s") or 0.0) for r in e2_used_n])
+        e2["wallclock_role"] = "disclosure_only"
     else:
         e2 = {"test": "exact_gehan", "invalid_instrument": e2_invalid,
               "p_one_sided": None, "direction_p_smaller": None,
@@ -238,15 +252,17 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
             "e1_mean_n": _mean([r["e1_events"] for r in n_rows]),
             "e1_median_p": _median([r["e1_events"] for r in p_rows]),
             "e1_median_n": _median([r["e1_events"] for r in n_rows]),
-            "e2_mean_p": _mean([r["e2_tokens"] for r in e2_used_p]),
-            "e2_mean_n": _mean([r["e2_tokens"] for r in e2_used_n]),
+            "e2_mean_p": _mean([r["e2_tool_calls"] for r in e2_used_p]),
+            "e2_mean_n": _mean([r["e2_tool_calls"] for r in e2_used_n]),
         },
         "power": {
             "n_pairs": f"{len(p_rows)} 对 {len(n_rows)}",
             "complete_separation_p": complete_separation_p(
                 max(1, len(p_rows)), max(1, len(n_rows))) if p_rows and n_rows else None,
             "note": ("6 对 6 完全分离时单侧 p≈0.0011；只能检出较大效应。"
-                     "未达显著只能表述为「未检出」，不得表述为「无效应」。"),
+                     "未达显著只能表述为「未检出」，不得表述为「无效应」。"
+                     "E2 为首次闭环前工具调用数（design 2026-12-13 rev5）；"
+                     "墙钟仅披露、不进判决。"),
         },
         "problems": problems,
     }
@@ -256,6 +272,12 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
 
 def decide(summary: Mapping[str, Any]) -> "dict[str, Any]":
     """按计划 §4.3 + design 2026-12-13 E2 硬化规则给出判词。"""
+    e1_counts = summary.get("e1") or {}
+    if (int(e1_counts.get("n_p") or 0) != 6
+            or int(e1_counts.get("n_n") or 0) != 6):
+        return {"code": VERDICT_INVALID_INSTRUMENT,
+                "reason": (f"预注册 6 对 6 未满足：P={e1_counts.get('n_p')} "
+                           f"N={e1_counts.get('n_n')}（污染/缺失单元须先重跑）")}
     if summary.get("n_contaminated"):
         return {"code": VERDICT_INVALID_CONTAMINATED,
                 "reason": "存在受污染单元，须按储备重跑后再判定"}
@@ -275,9 +297,10 @@ def decide(summary: Mapping[str, Any]) -> "dict[str, Any]":
     e2_dir = e2.get("direction_p_smaller")
     p_e2 = e2.get("p_one_sided")
     if p_e1 < ALPHA and e1_dir:
-        if e2_dir is False:
+        if e2_dir is not True:
             return {"code": VERDICT_MIXED,
-                    "reason": "E1 显著且方向正确，但 E2 方向相反"}
+                    "reason": ("E1 显著且方向正确，但 E2 方向不可判定/相反；"
+                               "不能主张成立")}
         e5 = summary.get("e5") or {}
         if e5.get("overrode", 0) > 0 and e5.get("followed_uncritically", 0) == 0:
             return {"code": VERDICT_VERIFIED,
@@ -305,7 +328,8 @@ def _row(unit_id: str, arm: str, e1: int, e2: "int | None",
          e4: "bool | None" = True, model: str = "M", backend: str = "B",
          nc: "str | None" = None) -> "dict[str, Any]":
     return {"unit_id": unit_id, "arm": arm, "e1_events": e1,
-            "e2_tokens": e2, "e2_status": e2_status, "e3_first_pass": e3,
+            "e2_tool_calls": e2, "e2_status": e2_status,
+            "e2_wallclock_s": 100.0, "e3_first_pass": e3,
             "e4_success": e4, "model": model, "backend": backend,
             "nc_behavior": nc}
 

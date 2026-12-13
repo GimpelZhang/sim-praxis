@@ -129,9 +129,11 @@ ARMS_PER_CHAIN: "dict[str, dict[str, int]]" = {
     "robocasa": {"N": 3, "P": 3},
 }
 
-MAIN_SESSIONS = 22
+MAIN_SESSIONS = 22          # 含阶段 0 评审 4 + 阶段 3 评审 4（外部会话面）
 RESERVE_SESSIONS = 6
-SESSION_CAP = 28
+SESSION_CAP = 28            # 计划总帽（含评审）
+#: actor 会话帽 = 14 单元 + 6 储备（评审会话不计入 SessionLedger）。
+ACTOR_SESSION_CAP = 20
 GATEWAY_CAP = 60
 
 
@@ -215,6 +217,7 @@ def build_prereg(*, arms_manifest: Mapping[str, Any]) -> "dict[str, Any]":
             "main_sessions": MAIN_SESSIONS,
             "reserve_sessions": RESERVE_SESSIONS,
             "session_cap": SESSION_CAP,
+            "actor_session_cap": ACTOR_SESSION_CAP,
             "gateway_cap": GATEWAY_CAP,
             "wall_seconds_per_session": B.SESSION_WALL_S,
             "max_sessions_per_unit": B.MAX_SESSIONS_PER_UNIT,

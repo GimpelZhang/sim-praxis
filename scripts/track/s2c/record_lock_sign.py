@@ -31,10 +31,17 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--channel", required=True, choices=("A", "B"))
     ap.add_argument("--signer", required=True)
     ap.add_argument("--head", default="")
+    ap.add_argument("--allow-engine-mismatch", action="store_true")
     ap.add_argument("--lock", default=str(
         Path(rsi_s2c_accum_prereg_dir()) / "S2C-PREREG-LOCK.json"))
     args = ap.parse_args(argv)
     doc = json.load(sys.stdin)
+    lock_doc = json.loads(Path(args.lock).read_text(encoding="utf-8"))
+    engine_head = lock_doc.get("engine_head")
+    if (args.head and engine_head and args.head != engine_head
+            and not args.allow_engine_mismatch):
+        raise SystemExit(f"SIGN_HEAD_MISMATCH: sign={args.head} "
+                         f"lock_engine={engine_head}")
     verdict = doc.get("verdict")
     if verdict not in ("APPROVE", "APPROVE_WITH_COMMENTS", "REJECT"):
         raise SystemExit(f"BAD_VERDICT:{verdict}")

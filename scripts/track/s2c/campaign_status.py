@@ -32,7 +32,7 @@ def main() -> int:
         rows.append(
             f"{unit['order']:>2} {unit['unit_id']:<14} {unit['arm']:<3} "
             f"n={r.get('session_count')} del={int(bool(r.get('delivered')))} "
-            f"e2={e2.get('status')} tok={e2.get('tokens')} "
+            f"e2={e2.get('status')} calls={e2.get('tool_calls')} "
             f"iso={(r.get('isolation') or {}).get('verdict')} "
             f"handoff={int(bool(r.get('handoff_present')))} "
             f"quota={int(bool(r.get('supplier_quota')))}")

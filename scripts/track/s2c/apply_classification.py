@@ -52,6 +52,13 @@ def _validate_channel(doc: Mapping[str, Any], name: str) -> "list[str]":
             problems.append(f"{name}:{blind_id}: e1_events invalid")
         if cls.get("e1_events") != len(events):
             problems.append(f"{name}:{blind_id}: e1_events != len(events)")
+        # LOCK rev5 E1 去重：每条事件须给 root_cause，且同单元内唯一。
+        roots = [str(ev.get("root_cause") or "").strip() for ev in events]
+        if any(not r for r in roots):
+            problems.append(f"{name}:{blind_id}: event missing root_cause")
+        if len(set(roots)) != len(roots):
+            problems.append(f"{name}:{blind_id}: duplicate root_cause "
+                            "(same-cause dedup violated)")
     return problems
 
 
@@ -93,7 +100,9 @@ def merge(*, prereg_path: Path, review_dir: Path, sessions_dir: Path) -> "dict[s
             "unit_id": unit["unit_id"], "blind_id": blind,
             "arm": unit["arm"], "chain": unit["chain"],
             "e1_events": e1, "e1_source": source,
-            "e2_tokens": e2.get("tokens"),
+            "e2_tool_calls": e2.get("tool_calls"),
+            "e2_wallclock_s": e2.get("wallclock_s"),
+            "e2_tokens_cost": e2.get("tokens_cost"),
             "e2_status": e2.get("status") or "unmarked",
             "e3_first_pass": bool(res.get("e3_first_pass")),
             "e4_success": bool(res.get("e4_success")),

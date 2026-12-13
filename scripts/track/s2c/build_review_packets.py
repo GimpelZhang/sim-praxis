@@ -28,6 +28,7 @@ from orchestrator.common.runtime_paths import (
     rsi_s2c_accum_prereg_dir, rsi_s2c_accum_review_dir,
     rsi_s2c_accum_sessions_dir)
 
+from scripts.track.s2c import marker_scan as MS
 from scripts.track.s2c import prereg as PR
 
 SCHEMA = "simpraxis.rsi_s2c.review_packet.v1"
@@ -38,47 +39,34 @@ _ERROR_RE = re.compile(
 _MAX_SNIPPETS = 40
 
 
-def _snippets(transcript: Path) -> "list[str]" | list:
-    """只取首次闭环标记**之前**的失败片段（E1 的定义面；流式读，防巨文件）。"""
+ARM_HINTS = ("/opt/experience", "experience_pack", "经验包",
+             "EXPERIENCE_PACK", "S2-B1", "rsi_s2b1")
+
+
+def _redact(text: str) -> str:
+    out = text
+    for hint in ARM_HINTS:
+        out = out.replace(hint, "[REDACTED_ARM_HINT]")
+    return out
+
+
+def _snippets(transcript: Path) -> "list[str] | list":
+    """只取首次真实标记（Bash 结果）之前的失败片段（E1 的定义面）。"""
     if not transcript.is_file():
         return []
     out: "list[str]" = []
-    with transcript.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
-                break
-            text = line.strip()
-            if not text or not _ERROR_RE.search(text):
-                continue
-            out.append(text[:400])
-            if len(out) >= _MAX_SNIPPETS:
-                break
+    for line in MS.pre_marker_lines(transcript):
+        text = line.strip()
+        if not text or not _ERROR_RE.search(text):
+            continue
+        out.append(_redact(text)[:400])
+        if len(out) >= _MAX_SNIPPETS:
+            break
     return out
 
 
 def _marker_context(transcript: Path, *, radius: int = 4) -> "list[str]":
-    """标记行前后各 radius 行（流式；供盲评核对标记是否在真实闭环步上）。"""
-    if not transcript.is_file():
-        return []
-    from collections import deque
-    before: "deque[str]" = deque(maxlen=radius)
-    after: "list[str]" = []
-    in_ctx = False
-    with transcript.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if in_ctx:
-                after.append(line[:400])
-                if len(after) > radius:
-                    break
-                continue
-            if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
-                in_ctx = True
-                after.append(line[:400])
-            else:
-                before.append(line[:400])
-    if not in_ctx:
-        return []
-    return list(before) + after[:-1] + ([after[-1]] if after else [])
+    return [_redact(x) for x in MS.marker_context(transcript, radius=radius)]
 
 
 def _telemetry_first_line(closedloop_file: str) -> "str | None":
@@ -86,7 +74,8 @@ def _telemetry_first_line(closedloop_file: str) -> "str | None":
     if not p.is_file():
         return None
     try:
-        return p.read_text(encoding="utf-8", errors="replace").splitlines()[0][:400]
+        return _redact(p.read_text(encoding="utf-8", errors="replace")
+                       .splitlines()[0])[:400]
     except (OSError, IndexError):
         return None
 
@@ -131,7 +120,8 @@ def build_packet(result: Mapping[str, Any]) -> "dict[str, Any]":
         "marker_context": marker_ctx,
         "telemetry_first_line": telemetry_line,
         "failure_snippets": snippets[:_MAX_SNIPPETS],
-        "response_deliverable": response,
+        "response_deliverable": json.loads(_redact(
+            json.dumps(response, ensure_ascii=False))) if response else {},
     }
 
 
@@ -152,7 +142,8 @@ def build_all(*, sessions_dir: Path, prereg_path: Path,
         # 防泄漏：包内不得出现臂别/unit_id 字样。
         text = json.dumps(packet, ensure_ascii=False)
         for token in (unit_id, "isaaclab-N", "isaaclab-P", "isaaclab-NC",
-                      "robocasa-N", "robocasa-P"):
+                      "robocasa-N", "robocasa-P", "/opt/experience",
+                      "experience_pack", "经验包"):
             if token in text:
                 problems.append(f"{unit_id}: PACKET_LEAK {token}")
         path = out_dir / f"{unit['blind_id']}.json"

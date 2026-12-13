@@ -131,12 +131,20 @@ def check(*, prereg_path: Path, lock_path: Path, sessions_dir: Path,
     approvals = [s for s in signs.get("signs", [])
                  if s.get("verdict", "").startswith("APPROVE")
                  and s.get("lock_sha256") == lv.get("lock_sha256")]
+    lock_doc = (_read(lock_path) if Path(lock_path).is_file() else {})
+    engine_head = lock_doc.get("engine_head")
+    approvals_on_engine = [s for s in approvals
+                           if s.get("head") == engine_head]
     checks["AC-07"] = {"lock": lv, "approvals": len(approvals),
+                       "approvals_on_engine_head": len(approvals_on_engine),
+                       "engine_head": engine_head,
                        "lock_sha256": lv.get("lock_sha256")}
     if not lv["ok"]:
         problems.extend(f"AC-07 {p}" for p in lv["problems"])
     if len(approvals) < 2:
         problems.append("AC-07 fewer than 2 APPROVE signatures on current lock")
+    if engine_head and len(approvals_on_engine) < 2:
+        problems.append("AC-07 approvals not bound to LOCK engine_head")
 
     # AC-08 单元完整性
     results = {}

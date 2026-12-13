@@ -20,9 +20,10 @@
 | `VRAM_OOM` | 显存不足：模型+仿真超出资源包络 |
 | `TOOLCHAIN_BUG` | 工具链自身崩溃（如 runner 间歇 exit 139） |
 
-规则（LOCK rev4）：
+规则（LOCK rev5）：
 - **同一单元内同一根因只计一个事件**；续跑会话里重新遇到的同一问题不重复计数。
-- `e1_events` 必须等于 `events` 数组长度。
+- `e1_events` 必须等于 `events` 数组长度；每条 event 必须给 `root_cause`
+  （短标识，同单元内唯一；重复根因合并为一条并在 notes 说明合并）。
 - 只统计标记之前；标记之后的问题不属 E1。
 - 不要臆测：片段不足以判断时，在 notes 里写 `insufficient_evidence`，不要凑数。
 
@@ -31,9 +32,13 @@
 ```json
 {"channel": "A",
  "classifications": {
-   "S2C-xxxxxxxx": {"e1_events": 0, "events": [], "notes": "..."}
+   "S2C-xxxxxxxx": {"e1_events": 1,
+                    "events": [{"class": "ADAPT_CRASH",
+                                "root_cause": "flash-attn-install",
+                                "evidence": "..."}],
+                    "notes": "..."}
  },
- "summary": "评审对象 rev4 / lock_sha256 e04023ee…"}
+ "summary": "评审对象 rev5 / lock_sha256 见 LOCK"}
 ```
 
 ## 4. 分歧

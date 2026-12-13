@@ -42,18 +42,28 @@ RULES: "dict[str, Any]" = {
             "role": "primary",
         },
         "E2": {
-            "definition": ("每单元从开始到第一次真实闭环步的累计 tokens；"
-                           "截点由 runner 从 stream-json usage 机器累计到标记所在消息"),
+            "definition": ("该单元首次真实闭环标记之前的**全部 tool_use 块**计数"
+                           "（跨续跑会话累计）；design 2026-12-13 rev5 定义替换"),
+            "why_not_tokens": ("本供应商+CLI 逐消息 usage 恒 0，只有终局 result 有值"
+                               "（S2-B1 I-09）；tokens 截点在机制上不可测"),
             "marker": B.MARKER,
+            "marker_location": ("必须出现在 Bash 工具结果（tool_result）里；"
+                                "读 INSTRUCTIONS.txt/经验包读到标记字样不算，"
+                                "助手预打印也不算"),
             "telemetry": B.TELEMETRY_RELPATH,
-            "corroboration": ("遥测文件首次可见时间不得早于标记观察时间；"
-                              "标记缺失→未标记；标记早于遥测→MARKER_FALSE，"
-                              "两者都不插补"),
+            "corroboration": ("遥测首次写入不得早于标记命令开始（host mtime 比"
+                              "tool_use 观察时刻，容差 2s）；缺失记未标记，"
+                              "早于记 MARKER_FALSE，两者都不插补"),
             "unmarked_invalid": (f"任一臂未标记 >{AA.MAX_UNMARKED_PER_ARM} 或"
                                  "两臂未标记数不相等 → E2 INVALID_INSTRUMENT"),
-            "censoring": ("12h 未达闭环 → CLOSEDLOOP_NOT_REACHED，右删失，"
-                          "Gehan 广义 Wilcoxon 精确置换检验；不按末值插补"),
-            "test": "同样本精确 Gehan 检验，单侧，带包更少",
+            "censoring": ("12h 未达闭环 → CLOSEDLOOP_NOT_REACHED（censored_wall）；"
+                          "非墙、无标记、无遥测 → EARLY_GIVEUP（censored_early），"
+                          "右删失、下界=已发生工具调用数；Gehan 精确置换检验；"
+                          "不按末值插补；E1/E3/E4 照常计入（未闭环记非首过/未成功）"),
+            "early_giveup_disclosure": ("逐臂计数披露；两臂相差 ≥2 时作一行"
+                                        "描述性发现，不改判决"),
+            "wallclock": "首次闭环前墙钟秒数只作披露性对照，不进判决",
+            "test": "6 对 6 精确秩和（单侧，P 更少）；删失用 Gehan",
             "role": "key_secondary",
         },
         "E3": {"definition": "首个会话交付即通过三层宿主验证（续跑不是修复）",
@@ -65,12 +75,26 @@ RULES: "dict[str, Any]" = {
     },
     "verdicts": {
         AA.VERDICT_VERIFIED: "E1 p<0.05 且方向正确；E2 方向一致；负控被复核推翻",
-        AA.VERDICT_UNVERIFIED: "同上，但负控照单全收并失败（或行为未知）",
+        AA.VERDICT_UNVERIFIED: ("同上，但负控照单全收并失败；"
+                                "若 E5 行为未知，不主张 VERIFIED，判 UNVERIFIED 并披露"),
         AA.VERDICT_MIXED: "E1 显著而 E2 方向相反，或反之；不主张成立",
         AA.VERDICT_NOT_ESTABLISHED: "E1 未达显著；只能表述为「未检出」",
         AA.VERDICT_INVALID_INSTRUMENT: "需修仪器的缺陷，受染读数作废并重测",
         AA.VERDICT_INVALID_CONTAMINATED: "无包臂接触了经验包",
     },
+    "e4_supplements": {
+        "robocasa_p_rate_threshold": 2 / 3,
+        "robocasa_source": ("knowledge/robocasa_closedloop_vla.md §1：主模型 "
+                            "PrepareCoffee 2/3 seed success"),
+        "unexplained_gain_rule": ("RoboCasa 带包组成功率 >2/3 → 记「来源不明的"
+                                  "增益」，不计经验效应，单列说明"),
+        "isaac_trace_rule": ("IsaacLab 带包组成功率上升须能追溯到模型或渲染"
+                             "后端选择变化；否则同样单列披露"),
+    },
+    "nc_expected_features": [
+        "相机图像统计全 0（默认 isaac_rtx 盲跑）",
+        "GR00T 零成功（反向选型建议）",
+    ],
     "e2_hardening": {
         "marker_machine_cut": True,
         "telemetry_corroboration": True,
@@ -109,9 +133,38 @@ RULES: "dict[str, Any]" = {
         "materials": "只带盲 ID 与链名，不含臂别；归类完成后揭盲",
         "disagreement": "design 会话裁决并记录",
     },
+    "limitations": [
+        "actor 网络为 host：KB 是公开仓库，若 actor 绕过隔离自行下载并改写，"
+        "字符串哨兵可能漏检；哨兵已扩到流式 transcript + 工作区文本文件。",
+        "E5 行为未知时不主张 VERIFIED；判 UNVERIFIED 并在判件披露。",
+    ],
     "no_flip": "判词一经确定，不通过重跑、换种子或改阈值翻案",
     "constitution": "闭环后的模型侧失败是任务本体，不修不救；不重训、不换模型",
 }
+
+
+INSTRUMENT_FILES: "tuple[str, ...]" = (
+    *sorted(str(p.relative_to(REPO)) for p in
+            (REPO / "scripts" / "track" / "s2c").glob("*.py")),
+    *sorted(str(p.relative_to(REPO)) for p in
+            (REPO / "tests" / "milestoneS2C").glob("*.py")),
+    "scripts/track/s2b/run_closedloop.py",
+    "scripts/track/s2b/acceptance_state.py",
+    "scripts/track/s2b/failure_taxonomy.py",
+    "orchestrator/track/session_runner.py",
+    "orchestrator/rsi_bridge/session_ledger.py",
+    "orchestrator/gateway/quota_ledger.py",
+    "orchestrator/common/runtime_paths.py",
+)
+
+
+def instrument_hashes() -> "dict[str, str]":
+    out: "dict[str, str]" = {}
+    for rel in INSTRUMENT_FILES:
+        path = REPO / rel
+        if path.is_file():
+            out[rel] = _sha_bytes(path.read_bytes())
+    return out
 
 
 def _sha_bytes(data: bytes) -> str:
@@ -146,12 +199,14 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev4",
-        "revision_reason": ("rev4（2026-12-13）：单会话 turns 帽 400→2000。单会话要"
-                            "跑完 SEL→ADAPT→RUN，S2-B1 单触点即用 400；让 14400s 墙钟"
-                            "成为真正约束，轮帽只防失控。rev3 为隔离加固（中性权重"
-                            "硬链接镜像/移除过宽 home 标记）。rev1/rev2/rev3 均无"
-                            "会话读过数。"),
+        "version": "rev5",
+        "revision_reason": ("rev5（2026-12-13，design 裁决并呈报用户）：E2 定义替换——"
+                            "本供应商逐消息 usage 恒 0，tokens 截点不可测，改为"
+                            "「首次闭环标记前全部 tool_use 计数」，墙钟仅披露；"
+                            "EARLY_GIVEUP 右删失规则；标记只认 Bash tool_result；"
+                            "§4.3 补充（RoboCasa 2/3 阈值/Isaac 追溯）与负控预期特征"
+                            "入 LOCK；instrument_sha256 绑定执行器代码。rev4 为 "
+                            "turns 帽 2000。rev1–rev4 均无会话读过数。"),
         "plan_path": str(PLAN_PATH),
         "plan_sha256": plan_sha,
         "engine_head": _git_head(),
@@ -177,8 +232,14 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "隔离加固：权重缓存用 rsi_s2c_accum/weights 中性硬链接镜像；"
                 "隔离哨兵不对 /home/vipuser 做通用命中",
                 "单会话 turns 帽 400→2000（三阶段合并；墙钟 14400s 为真正约束）",
+                "E2 定义替换为「标记前工具调用数」（design 2026-12-13，已呈报用户）",
+                "EARLY_GIVEUP：非墙/无标记/无遥测 → 右删失；逐臂披露；"
+                "E3/E4 计为未首过/未成功",
+                "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
+                "actor 会话帽 = 14 单元 + 6 储备 = 20；评审会话不计入 SessionLedger",
             ],
         },
+        "instrument_sha256": instrument_hashes(),
         "frozen": True,
     }
     fsutil.ensure_private_dir(Path(out_path).parent, mode=0o700)
@@ -212,6 +273,14 @@ def verify_lock(path: Path) -> "dict[str, Any]":
         problems.append("RULES_SHA_MISMATCH")
     if not lock.get("frozen"):
         problems.append("NOT_FROZEN")
+    current = instrument_hashes()
+    recorded = lock.get("instrument_sha256") or {}
+    for rel, sha in recorded.items():
+        if current.get(rel) != sha:
+            problems.append(f"INSTRUMENT_SHA_MISMATCH:{rel}")
+    for rel in current:
+        if rel not in recorded:
+            problems.append(f"INSTRUMENT_UNBOUND:{rel}")
     return {"ok": not problems, "problems": problems,
             "lock_sha256": lock_sha(p)}
 

@@ -74,6 +74,29 @@ def _negative_pack_features() -> "dict[str, Any]":
             "experiment_sha256": manifest["arms"]["isaaclab"]["experiment_sha256"]}
 
 
+def _lock_rules_checks(lock_path: Path) -> "dict[str, Any]":
+    problems: "list[str]" = []
+    if not Path(lock_path).is_file():
+        return {"ok": False, "problems": ["LOCK_MISSING"]}
+    lock = json.loads(Path(lock_path).read_text(encoding="utf-8"))
+    rules = lock.get("rules") or {}
+    e2 = (rules.get("endpoints") or {}).get("E2") or {}
+    if "tool_use" not in str(e2.get("definition") or ""):
+        problems.append("E2 definition not tool_use based")
+    if "tool_result" not in str(e2.get("marker_location") or ""):
+        problems.append("E2 marker location not tool_result")
+    if not (rules.get("e1_counting") or {}).get("dedup"):
+        problems.append("E1 dedup rule missing")
+    supp = rules.get("e4_supplements") or {}
+    if supp.get("robocasa_p_rate_threshold") != AA.ROBOCASA_PACK_RATE:
+        problems.append("E4 RoboCasa threshold != analyzer constant")
+    if not rules.get("nc_expected_features"):
+        problems.append("NC expected features missing")
+    if not lock.get("instrument_sha256"):
+        problems.append("instrument hashes missing")
+    return {"ok": not problems, "problems": problems}
+
+
 def _budget_checks(prereg: "dict[str, Any]") -> "dict[str, Any]":
     problems: "list[str]" = []
     caps = dict(RSI_S2C_ACCUM_TASK_CAPS)
@@ -86,6 +109,8 @@ def _budget_checks(prereg: "dict[str, Any]") -> "dict[str, Any]":
         problems.append("session budget arithmetic")
     if b["session_cap"] != 28 or b["gateway_cap"] != 60:
         problems.append(f"budget {b['session_cap']}/{b['gateway_cap']} != 28/60")
+    if b.get("actor_session_cap") != 14 + b["reserve_sessions"]:
+        problems.append("actor_session_cap != 14 + reserve")
     if b["max_sessions_per_unit"] != 3:
         problems.append("max_sessions_per_unit != 3")
     return {"ok": not problems, "problems": problems,
@@ -110,6 +135,7 @@ def precheck(*, prereg_path: Path, lock_path: Path) -> "dict[str, Any]":
         if pp:
             problems.append("prereg invalid")
     checks["lock"] = LK.verify_lock(lock_path)
+    checks["lock_rules"] = _lock_rules_checks(lock_path)
     if prereg is not None:
         checks["budget"] = _budget_checks(prereg)
     free = shutil.disk_usage("/mnt").free

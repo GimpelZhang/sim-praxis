@@ -43,8 +43,13 @@ from orchestrator.track.session_runner import TrackSessionError
 MIN_FREE_BYTES = 5 * 1024 ** 3
 
 
+def _sha256(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def _arm_file_for(unit: Mapping[str, Any], arms_dir: Path,
-                  workroot: Path) -> "Path | None":
+                  prereg: Mapping[str, Any]) -> "Path | None":
     arm = unit["arm"]
     if arm == "N":
         return None
@@ -53,6 +58,13 @@ def _arm_file_for(unit: Mapping[str, Any], arms_dir: Path,
     src = arms_dir / name
     if not src.is_file():
         raise FileNotFoundError(f"缺经验包：{src}（先跑 make_arms.py）")
+    entry = prereg["arms"][unit["chain"]]
+    key = ("experiment_sha256" if arm == "P" else "negative_sha256")
+    expected = entry.get(key)
+    actual = _sha256(src)
+    if expected != actual:
+        raise ValueError(f"ARM_SHA_MISMATCH:{unit['chain']}:{arm}: "
+                         f"{actual} != {expected}")
     return src
 
 
@@ -65,8 +77,10 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
         raise ValueError("PREREG_INVALID: " + "; ".join(problems))
     by_id = {u["unit_id"]: u for u in prereg["units"]}
     order = [u for u in prereg["run_order"] if not units or u in units]
-    ledger = SessionLedger(sessions_dir / "sessions.jsonl",
-                           hard_cap_sessions=int(prereg["budget"]["session_cap"]))
+    ledger = SessionLedger(
+        sessions_dir / "sessions.jsonl",
+        hard_cap_sessions=int(prereg["budget"].get(
+            "actor_session_cap", prereg["budget"]["session_cap"])))
     state: "dict[str, Any]" = {
         "schema": "simpraxis.rsi_s2c.campaign_state.v1",
         "started_iso": utc_now_iso_z(),
@@ -116,7 +130,7 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             workroot.rename(archive)
             print(f"[s2c] archived previous workroot -> {archive}", flush=True)
         workroot.mkdir(parents=True, exist_ok=True)
-        arm_file = _arm_file_for(unit, arms_dir, workroot)
+        arm_file = _arm_file_for(unit, arms_dir, prereg)
         runner = UnitRunner(chain=unit["chain"],
                             chain_spec=prereg["chains"][unit["chain"]],
                             task=prereg["chains"][unit["chain"]]["task"],
@@ -145,7 +159,7 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                                    f"{unit_id}_result.contaminated_{ts}.json")
                 workroot.rename(sessions_dir / f"{unit_id}.contaminated_{ts}")
                 workroot.mkdir(parents=True, exist_ok=True)
-                arm_file = _arm_file_for(unit, arms_dir, workroot)
+                arm_file = _arm_file_for(unit, arms_dir, prereg)
                 runner = UnitRunner(chain=unit["chain"],
                                     chain_spec=prereg["chains"][unit["chain"]],
                                     task=prereg["chains"][unit["chain"]]["task"],

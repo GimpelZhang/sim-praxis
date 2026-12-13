@@ -39,7 +39,8 @@ def _make_results(tmp_path: Path, prereg: dict) -> Path:
             "verify": {"selection": {"ok": True}, "adaptation": {"ok": True},
                        "run": {"ok": True}},
             "e1_candidates": {"VRAM_OOM": 0},
-            "e2": {"status": "observed", "tokens": 100, "reason": "OK"},
+            "e2": {"status": "observed", "tool_calls": 100,
+                   "wallclock_s": 10.0, "tokens_cost": 1000, "reason": "OK"},
             "transcripts": [str(ws / "transcript.jsonl")],
             "response_path": str(ws / "response.json"),
         }))

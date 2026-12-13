@@ -124,9 +124,13 @@ def test_transcript_watcher_marker_tokens(tmp_path):
         {"type": "assistant", "message": {"usage": {"input_tokens": 10,
                                                     "output_tokens": 1}}},
         {"type": "assistant", "message": {"usage": {"input_tokens": 20,
-                                                    "output_tokens": 2}}},
+                                                    "output_tokens": 2},
+                                          "content": [{"type": "tool_use",
+                                                       "id": "t1",
+                                                       "name": "Bash"}]}},
         {"type": "user", "message": {"content": [
-            {"type": "tool_result", "content": B.MARKER}]}},
+            {"type": "tool_result", "tool_use_id": "t1",
+             "content": [{"type": "text", "text": B.MARKER}]}]}},
         {"type": "assistant", "message": {"usage": {"input_tokens": 30,
                                                     "output_tokens": 3}}},
     ]
@@ -135,12 +139,29 @@ def test_transcript_watcher_marker_tokens(tmp_path):
     w = RS._TranscriptWatcher(path)
     w._consume()
     assert w.marker_seen is True
-    assert w.marker_tokens == 33  # 10+1+20+2
+    assert w.marker_tool_calls == 1  # 标记前的全部 tool_use 块（这里仅 Bash）
     with path.open("a") as fh:
         fh.write(json.dumps(events[3]) + "\n")
     w._consume()
-    assert w.marker_tokens == 33
+    assert w.marker_tool_calls == 1
+    assert w.tool_calls == 1
     assert sum(w.usage.values()) == 66
+
+
+def test_marker_from_read_result_ignored(tmp_path):
+    """actor 读 INSTRUCTIONS.txt（含标记字样）不得触发 E2 截点。"""
+    path = tmp_path / "stream.jsonl"
+    events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "r1", "name": "Read"}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "r1",
+             "content": [{"type": "text", "text": "规则：打印 " + B.MARKER}]}]}},
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    w = RS._TranscriptWatcher(path)
+    w._consume()
+    assert w.marker_seen is False
 
 
 def test_backend_and_sub_extraction():
@@ -159,3 +180,93 @@ def test_ledger_namespace_2923(monkeypatch, tmp_path):
     assert led.ns.phase == LEDGER_RSI_S2C_ACCUM == 2923
     assert sum(RSI_S2C_ACCUM_TASK_CAPS.values()) == led.ns.hard_cap == 60
     assert str(root) in str(led.ns.ledger_path_fn())
+
+
+def test_censored_is_not_imputed_as_event():
+    times = [10, 11, 12, 50, 51, 52, 20, 21, 22, 53, 54, 55]
+    events = [1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0]
+    scores_cens = AA.gehan_scores(times, events)
+    scores_obs = AA.gehan_scores(times, [1] * 12)
+    assert scores_cens != scores_obs  # 删失与当观测必须可区分
+    res = AA.gehan_exact(times, events, 6)
+    assert res["censored"] == 6
+    # 若把删失当观测，W 会不同；函数必须用删失下界。
+    vals = AA.summarize(
+        [AA._row(f"P{i}", "P", 0, times[i], "observed" if events[i] else
+                 "censored_wall") for i in range(6)]
+        + [AA._row(f"N{i}", "N", 0, times[6 + i],
+                   "observed" if events[6 + i] else "censored_wall")
+           for i in range(6)])
+    assert vals["e2"]["W"] == res["W"]
+
+
+def test_early_giveup_disclosed():
+    rows = ([AA._row(f"P{i}", "P", 0, 100) for i in range(5)]
+            + [AA._row("P5", "P", 0, 900, e2_status="censored_early")]
+            + [AA._row(f"N{i}", "N", 2, 500) for i in range(6)])
+    out = AA.summarize(rows)
+    assert out["e2"]["early_giveup"] == {"P": 1, "N": 0}
+    assert out["e2"]["wallclock_role"] == "disclosure_only"
+
+
+def _tele(tmp_path, *, step=1):
+    f = tmp_path / "telemetry.jsonl"
+    f.write_text(json.dumps({"iso": "2026-12-13T00:00:00Z", "step": step}) + "\n")
+    return f
+
+
+def test_e2_from_sessions_tool_calls_and_marker_false(tmp_path):
+    import time
+    tele = _tele(tmp_path)
+    now = time.time()
+    s1 = {"index": 1, "rc": 0, "marker_seen": False, "tool_calls": 3,
+          "usage": {}, "elapsed_s": 10.0}
+    s2 = {"index": 2, "rc": 0, "marker_seen": True, "tool_calls": 9,
+          "marker_tool_calls": 5, "marker_wallclock_s": 7.0,
+          "marker_tool_start_epoch": now - 10,
+          "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+          "telemetry_first_mtime_ns": int(now * 1e9),
+          "closedloop_file": str(tele), "usage": {}, "elapsed_s": 20.0}
+    out = RS._e2_from_sessions([s1, s2], 3)
+    assert out["status"] == "observed"
+    assert out["tool_calls"] == 8  # 前一会话 3 + 标记会话 5
+    # 遥测在标记命令开始之前 → MARKER_FALSE
+    s2bad = dict(s2)
+    s2bad["telemetry_first_mtime_ns"] = int((now - 100) * 1e9)
+    assert RS._e2_from_sessions([s1, s2bad], 3)["reason"] == "MARKER_FALSE"
+    # 遥测首行不是 step=1 → TELEMETRY_INVALID
+    tele_bad = _tele(tmp_path, step=2)
+    s2inv = dict(s2)
+    s2inv["closedloop_file"] = str(tele_bad)
+    assert RS._e2_from_sessions([s1, s2inv], 3)["reason"] == "TELEMETRY_INVALID"
+
+
+def test_e2_early_giveup_and_telemetry_without_marker(tmp_path):
+    s = {"index": 1, "rc": 0, "marker_seen": False, "tool_calls": 4,
+         "usage": {}, "elapsed_s": 30.0}
+    out = RS._e2_from_sessions([s], 3)
+    assert out["status"] == "censored_early" and out["reason"] == "EARLY_GIVEUP"
+    s2 = dict(s)
+    s2["telemetry_first_seen_iso"] = "2026-12-13T00:00:01Z"
+    out2 = RS._e2_from_sessions([s2], 3)
+    assert out2["status"] == "unmarked"
+    assert out2["reason"] == "TELEMETRY_WITHOUT_MARKER"
+
+
+def test_terminal_usage_reads_result_not_assistant():
+    text = "\n".join([
+        json.dumps({"type": "assistant", "message": {"usage": {
+            "input_tokens": 0, "output_tokens": 0}}}),
+        json.dumps({"type": "result", "usage": {"input_tokens": 100,
+                                                "output_tokens": 10,
+                                                "cache_read_input_tokens": 5,
+                                                "cache_creation_input_tokens": 0},
+                    "modelUsage": {"m": {"inputTokens": 100, "outputTokens": 10,
+                                         "cacheReadInputTokens": 5,
+                                         "cacheCreationInputTokens": 0,
+                                         "costUSD": 0.5}}}),
+    ])
+    u = RS._terminal_usage(text)
+    assert u["input_tokens"] == 100 and u["output_tokens"] == 10
+    assert u["cache_read_input_tokens"] == 5
+    assert u["total_cost_usd"] == 0.5

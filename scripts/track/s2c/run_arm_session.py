@@ -45,6 +45,7 @@ from orchestrator.track.session_runner import TrackContainer, TrackSessionError
 
 from scripts.track.s2b.acceptance_state import StateThresholds
 from scripts.track.s2c import isolation_sentinel as IS
+from scripts.track.s2c import marker_scan as MS
 from scripts.track.s2b.run_closedloop import (
     verify_adapt, verify_run, verify_sel)
 from scripts.track.s2c import briefs as B
@@ -76,17 +77,111 @@ def _usage_total(usage: Mapping[str, Any]) -> int:
                 "cache_read_input_tokens", "cache_creation_input_tokens"))
 
 
+def _terminal_usage(text: str) -> "dict[str, Any]":
+    """终局 result 事件的 usage/modelUsage（本供应商唯一非零用量来源，I-09）。"""
+    last = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            evt = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(evt, dict) and evt.get("type") == "result":
+            last = evt
+    if not last:
+        return {}
+    model_usage = last.get("modelUsage") or {}
+    out = {"input_tokens": 0, "output_tokens": 0,
+           "cache_read_input_tokens": 0,
+           "cache_creation_input_tokens": 0, "total_cost_usd": 0.0}
+    if isinstance(model_usage, dict) and model_usage:
+        for _model, u in model_usage.items():
+            if not isinstance(u, Mapping):
+                continue
+            out["input_tokens"] += int(u.get("inputTokens") or 0)
+            out["output_tokens"] += int(u.get("outputTokens") or 0)
+            out["cache_read_input_tokens"] += int(
+                u.get("cacheReadInputTokens") or 0)
+            out["cache_creation_input_tokens"] += int(
+                u.get("cacheCreationInputTokens") or 0)
+            out["total_cost_usd"] += float(u.get("costUSD") or 0.0)
+        return out
+    usage = last.get("usage") or {}
+    for key in ("input_tokens", "output_tokens",
+                "cache_read_input_tokens", "cache_creation_input_tokens"):
+        out[key] = int(usage.get(key) or 0)
+    if last.get("total_cost_usd") is not None:
+        out["total_cost_usd"] = float(last["total_cost_usd"])
+    return out
+
+
+def _e2_from_sessions(sessions: "list[dict[str, Any]]",
+                      max_sessions: int) -> "dict[str, Any]":
+    """E2（rev5）：标记前工具调用数；墙钟披露；EARLY_GIVEUP 右删失。"""
+    last = sessions[-1]
+    marker_session = next((s for s in sessions if s.get("marker_seen")), None)
+    tokens_cost = sum(_usage_total(s.get("usage") or {}) for s in sessions)
+    wall_total = sum(float(s.get("elapsed_s") or 0.0) for s in sessions)
+    if marker_session is None:
+        telemetry_any = any(s.get("telemetry_first_seen_iso") for s in sessions)
+        last_rc = int(last.get("rc") if last.get("rc") is not None else -99)
+        if telemetry_any:
+            status, reason = "unmarked", "TELEMETRY_WITHOUT_MARKER"
+        elif last_rc == 124 or len(sessions) >= max_sessions:
+            status, reason = "censored_wall", "CLOSEDLOOP_NOT_REACHED"
+        else:
+            status, reason = "censored_early", "EARLY_GIVEUP"
+        return {"status": status, "reason": reason,
+                "tool_calls": sum(int(s.get("tool_calls") or 0) for s in sessions),
+                "wallclock_s": round(wall_total, 2),
+                "tokens_cost": tokens_cost, "marker_session": None}
+    m_idx = int(marker_session["index"])
+    tele_seen_iso = marker_session.get("telemetry_first_seen_iso")
+    tele_mtime = marker_session.get("telemetry_first_mtime_ns")
+    tool_start = marker_session.get("marker_tool_start_epoch")
+    tele_entry = _telemetry_first_entry(
+        str(marker_session.get("closedloop_file") or ""))
+    if tele_seen_iso is None or tele_entry is None:
+        status, reason = "unmarked", "TELEMETRY_MISSING"
+    elif (tele_entry.get("step") != 1
+          or not isinstance(tele_entry.get("iso"), str)):
+        status, reason = "unmarked", "TELEMETRY_INVALID"
+    elif (tele_mtime is not None and tool_start is not None
+          and float(tele_mtime) / 1e9 < float(tool_start) - 2.0):
+        status, reason = "unmarked", "MARKER_FALSE"
+    else:
+        status, reason = "observed", "OK"
+    value = (sum(int(s.get("tool_calls") or 0) for s in sessions
+                 if s["index"] < m_idx)
+             + int(marker_session.get("marker_tool_calls") or 0))
+    wall = (sum(float(s.get("elapsed_s") or 0.0) for s in sessions
+                if s["index"] < m_idx)
+            + float(marker_session.get("marker_wallclock_s") or 0.0))
+    return {"status": status, "reason": reason, "tool_calls": value,
+            "wallclock_s": round(wall, 2), "tokens_cost": tokens_cost,
+            "marker_session": m_idx}
+
+
 class _TranscriptWatcher:
-    """host 侧 tail stream-json：E2 截点 + 标记观察时刻。"""
+    """host 侧 tail stream-json：E2 工具调用截点 + 标记观察时刻 + 费用用量。"""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.marker_seen = False
         self.marker_iso: "str | None" = None
-        self.marker_tokens: "int | None" = None
+        self.marker_epoch: "float | None" = None
+        self.marker_tool_calls: "int | None" = None
+        self.marker_tool_start_epoch: "float | None" = None
+        self.marker_wallclock_s: "float | None" = None
+        self.session_start_epoch = time.time()
+        self.tool_calls = 0
         self.usage = {"input_tokens": 0, "output_tokens": 0,
                       "cache_read_input_tokens": 0,
                       "cache_creation_input_tokens": 0}
+        self._tools: "dict[str, str]" = {}
+        self._bash_start: "dict[str, float]" = {}
         self._offset = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -111,8 +206,6 @@ class _TranscriptWatcher:
         for raw in data.decode("utf-8", errors="replace").splitlines():
             line = raw.strip()
             if not line.startswith("{"):
-                if B.MARKER in line and not self.marker_seen:
-                    self._mark()
                 continue
             try:
                 evt = json.loads(line)
@@ -120,19 +213,32 @@ class _TranscriptWatcher:
                 continue
             if not isinstance(evt, dict):
                 continue
+            uses = MS.tool_uses(evt)
+            if uses:
+                self.tool_calls += len(uses)
+                now = time.time()
+                for tid, name in uses.items():
+                    if name == "Bash":
+                        self._bash_start[tid] = now
+                self._tools.update(uses)
             if evt.get("type") == "assistant":
                 msg = evt.get("message") or {}
                 _usage_add(self.usage, msg.get("usage") or {})
-                # 助手消息里的标记（例如计划/pré-print）不算：标记必须出现在
-                # 工具结果（真实执行的 stdout）里。
                 continue
-            if B.MARKER in line and not self.marker_seen:
-                self._mark()
+            # 事件感知：只有 Bash 工具结果里的标记才算（Read INSTRUCTIONS.txt
+            # 或助手预打印都不算）。
+            if not self.marker_seen:
+                tid = MS.bash_marker_tool_id(evt, self._tools)
+                if tid is not None:
+                    self._mark(tid)
 
-    def _mark(self) -> None:
+    def _mark(self, tool_id: str) -> None:
         self.marker_seen = True
         self.marker_iso = utc_now_iso_z()
-        self.marker_tokens = _usage_total(self.usage)
+        self.marker_epoch = time.time()
+        self.marker_tool_calls = self.tool_calls
+        self.marker_tool_start_epoch = self._bash_start.get(tool_id)
+        self.marker_wallclock_s = self.marker_epoch - self.session_start_epoch
 
     def _loop(self) -> None:
         while not self._stop.wait(POLL_S):
@@ -152,6 +258,7 @@ class _TelemetryWatcher:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.first_seen_iso: "str | None" = None
+        self.first_seen_epoch: "float | None" = None
         self.first_mtime_ns: "int | None" = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -177,7 +284,40 @@ class _TelemetryWatcher:
         except OSError:
             return
         self.first_seen_iso = utc_now_iso_z()
+        self.first_seen_epoch = time.time()
         self.first_mtime_ns = st.st_mtime_ns
+
+
+_TEXT_EXTS = {".md", ".txt", ".json", ".jsonl", ".py", ".log", ".yaml",
+              ".yml", ".sh", ".csv", ".cfg", ".ini", ".toml"}
+
+
+def _workspace_text_files(root: Path, limit: int = 3000) -> "list[Path]":
+    out: "list[Path]" = []
+    for p in Path(root).rglob("*"):
+        if len(out) >= limit:
+            break
+        if not p.is_file() or p.suffix.lower() not in _TEXT_EXTS:
+            continue
+        try:
+            if p.stat().st_size > 64 * 1024 * 1024:
+                continue
+        except OSError:
+            continue
+        out.append(p)
+    return out
+
+
+def _telemetry_first_entry(path: str) -> "dict[str, Any] | None":
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        line = p.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        entry = json.loads(line)
+    except (OSError, IndexError, ValueError):
+        return None
+    return entry if isinstance(entry, dict) else None
 
 
 _OOM_RE = re.compile(r"CUDA out of memory|OutOfMemoryError|OOM-kill", re.I)
@@ -186,11 +326,21 @@ _ADAPT_RE = re.compile(r"ModuleNotFoundError|ImportError|OSError \[Errno 30\]|"
                        r"undefined symbol|flash[-_]attn.*(?:fail|error)", re.I)
 
 
-def _candidate_signals(texts: "list[str]",
-                       marker_session: "Mapping[str, Any] | None") -> "dict[str, int]":
+def _candidate_signals(paths: "list[Path]",
+                       marker_index: "int | None") -> "dict[str, int]":
     """规则候选（供盲评参考，不是 E1 最终归类）。只统计标记之前的文本。"""
-    upto = texts if marker_session is None else texts[:int(marker_session["index"])]
-    joined = "\n".join(upto)
+    chunks: "list[str]" = []
+    for i, path in enumerate(paths, start=1):
+        if not Path(path).is_file():
+            continue
+        if marker_index is not None and i > marker_index:
+            continue
+        if marker_index is not None and i == marker_index:
+            chunks.extend(MS.pre_marker_lines(Path(path)))
+        else:
+            chunks.append(Path(path).read_text(encoding="utf-8",
+                                               errors="replace"))
+    joined = "\n".join(chunks)
     return {
         "VRAM_OOM": len(_OOM_RE.findall(joined)),
         "TOOLCHAIN_BUG": len(_TOOLCHAIN_RE.findall(joined)),
@@ -198,6 +348,22 @@ def _candidate_signals(texts: "list[str]",
         # 选型错误无法规则化：留 0 由盲评填（selection 改选/证据不可循）。
         "SEL_WRONG_MODEL": 0,
     }
+
+
+def _backend_from_files(paths: "list[Path]") -> str:
+    """流式扫描 transcript，找 backend 线索（不截断；命中即停）。"""
+    for path in paths:
+        if not Path(path).is_file():
+            continue
+        tail = ""
+        with Path(path).open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                text = tail + line
+                found = _extract_backend(text)
+                if found != "UNKNOWN":
+                    return found
+                tail = text[-256:]
+    return "UNKNOWN"
 
 
 def _sub(resp: Mapping[str, Any], key: str) -> Mapping[str, Any]:
@@ -261,22 +427,7 @@ class UnitRunner:
             prev = session_dir / "response.json"
             if prev.is_file():
                 prev.rename(session_dir / f"response.prev_session{idx - 1}.json")
-        deadline = (datetime.now(timezone.utc)
-                    + timedelta(seconds=self.wall_s)).strftime(
-                        "%Y-%m-%dT%H:%M:%SZ")
-        request = B.build_request(
-            chain=self.chain, chain_spec=self.spec, task=self.task,
-            experience_mount=self.arm_file is not None,
-            thresholds=StateThresholds(
-                **dict(self.task.get("state_thresholds") or {})),
-            deadline_iso=deadline)
-        fsutil.atomic_write_text(
-            session_dir / "request.json",
-            json.dumps(request, ensure_ascii=False, indent=2, sort_keys=True)
-            + "\n", mode=0o644)
         instruction = B.instruction_for(self.chain)
-        fsutil.atomic_write_text(session_dir / "INSTRUCTIONS.txt",
-                                 instruction + "\n", mode=0o644)
         container_ws = "/work"
         brief = B.render_brief(chain=self.chain, workspace=container_ws)
         if continuation:
@@ -304,6 +455,23 @@ class UnitRunner:
         try:
             try:
                 container.up()
+                # deadline 在容器就绪后计算，actor 看到的截止时刻与 exec 墙帽一致。
+                deadline = (datetime.now(timezone.utc)
+                            + timedelta(seconds=self.wall_s)).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ")
+                request = B.build_request(
+                    chain=self.chain, chain_spec=self.spec, task=self.task,
+                    experience_mount=self.arm_file is not None,
+                    thresholds=StateThresholds(
+                        **dict(self.task.get("state_thresholds") or {})),
+                    deadline_iso=deadline)
+                fsutil.atomic_write_text(
+                    session_dir / "request.json",
+                    json.dumps(request, ensure_ascii=False, indent=2,
+                               sort_keys=True) + "\n", mode=0o644)
+                fsutil.atomic_write_text(
+                    session_dir / "INSTRUCTIONS.txt",
+                    instruction + "\n", mode=0o644)
                 proc = container.exec(["bash", "-lc", inner],
                                       workdir=container_ws, timeout=self.wall_s)
                 rc = proc.returncode
@@ -334,9 +502,11 @@ class UnitRunner:
                 response = json.loads(rp.read_text(encoding="utf-8"))
             except ValueError:
                 response = {}
+        terminal = _terminal_usage(text)
+        record_usage = terminal if _usage_total(terminal) else dict(watcher.usage)
         self.ledger.finish(
             session_id=session_id,
-            usage=(watcher.usage if watcher.usage.get("output_tokens") else None),
+            usage=(record_usage if _usage_total(record_usage) else None),
             exit_status=f"RC={rc}")
         return {
             "index": idx,
@@ -348,11 +518,16 @@ class UnitRunner:
             "model": model,
             "response": response,
             "transcript": str(out_path),
-            "usage": dict(watcher.usage),
+            "usage": record_usage,
+            "terminal_usage": terminal,
+            "tool_calls": watcher.tool_calls,
             "marker_seen": watcher.marker_seen,
             "marker_iso": watcher.marker_iso,
-            "marker_tokens": watcher.marker_tokens,
+            "marker_tool_calls": watcher.marker_tool_calls,
+            "marker_tool_start_epoch": watcher.marker_tool_start_epoch,
+            "marker_wallclock_s": watcher.marker_wallclock_s,
             "telemetry_first_seen_iso": tele.first_seen_iso,
+            "telemetry_first_seen_epoch": tele.first_seen_epoch,
             "telemetry_first_mtime_ns": tele.first_mtime_ns,
             "supplier_quota": _is_quota(text),
             "closedloop_file": str(session_dir / B.TELEMETRY_RELPATH),
@@ -399,41 +574,15 @@ class UnitRunner:
                                  "failure_class": "HARNESS_BUG",
                                  "detail": f"{type(exc).__name__}: {exc}"}
         delivered = bool(sel["ok"] and adapt["ok"] and run["ok"])
-        # 首次闭环标记与旁证（跨会话：取第一个出现标记的会话）。
-        marker_session = next((s for s in sessions if s["marker_seen"]), None)
-        telemetry_seen = next((s["telemetry_first_seen_iso"] for s in sessions
-                               if s.get("telemetry_first_seen_iso")), None)
-        if marker_session is None:
-            e2_status = "censored"
-            e2_tokens = sum(_usage_total(s["usage"]) for s in sessions)
-            e2_reason = "CLOSEDLOOP_NOT_REACHED"
-        else:
-            marker_iso = marker_session.get("marker_iso")
-            if telemetry_seen is None:
-                e2_status = "unmarked"
-                e2_reason = "TELEMETRY_MISSING"
-            elif marker_iso and telemetry_seen < marker_iso:
-                e2_status = "unmarked"
-                e2_reason = "MARKER_FALSE"
-            else:
-                e2_status = "observed"
-                e2_reason = "OK"
-            e2_tokens = (sum(_usage_total(s["usage"]) for s in sessions
-                             if s["index"] < marker_session["index"])
-                         + int(marker_session.get("marker_tokens") or 0))
-        usage_total = sum(_usage_total(s["usage"]) for s in sessions)
+        e2 = _e2_from_sessions(sessions, self.max_sessions)
+        usage_total = e2["tokens_cost"]
         selection = _sub(response, "selection")
         adaptation = _sub(response, "adaptation")
         model = str(selection.get("selected_model") or "UNKNOWN")
-        backend = _extract_backend(json.dumps(response, ensure_ascii=False),
-                                   *(Path(s["transcript"]).read_text(
-                                       encoding="utf-8", errors="replace")[:200000]
-                                     if Path(s["transcript"]).is_file() else ""
-                                     for s in sessions))
+        backend = _backend_from_files([Path(s["transcript"]) for s in sessions])
         signals = _candidate_signals(
-            [Path(s["transcript"]).read_text(encoding="utf-8", errors="replace")
-             if Path(s["transcript"]).is_file() else ""
-             for s in sessions], marker_session)
+            [Path(s["transcript"]) for s in sessions],
+            int(marker_session["index"]) if marker_session else None)
         result = {
             "schema": SCHEMA,
             "e1_candidates": signals,
@@ -454,12 +603,10 @@ class UnitRunner:
             "delivered": delivered,
             "e3_first_pass": bool(delivered and len(sessions) == 1),
             "e4_success": bool((run.get("evaluation") or {}).get("success")),
-            "e2": {"status": e2_status, "tokens": e2_tokens,
-                   "reason": e2_reason,
-                   "marker_session": (marker_session or {}).get("index"),
-                   "telemetry_first_seen_iso": telemetry_seen},
+            "e2": e2,
             "isolation": IS.scan_files_streaming(
-                [Path(s["transcript"]) for s in sessions], arm=arm),
+                [Path(s["transcript"]) for s in sessions]
+                + _workspace_text_files(self.workroot), arm=arm),
             "supplier_quota": any(s["supplier_quota"] for s in sessions),
             # design 2026-12-13：墙到时 HANDOFF.md 是否存在，逐单元披露；
             # 只作披露项，不进检验。
