@@ -85,6 +85,15 @@ RULES: "dict[str, Any]" = {
         "rule": ("墙到仍无首次闭环标记 → 同一工作区全新续跑会话读 HANDOFF.md；"
                  "续跑不是修复，不计 E1、不影响 E3；E1/E2 跨该单元全部会话累计；"
                  "续跑先耗储备，储备耗尽仍未完成即停并报 design/用户"),
+        "handoff": ("任务书要求全程维护 HANDOFF.md（每阶段完成/重大失败后立即更新），"
+                    "并写明本会话 deadline_iso；两臂逐字相同"),
+        "handoff_disclosure": ("墙到/终结时 HANDOFF.md 是否存在逐单元披露；"
+                               "只作披露项，不进任何检验"),
+    },
+    "e1_counting": {
+        "dedup": ("同一单元内同一根因的失败只计一个事件；续跑会话里重新遇到的"
+                  "同一问题不重复计数"),
+        "scope": "跨该单元全部会话归并，按根因去重",
     },
     "isolation": {
         "N_arm_forbidden": ["KB 仓库路径", "两份经验包文件名/内容哈希",
@@ -134,7 +143,11 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev1",
+        "version": "rev2",
+        "revision_reason": ("rev2（2026-12-13，design 裁决）：D-02 接受——"
+                            "HANDOFF.md 改为全程维护并写明 deadline_iso；"
+                            "E1 同根因去重规则入 LOCK；HANDOFF 存在性仅披露。"
+                            "rev1 无任何会话读过数。"),
         "plan_path": str(PLAN_PATH),
         "plan_sha256": plan_sha,
         "engine_head": _git_head(),
@@ -152,8 +165,11 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
         "adjudications": {
             "2026-12-13": [
                 "命名锁内适配：账 2923 / rsi_s2c_accum / 根 rsi_s2c_accum；历史 S2c 2912 封存只读",
-                "单会话全流程；墙 14400s，墙前 30 分钟 HANDOFF，每单元最多 3 会话（12h），续跑不是修复",
+                "单会话全流程；墙 14400s，全程维护 HANDOFF.md（每阶段/重大失败后更新），"
+                "每单元最多 3 会话（12h），续跑不是修复",
+                "E1 同根因去重：同单元同根因只计一个事件，续跑重复遇到不重复计数",
                 "E2 机器截点 + 遥测旁证；未标记/标记虚假不插补；未标记超限或两臂不等 → INVALID_INSTRUMENT",
+                "HANDOFF.md 存在性逐单元披露，只作披露项、不进检验",
             ],
         },
         "frozen": True,

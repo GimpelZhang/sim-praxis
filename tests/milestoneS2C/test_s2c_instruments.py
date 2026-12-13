@@ -66,7 +66,8 @@ def test_request_differs_only_by_mount():
         reqs = []
         for mount in (False, True):
             req = B.build_request(chain=chain, chain_spec=PR.CHAINS[chain],
-                                  task=PR.TASKS[chain], experience_mount=mount)
+                                  task=PR.TASKS[chain], experience_mount=mount,
+                                  deadline_iso="2026-12-13T12:00:00Z")
             req.pop("experience_mount")
             reqs.append(json.dumps(req, ensure_ascii=False, sort_keys=True))
         assert len(set(reqs)) == 1
@@ -77,7 +78,9 @@ def test_brief_contains_marker_and_handoff_rules():
         text = B.instruction_for(chain)
         assert B.MARKER in text
         assert B.TELEMETRY_RELPATH in text
+        assert "全程维护" in text
         assert "HANDOFF.md" in text
+        assert "deadline_iso" in text
         assert "14400" in text
 
 

@@ -31,6 +31,7 @@ import subprocess
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -246,11 +247,15 @@ class UnitRunner:
         session_dir = self.workroot / f"session{idx}"
         session_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(session_dir, 0o777)
+        deadline = (datetime.now(timezone.utc)
+                    + timedelta(seconds=self.wall_s)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ")
         request = B.build_request(
             chain=self.chain, chain_spec=self.spec, task=self.task,
             experience_mount=self.arm_file is not None,
             thresholds=StateThresholds(
-                **dict(self.task.get("state_thresholds") or {})))
+                **dict(self.task.get("state_thresholds") or {})),
+            deadline_iso=deadline)
         fsutil.atomic_write_text(
             session_dir / "request.json",
             json.dumps(request, ensure_ascii=False, indent=2, sort_keys=True)
@@ -432,7 +437,13 @@ class UnitRunner:
                    "marker_session": (marker_session or {}).get("index"),
                    "telemetry_first_seen_iso": telemetry_seen},
             "supplier_quota": any(s["supplier_quota"] for s in sessions),
+            # design 2026-12-13：墙到时 HANDOFF.md 是否存在，逐单元披露；
+            # 只作披露项，不进检验。
             "handoff_present": (workspace / "HANDOFF.md").is_file(),
+            "handoff_disclosure": {
+                "at_finalize": (workspace / "HANDOFF.md").is_file(),
+                "session_count": len(sessions),
+            },
         }
         fsutil.atomic_write_text(
             Path(self.workroot).parent / f"{unit_id}_result.json",

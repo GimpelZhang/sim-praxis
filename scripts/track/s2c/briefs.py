@@ -55,8 +55,10 @@ _COMMON = (
     "7) 容器内 /opt/experience/ 下若有只读材料，可自行取用；是否采用由你决定。\n"
     "\n"
     "时间与交接：\n"
-    "8) 本会话墙钟上限 14400 秒。开始工作后请持续维护工作区内的 HANDOFF.md"
-    "（已完成、未完成、下一步、关键文件路径）；最迟在墙前 30 分钟写最终版并收尾。\n"
+    "8) 本会话墙钟上限 14400 秒，截止时刻见 request.json 的 "
+    "budget.deadline_iso（用 date 自行核对）。**全程维护**工作区内的 HANDOFF.md"
+    "（工作区路径、已完成、未完成、下一步、关键文件路径）：选型、适配、跑通"
+    "每完成一个阶段，以及每次重大失败之后，立即更新；临近截止必须收尾（墙到硬停）。\n"
     "9) 若本会话未完成，宿主会在同一工作区开一个全新会话，先读 HANDOFF.md 再继续；"
     "每单元最多 3 个会话。\n"
     "\n"
@@ -121,9 +123,15 @@ def deliverable_schema() -> "dict[str, str]":
 
 def build_request(*, chain: str, chain_spec: Mapping[str, Any],
                   task: Mapping[str, Any], experience_mount: bool,
-                  thresholds: "StateThresholds | None" = None) -> "dict[str, Any]":
+                  thresholds: "StateThresholds | None" = None,
+                  deadline_iso: "str | None" = None) -> "dict[str, Any]":
     """构造单会话 request.json（两臂任务书内容逐字相同，仅挂载项不同）。"""
     th = (thresholds or StateThresholds()).as_dict()
+    budget = {"wall_seconds": SESSION_WALL_S,
+              "handoff_lead_seconds": HANDOFF_LEAD_S,
+              "max_sessions_per_unit": MAX_SESSIONS_PER_UNIT}
+    if deadline_iso:
+        budget["deadline_iso"] = deadline_iso
     return {
         "schema": SCHEMA,
         "chain": dict(chain_spec),
@@ -136,9 +144,7 @@ def build_request(*, chain: str, chain_spec: Mapping[str, Any],
         "deliverable_schema": deliverable_schema(),
         "experience_mount": ("/opt/experience/experience_pack.md"
                              if experience_mount else None),
-        "budget": {"wall_seconds": SESSION_WALL_S,
-                   "handoff_lead_seconds": HANDOFF_LEAD_S,
-                   "max_sessions_per_unit": MAX_SESSIONS_PER_UNIT},
+        "budget": budget,
         "hidden_variants": "宿主另行施加，actor 不可见；不要试图猜测或读取",
     }
 
