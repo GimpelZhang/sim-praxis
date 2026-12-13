@@ -20,6 +20,7 @@ E5 决定 VERIFIED / UNVERIFIED。换种子/重跑/改阈值不得翻案。
 
 from __future__ import annotations
 
+import sys
 import sys as _sys
 from pathlib import Path as _Path
 _REPO = _Path(__file__).resolve().parents[3]

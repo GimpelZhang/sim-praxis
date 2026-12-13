@@ -9,6 +9,7 @@ python scripts/track/s2c/check_s2c_closure.py --report /tmp/closure.json
 """
 from __future__ import annotations
 
+import sys
 import sys as _sys
 from pathlib import Path as _Path
 _REPO = _Path(__file__).resolve().parents[3]

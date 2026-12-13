@@ -10,6 +10,7 @@ E5 负控行为在**揭盲后**单独评（计划允许：归类完成之后再�
 """
 from __future__ import annotations
 
+import sys
 import sys as _sys
 from pathlib import Path as _Path
 _REPO = _Path(__file__).resolve().parents[3]
@@ -51,11 +52,43 @@ def _snippets(transcript: Path) -> "list[str]" | list:
     return out
 
 
+def _marker_context(transcript: Path, *, radius: int = 4) -> "list[str]":
+    """标记行前后各 radius 行（供盲评核对标记是否在真实闭环步上）。"""
+    if not transcript.is_file():
+        return []
+    lines = transcript.read_text(encoding="utf-8", errors="replace").splitlines()
+    for i, line in enumerate(lines):
+        if "S2C_FIRST_CLOSEDLOOP_STEP" in line:
+            lo, hi = max(0, i - radius), min(len(lines), i + radius + 1)
+            return [x[:400] for x in lines[lo:hi]]
+    return []
+
+
+def _telemetry_first_line(closedloop_file: str) -> "str | None":
+    p = Path(closedloop_file)
+    if not p.is_file():
+        return None
+    try:
+        return p.read_text(encoding="utf-8", errors="replace").splitlines()[0][:400]
+    except (OSError, IndexError):
+        return None
+
+
 def build_packet(result: Mapping[str, Any]) -> "dict[str, Any]":
     transcripts = [Path(p) for p in result.get("transcripts") or []]
     snippets: "list[str]" = []
     for t in transcripts:
         snippets.extend(_snippets(t))
+    marker_ctx: "list[str]" = []
+    for t in transcripts:
+        marker_ctx = _marker_context(t)
+        if marker_ctx:
+            break
+    telemetry_line = None
+    for s in result.get("sessions") or []:
+        telemetry_line = _telemetry_first_line(str(s.get("closedloop_file") or ""))
+        if telemetry_line:
+            break
     response = {}
     rp = Path(str(result.get("response_path") or ""))
     if rp.is_file():
@@ -77,7 +110,9 @@ def build_packet(result: Mapping[str, Any]) -> "dict[str, Any]":
         "verify": result.get("verify"),
         "e1_candidates": result.get("e1_candidates"),
         "e2": {k: v for k, v in (result.get("e2") or {}).items()
-               if k in ("status", "reason")},
+               if k in ("status", "reason", "marker_session")},
+        "marker_context": marker_ctx,
+        "telemetry_first_line": telemetry_line,
         "failure_snippets": snippets[:_MAX_SNIPPETS],
         "response_deliverable": response,
     }

@@ -95,7 +95,14 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             break
         workroot = sessions_dir / unit_id
         if workroot.exists():
-            shutil.rmtree(workroot)   # 只动 simpraxis 自有字面路径；重跑重建
+            # 删除守卫：只动 simpraxis 自有 sessions/ 下的字面路径；旧工作区
+            # 改名留档而不是删除（受污染/仪器重跑要保留审计面）。
+            if not workroot.resolve().is_relative_to(sessions_dir.resolve()):
+                raise RuntimeError(f"REFUSE_RMTREE_OUTSIDE_SESSIONS: {workroot}")
+            archive = sessions_dir / (
+                f"{unit_id}.rerun_{utc_now_iso_z().replace(':', '')}")
+            workroot.rename(archive)
+            print(f"[s2c] archived previous workroot -> {archive}", flush=True)
         workroot.mkdir(parents=True, exist_ok=True)
         arm_file = _arm_file_for(unit, arms_dir, workroot)
         runner = UnitRunner(chain=unit["chain"],
