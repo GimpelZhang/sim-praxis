@@ -224,12 +224,16 @@ def check(*, prereg_path: Path, lock_path: Path, sessions_dir: Path,
     # AC-13 签名绑定终树 + 冷跑零新增红
     head = _git("rev-parse", "HEAD")
     cold_log = closeout_dir / "cold_run.log"
+    compare_path = closeout_dir / "cold_run_compare.json"
     cold_ok = False
-    cold_text = ""
-    if cold_log.is_file():
-        cold_text = cold_log.read_text(encoding="utf-8", errors="replace")
-        cold_ok = ("passed" in cold_text
-                   and " failed" not in cold_text.rsplit("\n", 3)[-3])
+    cold_compare = {}
+    if cold_log.is_file() and compare_path.is_file():
+        try:
+            cold_compare = _read(compare_path)
+        except (ValueError, OSError):
+            cold_compare = {"zero_new_red": False, "error": "UNREADABLE"}
+        # 零新增红 = 当前失败集 ⊆ 基线失败集（基线红不要求消失）。
+        cold_ok = bool(cold_compare.get("zero_new_red"))
     final_signs_path = closeout_dir / "signs.json"
     final_signs = (_read(final_signs_path)
                    if final_signs_path.is_file() else {})
@@ -240,6 +244,7 @@ def check(*, prereg_path: Path, lock_path: Path, sessions_dir: Path,
     sign_heads = {s.get("head") for s in signs.get("signs", [])}
     checks["AC-13"] = {"head": head, "sign_heads": sorted(sign_heads),
                        "final_roles": sorted(roles),
+                       "cold_compare": cold_compare.get("zero_new_red"),
                        "final_signs": len(final_rows),
                        "cold_run_ok": cold_ok}
     if head and sign_heads and head not in sign_heads:

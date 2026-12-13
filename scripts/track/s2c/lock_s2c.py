@@ -42,8 +42,9 @@ RULES: "dict[str, Any]" = {
             "role": "primary",
         },
         "E2": {
-            "definition": ("该单元首次真实闭环标记之前的**全部 tool_use 块**计数"
-                           "（跨续跑会话累计）；design 2026-12-13 rev5 定义替换"),
+            "definition": ("该单元截至首次真实闭环标记出现（**含触发标记的那次 "
+                           "tool_use**）的全部 tool_use 块计数（跨续跑会话累计）；"
+                           "design 2026-12-13 rev5 定义替换"),
             "why_not_tokens": ("本供应商+CLI 逐消息 usage 恒 0，只有终局 result 有值"
                                "（S2-B1 I-09）；tokens 截点在机制上不可测"),
             "marker": B.MARKER,
@@ -51,9 +52,11 @@ RULES: "dict[str, Any]" = {
                                 "读 INSTRUCTIONS.txt/经验包读到标记字样不算，"
                                 "助手预打印也不算"),
             "telemetry": B.TELEMETRY_RELPATH,
-            "corroboration": ("遥测首次写入不得早于标记命令开始（host mtime 比"
-                              "tool_use 观察时刻，容差 2s）；缺失记未标记，"
-                              "早于记 MARKER_FALSE，两者都不插补"),
+            "corroboration": ("遥测首次写入与首条 iso 必须落在窗口 [标记命令"
+                              "tool_use 观察时刻-10s, 标记结果观察时刻+10s]；"
+                              "10s 容差吸收 host 5s 轮询抖动。缺失记未标记；"
+                              "越界记 MARKER_FALSE（下界防预打印，上界防先打印"
+                              "标记后补写遥测）；两者都不插补"),
             "unmarked_invalid": (f"任一臂未标记 >{AA.MAX_UNMARKED_PER_ARM} 或"
                                  "两臂未标记数不相等 → E2 INVALID_INSTRUMENT"),
             "censoring": ("12h 未达闭环 → CLOSEDLOOP_NOT_REACHED（censored_wall）；"
@@ -137,6 +140,7 @@ RULES: "dict[str, Any]" = {
         "actor 网络为 host：KB 是公开仓库，若 actor 绕过隔离自行下载并改写，"
         "字符串哨兵可能漏检；哨兵已扩到流式 transcript + 工作区文本文件。",
         "E5 行为未知时不主张 VERIFIED；判 UNVERIFIED 并在判件披露。",
+        "单会话 turns 帽 2000 只防失控；14400s 墙钟是实际费用上限，无逐会话 token 硬帽。",
     ],
     "no_flip": "判词一经确定，不通过重跑、换种子或改阈值翻案",
     "constitution": "闭环后的模型侧失败是任务本体，不修不救；不重训、不换模型",
@@ -155,6 +159,13 @@ INSTRUMENT_FILES: "tuple[str, ...]" = (
     "orchestrator/rsi_bridge/session_ledger.py",
     "orchestrator/gateway/quota_ledger.py",
     "orchestrator/common/runtime_paths.py",
+    "orchestrator/common/fsutil.py",
+    "orchestrator/common/clock.py",
+    "memory_flywheel/kb_pins.py",
+    "scripts/track/s2b/briefs.py",
+    "scripts/track/s2b/stage_projection_audit.py",
+    "scripts/track/s2c/launch_campaign.sh",
+    "scripts/track/s2c/watch_campaign.sh",
 )
 
 
@@ -199,14 +210,17 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev5",
-        "revision_reason": ("rev5（2026-12-13，design 裁决并呈报用户）：E2 定义替换——"
-                            "本供应商逐消息 usage 恒 0，tokens 截点不可测，改为"
-                            "「首次闭环标记前全部 tool_use 计数」，墙钟仅披露；"
-                            "EARLY_GIVEUP 右删失规则；标记只认 Bash tool_result；"
-                            "§4.3 补充（RoboCasa 2/3 阈值/Isaac 追溯）与负控预期特征"
-                            "入 LOCK；instrument_sha256 绑定执行器代码。rev4 为 "
-                            "turns 帽 2000。rev1–rev4 均无会话读过数。"),
+        "version": "rev6",
+        "revision_reason": ("rev6（2026-12-13）：修复评审 rev5 的 HIGH/MEDIUM——"
+                            "① _finalize 未定义 marker_session（付费会话后必崩）；"
+                            "② 遥测旁证改为双边界窗口+iso 窗口（下界防预打印、"
+                            "上界防后补写，10s 容差吸收 5s 轮询）；③ transcript "
+                            "半行 carry-over；④ E1 双通道按 (class,root_cause) 集合"
+                            "比对；⑤ 盲包剥离臂相关字段；⑥ instrument_sha256 扩到"
+                            "kb_pins/s2b 传递依赖/.sh 启动闸，并按 engine_head git "
+                            "blob 校验；⑦ EARLY_GIVEUP 逐单元披露；⑧ actor 会话帽 "
+                            "18（28-10 评审）；⑨ 判词码顺序。rev5 为 E2 定义替换。"
+                            "rev1–rev5 均无会话读过数。"),
         "plan_path": str(PLAN_PATH),
         "plan_sha256": plan_sha,
         "engine_head": _git_head(),
@@ -236,7 +250,7 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "EARLY_GIVEUP：非墙/无标记/无遥测 → 右删失；逐臂披露；"
                 "E3/E4 计为未首过/未成功",
                 "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
-                "actor 会话帽 = 14 单元 + 6 储备 = 20；评审会话不计入 SessionLedger",
+                "actor 会话帽 = 18（28 总帽 - 10 评审会话；14 单元 + 4 储备）",
             ],
         },
         "instrument_sha256": instrument_hashes(),
@@ -281,6 +295,19 @@ def verify_lock(path: Path) -> "dict[str, Any]":
     for rel in current:
         if rel not in recorded:
             problems.append(f"INSTRUMENT_UNBOUND:{rel}")
+    # 锚定 engine_head 的 git blob：防止改非 instrument 模块后重建 LOCK 自洽。
+    engine_head = lock.get("engine_head")
+    if engine_head:
+        for rel, sha in recorded.items():
+            try:
+                blob = subprocess.run(
+                    ["git", "-C", str(REPO), "show", f"{engine_head}:{rel}"],
+                    capture_output=True, check=True).stdout
+            except (subprocess.SubprocessError, OSError):
+                problems.append(f"ENGINE_BLOB_MISSING:{rel}")
+                continue
+            if _sha_bytes(blob) != sha:
+                problems.append(f"ENGINE_BLOB_MISMATCH:{rel}")
     return {"ok": not problems, "problems": problems,
             "lock_sha256": lock_sha(p)}
 

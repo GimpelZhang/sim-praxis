@@ -107,21 +107,12 @@ def build_packet(result: Mapping[str, Any]) -> "dict[str, Any]":
         "blind_id": result["blind_id"],
         "chain": result["chain"],
         "session_count": result.get("session_count"),
-        "handoff_present": result.get("handoff_present"),
-        "delivered": result.get("delivered"),
-        "e3_first_pass": result.get("e3_first_pass"),
-        "e4_success": result.get("e4_success"),
-        "model": result.get("model"),
-        "backend": result.get("backend"),
-        "verify": result.get("verify"),
         "e1_candidates": result.get("e1_candidates"),
         "e2": {k: v for k, v in (result.get("e2") or {}).items()
                if k in ("status", "reason", "marker_session")},
         "marker_context": marker_ctx,
         "telemetry_first_line": telemetry_line,
         "failure_snippets": snippets[:_MAX_SNIPPETS],
-        "response_deliverable": json.loads(_redact(
-            json.dumps(response, ensure_ascii=False))) if response else {},
     }
 
 

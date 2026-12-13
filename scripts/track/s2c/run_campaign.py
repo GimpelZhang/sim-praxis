@@ -140,6 +140,7 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
         print(f"[s2c] {utc_now_iso_z()} start {unit_id} order={unit['order']}",
               flush=True)
         retried = False
+        weak_units = int(state.get("weak_units") or 0)
         while True:
             try:
                 result = runner.run(unit_id=unit_id, blind_id=unit["blind_id"],
@@ -182,6 +183,19 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
         if result.get("supplier_quota"):
             state["stopped"] = "SUPPLIER_QUOTA"
             break
+        # 系统性故障保护：连续两个单元 0/极少工具调用且提前结束 → 停并查。
+        e2 = result.get("e2") or {}
+        if (not result.get("delivered")
+                and e2.get("status") == "censored_early"
+                and int(e2.get("tool_calls") or 0) < 3):
+            weak_units += 1
+            state["weak_units"] = weak_units
+            if weak_units >= 2:
+                state["stopped"] = "SUSPECTED_SYSTEMIC_FAILURE"
+                break
+        else:
+            weak_units = 0
+            state["weak_units"] = 0
         fsutil.atomic_write_text(
             sessions_dir / "campaign_state.json",
             json.dumps(state, ensure_ascii=False, indent=2) + "\n", mode=0o600)

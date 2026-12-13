@@ -270,3 +270,61 @@ def test_terminal_usage_reads_result_not_assistant():
     assert u["input_tokens"] == 100 and u["output_tokens"] == 10
     assert u["cache_read_input_tokens"] == 5
     assert u["total_cost_usd"] == 0.5
+
+
+def test_marker_prettyprint_later_telemetry_is_false(tmp_path):
+    import time
+    tele = _tele(tmp_path)
+    now = time.time()
+    s = {"index": 1, "rc": 0, "marker_seen": True, "tool_calls": 2,
+         "marker_tool_calls": 1, "marker_wallclock_s": 1.0,
+         "marker_tool_start_epoch": now - 100,
+         "marker_epoch": now - 100,   # 标记早在 100s 前出现
+         "session_start_epoch": now - 200,
+         "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+         "telemetry_first_mtime_ns": int(now * 1e9),  # 遥测却在之后才写
+         "closedloop_file": str(tele), "usage": {}, "elapsed_s": 10.0}
+    out = RS._e2_from_sessions([s], 3)
+    assert out["status"] == "unmarked" and out["reason"] == "MARKER_FALSE"
+
+
+def test_watcher_carries_partial_line(tmp_path):
+    path = tmp_path / "stream.jsonl"
+    full = json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash"}]}})
+    half = full[: len(full) // 2]
+    path.write_text(half)
+    w = RS._TranscriptWatcher(path)
+    w._consume()
+    assert w.tool_calls == 0
+    with path.open("a") as fh:
+        fh.write(full[len(half):] + "\n")
+    w._consume()
+    assert w.tool_calls == 1
+
+
+def test_finalize_end_to_end(tmp_path):
+    from scripts.track.s2c.run_arm_session import UnitRunner
+    from scripts.track.s2c import prereg as PR
+    root = tmp_path / "isaaclab-N1"
+    root.mkdir()
+    (root / "response.json").write_text(json.dumps({
+        "selection": {"selected_model": "M"},
+        "adaptation": {"demo_run": {"log_path": "run.log", "steps": 1}},
+        "run": {"success": False, "state_record": {}},
+    }))
+    tr = root / "stream.jsonl"
+    tr.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash"}]}}) + "\n")
+    runner = UnitRunner(chain="isaaclab", chain_spec=PR.CHAINS["isaaclab"],
+                        task=PR.TASKS["isaaclab"], workroot=root,
+                        ledger=None, arm_file=None)
+    session = {"index": 1, "rc": 0, "marker_seen": False, "tool_calls": 1,
+               "usage": {}, "elapsed_s": 5.0, "response": {},
+               "transcript": str(tr), "session_id": "x",
+               "supplier_quota": False, "closedloop_file": str(root / "x")}
+    res = runner._finalize(unit_id="isaaclab-N1", blind_id="B1", arm="N",
+                           sessions=[session])
+    assert res["unit_id"] == "isaaclab-N1"
+    assert res["e2"]["status"] == "censored_early"
+    assert (tmp_path / "isaaclab-N1_result.json").is_file()

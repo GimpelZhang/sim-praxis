@@ -272,15 +272,15 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
 
 def decide(summary: Mapping[str, Any]) -> "dict[str, Any]":
     """按计划 §4.3 + design 2026-12-13 E2 硬化规则给出判词。"""
+    if summary.get("n_contaminated"):
+        return {"code": VERDICT_INVALID_CONTAMINATED,
+                "reason": "存在受污染单元，须按储备重跑后再判定"}
     e1_counts = summary.get("e1") or {}
     if (int(e1_counts.get("n_p") or 0) != 6
             or int(e1_counts.get("n_n") or 0) != 6):
         return {"code": VERDICT_INVALID_INSTRUMENT,
                 "reason": (f"预注册 6 对 6 未满足：P={e1_counts.get('n_p')} "
                            f"N={e1_counts.get('n_n')}（污染/缺失单元须先重跑）")}
-    if summary.get("n_contaminated"):
-        return {"code": VERDICT_INVALID_CONTAMINATED,
-                "reason": "存在受污染单元，须按储备重跑后再判定"}
     e2 = summary.get("e2") or {}
     if e2.get("invalid_instrument"):
         return {"code": VERDICT_INVALID_INSTRUMENT,

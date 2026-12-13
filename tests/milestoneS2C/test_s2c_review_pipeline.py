@@ -90,7 +90,8 @@ def test_disagreement_requires_adjudication(tmp_path):
     a = {u["blind_id"]: {"e1_events": 0, "events": []}
          for u in prereg["units"]}
     b = {u["blind_id"]: {"e1_events": 1,
-                         "events": [{"class": "ADAPT_CRASH", "evidence": "x"}]}
+                         "events": [{"class": "ADAPT_CRASH",
+                                     "root_cause": "rc", "evidence": "x"}]}
          for u in prereg["units"]}
     (review / "channel_A.json").write_text(
         json.dumps({"channel": "A", "classifications": a}))
@@ -106,3 +107,26 @@ def test_disagreement_requires_adjudication(tmp_path):
                    sessions_dir=sessions)
     assert doc["unadjudicated_disagreements"] == []
     assert len(doc["rows"]) == 14
+
+
+def test_same_count_different_events_requires_adjudication(tmp_path):
+    manifest = MA.make_all()
+    prereg = PR.build_prereg(arms_manifest=manifest)
+    prereg_path = tmp_path / "S2C-PREREG.json"
+    PR.write_prereg(prereg, prereg_path)
+    sessions = _make_results(tmp_path, prereg)
+    review = tmp_path / "review"
+    review.mkdir()
+    a = {u["blind_id"]: {"e1_events": 1, "events": [
+        {"class": "ADAPT_CRASH", "root_cause": "a", "evidence": "x"}]}
+        for u in prereg["units"]}
+    b = {u["blind_id"]: {"e1_events": 1, "events": [
+        {"class": "VRAM_OOM", "root_cause": "b", "evidence": "y"}]}
+        for u in prereg["units"]}
+    (review / "channel_A.json").write_text(
+        json.dumps({"channel": "A", "classifications": a}))
+    (review / "channel_B.json").write_text(
+        json.dumps({"channel": "B", "classifications": b}))
+    doc = AC.merge(prereg_path=prereg_path, review_dir=review,
+                   sessions_dir=sessions)
+    assert len(doc["unadjudicated_disagreements"]) == 14

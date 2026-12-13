@@ -132,8 +132,11 @@ ARMS_PER_CHAIN: "dict[str, dict[str, int]]" = {
 MAIN_SESSIONS = 22          # 含阶段 0 评审 4 + 阶段 3 评审 4（外部会话面）
 RESERVE_SESSIONS = 6
 SESSION_CAP = 28            # 计划总帽（含评审）
-#: actor 会话帽 = 14 单元 + 6 储备（评审会话不计入 SessionLedger）。
-ACTOR_SESSION_CAP = 20
+#: 评审会话预算：阶段 0 实际用了 8 个（rev4/rev5 两轮双通道 + 2 个未交付），
+#: 阶段 3 计划 2 个；共 10。为守住计划总帽 28，actor 会话帽相应降为
+#: 28 - 10 = 18（14 单元 + 4 储备）。储备耗尽即停并报 design/用户。
+REVIEW_SESSIONS_BUDGET = 10
+ACTOR_SESSION_CAP = SESSION_CAP - REVIEW_SESSIONS_BUDGET
 GATEWAY_CAP = 60
 
 
@@ -218,6 +221,7 @@ def build_prereg(*, arms_manifest: Mapping[str, Any]) -> "dict[str, Any]":
             "reserve_sessions": RESERVE_SESSIONS,
             "session_cap": SESSION_CAP,
             "actor_session_cap": ACTOR_SESSION_CAP,
+            "review_sessions_budget": REVIEW_SESSIONS_BUDGET,
             "gateway_cap": GATEWAY_CAP,
             "wall_seconds_per_session": B.SESSION_WALL_S,
             "max_sessions_per_unit": B.MAX_SESSIONS_PER_UNIT,

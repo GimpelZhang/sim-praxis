@@ -141,6 +141,8 @@ def _e2_from_sessions(sessions: "list[dict[str, Any]]",
     tele_seen_iso = marker_session.get("telemetry_first_seen_iso")
     tele_mtime = marker_session.get("telemetry_first_mtime_ns")
     tool_start = marker_session.get("marker_tool_start_epoch")
+    marker_epoch = marker_session.get("marker_epoch")
+    session_start = marker_session.get("session_start_epoch")
     tele_entry = _telemetry_first_entry(
         str(marker_session.get("closedloop_file") or ""))
     if tele_seen_iso is None or tele_entry is None:
@@ -148,11 +150,28 @@ def _e2_from_sessions(sessions: "list[dict[str, Any]]",
     elif (tele_entry.get("step") != 1
           or not isinstance(tele_entry.get("iso"), str)):
         status, reason = "unmarked", "TELEMETRY_INVALID"
-    elif (tele_mtime is not None and tool_start is not None
-          and float(tele_mtime) / 1e9 < float(tool_start) - 2.0):
-        status, reason = "unmarked", "MARKER_FALSE"
     else:
-        status, reason = "observed", "OK"
+        # 窗口判据：遥测写入必须落在「标记命令开始（host 轮询观察，含 POLL_S
+        # 抖动）之前 10s」到「标记结果被观察到之后 10s」之间。下界防预打印，
+        # 上界防「先打印标记、真闭环后补写遥测」。iso 首条也须落在窗口内。
+        tol = 10.0
+        lower = (float(tool_start) - tol) if tool_start else None
+        upper = (float(marker_epoch) + tol) if marker_epoch else None
+        m_s = (float(tele_mtime) / 1e9) if tele_mtime is not None else None
+        iso_epoch = _parse_iso_epoch(tele_entry.get("iso"))
+        bad_window = False
+        if m_s is not None:
+            if lower is not None and m_s < lower:
+                bad_window = True
+            if upper is not None and m_s > upper:
+                bad_window = True
+        if iso_epoch is not None:
+            if session_start and iso_epoch < float(session_start) - tol:
+                bad_window = True
+            if upper is not None and iso_epoch > upper:
+                bad_window = True
+        status, reason = (("unmarked", "MARKER_FALSE") if bad_window
+                          else ("observed", "OK"))
     value = (sum(int(s.get("tool_calls") or 0) for s in sessions
                  if s["index"] < m_idx)
              + int(marker_session.get("marker_tool_calls") or 0))
@@ -183,6 +202,7 @@ class _TranscriptWatcher:
         self._tools: "dict[str, str]" = {}
         self._bash_start: "dict[str, float]" = {}
         self._offset = 0
+        self._carry = b""
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
@@ -194,16 +214,26 @@ class _TranscriptWatcher:
         self._stop.set()
         self._thread.join(timeout=10)
 
-    def _consume(self) -> None:
+    def _consume(self, final: bool = False) -> None:
         if not self.path.is_file():
             return
         with self.path.open("rb") as fh:
             fh.seek(self._offset)
-            data = fh.read()
+            data = self._carry + fh.read()
             self._offset = fh.tell()
         if not data:
             return
-        for raw in data.decode("utf-8", errors="replace").splitlines():
+        if final:
+            self._carry = b""
+            text = data.decode("utf-8", errors="replace")
+        else:
+            last_nl = data.rfind(b"\n")
+            if last_nl < 0:
+                self._carry = data
+                return
+            self._carry = data[last_nl + 1:]
+            text = data[:last_nl].decode("utf-8", errors="replace")
+        for raw in text.splitlines():
             line = raw.strip()
             if not line.startswith("{"):
                 continue
@@ -247,7 +277,7 @@ class _TranscriptWatcher:
             except OSError:
                 continue
         try:
-            self._consume()
+            self._consume(final=True)
         except OSError:
             pass
 
@@ -306,6 +336,16 @@ def _workspace_text_files(root: Path, limit: int = 3000) -> "list[Path]":
             continue
         out.append(p)
     return out
+
+
+def _parse_iso_epoch(value: Any) -> "float | None":
+    if not isinstance(value, str):
+        return None
+    try:
+        from datetime import datetime as _dt
+        return _dt.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _telemetry_first_entry(path: str) -> "dict[str, Any] | None":
@@ -423,10 +463,15 @@ class UnitRunner:
         session_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(session_dir, 0o777)
         if idx > 1:
-            # 续跑：上一会话的 response.json 只作历史，不能当成最终交付。
+            # 续跑：上一会话的 response.json 只作历史，不能当成最终交付；
+            # 旧遥测同样改名，避免污染后一会话的 E2 旁证。
             prev = session_dir / "response.json"
             if prev.is_file():
                 prev.rename(session_dir / f"response.prev_session{idx - 1}.json")
+            tele = session_dir / B.TELEMETRY_RELPATH
+            if tele.is_file():
+                tele.rename(tele.with_name(
+                    f"closedloop.prev_session{idx - 1}.jsonl"))
         instruction = B.instruction_for(self.chain)
         container_ws = "/work"
         brief = B.render_brief(chain=self.chain, workspace=container_ws)
@@ -526,6 +571,8 @@ class UnitRunner:
             "marker_tool_calls": watcher.marker_tool_calls,
             "marker_tool_start_epoch": watcher.marker_tool_start_epoch,
             "marker_wallclock_s": watcher.marker_wallclock_s,
+            "marker_epoch": watcher.marker_epoch,
+            "session_start_epoch": watcher.session_start_epoch,
             "telemetry_first_seen_iso": tele.first_seen_iso,
             "telemetry_first_seen_epoch": tele.first_seen_epoch,
             "telemetry_first_mtime_ns": tele.first_mtime_ns,
@@ -543,6 +590,11 @@ class UnitRunner:
             if rec["rc"] in (-1, -2):
                 # 容器/启动失败属仪器类：不自欺记成「难度失败」，停下修。
                 raise TrackSessionError("LAUNCH_FAILED",
+                                        f"rc={rec['rc']} unit={unit_id}")
+            if (rec["rc"] not in (0, 124) and not rec["marker_seen"]
+                    and int(rec.get("tool_calls") or 0) == 0):
+                # 0 工具调用且非墙退出：CLI/凭据/启动类系统故障，不是难度本体。
+                raise TrackSessionError("SESSION_START_FAILED",
                                         f"rc={rec['rc']} unit={unit_id}")
             if rec["supplier_quota"]:
                 break
@@ -580,6 +632,8 @@ class UnitRunner:
         adaptation = _sub(response, "adaptation")
         model = str(selection.get("selected_model") or "UNKNOWN")
         backend = _backend_from_files([Path(s["transcript"]) for s in sessions])
+        marker_session = next((s for s in sessions if s.get("marker_seen")),
+                              None)
         signals = _candidate_signals(
             [Path(s["transcript"]) for s in sessions],
             int(marker_session["index"]) if marker_session else None)

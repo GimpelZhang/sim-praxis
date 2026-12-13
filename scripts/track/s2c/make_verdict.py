@@ -56,6 +56,14 @@ def make(*, review_dir: Path, lock_path: Path, out_path: Path) -> "dict[str, Any
         "classification_problems": doc.get("problems"),
         "unadjudicated": doc.get("unadjudicated_disagreements"),
         "power_statement": summary["power"],
+        "early_giveup_disclosure": {
+            "units": [{"unit_id": r["unit_id"], "arm": r["arm"],
+                       "tool_calls_lower_bound": r.get("e2_tool_calls"),
+                       "wallclock_s": r.get("e2_wallclock_s")}
+                      for r in rows if r.get("e2_status") == "censored_early"],
+            "note": ("EARLY_GIVEUP：非墙/无标记/无遥测，E2 右删失、下界=已发生"
+                     "工具调用数；不进插补，判定方向对 P 保守；逐单元披露如上"),
+        },
         "no_flip": ("判词一经确定，不通过重跑、换种子或改阈值翻案；"
                     "未达显著只能表述为「未检出」"),
     }

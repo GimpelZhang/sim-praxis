@@ -81,7 +81,11 @@ def merge(*, prereg_path: Path, review_dir: Path, sessions_dir: Path) -> "dict[s
         if ca is None or cb is None:
             problems.append(f"{blind}: channel missing")
             continue
-        if ca["e1_events"] == cb["e1_events"]:
+        def _norm(cls: Mapping[str, Any]) -> "list[tuple[str, str]]":
+            return sorted((str(ev.get("class")), str(ev.get("root_cause") or ""))
+                          for ev in (cls.get("events") or []))
+        if (ca["e1_events"] == cb["e1_events"]
+                and _norm(ca) == _norm(cb)):
             e1 = int(ca["e1_events"])
             source = "dual_agree"
         elif blind in decisions:
