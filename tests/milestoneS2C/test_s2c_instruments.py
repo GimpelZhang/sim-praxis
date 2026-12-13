@@ -328,3 +328,98 @@ def test_finalize_end_to_end(tmp_path):
     assert res["unit_id"] == "isaaclab-N1"
     assert res["e2"]["status"] == "censored_early"
     assert (tmp_path / "isaaclab-N1_result.json").is_file()
+
+
+def test_naive_iso_treated_as_utc(tmp_path):
+    import time
+    f = tmp_path / "telemetry.jsonl"
+    # 无 Z 的 UTC 串：不得按宿主 +08 解释成 8 小时前
+    f.write_text(json.dumps({"iso": "2026-12-13T00:00:00", "step": 1}) + "\n")
+    now = time.time()
+    s = {"index": 1, "rc": 0, "marker_seen": True, "tool_calls": 2,
+         "marker_tool_calls": 1, "marker_wallclock_s": 1.0,
+         "marker_tool_start_epoch": now - 5, "marker_epoch": now,
+         "session_start_epoch": now - 10,
+         "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+         "telemetry_first_mtime_ns": int(now * 1e9),
+         "closedloop_file": str(f), "usage": {}, "elapsed_s": 2.0}
+    # 用固定的 iso 与 now 不匹配：这里只断言不因 naive 时区而异常推早；
+    # 把 iso 换成当前 UTC 串以落在窗口内。
+    from datetime import datetime, timezone
+    f.write_text(json.dumps({"iso": datetime.now(timezone.utc)
+                             .strftime("%Y-%m-%dT%H:%M:%S"), "step": 1}) + "\n")
+    out = RS._e2_from_sessions([s], 3)
+    assert out["status"] == "observed"
+
+
+def test_unparseable_iso_invalid(tmp_path):
+    import time
+    f = tmp_path / "telemetry.jsonl"
+    f.write_text(json.dumps({"iso": "x", "step": 1}) + "\n")
+    now = time.time()
+    s = {"index": 1, "rc": 0, "marker_seen": True, "tool_calls": 2,
+         "marker_tool_calls": 1, "marker_wallclock_s": 1.0,
+         "marker_tool_start_epoch": now - 5, "marker_epoch": now,
+         "session_start_epoch": now - 10,
+         "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+         "telemetry_first_mtime_ns": int(now * 1e9),
+         "closedloop_file": str(f), "usage": {}, "elapsed_s": 2.0}
+    out = RS._e2_from_sessions([s], 3)
+    assert out["status"] == "unmarked" and out["reason"] == "TELEMETRY_INVALID"
+
+
+def test_telemetry_before_marker_command_is_false(tmp_path):
+    import time
+    f = tmp_path / "telemetry.jsonl"
+    now = time.time()
+    from datetime import datetime, timezone
+    f.write_text(json.dumps({"iso": datetime.fromtimestamp(
+        now - 300, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "step": 1}) + "\n")
+    s = {"index": 1, "rc": 0, "marker_seen": True, "tool_calls": 2,
+         "marker_tool_calls": 1, "marker_wallclock_s": 1.0,
+         "marker_tool_start_epoch": now - 50, "marker_epoch": now,
+         "session_start_epoch": now - 100,
+         "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+         "telemetry_first_mtime_ns": int((now - 200) * 1e9),
+         "closedloop_file": str(f), "usage": {}, "elapsed_s": 2.0}
+    out = RS._e2_from_sessions([s], 3)
+    assert out["status"] == "unmarked" and out["reason"] == "MARKER_FALSE"
+
+
+def test_finalize_marker_truthy_branch(tmp_path):
+    import time
+    from datetime import datetime, timezone
+    from scripts.track.s2c.run_arm_session import UnitRunner
+    from scripts.track.s2c import prereg as PR
+    root = tmp_path / "isaaclab-N2"
+    root.mkdir()
+    tele_dir = root / "telemetry"
+    tele_dir.mkdir()
+    now = time.time()
+    (tele_dir / "closedloop.jsonl").write_text(json.dumps({
+        "iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "step": 1}) + "\n")
+    (root / "response.json").write_text(json.dumps({"selection": {},
+                                                    "adaptation": {},
+                                                    "run": {}}))
+    tr = root / "stream.jsonl"
+    tr.write_text("")
+    runner = UnitRunner(chain="isaaclab", chain_spec=PR.CHAINS["isaaclab"],
+                        task=PR.TASKS["isaaclab"], workroot=root,
+                        ledger=None, arm_file=None)
+    session = {"index": 1, "rc": 0, "marker_seen": True, "tool_calls": 3,
+               "marker_tool_calls": 2, "marker_wallclock_s": 1.0,
+               "marker_tool_start_epoch": now - 5, "marker_epoch": now,
+               "session_start_epoch": now - 10,
+               "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+               "telemetry_first_mtime_ns": int(now * 1e9),
+               "closedloop_file": str(tele_dir / "closedloop.jsonl"),
+               "usage": {}, "elapsed_s": 5.0, "response": {},
+               "transcript": str(tr), "session_id": "x",
+               "supplier_quota": False}
+    res = runner._finalize(unit_id="isaaclab-N2", blind_id="B2", arm="N",
+                           sessions=[session])
+    assert res["e2"]["status"] == "observed"
+    assert res["e2"]["tool_calls"] == 2
+    assert res["e2"]["marker_session"] == 1

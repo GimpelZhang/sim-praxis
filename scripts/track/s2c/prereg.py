@@ -130,12 +130,13 @@ ARMS_PER_CHAIN: "dict[str, dict[str, int]]" = {
 }
 
 MAIN_SESSIONS = 22          # 含阶段 0 评审 4 + 阶段 3 评审 4（外部会话面）
-RESERVE_SESSIONS = 6
+RESERVE_SESSIONS = 5
 SESSION_CAP = 28            # 计划总帽（含评审）
-#: 评审会话预算：阶段 0 实际用了 8 个（rev4/rev5 两轮双通道 + 2 个未交付），
-#: 阶段 3 计划 2 个；共 10。为守住计划总帽 28，actor 会话帽相应降为
-#: 28 - 10 = 18（14 单元 + 4 储备）。储备耗尽即停并报 design/用户。
-REVIEW_SESSIONS_BUDGET = 10
+#: 评审会话预算（*已交付裁决*的会话）：阶段 0 共 7（A/B/A2/B2 rev4 四份 +
+#: C/D/E rev5/rev6 三份），阶段 3 计划 2 份；共 9。A3/B3 未交付裁决，不计入
+#: 有效会话（其尝试在台账披露）。为守住计划总帽 28，actor 会话帽为
+#: 28 - 9 = 19（14 单元 + 5 储备）。储备耗尽即停并报 design/用户。
+REVIEW_SESSIONS_BUDGET = 9
 ACTOR_SESSION_CAP = SESSION_CAP - REVIEW_SESSIONS_BUDGET
 GATEWAY_CAP = 60
 

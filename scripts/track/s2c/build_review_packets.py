@@ -106,10 +106,9 @@ def build_packet(result: Mapping[str, Any]) -> "dict[str, Any]":
         "schema": SCHEMA,
         "blind_id": result["blind_id"],
         "chain": result["chain"],
-        "session_count": result.get("session_count"),
         "e1_candidates": result.get("e1_candidates"),
         "e2": {k: v for k, v in (result.get("e2") or {}).items()
-               if k in ("status", "reason", "marker_session")},
+               if k in ("status", "reason")},
         "marker_context": marker_ctx,
         "telemetry_first_line": telemetry_line,
         "failure_snippets": snippets[:_MAX_SNIPPETS],

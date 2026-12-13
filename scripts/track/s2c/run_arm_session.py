@@ -138,6 +138,12 @@ def _e2_from_sessions(sessions: "list[dict[str, Any]]",
                 "wallclock_s": round(wall_total, 2),
                 "tokens_cost": tokens_cost, "marker_session": None}
     m_idx = int(marker_session["index"])
+    value = (sum(int(s.get("tool_calls") or 0) for s in sessions
+                 if s["index"] < m_idx)
+             + int(marker_session.get("marker_tool_calls") or 0))
+    wall = (sum(float(s.get("elapsed_s") or 0.0) for s in sessions
+                if s["index"] < m_idx)
+            + float(marker_session.get("marker_wallclock_s") or 0.0))
     tele_seen_iso = marker_session.get("telemetry_first_seen_iso")
     tele_mtime = marker_session.get("telemetry_first_mtime_ns")
     tool_start = marker_session.get("marker_tool_start_epoch")
@@ -159,6 +165,10 @@ def _e2_from_sessions(sessions: "list[dict[str, Any]]",
         upper = (float(marker_epoch) + tol) if marker_epoch else None
         m_s = (float(tele_mtime) / 1e9) if tele_mtime is not None else None
         iso_epoch = _parse_iso_epoch(tele_entry.get("iso"))
+        if iso_epoch is None:
+            return {"status": "unmarked", "reason": "TELEMETRY_INVALID",
+                    "tool_calls": value, "wallclock_s": round(wall, 2),
+                    "tokens_cost": tokens_cost, "marker_session": m_idx}
         bad_window = False
         if m_s is not None:
             if lower is not None and m_s < lower:
@@ -172,12 +182,6 @@ def _e2_from_sessions(sessions: "list[dict[str, Any]]",
                 bad_window = True
         status, reason = (("unmarked", "MARKER_FALSE") if bad_window
                           else ("observed", "OK"))
-    value = (sum(int(s.get("tool_calls") or 0) for s in sessions
-                 if s["index"] < m_idx)
-             + int(marker_session.get("marker_tool_calls") or 0))
-    wall = (sum(float(s.get("elapsed_s") or 0.0) for s in sessions
-                if s["index"] < m_idx)
-            + float(marker_session.get("marker_wallclock_s") or 0.0))
     return {"status": status, "reason": reason, "tool_calls": value,
             "wallclock_s": round(wall, 2), "tokens_cost": tokens_cost,
             "marker_session": m_idx}
@@ -342,8 +346,11 @@ def _parse_iso_epoch(value: Any) -> "float | None":
     if not isinstance(value, str):
         return None
     try:
-        from datetime import datetime as _dt
-        return _dt.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        from datetime import datetime as _dt, timezone as _tz
+        dt = _dt.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_tz.utc)  # 无时区按 UTC，不按宿主本地时区
+        return dt.timestamp()
     except ValueError:
         return None
 
