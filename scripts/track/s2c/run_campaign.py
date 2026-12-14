@@ -116,7 +116,8 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                 old = json.loads(result_path.read_text(encoding="utf-8"))
                 if ((old.get("isolation") or {}).get("verdict")
                         != "INVALID_CONTAMINATED"
-                        and not old.get("supplier_quota")):
+                        and not old.get("supplier_quota")
+                        and not old.get("paused_needs_continuation")):
                     state["completed"].append(unit_id)
                     state["results"][unit_id] = {"skipped": True,
                                                  "delivered": old.get("delivered")}
@@ -151,7 +152,28 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             state["stopped"] = f"DISK_LOW:{free}"
             break
         workroot = sessions_dir / unit_id
-        if workroot.exists():
+        prior_sessions: "list[dict[str, Any]] | None" = None
+        resume_paused = False
+        if result_path.is_file():
+            try:
+                old = json.loads(result_path.read_text(encoding="utf-8"))
+            except ValueError:
+                old = {}
+            if old.get("paused_needs_continuation"):
+                if not allow_continuation:
+                    # 用户裁决前：暂停单元保持原样，不重跑、不占预算。
+                    state["completed"].append(unit_id)
+                    state["results"][unit_id] = {
+                        "skipped_paused": True,
+                        "cost_usd": round(_unit_cost(old), 2)}
+                    continue
+                # 用户已授权续跑：保留工作区，读取既有会话记录续跑。
+                prior_sessions = old.get("sessions") or []
+                resume_paused = True
+                ts = utc_now_iso_z().replace(":", "")
+                result_path.rename(
+                    sessions_dir / f"{unit_id}_result.paused_{ts}.json")
+        if workroot.exists() and not resume_paused:
             # 删除守卫：只动 simpraxis 自有 sessions/ 下的字面路径；旧工作区
             # 改名留档而不是删除（受污染/仪器重跑要保留审计面）。
             if not workroot.resolve().is_relative_to(sessions_dir.resolve()):
@@ -176,7 +198,8 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
         while True:
             try:
                 result = runner.run(unit_id=unit_id, blind_id=unit["blind_id"],
-                                    arm=unit["arm"])
+                                    arm=unit["arm"],
+                                    prior_sessions=prior_sessions)
             except SessionLedgerError as exc:
                 state["stopped"] = f"SESSION_CAP:{exc.code}"
                 break

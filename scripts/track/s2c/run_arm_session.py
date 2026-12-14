@@ -501,9 +501,13 @@ class UnitRunner:
             "closedloop_file": str(session_dir / B.TELEMETRY_RELPATH),
         }
 
-    def run(self, *, unit_id: str, blind_id: str, arm: str) -> "dict[str, Any]":
-        sessions: "list[dict[str, Any]]" = []
-        idx = 1
+    def run(self, *, unit_id: str, blind_id: str, arm: str,
+            prior_sessions: "list[dict[str, Any]] | None" = None) -> "dict[str, Any]":
+        # 暂停单元恢复：沿用同一工作区与既有会话记录，续跑会话从下一个
+        # index 开始；E1/E2 跨全部会话累计（LOCK rev13）。
+        sessions: "list[dict[str, Any]]" = [dict(x)
+                                            for x in (prior_sessions or [])]
+        idx = (max(int(x["index"]) for x in sessions) + 1) if sessions else 1
         while True:
             rec = self._run_one(unit_id=unit_id, idx=idx,
                                  continuation=idx > 1)

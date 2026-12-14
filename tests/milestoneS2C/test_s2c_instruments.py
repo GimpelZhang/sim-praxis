@@ -554,3 +554,54 @@ def test_prune_workspace_manifest_and_delete(tmp_path, monkeypatch):
     assert not (unit / "weights").exists()
     assert (unit / "frames" / "f.txt").is_file()
     assert (unit / "prune_manifest.json").is_file()
+
+
+def test_runner_resumes_paused_unit(tmp_path):
+    import time
+    from datetime import datetime, timezone
+    from scripts.track.s2c.run_arm_session import UnitRunner
+    from scripts.track.s2c import prereg as PR
+    root = tmp_path / "isaaclab-N4"
+    root.mkdir()
+    tel = root / "telemetry"
+    tel.mkdir()
+    now = time.time()
+    (tel / "closedloop.jsonl").write_text(json.dumps({
+        "iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "step": 1}) + "\n")
+    prior_tr = root / "stream1.jsonl"
+    prior_tr.write_text("")
+    prior = {"index": 1, "rc": 124, "marker_seen": False, "tool_calls": 40,
+             "usage": {}, "elapsed_s": 14400.0, "response": {},
+             "transcript": str(prior_tr), "session_id": "p1",
+             "supplier_quota": False,
+             "closedloop_file": str(tel / "closedloop.jsonl")}
+    runner = UnitRunner(chain="isaaclab", chain_spec=PR.CHAINS["isaaclab"],
+                        task=PR.TASKS["isaaclab"], workroot=root,
+                        ledger=None, arm_file=None, allow_continuation=True)
+    new_tr = root / "stream2.jsonl"
+    new_tr.write_text("")
+    rec = {"index": 2, "rc": 0, "marker_seen": True, "tool_calls": 60,
+           "marker_tool_calls": 15, "marker_wallclock_s": 100.0,
+           "marker_epoch": now, "marker_tool_start_epoch": now - 5,
+           "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+           "telemetry_first_mtime_ns": int(now * 1e9),
+           "usage": {}, "elapsed_s": 200.0, "response": {},
+           "transcript": str(new_tr), "session_id": "p2",
+           "supplier_quota": False,
+           "closedloop_file": str(tel / "closedloop.jsonl")}
+    calls = {"n": 0}
+
+    def fake(**kw):
+        calls["n"] += 1
+        assert kw["idx"] == 2
+        return dict(rec)
+    runner._run_one = fake
+    res = runner.run(unit_id="isaaclab-N4", blind_id="B4", arm="N",
+                     prior_sessions=[prior])
+    assert calls["n"] == 1
+    assert res["session_count"] == 2
+    assert res["paused_needs_continuation"] is False
+    assert res["e2"]["status"] in ("observed", "observed_late_marker")
+    # 跨会话累计：前一会话 40 + 标记会话 15
+    assert res["e2"]["tool_calls"] == 55

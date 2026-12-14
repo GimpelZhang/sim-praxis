@@ -116,6 +116,9 @@ RULES: "dict[str, Any]" = {
         "paused_unit_rule": ("用户裁决会话帽前，需要续跑的单元只暂停"
                              "（paused_needs_continuation），不开新会话，"
                              "其余单元照常推进"),
+        "resume_rule": ("用户授权续跑后（--allow-continuation），暂停单元在"
+                        "**同一工作区**以既有会话记录续跑（prior_sessions），"
+                        "不重建工作区；E1/E2 跨全部会话累计"),
         "rule": ("墙到仍无首次闭环标记 → 同一工作区全新续跑会话读 HANDOFF.md；"
                  "续跑不是修复，不计 E1、不影响 E3；E1/E2 跨该单元全部会话累计；"
                  "续跑先耗储备，储备耗尽仍未完成即停并报 design/用户"),
