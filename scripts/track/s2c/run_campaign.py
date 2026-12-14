@@ -126,6 +126,27 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                 # 受污染结果不得跳过；走下面的重跑（会在受污染分支留档）。
             except ValueError:
                 pass
+        # 阶段 1 完整性闸：进入阶段 2 前，8 个 Isaac 单元必须全部有效
+        # （无 transient/quota/paused/污染）；否则先停、重跑无效单元。
+        if unit["chain"] == "robocasa" and not state.get("stage1_gate_checked"):
+            isaac_ids = [u["unit_id"] for u in prereg["units"]
+                         if u["chain"] == "isaaclab"]
+            invalid = []
+            for uid in isaac_ids:
+                rp = sessions_dir / f"{uid}_result.json"
+                if not rp.is_file():
+                    invalid.append(f"{uid}:MISSING")
+                    continue
+                r = json.loads(rp.read_text(encoding="utf-8"))
+                if (r.get("transient_failure") or r.get("supplier_quota")
+                        or r.get("paused_needs_continuation")
+                        or (r.get("isolation") or {}).get("verdict")
+                        == "INVALID_CONTAMINATED"):
+                    invalid.append(uid)
+            state["stage1_gate_checked"] = True
+            if invalid:
+                state["stopped"] = f"STAGE1_INCOMPLETE:{','.join(invalid)}"
+                break
         # 成本闸（design 2026-12-14）：阶段 1 八单元跑完后，若按实际单价
         # 推算全战役 > 840 美元，则在进入阶段 2 前停，报 design/用户。
         if unit["chain"] == "robocasa" and not state.get("cost_gate_checked"):
