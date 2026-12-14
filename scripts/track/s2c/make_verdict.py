@@ -45,11 +45,13 @@ def make(*, review_dir: Path, lock_path: Path, out_path: Path,
     doc = json.loads((review_dir / "classified_units.json")
                      .read_text(encoding="utf-8"))
     rows = doc.get("rows") or []
-    paused = [r.get("unit_id") for r in rows
-              if r.get("paused_needs_continuation")]
-    if paused and not allow_paused:
+    incomplete = [r.get("unit_id") for r in rows
+                  if r.get("paused_needs_continuation")
+                  or r.get("transient_failure") or r.get("supplier_quota")]
+    if incomplete and not allow_paused:
         raise SystemExit(
-            "PAUSED_UNITS_PENDING_USER_RULING: " + ", ".join(map(str, paused)))
+            "INCOMPLETE_UNITS_PENDING_RERUN/RULING: "
+            + ", ".join(map(str, incomplete)))
     summary = AA.summarize(rows)
     verdict = {
         "schema": SCHEMA,

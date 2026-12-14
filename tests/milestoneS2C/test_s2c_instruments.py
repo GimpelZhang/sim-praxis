@@ -672,3 +672,21 @@ def test_verdict_refuses_paused_unit(tmp_path):
     with _pytest.raises(SystemExit):
         MV.make(review_dir=review, lock_path=lock,
                 out_path=tmp_path / "v.json", allow_paused=False)
+
+
+def test_verdict_refuses_transient_unit(tmp_path):
+    from scripts.track.s2c import make_verdict as MV
+    review = tmp_path / "review"
+    review.mkdir()
+    rows = [{"unit_id": "u2", "arm": "N", "chain": "isaaclab",
+             "e1_events": 0, "e2_tool_calls": 1,
+             "e2_status": "censored_wall", "e3_first_pass": False,
+             "e4_success": False, "transient_failure": True}]
+    (review / "classified_units.json").write_text(json.dumps({
+        "rows": rows, "problems": [], "unadjudicated_disagreements": []}))
+    lock = tmp_path / "LOCK.json"
+    lock.write_text("{}")
+    import pytest as _pytest
+    with _pytest.raises(SystemExit):
+        MV.make(review_dir=review, lock_path=lock,
+                out_path=tmp_path / "v.json", allow_paused=False)
