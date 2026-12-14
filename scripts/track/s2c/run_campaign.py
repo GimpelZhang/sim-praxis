@@ -117,6 +117,7 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                 if ((old.get("isolation") or {}).get("verdict")
                         != "INVALID_CONTAMINATED"
                         and not old.get("supplier_quota")
+                        and not old.get("transient_failure")
                         and not old.get("paused_needs_continuation")):
                     state["completed"].append(unit_id)
                     state["results"][unit_id] = {"skipped": True,
@@ -171,7 +172,11 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                 prior_sessions = old.get("sessions") or []
                 resume_paused = True
                 ts = utc_now_iso_z().replace(":", "")
-                result_path.rename(
+                # 复制归档（不 rename）：若 ledger.start 因帽/配额中止，
+                # 原 result 仍在盘上，不会丢失 prior_sessions（C 复审）。
+                import shutil as _shutil
+                _shutil.copy2(
+                    result_path,
                     sessions_dir / f"{unit_id}_result.paused_{ts}.json")
         if workroot.exists() and not resume_paused:
             # 删除守卫：只动 simpraxis 自有 sessions/ 下的字面路径；旧工作区
@@ -238,6 +243,7 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             "cost_usd": round(_unit_cost(result), 2),
             "paused_needs_continuation": result.get(
                 "paused_needs_continuation"),
+            "transient_failure": result.get("transient_failure"),
         }
         if (not result.get("paused_needs_continuation")
                 and (result.get("isolation") or {}).get("verdict")

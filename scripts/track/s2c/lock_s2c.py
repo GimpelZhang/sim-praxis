@@ -155,6 +155,15 @@ RULES: "dict[str, Any]" = {
         "threshold_bytes": 3 * 1024 ** 3,
         "safety": "只允许 sessions/ 下的工作区；prune_manifest.json 留档",
     },
+    "transient_failures": {
+        "quota_detection": ("只认 usage limit reached 文本或终局 "
+                            "api_error_status=429 / error=rate_limit；"
+                            "禁止 api error + 任意 429 子串（I-07）"),
+        "transient_errors": ["connection_failed", "server_error",
+                             "overloaded_error", "timeout"],
+        "handling": ("记 transient_failure，本单元读数无效；不当作配额硬停，"
+                     "campaign 继续其他单元，稍后归档重跑"),
+    },
     "paused_analysis_guard": ("任一单元 paused_needs_continuation=True 时，"
                               "make_verdict 默认拒绝出判词、closure 记 problem；"
                               "须用户裁决与续跑完成后才可分析"),
@@ -238,8 +247,13 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev14",
-        "revision_reason": ("rev14（2026-12-14，用户批准）：会话总帽 28→30、"
+        "version": "rev15",
+        "revision_reason": ("rev15（2026-12-14）：I-07——NC2 终局 connection_failed "
+                            "被「api error+UUID 429」误判为配额；配额判定改为精确"
+                            "解析，瞬时错误记 transient_failure 不硬停；paused "
+                            "result 改复制归档防丢；per-unit instructions_sha256 "
+                            "披露；补 fail-closed/STAT_ONLY 测试。"
+                            "rev14 为用户批准会话总帽 28→30、"
                             "actor 19→21（储备 5→7，硬线 30）；paused 单元分析/"
                             "closure fail-closed；prune 白名单收窄为 "
                             "weights/venvs/wheels/pydeps/hf/.cache（models/"
@@ -300,6 +314,8 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
                 "I-01：任务书标记改为两段拼接，完整字面量不得出现在 actor 可读文件；"
                 "N1/N2 首轮读数因误触发归档并用储备重跑 N1",
+                "I-07（2026-12-14）：配额判定精确化；connection_failed 等瞬时"
+                "错误记 transient_failure，不当作 SUPPLIER_QUOTA 硬停",
                 "I-06（2026-12-14）：用户批准总帽 30（actor 21 + 评审 9），"
                 "原批准 28 超 2；储备耗尽须停并报 design/用户，不得突破 30",
                 "I-05（2026-12-14）：磁盘守卫——权重缓存优先 /weights；单元完成后"

@@ -605,3 +605,70 @@ def test_runner_resumes_paused_unit(tmp_path):
     assert res["e2"]["status"] in ("observed", "observed_late_marker")
     # 跨会话累计：前一会话 40 + 标记会话 15
     assert res["e2"]["tool_calls"] == 55
+
+
+def test_quota_detection_precise():
+    conn = json.dumps({"type": "result", "error": "server_error",
+                       "api_error": "connection_failed",
+                       "api_error_status": None,
+                       "uuid": "fcd0d3d2-0670-4709-9631-e0482717f0f7-429abc"})
+    assert RS._is_quota(conn) is False
+    rate = json.dumps({"type": "result", "error": "rate_limit",
+                       "api_error_status": 429})
+    assert RS._is_quota(rate) is True
+    assert RS._is_quota("API Error: OpenCode Go usage limit reached (weekly)") is True
+    assert RS._terminal_error(conn)[0] == "connection_failed"
+
+
+def test_transient_failure_finalized(tmp_path):
+    from scripts.track.s2c.run_arm_session import UnitRunner
+    from scripts.track.s2c import prereg as PR
+    root = tmp_path / "isaaclab-N5"
+    root.mkdir()
+    tr = root / "stream.jsonl"
+    tr.write_text("")
+    runner = UnitRunner(chain="isaaclab", chain_spec=PR.CHAINS["isaaclab"],
+                        task=PR.TASKS["isaaclab"], workroot=root,
+                        ledger=None, arm_file=None, allow_continuation=False)
+    rec = {"index": 1, "rc": 1, "marker_seen": False, "tool_calls": 20,
+           "usage": {}, "elapsed_s": 100.0, "response": {},
+           "transcript": str(tr), "session_id": "x", "supplier_quota": False,
+           "supplier_error": "connection_failed",
+           "closedloop_file": str(root / "telemetry" / "closedloop.jsonl")}
+    runner._run_one = lambda **kw: dict(rec)
+    res = runner.run(unit_id="isaaclab-N5", blind_id="B5", arm="N")
+    assert res["transient_failure"] is True
+    assert res["paused_needs_continuation"] is False
+
+
+def test_prune_stat_only_not_deleted(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMPRAXIS_RSI_S2C_ACCUM_ROOT", str(tmp_path / "root"))
+    from orchestrator.common.runtime_paths import rsi_s2c_accum_sessions_dir
+    from scripts.track.s2c.prune_workspace import prune_root
+    unit = rsi_s2c_accum_sessions_dir() / "u2"
+    (unit / "weights").mkdir(parents=True)
+    (unit / "weights" / "blob.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+    (unit / "models").mkdir()
+    (unit / "models" / "ckpt.bin").write_bytes(b"y" * (2 * 1024 * 1024))
+    m = prune_root(unit, threshold=1 * 1024 * 1024)
+    assert m["deleted"] == ["weights"]
+    assert (unit / "models" / "ckpt.bin").is_file()
+    assert "models" in m["stat_only"]
+
+
+def test_verdict_refuses_paused_unit(tmp_path):
+    from scripts.track.s2c import make_verdict as MV
+    review = tmp_path / "review"
+    review.mkdir()
+    rows = [{"unit_id": "u1", "arm": "N", "chain": "isaaclab",
+             "e1_events": 0, "e2_tool_calls": 1, "e2_status": "censored_wall",
+             "e3_first_pass": False, "e4_success": False,
+             "paused_needs_continuation": True}]
+    (review / "classified_units.json").write_text(json.dumps({
+        "rows": rows, "problems": [], "unadjudicated_disagreements": []}))
+    lock = tmp_path / "LOCK.json"
+    lock.write_text("{}")
+    import pytest as _pytest
+    with _pytest.raises(SystemExit):
+        MV.make(review_dir=review, lock_path=lock,
+                out_path=tmp_path / "v.json", allow_paused=False)

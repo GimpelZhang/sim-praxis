@@ -111,7 +111,8 @@ def _budget_checks(prereg: "dict[str, Any]") -> "dict[str, Any]":
         problems.append(f"budget {b['session_cap']}/{b['gateway_cap']} != 30/60")
     if (b.get("actor_session_cap", 0)
             + b.get("review_sessions_budget", 0) != b["session_cap"]):
-        problems.append("actor_session_cap + review_sessions_budget != 28")
+        problems.append("actor_session_cap + review_sessions_budget "
+                        "!= session_cap")
     if b["max_sessions_per_unit"] != 3:
         problems.append("max_sessions_per_unit != 3")
     return {"ok": not problems, "problems": problems,

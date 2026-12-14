@@ -57,10 +57,51 @@ POLL_S = 5.0
 QUOTA_PATTERNS = ("usage limit reached", "429", "rate limit")
 
 
+_TRANSIENT_ERRORS = frozenset({
+    "connection_failed", "server_error", "overloaded_error", "timeout",
+})
+
+
+def _terminal_error(text: str) -> "tuple[str | None, int | None]":
+    """解析终局 result 事件的 api_error 与 api_error_status（无则 None）。"""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            evt = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict) or evt.get("type") != "result":
+            continue
+        err = evt.get("api_error")
+        status = evt.get("api_error_status")
+        if err or status:
+            return (str(err) if err else None,
+                    int(status) if isinstance(status, int) else None)
+    return (None, None)
+
+
 def _is_quota(text: str) -> bool:
-    low = (text or "").lower()
-    return ("usage limit reached" in low
-            or ("api error" in low and "429" in low))
+    """精确配额判定：只认 usage limit 文本或终局 429/rate_limit。
+
+    禁止「api error + 任意 429 子串」——UUID 里也有 429（I-07 假配额）。
+    """
+    for line in (text or "").splitlines():
+        if "usage limit reached" in line.lower():
+            return True
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            evt = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        if evt.get("api_error_status") == 429 or evt.get("error") == "rate_limit":
+            return True
+    return False
 
 
 def _usage_add(total: "dict[str, int]", usage: Mapping[str, Any]) -> None:
@@ -259,6 +300,14 @@ class _TelemetryWatcher:
 
 _TEXT_EXTS = {".md", ".txt", ".json", ".jsonl", ".py", ".log", ".yaml",
               ".yml", ".sh", ".csv", ".cfg", ".ini", ".toml"}
+
+
+def _sha_file(path: Path) -> "str | None":
+    import hashlib
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _workspace_text_files(root: Path, limit: int = 3000) -> "list[Path]":
@@ -498,6 +547,7 @@ class UnitRunner:
             "telemetry_first_seen_epoch": tele.first_seen_epoch,
             "telemetry_first_mtime_ns": tele.first_mtime_ns,
             "supplier_quota": _is_quota(text),
+            "supplier_error": _terminal_error(text)[0],
             "closedloop_file": str(session_dir / B.TELEMETRY_RELPATH),
         }
 
@@ -522,6 +572,9 @@ class UnitRunner:
                 raise TrackSessionError("SESSION_START_FAILED",
                                         f"rc={rec['rc']} unit={unit_id}")
             if rec["supplier_quota"]:
+                break
+            if rec.get("supplier_error") in _TRANSIENT_ERRORS:
+                # 连接中断/供应侧瞬时错误：本单元读数无效，归档后继续其他单元。
                 break
             if rec["marker_seen"] or idx >= self.max_sessions:
                 break
@@ -565,6 +618,7 @@ class UnitRunner:
         signals = _candidate_signals(
             [Path(s["transcript"]) for s in sessions],
             int(marker_session["index"]) if marker_session else None)
+        transient = bool(last.get("supplier_error") in _TRANSIENT_ERRORS)
         paused = bool(not self.allow_continuation and marker_session is None
                       and int(last.get("rc") if last.get("rc") is not None
                               else -99) == 124)
@@ -572,6 +626,7 @@ class UnitRunner:
             "schema": SCHEMA,
             "e1_candidates": signals,
             "paused_needs_continuation": paused,
+            "transient_failure": transient,
             "unit_id": unit_id,
             "blind_id": blind_id,
             "arm": arm,
@@ -581,6 +636,7 @@ class UnitRunner:
                          for s in sessions],
             "session_count": len(sessions),
             "response_path": str(workspace / "response.json"),
+            "instructions_sha256": _sha_file(workspace / "INSTRUCTIONS.txt"),
             "transcripts": [s["transcript"] for s in sessions],
             "usage_total": usage_total,
             "model": model,
