@@ -162,9 +162,16 @@ def check(*, prereg_path: Path, lock_path: Path, sessions_dir: Path,
                                           for k, v in results.items()}}
     paused = [uid for uid, r in results.items()
               if r.get("paused_needs_continuation")]
+    invalid = [uid for uid, r in results.items()
+               if r.get("transient_failure") or r.get("supplier_quota")
+               or (r.get("isolation") or {}).get("verdict")
+               == "INVALID_CONTAMINATED"]
     checks["AC-08"]["paused_units"] = paused
+    checks["AC-08"]["invalid_units"] = invalid
     if paused:
         problems.append(f"AC-08 paused units pending user ruling: {paused}")
+    if invalid:
+        problems.append(f"AC-08 invalid units need rerun: {invalid}")
     if len(results) != len(prereg["units"]):
         problems.append(f"AC-08 units {len(results)} != {len(prereg['units'])}")
     if got_chain != by_chain:

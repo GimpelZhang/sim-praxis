@@ -54,7 +54,6 @@ from scripts.track.s2c import briefs as B
 SCHEMA = "simpraxis.rsi_s2c.unit_result.v1"
 MAX_TURNS = B.MAX_TURNS_PER_SESSION
 POLL_S = 5.0
-QUOTA_PATTERNS = ("usage limit reached", "429", "rate limit")
 
 
 _TRANSIENT_ERRORS = frozenset({
@@ -567,7 +566,8 @@ class UnitRunner:
                 raise TrackSessionError("LAUNCH_FAILED",
                                         f"rc={rec['rc']} unit={unit_id}")
             if (rec["rc"] not in (0, 124) and not rec["marker_seen"]
-                    and int(rec.get("tool_calls") or 0) == 0):
+                    and int(rec.get("tool_calls") or 0) == 0
+                    and rec.get("supplier_error") not in _TRANSIENT_ERRORS):
                 # 0 工具调用且非墙退出：CLI/凭据/启动类系统故障，不是难度本体。
                 raise TrackSessionError("SESSION_START_FAILED",
                                         f"rc={rec['rc']} unit={unit_id}")
