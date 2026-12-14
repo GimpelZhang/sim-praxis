@@ -41,6 +41,13 @@ from scripts.track.s2c.run_arm_session import UnitRunner
 from orchestrator.track.session_runner import TrackSessionError
 
 MIN_FREE_BYTES = 5 * 1024 ** 3
+COST_PROJECTION_CAP = 840.0   # design 2026-12-14：阶段 1 后推算 >2×计划上限
+                              # （420）则不开阶段 2，先报 design/用户。
+
+
+def _unit_cost(result: Mapping[str, Any]) -> float:
+    return sum(float((x.get("usage") or {}).get("total_cost_usd") or 0.0)
+               for x in (result.get("sessions") or []))
 
 
 def _sha256(path: Path) -> str:
@@ -115,6 +122,28 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                 # 受污染结果不得跳过；走下面的重跑（会在受污染分支留档）。
             except ValueError:
                 pass
+        # 成本闸（design 2026-12-14）：阶段 1 八单元跑完后，若按实际单价
+        # 推算全战役 > 840 美元，则在进入阶段 2 前停，报 design/用户。
+        if unit["chain"] == "robocasa" and not state.get("cost_gate_checked"):
+            isaac = [u["unit_id"] for u in prereg["units"]
+                     if u["chain"] == "isaaclab"]
+            done_isaac = [uid for uid in isaac
+                          if (sessions_dir / f"{uid}_result.json").is_file()]
+            if len(done_isaac) == len(isaac):
+                spent = 0.0
+                for uid in done_isaac:
+                    r = json.loads((sessions_dir / f"{uid}_result.json")
+                                   .read_text(encoding="utf-8"))
+                    spent += _unit_cost(r)
+                projected = spent / len(isaac) * len(prereg["units"])
+                state["cost_gate_checked"] = True
+                state["stage1_cost_usd"] = round(spent, 2)
+                state["projected_total_cost_usd"] = round(projected, 2)
+                if projected > COST_PROJECTION_CAP:
+                    state["stopped"] = (
+                        f"COST_PROJECTION_EXCEEDS_{int(COST_PROJECTION_CAP)}:"
+                        f"{projected:.2f}")
+                    break
         free = shutil.disk_usage("/mnt").free
         if free < MIN_FREE_BYTES:
             state["stopped"] = f"DISK_LOW:{free}"
@@ -179,6 +208,7 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             "session_count": result.get("session_count"),
             "e2": (result.get("e2") or {}).get("status"),
             "supplier_quota": result.get("supplier_quota"),
+            "cost_usd": round(_unit_cost(result), 2),
         }
         if result.get("supplier_quota"):
             state["stopped"] = "SUPPLIER_QUOTA"

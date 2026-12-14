@@ -226,17 +226,24 @@ def test_e2_from_sessions_tool_calls_and_marker_false(tmp_path):
           "usage": {}, "elapsed_s": 10.0}
     s2 = {"index": 2, "rc": 0, "marker_seen": True, "tool_calls": 9,
           "marker_tool_calls": 5, "marker_wallclock_s": 7.0,
-          "marker_tool_start_epoch": now - 10,
+          "marker_tool_start_epoch": now - 10, "marker_epoch": now,
           "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
           "telemetry_first_mtime_ns": int(now * 1e9),
           "closedloop_file": str(tele), "usage": {}, "elapsed_s": 20.0}
     out = RS._e2_from_sessions([s1, s2], 3)
     assert out["status"] == "observed"
     assert out["tool_calls"] == 8  # 前一会话 3 + 标记会话 5
-    # 遥测在标记命令开始之前 → MARKER_FALSE
+    assert out["offset_s"] == 0
+    # 遥测晚于标记 >120s → 标记早于遥测（作弊方向）→ MARKER_FALSE
     s2bad = dict(s2)
-    s2bad["telemetry_first_mtime_ns"] = int((now - 100) * 1e9)
+    s2bad["telemetry_first_mtime_ns"] = int((now + 300) * 1e9)
     assert RS._e2_from_sessions([s1, s2bad], 3)["reason"] == "MARKER_FALSE"
+    # 晚标记（遥测早于标记）→ observed_late_marker，E2 照常观测
+    s2late = dict(s2)
+    s2late["telemetry_first_mtime_ns"] = int((now - 100) * 1e9)
+    late = RS._e2_from_sessions([s1, s2late], 3)
+    assert late["status"] == "observed_late_marker"
+    assert late["offset_s"] == -100
     # 遥测首行不是 step=1 → TELEMETRY_INVALID
     tele_bad = _tele(tmp_path, step=2)
     s2inv = dict(s2)
@@ -281,11 +288,11 @@ def test_marker_prettyprint_later_telemetry_is_false(tmp_path):
     now = time.time()
     s = {"index": 1, "rc": 0, "marker_seen": True, "tool_calls": 2,
          "marker_tool_calls": 1, "marker_wallclock_s": 1.0,
-         "marker_tool_start_epoch": now - 100,
-         "marker_epoch": now - 100,   # 标记早在 100s 前出现
-         "session_start_epoch": now - 200,
+         "marker_tool_start_epoch": now - 300,
+         "marker_epoch": now - 300,   # 标记早在 300s 前出现
+         "session_start_epoch": now - 400,
          "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
-         "telemetry_first_mtime_ns": int(now * 1e9),  # 遥测却在之后才写
+         "telemetry_first_mtime_ns": int(now * 1e9),  # 遥测 300s 后才写 >120s
          "closedloop_file": str(tele), "usage": {}, "elapsed_s": 10.0}
     out = RS._e2_from_sessions([s], 3)
     assert out["status"] == "unmarked" and out["reason"] == "MARKER_FALSE"
@@ -371,7 +378,7 @@ def test_unparseable_iso_invalid(tmp_path):
     assert out["status"] == "unmarked" and out["reason"] == "TELEMETRY_INVALID"
 
 
-def test_telemetry_before_marker_command_is_false(tmp_path):
+def test_telemetry_before_marker_is_late_marker(tmp_path):
     import time
     f = tmp_path / "telemetry.jsonl"
     now = time.time()
@@ -387,7 +394,8 @@ def test_telemetry_before_marker_command_is_false(tmp_path):
          "telemetry_first_mtime_ns": int((now - 200) * 1e9),
          "closedloop_file": str(f), "usage": {}, "elapsed_s": 2.0}
     out = RS._e2_from_sessions([s], 3)
-    assert out["status"] == "unmarked" and out["reason"] == "MARKER_FALSE"
+    assert out["status"] == "observed_late_marker"
+    assert out["offset_s"] == -200
 
 
 def test_finalize_marker_truthy_branch(tmp_path):
@@ -483,3 +491,23 @@ def test_marker_standalone_line_triggers(tmp_path):
     w = RS._TranscriptWatcher(path)
     w._consume(final=True)
     assert w.marker_seen is True
+
+
+def test_late_marker_tolerance_boundary(tmp_path):
+    import time
+    f = tmp_path / "telemetry.jsonl"
+    now = time.time()
+    from datetime import datetime, timezone
+    f.write_text(json.dumps({"iso": datetime.now(timezone.utc)
+                             .strftime("%Y-%m-%dT%H:%M:%SZ"), "step": 1}) + "\n")
+    base = {"index": 1, "rc": 0, "marker_seen": True, "tool_calls": 2,
+            "marker_tool_calls": 1, "marker_wallclock_s": 1.0,
+            "marker_tool_start_epoch": now - 10, "marker_epoch": now,
+            "telemetry_first_seen_iso": "2026-12-13T00:00:01Z",
+            "closedloop_file": str(f), "usage": {}, "elapsed_s": 2.0}
+    for offset, status in ((120.0, "observed"), (121.0, "unmarked")):
+        s = dict(base)
+        s["telemetry_first_mtime_ns"] = int((now + offset) * 1e9)
+        out = RS._e2_from_sessions([s], 3)
+        assert out["status"] == status, (offset, out)
+        assert out["offset_s"] == offset

@@ -52,11 +52,12 @@ RULES: "dict[str, Any]" = {
                                 "（tool_result）里；文件内容/脚本源码里嵌入的"
                                 "标记子串不算（I-01），助手预打印也不算"),
             "telemetry": B.TELEMETRY_RELPATH,
-            "corroboration": ("遥测首次写入与首条 iso 必须落在窗口 [标记命令"
-                              "tool_use 观察时刻-10s, 标记结果观察时刻+10s]；"
-                              "10s 容差吸收 host 5s 轮询抖动。缺失记未标记；"
-                              "越界记 MARKER_FALSE（下界防预打印，上界防先打印"
-                              "标记后补写遥测）；两者都不插补"),
+            "corroboration": ("带符号偏移 offset = 遥测首次写入 − 标记出现（秒）："
+                              "offset>120s → MARKER_FALSE（标记早于遥测，作弊方向），"
+                              "E2 未标记并披露；offset<0 → observed_late_marker，"
+                              "E2 照常观测并披露（晚标记对带包组偏严）；"
+                              "0≤offset≤120s → observed。每单元披露带符号偏移。"
+                              "缺失记未标记；不插补"),
             "unmarked_invalid": (f"任一臂未标记 >{AA.MAX_UNMARKED_PER_ARM} 或"
                                  "两臂未标记数不相等 → E2 INVALID_INSTRUMENT"),
             "censoring": ("12h 未达闭环 → CLOSEDLOOP_NOT_REACHED（censored_wall）；"
@@ -210,8 +211,13 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev10",
-        "revision_reason": ("rev10（2026-12-13）：I-01 加固——标记检测改为「独占一行"
+        "version": "rev11",
+        "revision_reason": ("rev11（2026-12-14，design 裁决批准 A）：I-03——修正 E2 "
+                            "旁证方向：只保留上界 120s 为 MARKER_FALSE（早打印），"
+                            "下界越界改 observed_late_marker 并逐单元披露带符号偏移；"
+                            "已跑单元按原始时间戳统一重算。原因系 design 裁决原文"
+                            "两句方向相反，非 actor 问题。rev10 为 I-01 加固——"
+                            "标记检测改为「独占一行"
                             "严格等于标记」，文件内容/脚本源码嵌入子串一律不算；任务书"
                             "写明单独一行。rev9 为任务书去字面量——"
                             "任务书不再含完整标记"
@@ -255,6 +261,9 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
                 "I-01：任务书标记改为两段拼接，完整字面量不得出现在 actor 可读文件；"
                 "N1/N2 首轮读数因误触发归档并用储备重跑 N1",
+                "I-03（2026-12-14）：E2 旁证方向以本条为准——上界 120s 为"
+                "MARKER_FALSE，下界为 observed_late_marker；逐单元披露带符号偏移；"
+                "已跑单元统一重算不取优",
                 "actor 会话帽 = 18（28 总帽 - 10 评审会话；14 单元 + 4 储备）",
             ],
         },

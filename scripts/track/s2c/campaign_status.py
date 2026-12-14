@@ -20,6 +20,7 @@ def main() -> int:
     sessions = Path(rsi_s2c_accum_sessions_dir())
     done = 0
     rows = []
+    total_cost = 0.0
     for unit in sorted(prereg["units"], key=lambda u: u["order"]):
         rp = sessions / f"{unit['unit_id']}_result.json"
         if not rp.is_file():
@@ -29,13 +30,17 @@ def main() -> int:
         r = json.loads(rp.read_text(encoding="utf-8"))
         done += 1
         e2 = r.get("e2") or {}
+        unit_cost = sum(float((x.get("usage") or {}).get("total_cost_usd") or 0)
+                        for x in (r.get("sessions") or []))
+        total_cost += unit_cost
         rows.append(
             f"{unit['order']:>2} {unit['unit_id']:<14} {unit['arm']:<3} "
             f"n={r.get('session_count')} del={int(bool(r.get('delivered')))} "
             f"e2={e2.get('status')} calls={e2.get('tool_calls')} "
             f"iso={(r.get('isolation') or {}).get('verdict')} "
             f"handoff={int(bool(r.get('handoff_present')))} "
-            f"quota={int(bool(r.get('supplier_quota')))}")
+            f"quota={int(bool(r.get('supplier_quota')))} "
+            f"cost=${unit_cost:.2f}")
     state_path = sessions / "campaign_state.json"
     state = (json.loads(state_path.read_text(encoding="utf-8"))
              if state_path.is_file() else {})
@@ -43,7 +48,7 @@ def main() -> int:
     n_sessions = (sum(1 for line in ledger.read_text(encoding="utf-8").splitlines()
                       if line.strip()) if ledger.is_file() else 0)
     print(f"units {done}/{len(prereg['units'])}; session-ledger rows={n_sessions}; "
-          f"stopped={state.get('stopped')!r}")
+          f"stopped={state.get('stopped')!r}; cumulative_cost=${total_cost:.2f}")
     for row in rows:
         print(row)
     return 0

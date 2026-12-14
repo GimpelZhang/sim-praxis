@@ -166,15 +166,20 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
                   or len(unmarked_n) > MAX_UNMARKED_PER_ARM
                   or len(unmarked_p) != len(unmarked_n))
     censored_statuses = ("censored_wall", "censored_early", "censored")
+    observed_statuses = ("observed", "observed_late_marker")
     e2_used_p = [r for r in p_rows
-                 if r.get("e2_status") in ("observed", *censored_statuses)]
+                 if r.get("e2_status") in (*observed_statuses,
+                                           *censored_statuses)]
     e2_used_n = [r for r in n_rows
-                 if r.get("e2_status") in ("observed", *censored_statuses)]
+                 if r.get("e2_status") in (*observed_statuses,
+                                           *censored_statuses)]
     if not e2_invalid and e2_used_p and e2_used_n:
         times = ([float(r["e2_tool_calls"]) for r in e2_used_p]
                  + [float(r["e2_tool_calls"]) for r in e2_used_n])
-        events = ([1 if r["e2_status"] == "observed" else 0 for r in e2_used_p]
-                  + [1 if r["e2_status"] == "observed" else 0 for r in e2_used_n])
+        events = ([1 if r["e2_status"] in observed_statuses else 0
+                   for r in e2_used_p]
+                  + [1 if r["e2_status"] in observed_statuses else 0
+                     for r in e2_used_n])
         e2 = gehan_exact(times, events, len(e2_used_p))
         e2["direction_p_smaller"] = (e2["W"] > 0)
         e2["unmarked_p"] = len(unmarked_p)
@@ -194,6 +199,16 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
         e2["wallclock_mean_n"] = _mean(
             [float(r.get("e2_wallclock_s") or 0.0) for r in e2_used_n])
         e2["wallclock_role"] = "disclosure_only"
+        e2["late_marker"] = {
+            "P": sum(1 for r in p_rows
+                     if r.get("e2_status") == "observed_late_marker"),
+            "N": sum(1 for r in n_rows
+                     if r.get("e2_status") == "observed_late_marker"),
+            "offsets_p": [r.get("e2_offset_s") for r in p_rows
+                          if r.get("e2_status") == "observed_late_marker"],
+            "offsets_n": [r.get("e2_offset_s") for r in n_rows
+                          if r.get("e2_status") == "observed_late_marker"],
+        }
     else:
         e2 = {"test": "exact_gehan", "invalid_instrument": e2_invalid,
               "p_one_sided": None, "direction_p_smaller": None,

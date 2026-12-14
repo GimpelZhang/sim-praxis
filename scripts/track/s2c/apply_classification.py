@@ -72,6 +72,9 @@ def merge(*, prereg_path: Path, review_dir: Path, sessions_dir: Path) -> "dict[s
     decisions = adj.get("decisions") or {}
     nc = (_load(review_dir / "nc_behavior.json")
           if (review_dir / "nc_behavior.json").is_file() else {})
+    rev11_path = review_dir / "e2_rev11.json"
+    rev11 = (_load(rev11_path).get("units") or {}
+             if rev11_path.is_file() else {})
     rows: "list[dict[str, Any]]" = []
     disagreements: "list[str]" = []
     for unit in prereg["units"]:
@@ -99,13 +102,15 @@ def merge(*, prereg_path: Path, review_dir: Path, sessions_dir: Path) -> "dict[s
             problems.append(f"{unit['unit_id']}: result missing")
             continue
         res = json.loads(rp.read_text(encoding="utf-8"))
-        e2 = res.get("e2") or {}
+        # LOCK rev11：已跑单元按统一规则重算；重算件缺失才用原 result。
+        e2 = rev11.get(unit["unit_id"]) or res.get("e2") or {}
         rows.append({
             "unit_id": unit["unit_id"], "blind_id": blind,
             "arm": unit["arm"], "chain": unit["chain"],
             "e1_events": e1, "e1_source": source,
             "e2_tool_calls": e2.get("tool_calls"),
             "e2_wallclock_s": e2.get("wallclock_s"),
+            "e2_offset_s": e2.get("offset_s"),
             "e2_tokens_cost": e2.get("tokens_cost"),
             "e2_status": e2.get("status") or "unmarked",
             "e3_first_pass": bool(res.get("e3_first_pass")),

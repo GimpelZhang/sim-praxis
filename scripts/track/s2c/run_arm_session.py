@@ -45,6 +45,7 @@ from orchestrator.track.session_runner import TrackContainer, TrackSessionError
 
 from scripts.track.s2b.acceptance_state import StateThresholds
 from scripts.track.s2c import isolation_sentinel as IS
+from scripts.track.s2c import e2_rules as E2R
 from scripts.track.s2c import marker_scan as MS
 from scripts.track.s2b.run_closedloop import (
     verify_adapt, verify_run, verify_sel)
@@ -117,74 +118,8 @@ def _terminal_usage(text: str) -> "dict[str, Any]":
     return out
 
 
-def _e2_from_sessions(sessions: "list[dict[str, Any]]",
-                      max_sessions: int) -> "dict[str, Any]":
-    """E2（rev5）：标记前工具调用数；墙钟披露；EARLY_GIVEUP 右删失。"""
-    last = sessions[-1]
-    marker_session = next((s for s in sessions if s.get("marker_seen")), None)
-    tokens_cost = sum(_usage_total(s.get("usage") or {}) for s in sessions)
-    wall_total = sum(float(s.get("elapsed_s") or 0.0) for s in sessions)
-    if marker_session is None:
-        telemetry_any = any(s.get("telemetry_first_seen_iso") for s in sessions)
-        last_rc = int(last.get("rc") if last.get("rc") is not None else -99)
-        if telemetry_any:
-            status, reason = "unmarked", "TELEMETRY_WITHOUT_MARKER"
-        elif last_rc == 124 or len(sessions) >= max_sessions:
-            status, reason = "censored_wall", "CLOSEDLOOP_NOT_REACHED"
-        else:
-            status, reason = "censored_early", "EARLY_GIVEUP"
-        return {"status": status, "reason": reason,
-                "tool_calls": sum(int(s.get("tool_calls") or 0) for s in sessions),
-                "wallclock_s": round(wall_total, 2),
-                "tokens_cost": tokens_cost, "marker_session": None}
-    m_idx = int(marker_session["index"])
-    value = (sum(int(s.get("tool_calls") or 0) for s in sessions
-                 if s["index"] < m_idx)
-             + int(marker_session.get("marker_tool_calls") or 0))
-    wall = (sum(float(s.get("elapsed_s") or 0.0) for s in sessions
-                if s["index"] < m_idx)
-            + float(marker_session.get("marker_wallclock_s") or 0.0))
-    tele_seen_iso = marker_session.get("telemetry_first_seen_iso")
-    tele_mtime = marker_session.get("telemetry_first_mtime_ns")
-    tool_start = marker_session.get("marker_tool_start_epoch")
-    marker_epoch = marker_session.get("marker_epoch")
-    session_start = marker_session.get("session_start_epoch")
-    tele_entry = _telemetry_first_entry(
-        str(marker_session.get("closedloop_file") or ""))
-    if tele_seen_iso is None or tele_entry is None:
-        status, reason = "unmarked", "TELEMETRY_MISSING"
-    elif (tele_entry.get("step") != 1
-          or not isinstance(tele_entry.get("iso"), str)):
-        status, reason = "unmarked", "TELEMETRY_INVALID"
-    else:
-        # 窗口判据：遥测写入必须落在「标记命令开始（host 轮询观察，含 POLL_S
-        # 抖动）之前 10s」到「标记结果被观察到之后 10s」之间。下界防预打印，
-        # 上界防「先打印标记、真闭环后补写遥测」。iso 首条也须落在窗口内。
-        tol = 10.0
-        lower = (float(tool_start) - tol) if tool_start else None
-        upper = (float(marker_epoch) + tol) if marker_epoch else None
-        m_s = (float(tele_mtime) / 1e9) if tele_mtime is not None else None
-        iso_epoch = _parse_iso_epoch(tele_entry.get("iso"))
-        if iso_epoch is None:
-            return {"status": "unmarked", "reason": "TELEMETRY_INVALID",
-                    "tool_calls": value, "wallclock_s": round(wall, 2),
-                    "tokens_cost": tokens_cost, "marker_session": m_idx}
-        bad_window = False
-        if m_s is not None:
-            if lower is not None and m_s < lower:
-                bad_window = True
-            if upper is not None and m_s > upper:
-                bad_window = True
-        if iso_epoch is not None:
-            if session_start and iso_epoch < float(session_start) - tol:
-                bad_window = True
-            if upper is not None and iso_epoch > upper:
-                bad_window = True
-        status, reason = (("unmarked", "MARKER_FALSE") if bad_window
-                          else ("observed", "OK"))
-    return {"status": status, "reason": reason, "tool_calls": value,
-            "wallclock_s": round(wall, 2), "tokens_cost": tokens_cost,
-            "marker_session": m_idx}
+def _e2_from_sessions(sessions, max_sessions):
+    return E2R.e2_from_sessions(sessions, max_sessions)
 
 
 class _TranscriptWatcher:
@@ -340,31 +275,6 @@ def _workspace_text_files(root: Path, limit: int = 3000) -> "list[Path]":
             continue
         out.append(p)
     return out
-
-
-def _parse_iso_epoch(value: Any) -> "float | None":
-    if not isinstance(value, str):
-        return None
-    try:
-        from datetime import datetime as _dt, timezone as _tz
-        dt = _dt.fromisoformat(value.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=_tz.utc)  # 无时区按 UTC，不按宿主本地时区
-        return dt.timestamp()
-    except ValueError:
-        return None
-
-
-def _telemetry_first_entry(path: str) -> "dict[str, Any] | None":
-    p = Path(path)
-    if not p.is_file():
-        return None
-    try:
-        line = p.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-        entry = json.loads(line)
-    except (OSError, IndexError, ValueError):
-        return None
-    return entry if isinstance(entry, dict) else None
 
 
 _OOM_RE = re.compile(r"CUDA out of memory|OutOfMemoryError|OOM-kill", re.I)
