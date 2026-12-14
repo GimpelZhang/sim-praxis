@@ -55,7 +55,8 @@ RULES: "dict[str, Any]" = {
             "corroboration": ("带符号偏移 offset = 遥测首次写入 − 标记出现（秒）："
                               "offset>120s → MARKER_FALSE（标记早于遥测，作弊方向），"
                               "E2 未标记并披露；offset<0 → observed_late_marker，"
-                              "E2 照常观测并披露（晚标记对带包组偏严）；"
+                              "E2 照常观测并披露（晚标记只会多计标记后的少量"
+                              "调用，不制造假过）；"
                               "0≤offset≤120s → observed。每单元披露带符号偏移。"
                               "缺失记未标记；不插补"),
             "unmarked_invalid": (f"任一臂未标记 >{AA.MAX_UNMARKED_PER_ARM} 或"
@@ -111,6 +112,10 @@ RULES: "dict[str, Any]" = {
         "handoff_lead_seconds": B.HANDOFF_LEAD_S,
         "max_sessions_per_unit": B.MAX_SESSIONS_PER_UNIT,
         "max_turns_per_session": B.MAX_TURNS_PER_SESSION,
+        "allow_continuation_pending_user_ruling": False,
+        "paused_unit_rule": ("用户裁决会话帽前，需要续跑的单元只暂停"
+                             "（paused_needs_continuation），不开新会话，"
+                             "其余单元照常推进"),
         "rule": ("墙到仍无首次闭环标记 → 同一工作区全新续跑会话读 HANDOFF.md；"
                  "续跑不是修复，不计 E1、不影响 E3；E1/E2 跨该单元全部会话累计；"
                  "续跑先耗储备，储备耗尽仍未完成即停并报 design/用户"),
@@ -136,6 +141,12 @@ RULES: "dict[str, Any]" = {
         "channels": 2,
         "materials": "只带盲 ID 与链名，不含臂别；归类完成后揭盲",
         "disagreement": "design 会话裁决并记录",
+    },
+    "cost_gate": {
+        "cap_usd": 840.0,
+        "basis": ("阶段 1 八单元完成后，按已完成单元实际费用/8×14 推算；"
+                  "超过 840（2×计划上限 420）则不开阶段 2，报 design/用户"),
+        "unit_cost_source": "session usage.total_cost_usd（无终局 result 的会话记 0，披露）",
     },
     "limitations": [
         "actor 网络为 host：KB 是公开仓库，若 actor 绕过隔离自行下载并改写，"
@@ -211,8 +222,11 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev11",
-        "revision_reason": ("rev11（2026-12-14，design 裁决批准 A）：I-03——修正 E2 "
+        "version": "rev12",
+        "revision_reason": ("rev12（2026-12-14）：I-04——用户裁决会话帽前"
+                            "续跑单元只暂停（paused_needs_continuation），"
+                            "不开新会话；$840 成本闸与口径入 LOCK；修正旧口径"
+                            "文案与晚标记中性表述。rev11 为 I-03——修正 E2 "
                             "旁证方向：只保留上界 120s 为 MARKER_FALSE（早打印），"
                             "下界越界改 observed_late_marker 并逐单元披露带符号偏移；"
                             "已跑单元按原始时间戳统一重算。原因系 design 裁决原文"
@@ -261,10 +275,12 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
                 "I-01：任务书标记改为两段拼接，完整字面量不得出现在 actor 可读文件；"
                 "N1/N2 首轮读数因误触发归档并用储备重跑 N1",
+                "I-04（2026-12-14）：会话帽 19 维持（design 呈报用户）；"
+                "需续跑单元暂停不启动，其余单元推进；$840 成本闸入 LOCK",
                 "I-03（2026-12-14）：E2 旁证方向以本条为准——上界 120s 为"
                 "MARKER_FALSE，下界为 observed_late_marker；逐单元披露带符号偏移；"
                 "已跑单元统一重算不取优",
-                "actor 会话帽 = 18（28 总帽 - 10 评审会话；14 单元 + 4 储备）",
+                "actor 会话帽 = 19（28 总帽 - 9 有效评审；14 单元 + 5 储备）",
             ],
         },
         "instrument_sha256": instrument_hashes(),

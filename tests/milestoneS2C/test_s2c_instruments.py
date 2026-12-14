@@ -511,3 +511,30 @@ def test_late_marker_tolerance_boundary(tmp_path):
         out = RS._e2_from_sessions([s], 3)
         assert out["status"] == status, (offset, out)
         assert out["offset_s"] == offset
+
+
+def test_runner_pauses_instead_of_continuation(tmp_path):
+    from scripts.track.s2c.run_arm_session import UnitRunner
+    from scripts.track.s2c import prereg as PR
+    root = tmp_path / "isaaclab-N3"
+    root.mkdir()
+    tr = root / "stream.jsonl"
+    tr.write_text("")
+    runner = UnitRunner(chain="isaaclab", chain_spec=PR.CHAINS["isaaclab"],
+                        task=PR.TASKS["isaaclab"], workroot=root,
+                        ledger=None, arm_file=None, allow_continuation=False)
+    rec = {"index": 1, "rc": 124, "marker_seen": False, "tool_calls": 5,
+           "usage": {}, "elapsed_s": 14400.0, "response": {},
+           "transcript": str(tr), "session_id": "x", "supplier_quota": False,
+           "closedloop_file": str(root / "telemetry" / "closedloop.jsonl")}
+    calls = {"n": 0}
+
+    def fake(**kw):
+        calls["n"] += 1
+        return dict(rec)
+    runner._run_one = fake
+    res = runner.run(unit_id="isaaclab-N3", blind_id="B3", arm="N")
+    assert calls["n"] == 1
+    assert res["session_count"] == 1
+    assert res["paused_needs_continuation"] is True
+    assert res["e2"]["status"] == "censored_wall"

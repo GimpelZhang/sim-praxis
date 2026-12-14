@@ -77,7 +77,8 @@ def _arm_file_for(unit: Mapping[str, Any], arms_dir: Path,
 
 def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                  units: "list[str] | None" = None, wall_s: int,
-                 max_sessions: int, dry_run: bool = False) -> "dict[str, Any]":
+                 max_sessions: int, dry_run: bool = False,
+                 allow_continuation: bool = False) -> "dict[str, Any]":
     prereg = PR.load_prereg(prereg_path)
     problems = PR.validate_prereg(prereg)
     if problems:
@@ -165,7 +166,8 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                             task=prereg["chains"][unit["chain"]]["task"],
                             workroot=workroot, ledger=ledger,
                             arm_file=arm_file, wall_s=wall_s,
-                            max_sessions=max_sessions)
+                            max_sessions=max_sessions,
+                            allow_continuation=allow_continuation)
         print(f"[s2c] {utc_now_iso_z()} start {unit_id} order={unit['order']}",
               flush=True)
         retried = False
@@ -195,7 +197,8 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
                                     task=prereg["chains"][unit["chain"]]["task"],
                                     workroot=workroot, ledger=ledger,
                                     arm_file=arm_file, wall_s=wall_s,
-                                    max_sessions=max_sessions)
+                                    max_sessions=max_sessions,
+                                    allow_continuation=allow_continuation)
                 retried = True
                 print(f"[s2c] {unit_id} contaminated -> reserve rerun", flush=True)
                 continue
@@ -209,6 +212,8 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             "e2": (result.get("e2") or {}).get("status"),
             "supplier_quota": result.get("supplier_quota"),
             "cost_usd": round(_unit_cost(result), 2),
+            "paused_needs_continuation": result.get(
+                "paused_needs_continuation"),
         }
         if result.get("supplier_quota"):
             state["stopped"] = "SUPPLIER_QUOTA"
@@ -247,13 +252,15 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--wall-s", type=int, default=14400)
     ap.add_argument("--max-sessions-per-unit", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--allow-continuation", action="store_true",
+                    help="用户裁决议会帽前默认关闭：需续跑的单元只暂停")
     args = ap.parse_args(argv)
     state = run_campaign(
         prereg_path=Path(args.prereg), arms_dir=Path(args.arms_dir),
         sessions_dir=Path(args.sessions_dir),
         units=[u.strip() for u in args.units.split(",") if u.strip()] or None,
         wall_s=args.wall_s, max_sessions=args.max_sessions_per_unit,
-        dry_run=args.dry_run)
+        dry_run=args.dry_run, allow_continuation=args.allow_continuation)
     print(json.dumps(state, ensure_ascii=False, indent=2))
     return 0 if state.get("stopped") in (None, "") else 3
 

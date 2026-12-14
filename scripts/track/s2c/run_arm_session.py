@@ -345,7 +345,8 @@ class UnitRunner:
                  task: Mapping[str, Any], workroot: Path,
                  ledger: SessionLedger, arm_file: "Path | None",
                  wall_s: int = B.SESSION_WALL_S,
-                 max_sessions: int = B.MAX_SESSIONS_PER_UNIT) -> None:
+                 max_sessions: int = B.MAX_SESSIONS_PER_UNIT,
+                 allow_continuation: bool = False) -> None:
         self.chain = chain
         self.spec = dict(chain_spec)
         self.task = dict(task)
@@ -355,6 +356,9 @@ class UnitRunner:
         self.arm_file = Path(arm_file) if arm_file else None
         self.wall_s = int(wall_s)
         self.max_sessions = int(max_sessions)
+        # design 2026-12-14：用户裁决会话帽前，需要续跑的单元**只暂停**，
+        # 不开新会话；其余单元照常推进。
+        self.allow_continuation = bool(allow_continuation)
 
     def _container(self, unit_id: str, idx: int) -> TrackContainer:
         volumes = list(self.spec["volumes"])
@@ -520,6 +524,9 @@ class UnitRunner:
             if rec["rc"] != 124:
                 # actor 自己结束但未达闭环：难度本体，不续跑（不救）。
                 break
+            if not self.allow_continuation:
+                # design 2026-12-14 A：会话帽待用户裁决，续跑单元暂停不启动。
+                break
             idx += 1
         return self._finalize(unit_id=unit_id, blind_id=blind_id, arm=arm,
                               sessions=sessions)
@@ -554,9 +561,13 @@ class UnitRunner:
         signals = _candidate_signals(
             [Path(s["transcript"]) for s in sessions],
             int(marker_session["index"]) if marker_session else None)
+        paused = bool(not self.allow_continuation and marker_session is None
+                      and int(last.get("rc") if last.get("rc") is not None
+                              else -99) == 124)
         result = {
             "schema": SCHEMA,
             "e1_candidates": signals,
+            "paused_needs_continuation": paused,
             "unit_id": unit_id,
             "blind_id": blind_id,
             "arm": arm,
