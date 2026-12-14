@@ -40,10 +40,16 @@ def _git_head() -> str:
         return "UNKNOWN"
 
 
-def make(*, review_dir: Path, lock_path: Path, out_path: Path) -> "dict[str, Any]":
+def make(*, review_dir: Path, lock_path: Path, out_path: Path,
+         allow_paused: bool = False) -> "dict[str, Any]":
     doc = json.loads((review_dir / "classified_units.json")
                      .read_text(encoding="utf-8"))
     rows = doc.get("rows") or []
+    paused = [r.get("unit_id") for r in rows
+              if r.get("paused_needs_continuation")]
+    if paused and not allow_paused:
+        raise SystemExit(
+            "PAUSED_UNITS_PENDING_USER_RULING: " + ", ".join(map(str, paused)))
     summary = AA.summarize(rows)
     verdict = {
         "schema": SCHEMA,
@@ -79,11 +85,14 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--review-dir", default=str(rsi_s2c_accum_review_dir()))
     ap.add_argument("--lock", default=str(
         Path(rsi_s2c_accum_prereg_dir()) / "S2C-PREREG-LOCK.json"))
+    ap.add_argument("--allow-paused", action="store_true",
+                    help="仅用户裁决后使用；默认拒绝未决 paused 单元")
     ap.add_argument("--out", default=str(
         Path(rsi_s2c_accum_closeout_dir()) / "r3_verdict.json"))
     args = ap.parse_args(argv)
     verdict = make(review_dir=Path(args.review_dir),
-                   lock_path=Path(args.lock), out_path=Path(args.out))
+                   lock_path=Path(args.lock), out_path=Path(args.out),
+                   allow_paused=args.allow_paused)
     print(json.dumps({"out": args.out, "verdict": verdict["verdict"],
                       "units": len(verdict["units"])},
                      ensure_ascii=False, indent=2))

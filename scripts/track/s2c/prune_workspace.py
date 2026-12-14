@@ -32,9 +32,13 @@ from orchestrator.common.clock import utc_now_iso_z
 from orchestrator.common.runtime_paths import rsi_s2c_accum_sessions_dir
 
 SCHEMA = "simpraxis.rsi_s2c.prune_manifest.v1"
+#: 只删明确的安装/缓存目录（与任务书逐字一致）。
 TARGET_NAMES = frozenset({
-    "weights", "venvs", "wheels", "third_party", "pydeps", "gr00t_src",
-    "vendor", ".cache", "hf", "models", "checkpoints",
+    "weights", "venvs", "wheels", "pydeps", "hf", ".cache",
+})
+#: 只统计、不删除（可能是适配/转换产物或证据）。
+STAT_ONLY_NAMES = frozenset({
+    "models", "checkpoints", "third_party", "vendor", "gr00t_src",
 })
 DEFAULT_THRESHOLD = 3 * 1024 ** 3
 
@@ -77,13 +81,15 @@ def prune_root(root: Path, *, threshold: int = DEFAULT_THRESHOLD,
         raise ValueError(f"REFUSE_PRUNE_OUTSIDE_SESSIONS: {root}")
     targets = [p for p in root.iterdir()
                if p.is_dir() and p.name in TARGET_NAMES]
+    stat_only = {p.name: _dir_stats(p) for p in root.iterdir()
+                 if p.is_dir() and p.name in STAT_ONLY_NAMES}
     stats = {p.name: _dir_stats(p) for p in targets}
     total = sum(v["bytes"] for v in stats.values())
     manifest = {
         "schema": SCHEMA, "created_iso": utc_now_iso_z(),
         "root": str(root), "threshold_bytes": threshold,
         "total_bytes": total, "dry_run": dry_run,
-        "targets": stats, "deleted": [],
+        "targets": stats, "stat_only": stat_only, "deleted": [],
     }
     if total >= threshold and not dry_run:
         for p in targets:

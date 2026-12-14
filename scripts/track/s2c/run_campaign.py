@@ -239,7 +239,9 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             "paused_needs_continuation": result.get(
                 "paused_needs_continuation"),
         }
-        if not result.get("paused_needs_continuation"):
+        if (not result.get("paused_needs_continuation")
+                and (result.get("isolation") or {}).get("verdict")
+                != "INVALID_CONTAMINATED"):
             try:
                 m = prune_root(workroot)
                 state["pruned_bytes"] = int(state.get("pruned_bytes") or 0) + \

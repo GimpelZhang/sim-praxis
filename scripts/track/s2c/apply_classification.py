@@ -111,6 +111,8 @@ def merge(*, prereg_path: Path, review_dir: Path, sessions_dir: Path) -> "dict[s
             "e2_tool_calls": e2.get("tool_calls"),
             "e2_wallclock_s": e2.get("wallclock_s"),
             "e2_offset_s": e2.get("offset_s"),
+            "paused_needs_continuation": bool(
+                res.get("paused_needs_continuation")),
             "e2_tokens_cost": e2.get("tokens_cost"),
             "e2_status": e2.get("status") or "unmarked",
             "e3_first_pass": bool(res.get("e3_first_pass")),

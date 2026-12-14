@@ -160,6 +160,11 @@ def check(*, prereg_path: Path, lock_path: Path, sessions_dir: Path,
                        "by_chain": got_chain, "expected_by_chain": by_chain,
                        "session_counts": {k: v.get("session_count")
                                           for k, v in results.items()}}
+    paused = [uid for uid, r in results.items()
+              if r.get("paused_needs_continuation")]
+    checks["AC-08"]["paused_units"] = paused
+    if paused:
+        problems.append(f"AC-08 paused units pending user ruling: {paused}")
     if len(results) != len(prereg["units"]):
         problems.append(f"AC-08 units {len(results)} != {len(prereg['units'])}")
     if got_chain != by_chain:
