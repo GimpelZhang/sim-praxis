@@ -142,6 +142,14 @@ RULES: "dict[str, Any]" = {
         "materials": "只带盲 ID 与链名，不含臂别；归类完成后揭盲",
         "disagreement": "design 会话裁决并记录",
     },
+    "disk_management": {
+        "brief": "任务书统一要求权重缓存优先用容器内 /weights（两臂同文）",
+        "post_unit_prune": ("单元完成且非暂停时，归档清单并删除工作区内 "
+                            "weights/venvs/wheels/third_party/pydeps 等大目录；"
+                            "保留 frames/logs/runs/response/transcript/telemetry"),
+        "threshold_bytes": 3 * 1024 ** 3,
+        "safety": "只允许 sessions/ 下的工作区；prune_manifest.json 留档",
+    },
     "cost_gate": {
         "cap_usd": 840.0,
         "basis": ("阶段 1 八单元完成后，按已完成单元实际费用/8×14 推算；"
@@ -222,8 +230,11 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev12",
-        "revision_reason": ("rev12（2026-12-14）：I-04——用户裁决会话帽前"
+        "version": "rev13",
+        "revision_reason": ("rev13（2026-12-14）：磁盘守卫——任务书要求权重缓存"
+                            "优先 /weights；单元完成后归档清单并清理工作区大目录"
+                            "（保留行为证据）。P3 工作区 20G / N1 仪器 12G 已按此"
+                            "清理，释放约 31G。rev12 为 I-04——用户裁决会话帽前"
                             "续跑单元只暂停（paused_needs_continuation），"
                             "不开新会话；$840 成本闸与口径入 LOCK；修正旧口径"
                             "文案与晚标记中性表述。rev11 为 I-03——修正 E2 "
@@ -275,6 +286,8 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
                 "I-01：任务书标记改为两段拼接，完整字面量不得出现在 actor 可读文件；"
                 "N1/N2 首轮读数因误触发归档并用储备重跑 N1",
+                "I-05（2026-12-14）：磁盘守卫——权重缓存优先 /weights；单元完成后"
+                "清理工作区大目录并保留 prune_manifest/证据面",
                 "I-04（2026-12-14）：会话帽 19 维持（design 呈报用户）；"
                 "需续跑单元暂停不启动，其余单元推进；$840 成本闸入 LOCK",
                 "I-03（2026-12-14）：E2 旁证方向以本条为准——上界 120s 为"

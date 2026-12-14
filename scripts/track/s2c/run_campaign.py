@@ -37,6 +37,7 @@ from orchestrator.common.runtime_paths import (
 from orchestrator.rsi_bridge.session_ledger import SessionLedger, SessionLedgerError
 
 from scripts.track.s2c import prereg as PR
+from scripts.track.s2c.prune_workspace import prune_root
 from scripts.track.s2c.run_arm_session import UnitRunner
 from orchestrator.track.session_runner import TrackSessionError
 
@@ -215,6 +216,13 @@ def run_campaign(*, prereg_path: Path, arms_dir: Path, sessions_dir: Path,
             "paused_needs_continuation": result.get(
                 "paused_needs_continuation"),
         }
+        if not result.get("paused_needs_continuation"):
+            try:
+                m = prune_root(workroot)
+                state["pruned_bytes"] = int(state.get("pruned_bytes") or 0) + \
+                    int(m.get("total_bytes") or 0)
+            except Exception as exc:  # noqa: BLE001 - 清理失败不掩盖读数
+                print(f"[s2c] prune failed {unit_id}: {exc}", flush=True)
         if result.get("supplier_quota"):
             state["stopped"] = "SUPPLIER_QUOTA"
             break

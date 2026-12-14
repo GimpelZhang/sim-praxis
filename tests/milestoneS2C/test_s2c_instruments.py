@@ -538,3 +538,19 @@ def test_runner_pauses_instead_of_continuation(tmp_path):
     assert res["session_count"] == 1
     assert res["paused_needs_continuation"] is True
     assert res["e2"]["status"] == "censored_wall"
+
+
+def test_prune_workspace_manifest_and_delete(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMPRAXIS_RSI_S2C_ACCUM_ROOT", str(tmp_path / "root"))
+    from orchestrator.common.runtime_paths import rsi_s2c_accum_sessions_dir
+    from scripts.track.s2c.prune_workspace import prune_root
+    unit = rsi_s2c_accum_sessions_dir() / "u1"
+    (unit / "weights").mkdir(parents=True)
+    (unit / "weights" / "blob.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+    (unit / "frames").mkdir()
+    (unit / "frames" / "f.txt").write_text("keep")
+    m = prune_root(unit, threshold=1 * 1024 * 1024)
+    assert m["deleted"] == ["weights"]
+    assert not (unit / "weights").exists()
+    assert (unit / "frames" / "f.txt").is_file()
+    assert (unit / "prune_manifest.json").is_file()
