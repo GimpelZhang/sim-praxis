@@ -247,8 +247,12 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev17",
-        "revision_reason": ("rev17（2026-12-16）：阶段 3 补充盲包生成器 "
+        "version": "rev18",
+        "revision_reason": ("rev18（2026-12-16）：阶段 3 判件仪器——apply_classification "
+                            "以 design `adjudication.json` 数字为准并携带 fine_count；"
+                            "analyzer 增细口径 E1 敏感性检验与 E4 归一化分层（模型家族×"
+                            "后端、整体/分链）；make_verdict 增敏感性/局限/费用/沉没披露。"
+                            "不改裁决数字与测量语义。rev17 为阶段 3 补充盲包生成器 "
                             "build_review_packets_v2.py 入库并绑定 instrument_sha256"
                             "（design 要求：标记前全部候选、命令/退出码/首尾结果、"
                             "rev11 E2 口径）。不改测量语义。rev16 为磁盘守卫前缀化——RoboCasa 实证 "

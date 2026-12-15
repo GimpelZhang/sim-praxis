@@ -23,7 +23,7 @@ from orchestrator.common import fsutil
 from orchestrator.common.clock import utc_now_iso_z
 from orchestrator.common.runtime_paths import (
     rsi_s2c_accum_closeout_dir, rsi_s2c_accum_prereg_dir,
-    rsi_s2c_accum_review_dir)
+    rsi_s2c_accum_review_dir, rsi_s2c_accum_sessions_dir)
 
 from scripts.track.s2c import analyze_accumulation as AA
 from scripts.track.s2c import lock_s2c as LK
@@ -41,7 +41,8 @@ def _git_head() -> str:
 
 
 def make(*, review_dir: Path, lock_path: Path, out_path: Path,
-         allow_paused: bool = False) -> "dict[str, Any]":
+         allow_paused: bool = False,
+         sessions_dir: "Path | None" = None) -> "dict[str, Any]":
     doc = json.loads((review_dir / "classified_units.json")
                      .read_text(encoding="utf-8"))
     rows = doc.get("rows") or []
@@ -53,8 +54,43 @@ def make(*, review_dir: Path, lock_path: Path, out_path: Path,
             "INCOMPLETE_UNITS_PENDING_RERUN/RULING: "
             + ", ".join(map(str, incomplete)))
     summary = AA.summarize(rows)
+    costs: "dict[str, Any]" = {}
+    if sessions_dir is not None:
+        units_cost = {}
+        for r in rows:
+            uid = r["unit_id"]
+            rp = Path(sessions_dir) / f"{uid}_result.json"
+            if rp.is_file():
+                res = json.loads(rp.read_text(encoding="utf-8"))
+                c = sum(float((x.get("usage") or {}).get(
+                    "total_cost_usd") or 0) for x in res.get("sessions") or [])
+                units_cost[uid] = round(c, 6)
+                r["cost_usd"] = round(c, 2)
+                if uid == "robocasa-N3":
+                    r["cost_note"] = "timeout kill; terminal usage absent -> UNKNOWN"
+        costs = {
+            "valid_units_exact_usd": round(sum(units_cost.values()), 6),
+            "sunk_known_usd": 59.0,
+            "sunk_known_detail": {"N1_instrument_v1": 21.19,
+                                  "N1_quota_v1": 23.56,
+                                  "NC2_transient_v1": 14.25},
+            "sunk_unknown_count": 4,
+            "unknown_cost_items": ["robocasa-N3 (valid unit, timeout kill)",
+                                   "N2_partial", "N1_rev9", "P1_rev10", "P1_rev11"],
+            "known_total_usd": round(sum(units_cost.values()) + 59.0, 6),
+            "review_sessions_cost": "UNKNOWN (external agent sessions)",
+        }
     verdict = {
         "schema": SCHEMA,
+        "sensitivity": summary.get("sensitivity"),
+        "e1_fine": summary.get("e1_fine"),
+        "limitations": [
+            "I-08: actor could see group label via /proc/mounts; mechanical scan found 0 label mentions in actor text across 14 units; predefined sensitivity analysis not triggered; future campaigns must use neutral workspace/mount names.",
+            "I-09: blind packet v1 truncated to 40x400-char tool results without commands and carried a stale raw e2 field for early units; supplementary v2 packets carry all pre-marker candidates with command/exit code/head-tail results and rev11 E2; adjudication based on v2.",
+            "E1 adjudication uses obstacle counts (one obstacle with a chain of errors counts once); fine-grained count is sensitivity analysis only, not verdict.",
+            "E2 = tool_use count before first real closed-loop marker; late markers (telemetry before marker) recorded as observed_late_marker with disclosed offset; robocasa-N3 timeout kill has no terminal usage -> cost UNKNOWN; all 14 units have observed/observed_late E2.",
+        ],
+        "costs": costs,
         "created_iso": utc_now_iso_z(),
         "engine_head": _git_head(),
         "lock_sha256": LK.lock_sha(lock_path),
@@ -87,6 +123,7 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--review-dir", default=str(rsi_s2c_accum_review_dir()))
     ap.add_argument("--lock", default=str(
         Path(rsi_s2c_accum_prereg_dir()) / "S2C-PREREG-LOCK.json"))
+    ap.add_argument("--sessions-dir", default=str(rsi_s2c_accum_sessions_dir()))
     ap.add_argument("--allow-paused", action="store_true",
                     help="仅用户裁决后使用；默认拒绝未决 paused 单元")
     ap.add_argument("--out", default=str(
@@ -94,7 +131,8 @@ def main(argv: "list[str] | None" = None) -> int:
     args = ap.parse_args(argv)
     verdict = make(review_dir=Path(args.review_dir),
                    lock_path=Path(args.lock), out_path=Path(args.out),
-                   allow_paused=args.allow_paused)
+                   allow_paused=args.allow_paused,
+                   sessions_dir=Path(args.sessions_dir))
     print(json.dumps({"out": args.out, "verdict": verdict["verdict"],
                       "units": len(verdict["units"])},
                      ensure_ascii=False, indent=2))

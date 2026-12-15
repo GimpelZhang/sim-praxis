@@ -87,13 +87,16 @@ def merge(*, prereg_path: Path, review_dir: Path, sessions_dir: Path) -> "dict[s
         def _norm(cls: Mapping[str, Any]) -> "list[tuple[str, str]]":
             return sorted((str(ev.get("class")), str(ev.get("root_cause") or ""))
                           for ev in (cls.get("events") or []))
-        if (ca["e1_events"] == cb["e1_events"]
+        fine = None
+        if blind in decisions:
+            # design 裁决（揭盲前、盲编号）：以裁决件数字为准，只合并不改数。
+            e1 = int(decisions[blind]["e1_events"])
+            fine = decisions[blind].get("fine_count")
+            source = "adjudicated"
+        elif (ca["e1_events"] == cb["e1_events"]
                 and _norm(ca) == _norm(cb)):
             e1 = int(ca["e1_events"])
             source = "dual_agree"
-        elif blind in decisions:
-            e1 = int(decisions[blind]["e1_events"])
-            source = "adjudicated"
         else:
             disagreements.append(blind)
             continue
@@ -108,6 +111,7 @@ def merge(*, prereg_path: Path, review_dir: Path, sessions_dir: Path) -> "dict[s
             "unit_id": unit["unit_id"], "blind_id": blind,
             "arm": unit["arm"], "chain": unit["chain"],
             "e1_events": e1, "e1_source": source,
+            "e1_fine_events": fine,
             "e2_tool_calls": e2.get("tool_calls"),
             "e2_wallclock_s": e2.get("wallclock_s"),
             "e2_offset_s": e2.get("offset_s"),

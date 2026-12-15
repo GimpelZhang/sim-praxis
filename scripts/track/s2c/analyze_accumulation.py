@@ -158,6 +158,36 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
 
     e1 = rank_sum_exact([float(r["e1_events"]) for r in p_rows],
                         [float(r["e1_events"]) for r in n_rows])
+    # 敏感性分析：design 细口径（每新报错一次，剔除自身缺陷/工具拦截）。
+    fine_p = [float(r["e1_fine_events"]) for r in p_rows
+              if r.get("e1_fine_events") is not None]
+    fine_n = [float(r["e1_fine_events"]) for r in n_rows
+              if r.get("e1_fine_events") is not None]
+    e1_fine = None
+    if len(fine_p) == len(p_rows) and len(fine_n) == len(n_rows) and fine_p:
+        e1_fine = rank_sum_exact(fine_p, fine_n)
+
+    def _concl(res: Mapping[str, Any], vals_p: "list[float]",
+               vals_n: "list[float]") -> str:
+        p_ = res.get("p_one_sided")
+        if p_ is None:
+            return "unavailable"
+        dir_p = float(res.get("U") or 0) > (len(vals_p) * len(vals_n)) / 2
+        if p_ < ALPHA and dir_p:
+            return "significant_p_fewer"
+        if p_ < ALPHA:
+            return "significant_opposite"
+        return "not_significant"
+
+    primary_concl = _concl(e1, [r["e1_events"] for r in p_rows],
+                           [r["e1_events"] for r in n_rows])
+    fine_concl = (_concl(e1_fine, fine_p, fine_n) if e1_fine else "unavailable")
+    sensitivity = {
+        "primary_conclusion": primary_concl,
+        "fine_conclusion": fine_concl,
+        "disagree": (fine_concl != "unavailable"
+                     and fine_concl != primary_concl),
+    }
 
     # E2：observed / censored（右删失）/ unmarked（不进入检验）。
     unmarked_p = [r for r in p_rows if r.get("e2_status") == "unmarked"]
@@ -235,6 +265,43 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
     for cell in strata.values():
         cell["rate"] = cell["success"] / cell["n"] if cell["n"] else None
 
+    # E4 归一化分层：模型家族（pi0.5 / GR00T / UNKNOWN） × 渲染后端，按臂。
+    def _fam(m: Any) -> str:
+        low = str(m or "").lower()
+        if "pi0.5" in low or "pi05" in low or "π0.5" in low:
+            return "pi0.5"
+        if "gr00t" in low:
+            return "GR00T"
+        return "UNKNOWN"
+
+    norm: "dict[str, Any]" = {}
+    overall: "dict[str, Any]" = {}
+    robocasa_rates: "dict[str, Any]" = {}
+    for arm in ("N", "P", "NC"):
+        arm_rows = [r for r in clean if r["arm"] == arm]
+        overall[arm] = {"n": len(arm_rows),
+                        "success": sum(1 for r in arm_rows if r.get("e4_success"))}
+        if overall[arm]["n"]:
+            overall[arm]["rate"] = (overall[arm]["success"]
+                                    / overall[arm]["n"])
+        for row in arm_rows:
+            key = f"{arm}|{_fam(row.get('model'))}|{row.get('backend') or 'UNKNOWN'}"
+            cell = norm.setdefault(key, {"arm": arm,
+                                         "model_family": _fam(row.get("model")),
+                                         "backend": row.get("backend") or "UNKNOWN",
+                                         "n": 0, "success": 0})
+            cell["n"] += 1
+            cell["success"] += 1 if row.get("e4_success") else 0
+    for cell in norm.values():
+        cell["rate"] = cell["success"] / cell["n"] if cell["n"] else None
+    for arm in ("N", "P"):
+        rr = [r for r in clean
+              if r["arm"] == arm and r.get("chain") == "robocasa"]
+        robocasa_rates[arm] = {"n": len(rr),
+                               "success": sum(1 for r in rr if r.get("e4_success")),
+                               "rate": (sum(1 for r in rr if r.get("e4_success"))
+                                        / len(rr)) if rr else None}
+
     # 计划 §4.3 补充：RoboCasa 带包成功率超经验包记录水平 → 来源不明的增益。
     robo_p = [r for r in p_rows if r.get("chain") == "robocasa"]
     robo_rate = (sum(1 for r in robo_p if r.get("e4_success")) / len(robo_p)
@@ -255,9 +322,14 @@ def summarize(units: Sequence[Mapping[str, Any]]) -> "dict[str, Any]":
         "n_clean": len(clean),
         "n_contaminated": len(rows) - len(clean),
         "e1": e1,
+        "e1_fine": e1_fine,
+        "sensitivity": sensitivity,
         "e2": e2,
         "e3": e3,
         "e4": {"strata": list(strata.values()),
+               "normalized_strata": list(norm.values()),
+               "overall_by_arm": overall,
+               "robocasa_by_arm": robocasa_rates,
                "robocasa_p_rate": robo_rate,
                "robocasa_pack_recorded_rate": ROBOCASA_PACK_RATE,
                "unexplained_gain": unexplained_gain},
