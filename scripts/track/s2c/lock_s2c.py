@@ -247,8 +247,11 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev16",
-        "revision_reason": ("rev16（2026-12-16）：磁盘守卫前缀化——RoboCasa 实证 "
+        "version": "rev17",
+        "revision_reason": ("rev17（2026-12-16）：阶段 3 补充盲包生成器 "
+                            "build_review_packets_v2.py 入库并绑定 instrument_sha256"
+                            "（design 要求：标记前全部候选、命令/退出码/首尾结果、"
+                            "rev11 E2 口径）。不改测量语义。rev16 为磁盘守卫前缀化——RoboCasa 实证 "
                             "actor 用 venv_pi/wheelhouse*/venvs 等自命名目录，"
                             "rev15 精确白名单漏 12.7G；改为前缀匹配并同步任务书。"
                             "数据采集时点为 rev15；本修订仅影响清理/披露，不改"
