@@ -690,3 +690,18 @@ def test_verdict_refuses_transient_unit(tmp_path):
     with _pytest.raises(SystemExit):
         MV.make(review_dir=review, lock_path=lock,
                 out_path=tmp_path / "v.json", allow_paused=False)
+
+
+def test_prune_prefix_variants(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMPRAXIS_RSI_S2C_ACCUM_ROOT", str(tmp_path / "root"))
+    from orchestrator.common.runtime_paths import rsi_s2c_accum_sessions_dir
+    from scripts.track.s2c.prune_workspace import prune_root
+    unit = rsi_s2c_accum_sessions_dir() / "u3"
+    for name in ("venv_pi", "wheelhouse_pi", "weights_x"):
+        (unit / name).mkdir(parents=True)
+        (unit / name / "blob.bin").write_bytes(b"z" * (2 * 1024 * 1024))
+    (unit / "models_v2").mkdir()
+    (unit / "models_v2" / "keep.bin").write_bytes(b"k")
+    m = prune_root(unit, threshold=1 * 1024 * 1024)
+    assert set(m["deleted"]) == {"venv_pi", "wheelhouse_pi", "weights_x"}
+    assert (unit / "models_v2" / "keep.bin").is_file()

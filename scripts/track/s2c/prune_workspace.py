@@ -32,14 +32,21 @@ from orchestrator.common.clock import utc_now_iso_z
 from orchestrator.common.runtime_paths import rsi_s2c_accum_sessions_dir
 
 SCHEMA = "simpraxis.rsi_s2c.prune_manifest.v1"
-#: 只删明确的安装/缓存目录（与任务书逐字一致）。
-TARGET_NAMES = frozenset({
-    "weights", "venvs", "wheels", "pydeps", "hf", ".cache",
-})
+#: 只删明确的安装/缓存目录；按**前缀**匹配以覆盖 actor 自命名变体
+#: （venv_pi、wheelhouse_pi、weights_pi 等，robocasa-N3 实证）。
+TARGET_PREFIXES = ("weights", "venv", "wheels", "wheelhouse", "pydeps",
+                   "hf", ".cache")
 #: 只统计、不删除（可能是适配/转换产物或证据）。
-STAT_ONLY_NAMES = frozenset({
-    "models", "checkpoints", "third_party", "vendor", "gr00t_src",
-})
+STAT_ONLY_PREFIXES = ("models", "checkpoints", "third_party", "vendor",
+                      "gr00t_src")
+
+
+def _is_target(name: str) -> bool:
+    return any(name == p or name.startswith(p) for p in TARGET_PREFIXES)
+
+
+def _is_stat_only(name: str) -> bool:
+    return any(name == p or name.startswith(p) for p in STAT_ONLY_PREFIXES)
 DEFAULT_THRESHOLD = 3 * 1024 ** 3
 
 
@@ -80,9 +87,9 @@ def prune_root(root: Path, *, threshold: int = DEFAULT_THRESHOLD,
     if not root.is_relative_to(sessions):
         raise ValueError(f"REFUSE_PRUNE_OUTSIDE_SESSIONS: {root}")
     targets = [p for p in root.iterdir()
-               if p.is_dir() and p.name in TARGET_NAMES]
+               if p.is_dir() and _is_target(p.name)]
     stat_only = {p.name: _dir_stats(p) for p in root.iterdir()
-                 if p.is_dir() and p.name in STAT_ONLY_NAMES}
+                 if p.is_dir() and _is_stat_only(p.name)}
     stats = {p.name: _dir_stats(p) for p in targets}
     total = sum(v["bytes"] for v in stats.values())
     manifest = {

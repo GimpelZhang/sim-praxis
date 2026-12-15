@@ -148,10 +148,10 @@ RULES: "dict[str, Any]" = {
     "disk_management": {
         "brief": "任务书统一要求权重缓存优先用容器内 /weights（两臂同文）",
         "post_unit_prune": ("单元完成、非暂停且最终非受污染时，归档清单并删除"
-                            "工作区内 weights/venvs/wheels/pydeps/hf/.cache；"
-                            "models/checkpoints/third_party/vendor/gr00t_src "
-                            "只统计不删；保留 frames/logs/runs/response/"
-                            "transcript/telemetry"),
+                            "工作区内前缀 weights*/venv*/wheels*/wheelhouse*/"
+                            "pydeps*/hf*/.cache* 的目录；models/checkpoints/"
+                            "third_party/vendor/gr00t_src 只统计不删；保留 "
+                            "frames/logs/runs/response/transcript/telemetry"),
         "threshold_bytes": 3 * 1024 ** 3,
         "safety": "只允许 sessions/ 下的工作区；prune_manifest.json 留档",
     },
@@ -247,8 +247,12 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
-        "version": "rev15",
-        "revision_reason": ("rev15（2026-12-14）：I-07——NC2 终局 connection_failed "
+        "version": "rev16",
+        "revision_reason": ("rev16（2026-12-16）：磁盘守卫前缀化——RoboCasa 实证 "
+                            "actor 用 venv_pi/wheelhouse*/venvs 等自命名目录，"
+                            "rev15 精确白名单漏 12.7G；改为前缀匹配并同步任务书。"
+                            "数据采集时点为 rev15；本修订仅影响清理/披露，不改"
+                            "任何测量语义。rev15 为 I-07——NC2 终局 connection_failed "
                             "被「api error+UUID 429」误判为配额；配额判定改为精确"
                             "解析，瞬时错误记 transient_failure 不硬停；paused "
                             "result 改复制归档防丢；per-unit instructions_sha256 "
@@ -314,6 +318,8 @@ def build_lock(*, prereg_path: Path, out_path: Path) -> "dict[str, Any]":
                 "E5 行为未知 → 不主张 VERIFIED，判 UNVERIFIED 并披露",
                 "I-01：任务书标记改为两段拼接，完整字面量不得出现在 actor 可读文件；"
                 "N1/N2 首轮读数因误触发归档并用储备重跑 N1",
+                "I-05b（2026-12-16）：prune 白名单改前缀匹配，覆盖 actor 自命名"
+                "venv*/wheelhouse*/weights* 等目录",
                 "I-07（2026-12-14）：配额判定精确化；connection_failed 等瞬时"
                 "错误记 transient_failure，不当作 SUPPLIER_QUOTA 硬停",
                 "I-06（2026-12-14）：用户批准总帽 30（actor 21 + 评审 9），"
