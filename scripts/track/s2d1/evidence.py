@@ -33,6 +33,49 @@ def failed_units(result: dict) -> "list[dict]":
             if u.get("y") is None or float(u["y"]) < 1.0 - 1e-9]
 
 
+_SUMMARY_DROP_KEYS = ("model_path", "log_path", "frames_dir", "frames")
+_SCENE_DROP_KEYS = ("split", "seed_root", "scene_seed", "attempt")
+
+
+def _sanitize_summary_doc(doc: dict) -> dict:
+    """dev 可见证据/盲包摘要：去除宿主路径与隐藏面字样（rsi_s2b1/evaluations/等）。"""
+    out = dict(doc)
+    for k in _SUMMARY_DROP_KEYS:
+        out.pop(k, None)
+    return out
+
+
+def _sanitize_log_text(text: str) -> str:
+    """盲包日志脱敏：去掉 scene_start 里的 split/seed 字段（防盲评泄露组别/种子）。"""
+    lines = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            lines.append(line)
+            continue
+        if isinstance(rec, dict) and rec.get("event") == "scene_start":
+            sc = rec.get("scene")
+            if isinstance(sc, dict):
+                sc = {k: v for k, v in sc.items() if k not in _SCENE_DROP_KEYS}
+                rec["scene"] = sc
+            rec.pop("split", None)
+        if isinstance(rec, dict):
+            rec.pop("model_path", None)
+            rec.pop("frames_dir", None)
+            rec.pop("log_path", None)
+        lines.append(json.dumps(rec, ensure_ascii=False))
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _deny_markers_in_path() -> "tuple[str, ...]":
+    from scripts.track.s2d1 import spec as _S
+    return tuple(_S.HIDDEN_PATH_MARKERS)
+
+
 def _copy_frames(src_dir: Path, dst_dir: Path) -> "list[str]":
     out = []
     if not src_dir.is_dir():
@@ -87,9 +130,14 @@ def build_dev_evidence(dev_eval_path: Path, dest: Path) -> "dict[str, Any]":
                 sp = eval_dir / f"{uid}_t{t}_summary.json"
                 lp = eval_dir / f"{uid}_t{t}.jsonl"
                 if sp.is_file():
-                    shutil.copy2(sp, udir / sp.name)
+                    sdoc = _sanitize_summary_doc(json.loads(sp.read_text(encoding="utf-8")))
+                    fsutil.atomic_write_text(
+                        udir / sp.name,
+                        json.dumps(sdoc, ensure_ascii=False, indent=2) + "\n",
+                        mode=0o644)
                 if lp.is_file():
-                    shutil.copy2(lp, udir / lp.name)
+                    ltxt = _sanitize_log_text(lp.read_text(encoding="utf-8"))
+                    fsutil.atomic_write_text(udir / lp.name, ltxt, mode=0o644)
             for t in (0, 1):
                 _copy_frames(eval_dir / "frames" / f"{uid}_t{t}",
                              udir / "frames" / f"t{t}")
@@ -99,7 +147,11 @@ def build_dev_evidence(dev_eval_path: Path, dest: Path) -> "dict[str, Any]":
             udir.mkdir()
             sp = eval_dir / f"{uid}_t0_summary.json"
             if sp.is_file():
-                shutil.copy2(sp, udir / sp.name)
+                sdoc = _sanitize_summary_doc(json.loads(sp.read_text(encoding="utf-8")))
+                fsutil.atomic_write_text(
+                    udir / sp.name,
+                    json.dumps(sdoc, ensure_ascii=False, indent=2) + "\n",
+                    mode=0o644)
     fsutil.atomic_write_text(
         dest / "dev_baseline_summary.json",
         json.dumps(compact, ensure_ascii=False, indent=2) + "\n", mode=0o644)
@@ -157,7 +209,8 @@ def build_blind_packets(*, dev_eval_path: Path, validation_eval_path: Path,
                     "harness_error": sdoc.get("harness_error"),
                 })
                 if lp.is_file():
-                    logs_text[f"t{t}_step_log_raw"] = lp.read_text(encoding="utf-8")
+                    logs_text[f"t{t}_step_log_raw"] = _sanitize_log_text(
+                        lp.read_text(encoding="utf-8"))
             scene = res["per_unit"][[x["unit_id"] for x in res["per_unit"]]
                                     .index(uid)].get("scene_id")
             packet = {

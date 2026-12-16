@@ -58,10 +58,11 @@ def run_isaac(tag: str, *, timeout_s: int = 3600) -> "dict[str, Any]":
     up = Path(S.ISAAC_WORKSPACE)
     arena = Path(S.ISAAC_ARENA)
     venv = S.ISAAC_VENV_PYTHON
-    out_dir = work / "outputs" / tag
-    rec_dir = work / "records" / tag
-    frames = work / "frames" / tag
-    log_path = work / "logs" / f"{tag}.log"
+    # build_response.py 读取固定路径 outputs/batch20、records/batch20、logs/openpi_batch20.log
+    out_dir = work / "outputs" / "batch20"
+    rec_dir = work / "records" / "batch20"
+    frames = work / "frames" / "batch20"
+    log_path = work / "logs" / "openpi_batch20.log"
     for d in (out_dir, rec_dir, frames):
         d.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -155,6 +156,16 @@ def _finalize(tag, work, log_path, started, t0, rc, raw, resp_proc=None):
         "baseline_protocol": {"scenes": 20, "placement_seed": 42},
         "scope_note": S.ISAAC_SCOPE_RULE,
     }
+    # 保留逐 tag 日志快照（openpi_batch20.log 会被下一次运行覆盖）
+    try:
+        snap = rsi_s2d1_sentinel_dir() / "isaaclab" / "runs" / f"{tag}.log"
+        snap.parent.mkdir(parents=True, exist_ok=True)
+        if Path(log_path).is_file():
+            fsutil.atomic_write_text(snap, Path(log_path).read_text(encoding="utf-8", errors="replace"),
+                                     mode=0o644)
+        res["tag_log"] = str(snap)
+    except Exception:  # noqa: BLE001
+        pass
     if raw:
         res["n"] = int(raw.get("n_scenes", 0))
         res["successes"] = int(raw.get("successes", 0))

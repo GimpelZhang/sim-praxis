@@ -70,10 +70,8 @@ def _key_files_hash(paths: "list[str]") -> "dict[str, str]":
     return out
 
 
-def build_assets_manifest(*, root: "Path | None" = None,
-                          include_heavy: bool = True) -> "dict[str, Any]":
-    root = Path(root) if root else rsi_s2d1_root()
-    fsutil.ensure_private_dir(root, mode=0o700)
+def compute_assets_manifest(*, include_heavy: bool = True) -> "dict[str, Any]":
+    """纯计算资产树哈希（不写盘）。"""
     entries: "dict[str, Any]" = {}
 
     def _dir(path: str, heavy: bool = True) -> "dict[str, Any]":
@@ -126,15 +124,23 @@ def build_assets_manifest(*, root: "Path | None" = None,
             env_info[label] = {"python": out, "path": py}
         except Exception as exc:  # noqa: BLE001
             env_info[label] = {"error": str(exc)}
-    manifest = {
+    return {
         "schema": "simpraxis.rsi_s2d1.assets.v1",
-        "created_iso": utc_now_iso_z(),
         "frozen_model_id": S.LIBERO_MODEL_ID,
         "entries": entries,
         "versions": env_info,
         "note": ("资产哈希钉死：权重 sha、LIBERO 资产 manifest、S2B1 deps/adapters/"
                  "scripts 版本；precheck/closure 重算比对。"),
     }
+
+
+def build_assets_manifest(*, root: "Path | None" = None,
+                          include_heavy: bool = True) -> "dict[str, Any]":
+    root = Path(root) if root else rsi_s2d1_root()
+    fsutil.ensure_private_dir(root, mode=0o700)
+    manifest = compute_assets_manifest(include_heavy=include_heavy)
+    manifest = dict(manifest)
+    manifest["created_iso"] = utc_now_iso_z()
     out = root / "assets_manifest.json"
     fsutil.atomic_write_text(
         out, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -148,15 +154,23 @@ def verify_assets_manifest(*, root: "Path | None" = None) -> "dict[str, Any]":
     if not p.is_file():
         return {"ok": False, "problems": ["ASSETS_MANIFEST_MISSING"]}
     recorded = json.loads(p.read_text(encoding="utf-8"))
-    fresh = build_assets_manifest(root=root, include_heavy=True)
+    fresh = compute_assets_manifest(include_heavy=True)  # 纯计算，不重写证据文件
     problems = []
-    for k, v in (recorded.get("entries") or {}).items():
-        nv = (fresh.get("entries") or {}).get(k)
-        if nv != v:
+    rec_entries = recorded.get("entries") or {}
+    fresh_entries = fresh.get("entries") or {}
+    for k in sorted(set(rec_entries) | set(fresh_entries)):
+        if rec_entries.get(k) != fresh_entries.get(k):
             problems.append(f"ASSET_MISMATCH:{k}")
+    if recorded.get("versions") != fresh.get("versions"):
+        problems.append("ASSET_VERSIONS_MISMATCH")
+    if recorded.get("schema") != fresh.get("schema"):
+        problems.append("ASSET_SCHEMA_MISMATCH")
+    if recorded.get("frozen_model_id") != S.LIBERO_MODEL_ID:
+        problems.append("ASSET_MODEL_ID_MISMATCH")
     return {"ok": not problems, "problems": problems,
-            "entries": len(recorded.get("entries") or {}),
+            "entries": len(rec_entries),
             "manifest_sha256": sha_file(p)}
+
 
 
 def main(argv: "list[str] | None" = None) -> int:

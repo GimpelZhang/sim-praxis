@@ -28,6 +28,7 @@ from orchestrator.common.runtime_paths import rsi_s2d1_sentinel_dir  # noqa: E40
 from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SENTINEL_PYTHON = "/mnt/venvs/simpraxis/bin/python"
+ROBOSUITE_SRC = "/mnt/assets/simpraxis/robocasa/robosuite_src"
 VK_ICD = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 #: 宿主 Mesa 23.0.4 lavapipe 过旧（SAPIEN 3.0.3 createDevice ErrorFeatureNotPresent）；
 #: 用 apt 解包 23.2.1 到本目录（不系统安装），run_sentinel 注入 LD_LIBRARY_PATH/VK_ICD。
@@ -70,6 +71,9 @@ def prepare_workspace(chain: str) -> Path:
         # models/*/*.safetensors 是指向冻结 weights 的绝对符号链接（保留）
     else:
         _copy_tree(src / "deps", work / "deps")
+        for extra in ("request.json",):
+            if (src / extra).is_file() and not (work / extra).is_file():
+                shutil.copy2(src / extra, work / extra)
     return work
 
 
@@ -118,25 +122,63 @@ def run_sentinel(chain: str, tag: str, *, timeout_s: int = 3600,
     else:
         env["PYTHONPATH"] = os.pathsep.join([
             str(work / "deps"), str(work / "scripts"), str(work),
-            S.LIBERO_DEPS, S.LIBERO_TOUR, env.get("PYTHONPATH", "")]).strip(os.pathsep)
+            ROBOSUITE_SRC, S.LIBERO_TOUR, env.get("PYTHONPATH", "")]).strip(os.pathsep)
         env["MUJOCO_GL"] = "egl"
         env["PYOPENGL_PLATFORM"] = "egl"
         cmd = [SENTINEL_PYTHON, "scripts/batch_run.py", "--tag", tag,
                "--n", "20", "--scene-seed", str(S.SENTINEL_CHAINS[chain]["seed"]),
-               "--model-dir", S.LIBERO_MODEL_PATH, "--device", "cuda:0"]
+               "--model-dir", S.LIBERO_MODEL_PATH]
         result_file = logs_dir / f"{tag}_results.json"
     if only and chain != "maniskill_closedloop":
         cmd += ["--only", only]
     started = utc_now_iso_z()
     t0 = time.time()
-    with open(out_log, "wb") as fh:
-        proc = subprocess.Popen(cmd, cwd=str(work), env=env, stdout=fh,
-                                stderr=subprocess.STDOUT)
-        try:
-            rc = proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            rc = 124
+    merged_raw = None
+    if chain == "mujoco_closedloop" and not only:
+        # 2 路并行（--only 偶/奇场景各 10 个；每路独立 tag，合并结果）
+        evens = ",".join(str(i) for i in range(0, 20, 2))
+        odds = ",".join(str(i) for i in range(1, 20, 2))
+        procs = []
+        with open(out_log, "wb") as fh:
+            for sub, only_arg in (("c0", evens), ("c1", odds)):
+                sub_cmd = list(cmd)
+                ti = sub_cmd.index("--tag")
+                sub_cmd[ti + 1] = f"{tag}_{sub}"
+                sub_cmd += ["--only", only_arg]
+                procs.append(subprocess.Popen(sub_cmd, cwd=str(work), env=env,
+                                              stdout=fh, stderr=subprocess.STDOUT))
+            rcs = []
+            deadline = time.time() + timeout_s
+            for pr in procs:
+                try:
+                    rcs.append(pr.wait(timeout=max(1.0, deadline - time.time())))
+                except subprocess.TimeoutExpired:
+                    pr.kill()
+                    rcs.append(124)
+        rc = 0 if all(r == 0 for r in rcs) else (rcs[0] if rcs[0] != 0 else rcs[1])
+        if rc == 0:
+            scenes_all = []
+            for sub in ("c0", "c1"):
+                p = logs_dir / f"{tag}_{sub}_results.json"
+                if p.is_file():
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    scenes_all.extend(d.get("scenes") or [])
+            scenes_all.sort(key=lambda x: str(x.get("scene_id")))
+            path = logs_dir / f"{tag}_results.json"
+            path.write_text(json.dumps({
+                "n": len(scenes_all),
+                "successes": sum(1 for x in scenes_all if x.get("success")),
+                "scenes": scenes_all}, ensure_ascii=False), encoding="utf-8")
+            result_file = path
+    else:
+        with open(out_log, "wb") as fh:
+            proc = subprocess.Popen(cmd, cwd=str(work), env=env, stdout=fh,
+                                    stderr=subprocess.STDOUT)
+            try:
+                rc = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = 124
     wall = round(time.time() - t0, 2)
     res: "dict[str, Any]" = {
         "schema": "simpraxis.rsi_s2d1.sentinel_run.v1",

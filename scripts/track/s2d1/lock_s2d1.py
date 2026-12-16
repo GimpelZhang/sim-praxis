@@ -22,7 +22,7 @@ if str(REPO) not in sys.path:
 from orchestrator.common import fsutil  # noqa: E402
 from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
 from orchestrator.common.runtime_paths import (  # noqa: E402
-    rsi_s2d1_instruments_dir, rsi_s2d1_prereg_dir)
+    rsi_s2d1_instruments_dir, rsi_s2d1_prereg_dir, rsi_s2d1_root)
 
 from scripts.track.s2d1 import instruments as INS  # noqa: E402
 from scripts.track.s2d1 import prereg as PR  # noqa: E402
@@ -30,8 +30,34 @@ from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path(S.PLAN_PATH)
-VERSION = "rev1"
-REVISION_REASON = "rev1 初版冻结（阶段 0 仪器与预注册；design 两轮共 8 项裁决已入 LOCK）"
+VERSION = "rev2"
+REVISION_REASON = (
+    "rev2（双通道 REJECT 评审修复，全部在首个付费单元前）："
+    "① HIGH-1 AST 沙箱加固：numpy 仅允许精确模块 numpy/numpy.linalg，"
+    "禁 fromfile/tofile/load/save*/savetxt/loadtxt/memmap/random/ctypeslib/lib/"
+    "core/compat/npyio/testing/f2py 等属性，禁 numpy 别名属性赋值（防跨回合状态）、"
+    "禁 str.format 逃逸、禁 from numpy import 危险名；"
+    "② HIGH-2 资产哈希入 LOCK：build_lock 改读 rsi_s2d1_root()/assets_manifest.json"
+    "（非 null，缺失即抛），verify_lock 对 null/缺失/不符 fail-closed；closure AC-02"
+    " 重算资产树哈希、precheck 全量校验并记 assets 段；assets.verify 改为无副作用"
+    "且比对键全集；"
+    "③ MEDIUM 盲包脱敏：scene_start 去 split/seed_root/scene_seed/attempt，摘要去"
+    "宿主路径；单测用真实结构日志；"
+    "④ MEDIUM make_verdict/select_round 硬约束：eval 完整性/无 env_error/split/"
+    "manifest_sha/n_units/trials 与 harness_tree_sha 绑定；E3 哨兵与 IsaacLab 非回归"
+    "缺记录即失败（fail-closed）；REGRESSION 优先于 MIXED；新增 INSTRUMENT_DEFECT/"
+    "INVALID_CONTAMINATED 路径；E2 分母与基线失败集/分类严格绑定；"
+    "⑤ MEDIUM 阶段 1 MODEL_SIDE C<3 门槛在 prep_round 前机判拦截（stage1_gate）；"
+    "⑥ MEDIUM closure 加固：AC-08 三连无继承后禁后续轮/继承轮前提校验；AC-03 每轮"
+    "diff 复算；AC-04/05 重跑/重算（解析记录逐字段一致，非字节）；AC-06 缺会话账"
+    "不再放行（除非 MODEL_SIDE 零轮）；AC-09 终测哨兵非回归门与误继承定义（作废回退"
+    "不计误继承）；AC-10 report-only 存在与未回流；AC-11 判词一致性重算；AC-12 重算"
+    "E5；AC-15 三签绑 presign 与 cold-run 日志重算；AC-16 显存<=200MiB/容器 0/零推送；"
+    "⑦ MEDIUM 双试确定性自检扩到 2 个 dev 单元并改准确表述（除 trial 元数据外解析"
+    "记录完全一致）；proposer 校验收紧（changed_files 覆盖实际 diff、round 匹配、"
+    "凭据不出现于 transcript/工作区、隔离 INVALID 不得继承）；"
+    "⑧ LOW 修复：spec 注释 C<3 漂移、--sentinel-ok 覆盖移除、finalize 只信实测复测件、"
+    "record_lock_sign 默认用锁内 head、valid_lock_signs 以每通道最新签为准。")
 
 RULES: "dict[str, Any]" = {
     "scope": ("操作域驾驭层进化：冻结 VLA（openvla-libero-spatial），进化 LIBERO 变体链的"
@@ -133,8 +159,9 @@ RULES: "dict[str, Any]" = {
         "s2b1_validation_scenes_ref": INS.S2B1_VAL_SCENES,
         "s2b1_sentinel_workspaces": {k: v["workspace"] for k, v in S.SENTINEL_CHAINS.items()},
         "isaac_workspace": S.ISAAC_WORKSPACE,
-        "asset_manifest_path": "instruments/assets_manifest.json（precheck 生成并校验）",
-        "hash_rule": "LOCK 记录 assets_manifest sha256；precheck/closure 重算资产树哈希。",
+        "asset_manifest_path": "rsi_s2d1 根 assets_manifest.json（$root/assets_manifest.json）",
+        "hash_rule": ("LOCK 强制记录 assets_manifest sha256（缺失/不符 fail-closed）；"
+                      "verify_lock 核对清单 sha；precheck 与 closure 重算资产树哈希。"),
     },
     "adjudications": {
         "2026-12-16_design_round1": [
@@ -229,7 +256,9 @@ def build_lock(*, prereg_path: Path, out_path: Path,
     if not vm["ok"]:
         raise ValueError("INSTRUMENTS_INVALID: " + "; ".join(vm["problems"]))
     manifest_path = iroot / "instruments_manifest.json"
-    assets_manifest = iroot / "assets_manifest.json"
+    assets_manifest = rsi_s2d1_root() / "assets_manifest.json"
+    if not assets_manifest.is_file():
+        raise ValueError("ASSETS_MANIFEST_MISSING (run scripts/track/s2d1/assets.py first)")
     lock = {
         "schema": SCHEMA,
         "created_iso": utc_now_iso_z(),
@@ -256,8 +285,8 @@ def build_lock(*, prereg_path: Path, out_path: Path,
         "budget": prereg["budget"],
         "instruments_manifest_sha256": _sha_file(manifest_path),
         "instruments_tree_sha256": vm["tree_sha256"],
-        "assets_manifest_sha256": (_sha_file(assets_manifest)
-                                   if assets_manifest.is_file() else None),
+        "assets_manifest_path": str(assets_manifest),
+        "assets_manifest_sha256": _sha_file(assets_manifest),
         "instrument_sha256": instrument_hashes(),
         "frozen": True,
     }
@@ -328,10 +357,24 @@ def verify_lock(path: Path, *, instruments_root: "Path | None" = None
             problems.extend(f"INSTRUMENTS:{x}" for x in vm["problems"][:20])
         if vm.get("tree_sha256") != lock.get("instruments_tree_sha256"):
             problems.append("INSTRUMENTS_TREE_SHA_MISMATCH")
-    am = iroot / "assets_manifest.json"
-    if lock.get("assets_manifest_sha256"):
-        if not am.is_file() or _sha_file(am) != lock.get("assets_manifest_sha256"):
+    am = Path(lock.get("assets_manifest_path")
+              or (rsi_s2d1_root() / "assets_manifest.json"))
+    rec_am = lock.get("assets_manifest_sha256")
+    if not rec_am:
+        problems.append("ASSETS_MANIFEST_UNBOUND")
+    elif not am.is_file():
+        problems.append("ASSETS_MANIFEST_MISSING")
+    else:
+        if _sha_file(am) != rec_am:
             problems.append("ASSETS_MANIFEST_SHA_MISMATCH")
+        try:
+            adm = json.loads(am.read_text(encoding="utf-8"))
+            if adm.get("schema") != "simpraxis.rsi_s2d1.assets.v1":
+                problems.append("ASSETS_MANIFEST_SCHEMA_MISMATCH")
+            if adm.get("frozen_model_id") != S.LIBERO_MODEL_ID:
+                problems.append("ASSETS_MANIFEST_MODEL_MISMATCH")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"ASSETS_MANIFEST_UNREADABLE:{exc}")
     try:
         prereg_path = Path(lock.get("prereg_path")
                            or (Path(p).parent / "S2D1-PREREG.json"))
@@ -395,3 +438,29 @@ def main(argv: "list[str] | None" = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def valid_lock_signs(signs_doc: "dict[str, Any] | None", lock_sha: str,
+                     engine_head: "str | None") -> "list[dict[str, Any]]":
+    """每通道以最新签为准：A/B 两通道最新签均为 APPROVE*、绑 lock_sha 与 engine_head。
+
+    同通道先 REJECT 后 APPROVE 时只有 APPROVE 生效；APPROVE 后再 REJECT 则失效。"""
+    if not isinstance(signs_doc, dict):
+        return []
+    latest: "dict[str, dict[str, Any]]" = {}
+    for s in signs_doc.get("signs") or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("lock_sha256") != lock_sha:
+            continue
+        ch = s.get("channel")
+        if ch not in ("A", "B"):
+            continue
+        latest[ch] = s
+    ok = []
+    for ch in ("A", "B"):
+        s = latest.get(ch)
+        if (s and str(s.get("verdict", "")).startswith("APPROVE")
+                and s.get("head") == engine_head):
+            ok.append(s)
+    return ok

@@ -414,7 +414,8 @@ def _workspace_complete(work: Path) -> bool:
     return isinstance(doc, dict) and bool(doc.get("mechanism_classes"))
 
 
-def validate_proposal(work: Path, parent_harness: Path) -> "dict[str, Any]":
+def validate_proposal(work: Path, parent_harness: Path,
+                      round_id: "str | None" = None) -> "dict[str, Any]":
     problems: "list[str]" = []
     harness = work / "harness"
     diff = HA.validate_diff(parent_harness, harness)
@@ -437,17 +438,28 @@ def validate_proposal(work: Path, parent_harness: Path) -> "dict[str, Any]":
             problems.append("PROPOSAL_MECHANISM_CLASSES_INVALID")
         if not str(prop.get("summary") or "").strip():
             problems.append("PROPOSAL_SUMMARY_MISSING")
+        if not str(prop.get("expected_effect") or "").strip():
+            problems.append("PROPOSAL_EXPECTED_EFFECT_MISSING")
+        if round_id is not None and str(prop.get("round") or "") != str(round_id):
+            problems.append(f"PROPOSAL_ROUND_MISMATCH:{prop.get('round')}")
         cf = prop.get("changed_files")
         if not isinstance(cf, list):
             problems.append("PROPOSAL_CHANGED_FILES_INVALID")
         else:
             actual = set(diff["changed"]) | set(diff["added"]) | set(diff["removed"])
+            declared = set()
             for x in cf:
                 rel = str(x)
                 if rel.startswith("harness/"):
                     rel = rel[len("harness/"):]
+                declared.add(rel)
                 if rel not in actual:
                     problems.append(f"PROPOSAL_CHANGED_FILE_NOT_IN_DIFF:{x}")
+            missing = sorted(actual - declared)
+            if missing:
+                problems.append(f"PROPOSAL_UNDECLARED_CHANGE:{missing}")
+            if not actual:
+                problems.append("PROPOSAL_EMPTY_DIFF")
     elif prop_path.is_file() and "PROPOSAL_JSON_INVALID" not in " ".join(problems):
         problems.append("PROPOSAL_NOT_OBJECT")
     return {"ok": not problems, "problems": problems, "diff": diff,
@@ -472,7 +484,9 @@ class ProposerRunner:
         self.max_turns = int(max_turns)
         self.proxy_host = (urlparse(os.environ.get("ANTHROPIC_BASE_URL", ""))
                            .hostname or "api.anthropic.com")
-        self.model = os.environ.get("ANTHROPIC_MODEL", "UNKNOWN")
+        self.model = os.environ.get("ANTHROPIC_MODEL", "")
+        if not self.model or self.model == "UNKNOWN":
+            raise ValueError("ANTHROPIC_MODEL missing for proposer session")
 
     def _run_one(self, *, idx: int, continuation: bool,
                  network: str, proxy_ip: str, proxy_port: int
@@ -605,13 +619,27 @@ class ProposerRunner:
                                    and p.stat().st_size <= 64 * 1024 * 1024]
         extra = _hidden_extra_markers()
         iso = IS.scan_files_streaming(text_srcs, extra_markers=extra)
+        # 凭据泄漏扫描：供应商令牌值不得出现在 transcript/工作区（不回显值）
+        secret_vals = [os.environ.get(k) for k in
+                       ("ANTHROPIC_AUTH_TOKEN", "SIMPRAXIS_LLM_TOKEN")]
+        for sv in [x for x in secret_vals if x and len(x) >= 16]:
+            for pth in text_srcs:
+                try:
+                    if pth.is_file() and sv in pth.read_text(
+                            encoding="utf-8", errors="ignore"):
+                        iso["verdict"] = IS.INVALID
+                        iso.setdefault("hits", []).append(
+                            {"label": "credential_leak", "path": str(pth)})
+                        break
+                except OSError:
+                    continue
         sym = IS.scan_tree_symlinks(self.workroot)
         if sym["verdict"] == IS.INVALID:
             iso["verdict"] = IS.INVALID
             iso["hits"] = list(iso.get("hits") or []) + list(sym.get("hits") or [])
         parent_dir = Path(rsi_s2d1_rounds_dir()) / self.round_id / "parent" / "harness"
         # parent copy placed by orchestrator; if absent use work/.parent_info unable
-        val = validate_proposal(self.workroot, parent_dir) if parent_dir.is_dir() else {
+        val = validate_proposal(self.workroot, parent_dir, round_id=self.round_id) if parent_dir.is_dir() else {
             "ok": False, "problems": ["PARENT_SNAPSHOT_MISSING"], "diff": None,
             "proposal": None}
         result = {

@@ -29,14 +29,27 @@ import numpy as np
 
 from scripts.track.s2d1 import spec as S
 
-ALLOWED_ABS_IMPORTS = frozenset({
-    "numpy", "math", "typing", "dataclasses", "collections", "itertools",
-    "functools", "enum", "json", "statistics", "__future__",
+ALLOWED_IMPORTS_EXACT = frozenset({
+    "numpy", "numpy.linalg", "math", "typing", "dataclasses", "collections",
+    "itertools", "functools", "enum", "json", "statistics", "__future__",
 })
 FORBIDDEN_NAMES = frozenset({
     "open", "eval", "exec", "compile", "__import__", "getattr", "setattr",
     "delattr", "globals", "locals", "vars", "input", "breakpoint", "memoryview",
-    "type", "SystemExit", "KeyboardInterrupt", "exit", "quit", "object",
+    "type", "object", "SystemExit", "KeyboardInterrupt", "exit", "quit",
+    "help", "license", "credits", "copyright", "format", "dir",
+})
+#: numpy / 通用 I/O、网络、随机、动态加载属性黑名单（评审 HIGH-1 修复）：
+#: 允许 import numpy 只代表纯数值计算；任何文件 I/O / RNG / 内部 os / ctypes 均拒。
+FORBIDDEN_ATTRS = frozenset({
+    "fromfile", "tofile", "load", "save", "savez", "savez_compressed",
+    "loadtxt", "savetxt", "genfromtxt", "memmap", "ctypeslib", "random",
+    "testing", "lib", "f2py", "distutils", "core", "compat", "matlib",
+    "npyio", "format_parser", "DataSource", "recfromcsv", "recfromtxt",
+    "dump", "dumps", "system", "popen", "spawn", "spawnl", "spawnv",
+    "execv", "execl", "fork", "environ", "getenv", "putenv", "socket",
+    "connect", "urlopen", "subprocess", "builtins", "__builtins__",
+    "format",
 })
 ACT_TIMEOUT_S = 10.0  # 单控制步 harness.act 墙钟帽（含 query 的 VLA 前向）
 
@@ -70,36 +83,78 @@ def _check_ast(src: str, filename: str) -> "list[str]":
         tree = ast.parse(src, filename=filename)
     except SyntaxError as exc:
         return [f"{filename}: SYNTAX_ERROR: {exc}"]
+    numpy_aliases: "set[str]" = set()
+
+    def _root_name(node: ast.AST) -> "str | None":
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            return cur.id
+        return None
+
+    def _check_target(node: ast.AST) -> None:
+        if isinstance(node, ast.Attribute):
+            root = _root_name(node)
+            if root in numpy_aliases:
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"numpy attribute assignment forbidden ({node.attr})")
+            _check_target(node.value)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in node.elts:
+                _check_target(elt)
+        elif isinstance(node, ast.Starred):
+            _check_target(node.value)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".")[0]
-                if root not in ALLOWED_ABS_IMPORTS:
+                name = alias.name
+                if name not in ALLOWED_IMPORTS_EXACT:
                     problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
-                                    f"forbidden import {alias.name}")
+                                    f"forbidden import {name}")
+                if name == "numpy" or name.startswith("numpy."):
+                    if alias.asname:
+                        numpy_aliases.add(alias.asname)
+                    else:
+                        numpy_aliases.add(name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 if node.level > 1:
                     problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                     "relative import beyond package")
             else:
-                root = (node.module or "").split(".")[0]
-                if root not in ALLOWED_ABS_IMPORTS:
+                mod = node.module or ""
+                if mod not in ALLOWED_IMPORTS_EXACT:
                     problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                     f"forbidden import from {node.module}")
+                for alias in node.names:
+                    if (alias.name in FORBIDDEN_NAMES or alias.name in FORBIDDEN_ATTRS
+                            or alias.name == "*"):
+                        problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                        f"forbidden imported name {alias.name}")
         elif isinstance(node, ast.Name):
             if node.id in FORBIDDEN_NAMES or node.id.startswith("__"):
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"forbidden name {node.id}")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__"):
+            attr = node.attr
+            if attr.startswith("__") or attr in FORBIDDEN_ATTRS:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
-                                f"forbidden attribute {node.attr}")
+                                f"forbidden attribute {attr}")
+            root = _root_name(node)
+            if root in numpy_aliases and (attr.startswith("_") or attr in FORBIDDEN_ATTRS):
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"forbidden numpy attribute {attr}")
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in FORBIDDEN_NAMES:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"forbidden call {fn.id}")
+        elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                _check_target(t)
     return problems
 
 

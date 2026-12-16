@@ -114,9 +114,21 @@ def precheck(*, with_gpu: bool = False, require_lock: bool = False,
         pre["assets"] = am
         if not am["ok"]:
             problems.extend(f"assets:{x}" for x in am["problems"])
+        lock_am = None
+        if lock_path.is_file():
+            try:
+                lock_am = json.loads(lock_path.read_text(encoding="utf-8")).get(
+                    "assets_manifest_sha256")
+            except Exception:  # noqa: BLE001
+                lock_am = None
+        pre["assets"]["lock_bound_sha"] = lock_am
+        if require_lock and not lock_am:
+            problems.append("assets manifest not bound in LOCK")
     # LOCK
     lock_path = rsi_s2d1_prereg_dir() / "S2D1-PREREG-LOCK.json"
     if require_lock:
+        if skip_assets:
+            problems.append("REQUIRE_LOCK_WITH_ASSETS: --skip-assets not allowed with --require-lock")
         lv = LK.verify_lock(lock_path)
         pre["lock"] = lv
         if not lv["ok"]:
@@ -124,15 +136,12 @@ def precheck(*, with_gpu: bool = False, require_lock: bool = False,
         spend = rsi_s2d1_prereg_dir() / "signs.json"
         signs = json.loads(spend.read_text(encoding="utf-8")) if spend.is_file() else {}
         cur = LK.lock_sha(lock_path)
-        ok = [s for s in signs.get("signs", [])
-              if str(s.get("verdict", "")).startswith("APPROVE")
-              and s.get("lock_sha256") == cur
-              and s.get("head") == lv.get("engine_head")]
-        channels = {s.get("channel") for s in ok}
-        pre["lock_signs"] = {"ok_count": len(ok), "channels": sorted(channels),
-                             "ok": len(ok) >= 2 and {"A", "B"}.issubset(channels)}
+        ok = LK.valid_lock_signs(signs, cur, lv.get("engine_head"))
+        channels = sorted(s.get("channel") for s in ok)
+        pre["lock_signs"] = {"ok_count": len(ok), "channels": channels,
+                             "ok": len(ok) >= 2 and channels == ["A", "B"]}
         if not pre["lock_signs"]["ok"]:
-            problems.append("lock not double-signed on engine_head")
+            problems.append("lock not double-signed (latest per channel) on engine_head")
     # 磁盘/GPU/容器
     free = shutil.disk_usage("/mnt").free
     pre["disk_free_bytes"] = free

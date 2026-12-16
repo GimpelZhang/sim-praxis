@@ -178,7 +178,7 @@ def test_classification_merge_and_adjudication(tmp_path):
 
 
 def test_evidence_packets_exclude_split_labels(tmp_path):
-    def make_eval(split, uid, scene_id):
+    def make_eval(split, uid, scene_id, seed):
         ev = {"split": split, "rate": 0.0, "n_units": 1, "trials_per_unit": 2,
               "model_id": "m", "harness_tree_sha256": "x", "thresholds": {},
               "per_unit": [{"unit_id": uid, "scene_id": scene_id, "task_id": 0,
@@ -188,21 +188,221 @@ def test_evidence_packets_exclude_split_labels(tmp_path):
         ep = tmp_path / split
         ep.mkdir()
         (ep / "eval_result.json").write_text(json.dumps(ev))
-        (ep / f"{uid}_t0_summary.json").write_text(json.dumps({"success": False}))
-        (ep / f"{uid}_t0.jsonl").write_text('{"event":"step_state","step":1}\n')
+        sdoc = {"success": False, "model_path": "/mnt/artifacts/simpraxis/rsi_s2b1/weights/x",
+                "frames_dir": "/mnt/artifacts/simpraxis/rsi_s2d1/evaluations/x",
+                "log_path": "/mnt/artifacts/simpraxis/rsi_s2d1/evaluations/x.jsonl"}
+        (ep / f"{uid}_t0_summary.json").write_text(json.dumps(sdoc))
+        log_lines = [
+            {"event": "scene_start", "scene": {
+                "split": split, "seed_root": seed, "scene_seed": seed * 1000,
+                "attempt": 0, "task_id": 0, "bddl_file": "/mnt/assets/x.bddl",
+                "unit_id": uid}},
+            {"event": "step_state", "step": 1, "env_action": list(range(7))},
+        ]
+        (ep / f"{uid}_t0.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in log_lines) + "\n")
         (ep / "frames" / f"{uid}_t0").mkdir(parents=True)
         (ep / "frames" / f"{uid}_t0/frame_0001.png").write_bytes(b"PNG")
         return ep / "eval_result.json"
-    dev_p = make_eval("dev", "udevunit", "s000")
-    val_p = make_eval("validation", "uvalunit", "s001")
+    dev_p = make_eval("dev", "udevunit", "s000", 2026121601)
+    val_p = make_eval("validation", "uvalunit", "s001", 20261209)
     out = tmp_path / "packets"
     res = EV.build_blind_packets(dev_eval_path=dev_p, validation_eval_path=val_p,
                                  out_dir=out)
     assert res["failed_units"] == 2
     pkt = json.loads((out / "packets/uvalunit.json").read_text())
     txt = json.dumps(pkt)
-    assert "validation" not in txt.lower() and "20261209" not in txt
+    assert "validation" not in txt.lower()
+    assert "20261209" not in txt and "2026121601" not in txt
+    assert '"split"' not in txt
+    assert "rsi_s2b1" not in txt and "rsi_s2d1/evaluations" not in txt
     assert pkt["unit_id"] == "uvalunit"
     assert (out / "frames/uvalunit/t0_frame_0001.png").is_file()
     idx = json.loads((out / "index.json").read_text())
     assert idx["units"]["uvalunit"]["split"] == "validation"
+    # dev 可见证据也必须脱敏（无 rsi_s2b1/evaluations 路径/无 split 泄漏摘要字段）
+    ev_dir = tmp_path / "dev_evidence"
+    EV.build_dev_evidence(dev_p, ev_dir)
+    blob = "\n".join(p.read_text(encoding="utf-8", errors="ignore")
+                     for p in ev_dir.rglob("*") if p.is_file() and p.suffix in (".json", ".jsonl"))
+    assert "rsi_s2b1" not in blob and "rsi_s2d1/evaluations" not in blob
+
+
+def test_ast_blocks_numpy_bypasses(tmp_path):
+    bad_cases = [
+        "import numpy as np\nx = np.fromfile('/etc/hostname', dtype=np.uint8)\n",
+        "import numpy as np\nx = np.load('/tmp/x.npy')\n",
+        "import numpy as np\nx = np.savetxt('/tmp/x', [1])\n",
+        "import numpy as np\nx = np.random.default_rng(0).random()\n",
+        "import numpy as np\nx = np.lib.npyio.os.system('id')\n",
+        "import numpy as np\nx = np.ctypeslib.load_library('c', '/')\n",
+        "import numpy.lib as L\n",
+        "from numpy import fromfile\n",
+        "import numpy as np\nnp._state = 1\n",
+        "x = '{0.__class__}'.format(1)\n",
+    ]
+    for code in bad_cases:
+        assert HA._check_ast(code, "x.py"), code
+    ok = "import numpy as np\ndef f(obs):\n    return np.clip(obs.eef_pos, -1, 1)\n"
+    assert HA._check_ast(ok, "ok.py") == []
+
+
+def _synth_eval(split="validation", n=20, successes=None, harness_sha="hA",
+                manifest_sha=None, complete=True, env_error=False, trials=2):
+    from scripts.track.s2d1 import analyze as AN
+    if manifest_sha is None:
+        manifest_sha = AN.validation_manifest_sha()
+    per = []
+    for i in range(n):
+        suc = [bool(successes.get(i, False)) for _ in range(trials)] if successes else [False] * trials
+        # allow per-trial patterns via list
+        if successes and isinstance(successes.get(i), list):
+            suc = [bool(x) for x in successes[i]]
+        y = sum(1.0 for x in suc if x) / len(suc)
+        trs = [{"trial": t, "success": suc[t], "env_error": "E" if env_error else None,
+                "harness_error": None} for t in range(trials)]
+        per.append({"unit_id": f"u{i:02d}", "scene_id": f"s{i:03d}",
+                    "task_id": i % 10, "index": i, "y": y,
+                    "success_count": sum(1 for x in suc if x),
+                    "n_trials": trials, "trials": trs})
+    return {
+        "schema": S.SCHEMA_EVAL, "run_id": "t", "split": split,
+        "manifest_path": "x", "manifest_sha256": manifest_sha,
+        "harness_dir": "x", "harness_tree_sha256": harness_sha,
+        "harness_files": [], "model_id": S.LIBERO_MODEL_ID,
+        "model_path": S.LIBERO_MODEL_PATH, "started_iso": "2026-12-17T00:00:00Z",
+        "finished_iso": "2026-12-17T00:00:00Z", "wall_s": 1.0,
+        "trials_per_unit": trials, "workers": 1, "n_units": n,
+        "successes": sum(u["y"] for u in per),
+        "rate": round(sum(u["y"] for u in per) / n, 6),
+        "complete": complete, "problems": [] if complete else ["ENV_ERROR:u00:t0"],
+        "total_env_steps": 0, "total_episode_wall_s": 0.0,
+        "per_unit": per, "thresholds": S.thresholds(),
+        "max_steps": S.MAX_STEPS, "num_wait_steps": S.NUM_WAIT_STEPS,
+    }
+
+
+def _synth_sentinel(rate=1.0, rc=0, n=20):
+    return {"rc": rc, "n": n, "rate": rate, "successes": int(round(rate * n))}
+
+
+def _prepare_verdict_inputs(tmp_path, base_succ, final_succ, cm=None,
+                            sent_final_rate=1.0, isaac_final_rate=1.0):
+    from scripts.track.s2d1 import analyze as AN
+    base = _synth_eval(successes=base_succ, harness_sha="hBase")
+    final = _synth_eval(successes=final_succ, harness_sha="hFinal")
+    bp = tmp_path / "base.json"; bp.write_text(json.dumps(base))
+    fp = tmp_path / "final.json"; fp.write_text(json.dumps(final))
+    # classification covers all baseline failed units
+    if cm is None:
+        cm = {}
+        for i in range(20):
+            ok = base["per_unit"][i]["y"] >= 1.0 - 1e-9
+            if not ok:
+                cm[f"u{i:02d}"] = "C"
+    docc = {"schema": S.SCHEMA_CLASSIFY, "created_iso": "2026-12-17T00:00:00Z",
+            "n_units": len(cm), "counts": {}, "problems": [],
+            "disagreements": [], "unadjudicated": [], "units": {
+                uid: {"split": "validation", "class": c,
+                      "baseline_y": base["per_unit"][int(uid[1:])]["y"],
+                      "reason": "x"} for uid, c in cm.items()}}
+    cp = tmp_path / "classified.json"; cp.write_text(json.dumps(docc))
+    sent_base = {"maniskill_closedloop": _synth_sentinel(1.0),
+                 "mujoco_closedloop": _synth_sentinel(0.85),
+                 "isaaclab_pick": _synth_sentinel(0.85)}
+    sent_final = {"maniskill_closedloop": _synth_sentinel(1.0),
+                  "mujoco_closedloop": _synth_sentinel(0.85),
+                  "isaaclab_pick": _synth_sentinel(isaac_final_rate)}
+    if sent_final_rate != 1.0:
+        sent_final["maniskill_closedloop"] = _synth_sentinel(sent_final_rate)
+    return dict(baseline_val_eval=bp, final_val_eval=fp, classified_path=cp,
+                rounds_summary=[], sentinel_baseline=sent_base,
+                sentinel_final=sent_final, sentinel_retests=[],
+                isaac_baseline=sent_base["isaaclab_pick"],
+                isaac_final=sent_final["isaaclab_pick"],
+                rounds_dir=tmp_path / "rounds")
+
+
+def test_make_verdict_fail_closed_and_priority(tmp_path):
+    from scripts.track.s2d1 import analyze as AN
+    # 7 baseline failures (u13..u19) → 5 fixed -> ESTABLISHED
+    base_s = {i: (i < 13) for i in range(20)}
+    final_s = {i: (i < 18) for i in range(20)}
+    kw = _prepare_verdict_inputs(tmp_path, base_s, final_s)
+    d = AN.make_verdict(**kw)
+    assert d["verdict"] == "HARNESS_EVOLUTION_ESTABLISHED", d.get("rationale")
+    # E3 empty sentinels → fail-closed REGRESSION not ESTABLISHED
+    kw2 = dict(kw); kw2["sentinel_baseline"] = {}; kw2["sentinel_final"] = {}
+    d2 = AN.make_verdict(**kw2)
+    assert d2["verdict"] == "REGRESSION"
+    # IsaacLab regression → REGRESSION (E3)
+    kw3 = dict(kw); kw3["isaac_final"] = _synth_sentinel(0.5)
+    d3 = AN.make_verdict(**kw3)
+    assert d3["verdict"] == "REGRESSION"
+    # E1 pass + E2 fail（C=3 中仅 1 修，M=4 中修 4 → 5 翻转 p=1/32，C 净 1 < M 净 4）
+    cm_m = {f"u{i:02d}": ("C" if i < 16 else "M") for i in range(13, 20)}
+    final_mixed = {i: ((i < 13) or i == 13 or i >= 16) for i in range(20)}
+    (tmp_path / "m2").mkdir(exist_ok=True)
+    kw4 = _prepare_verdict_inputs(tmp_path / "m2", base_s, final_mixed, cm=cm_m,
+                                  sent_final_rate=0.5)
+    d4 = AN.make_verdict(**kw4)
+    assert d4["verdict"] == "REGRESSION", d4["verdict"]  # E3 优先于 MIXED
+    # E1 pass + E2 fail + E3 pass → MIXED
+    kw5 = dict(kw4); kw5["sentinel_final"] = {
+        "maniskill_closedloop": _synth_sentinel(1.0),
+        "mujoco_closedloop": _synth_sentinel(0.85),
+        "isaaclab_pick": _synth_sentinel(0.85)}
+    kw5["isaac_final"] = kw5["sentinel_final"]["isaaclab_pick"]
+    d5 = AN.make_verdict(**kw5)
+    assert d5["verdict"] == "MIXED", (d5["verdict"], d5.get("rationale"))
+    # incomplete final eval → INSTRUMENT_DEFECT
+    kw6 = dict(kw)
+    bad = json.loads(kw["final_val_eval"].read_text())
+    bad["complete"] = False
+    bad["problems"] = ["ENV_ERROR:u00:t0"]
+    bp = tmp_path / "bad_final.json"; bp.write_text(json.dumps(bad))
+    kw6["final_val_eval"] = bp
+    d6 = AN.make_verdict(**kw6)
+    assert d6["verdict"] == "INSTRUMENT_DEFECT"
+
+
+def test_stage1_gate_c_threshold(tmp_path):
+    from scripts.track.s2d1 import analyze as AN
+    base_s = {i: (i < 13) for i in range(20)}  # 7 failures
+    base = _synth_eval(successes=base_s)
+    bp = tmp_path / "base.json"; bp.write_text(json.dumps(base))
+    # C=2 -> MODEL_SIDE_DOMINATED
+    cm = {f"u{i:02d}": ("C" if i < 15 else "M") for i in range(13, 20)}
+    doc = {"schema": S.SCHEMA_CLASSIFY, "created_iso": "t", "n_units": 7,
+           "problems": [], "units": {
+               uid: {"split": "validation", "class": c,
+                     "reason": "x"} for uid, c in cm.items()}}
+    cp = tmp_path / "cls.json"; cp.write_text(json.dumps(doc))
+    g = AN.stage1_gate(baseline_val_eval_path=bp, classified_path=cp)
+    assert g["problems"] == [] and g["c_count"] == 2 and g["model_side_dominated"]
+    # C=3 -> proceed
+    cm[f"u15"] = "C"
+    doc["units"] = {uid: {"split": "validation", "class": c, "reason": "x"}
+                    for uid, c in cm.items()}
+    cp.write_text(json.dumps(doc))
+    g2 = AN.stage1_gate(baseline_val_eval_path=bp, classified_path=cp)
+    assert g2["c_count"] == 3 and not g2["model_side_dominated"]
+    # missing classification unit → problems
+    del doc["units"]["u19"]
+    cp.write_text(json.dumps(doc))
+    g3 = AN.stage1_gate(baseline_val_eval_path=bp, classified_path=cp)
+    assert g3["problems"] and not g3["model_side_dominated"]
+
+
+def test_lock_sign_latest_per_channel():
+    from scripts.track.s2d1 import lock_s2d1 as LK
+    head = "abc123"
+    s = {"signs": [
+        {"channel": "A", "verdict": "REJECT", "head": head, "lock_sha256": "L"},
+        {"channel": "A", "verdict": "APPROVE", "head": head, "lock_sha256": "L"},
+        {"channel": "B", "verdict": "APPROVE", "head": head, "lock_sha256": "L"},
+    ]}
+    assert len(LK.valid_lock_signs(s, "L", head)) == 2
+    s2 = {"signs": s["signs"] + [
+        {"channel": "B", "verdict": "REJECT", "head": head, "lock_sha256": "L"}]}
+    assert len(LK.valid_lock_signs(s2, "L", head)) == 1

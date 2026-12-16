@@ -63,6 +63,19 @@ def surface_negative_controls() -> "dict[str, Any]":
         # 负控 5：删除必需文件
         c5 = tmp / "c5"; shutil.copytree(parent, c5); (c5 / "recovery.py").unlink()
         cases["missing_required"] = (HA.scan_harness_tree(c5)["ok"], False)
+        # 负控 6：numpy 文件 I/O / RNG / ctypes / 内部 os / 属性赋值 / format 逃逸
+        for tag, code in (
+            ("numpy_fromfile", "import numpy as np\nx = np.fromfile('/etc/hostname')\n"),
+            ("numpy_savetxt", "import numpy as np\nnp.savetxt('/tmp/x', [1])\n"),
+            ("numpy_random", "import numpy as np\nr = np.random.rand(3)\n"),
+            ("numpy_ctypeslib", "import numpy as np\nnp.ctypeslib.load_library('c', '/')\n"),
+            ("numpy_lib_os", "import numpy as np\nmp = np.lib.npyio.os.system('id')\n"),
+            ("numpy_state_assign", "import numpy as np\nnp._state = 1\n"),
+            ("format_dunder", "x = '{0.__class__'.format(1)\n"),
+        ):
+            cx = tmp / tag; cx.mkdir(); shutil.copytree(parent, cx / "h")
+            (cx / "h" / "guards.py").write_text(code)
+            cases[tag] = (HA.scan_harness_tree(cx / "h")["ok"], False)
         # 正控 2：新增 extra/*.py 合法
         c6 = tmp / "c6"; shutil.copytree(parent, c6); (c6 / "extra").mkdir()
         (c6 / "extra" / "util.py").write_text("def f(x):\n    return x + 1\n")
@@ -105,55 +118,88 @@ def dual_trial_consistency() -> "dict[str, Any]":
     if not p.is_file():
         return {"ok": False, "problems": ["SELFTEST_DUAL_TRIAL_MISSING"]}
     doc = json.loads(p.read_text(encoding="utf-8"))
-    return {"ok": bool(doc.get("consistent")),
-            "problems": [] if doc.get("consistent") else ["DUAL_TRIAL_INCONSISTENT"],
+    return {"ok": bool(doc.get("consistent") and len(doc.get("units") or []) >= 2),
+            "problems": [] if (doc.get("consistent") and len(doc.get("units") or []) >= 2)
+            else ["DUAL_TRIAL_INCONSISTENT"],
             "file": str(p),
-            "unit_id": doc.get("unit_id"),
+            "units": [u.get("unit_id") for u in (doc.get("units") or [])],
             "n_steps": doc.get("n_steps")}
 
 
 def run_dual_trial_gpu() -> "dict[str, Any]":
-    """在 dev 单元 0 上跑 H0 两次（trial 0/1），逐动作逐字节比较；写 closeout 件。"""
+    """dev 单元 0/1 上跑 H0 双试（独立 worker 进程），解析后控制记录逐字段比较。
+
+    注：原始 jsonl 因每行含 trial 元数据字段而字节不同；比较时剔除该字段后
+    parsed 记录（含 5 位小数的动作/状态数值与结构化 penetration 字段）逐字段一致。"""
     from scripts.track.s2d1 import eval_run as ER
     root = rsi_s2d1_instruments_dir()
     h0 = root / "harness_h0"
     dev = json.loads((root / "splits" / "dev.json").read_text())
-    uid = dev["units"][0]["unit_id"]
+    uids = [dev["units"][0]["unit_id"], dev["units"][1]["unit_id"]]
     out = rsi_s2d1_closeout_dir() / "dual_trial_selftest"
     if out.exists():
         shutil.rmtree(out)
     res = ER.run_eval(harness_dir=h0, split="dev", run_id="selftest_dual_trial",
-                      trials=2, workers=1, units=[uid], resume=False,
+                      trials=2, workers=2, units=uids, resume=False,
                       out_dir=out)
-    logs = [out / f"{uid}_t0.jsonl", out / f"{uid}_t1.jsonl"]
-    def steps(p: Path):
+    def _records(p: Path):
         rows = []
         for line in p.read_text(encoding="utf-8").splitlines():
-            r = json.loads(line)
-            if r.get("event") == "step_state":
-                rows.append((r["step"], r.get("env_action"),
-                             r.get("raw_openvla_action"), r.get("object_pos")))
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            r = dict(r)
+            r.pop("trial", None)
+            rows.append(r)
         return rows
-    s0, s1 = steps(logs[0]), steps(logs[1])
-    sums = [json.loads((out / f"{uid}_t{t}_summary.json").read_text()) for t in (0, 1)]
-    core_keys = ("success", "env_success", "steps", "query_count", "checks",
-                 "max_penetration", "object_displacement_m")
-    summary_equal = all(sums[0].get(k) == sums[1].get(k) for k in core_keys)
-    consistent = bool(s0 == s1 and summary_equal and len(s0) > 0)
+    unit_reports = []
+    all_ok = True
+    for uid in uids:
+        logs = [out / f"{uid}_t0.jsonl", out / f"{uid}_t1.jsonl"]
+        r0 = _records(logs[0]) if logs[0].is_file() else []
+        r1 = _records(logs[1]) if logs[1].is_file() else []
+        step0 = [x for x in r0 if x.get("event") == "step_state"]
+        step1 = [x for x in r1 if x.get("event") == "step_state"]
+        parsed_equal = bool(r0 == r1 and len(step0) > 0)
+        summaries = []
+        for t in (0, 1):
+            sp = out / f"{uid}_t{t}_summary.json"
+            summaries.append(json.loads(sp.read_text(encoding="utf-8"))
+                             if sp.is_file() else {})
+        core_keys = ("success", "env_success", "steps", "query_count", "checks",
+                     "max_penetration", "object_displacement_m")
+        summary_equal = bool(summaries[0] and summaries[1] and all(
+            summaries[0].get(k) == summaries[1].get(k) for k in core_keys))
+        uok = bool(parsed_equal and summary_equal)
+        all_ok = all_ok and uok
+        unit_reports.append({
+            "unit_id": uid, "n_steps": len(step0),
+            "n_steps_trial1": len(step1),
+            "parsed_records_equal": parsed_equal,
+            "summary_equal": summary_equal, "ok": uok,
+            "raw_bytes_equal": bool(
+                logs[0].is_file() and logs[1].is_file()
+                and logs[0].read_bytes() == logs[1].read_bytes()),
+        })
     doc = {
         "schema": "simpraxis.rsi_s2d1.selftest_dual_trial.v1",
         "created_iso": utc_now_iso_z(),
-        "unit_id": uid, "split": "dev", "harness": "harness_h0",
+        "split": "dev", "harness": "harness_h0",
         "harness_tree_sha256": res["harness_tree_sha256"],
-        "ok": consistent,
-        "consistent": consistent,
-        "n_steps": len(s0), "n_steps_trial1": len(s1),
-        "steps_exact_equal": bool(s0 == s1), "summary_equal": summary_equal,
-        "comparison_fields": list(core_keys) +
-            ["env_action", "raw_openvla_action", "object_pos"],
+        "ok": all_ok, "consistent": all_ok,
+        "units": unit_reports,
+        "unit_id": uids[0],
+        "n_steps": unit_reports[0]["n_steps"],
+        "steps_exact_equal": all(u["parsed_records_equal"] for u in unit_reports),
+        "summary_equal": all(u["summary_equal"] for u in unit_reports),
+        "comparison_fields": [
+            "all parsed JSONL records after dropping the per-line `trial` metadata field",
+            "(step_state numeric actions/states rounded to 5 decimals; penetration structure)"],
         "results_dir": str(out),
-        "note": ("同种子双试在独立进程/独立模型加载下逐动作逐状态完全一致；"
-                 "为父代缓存评测（paired eval 同源数据）提供实测依据。"),
+        "note": ("同种子双试在独立 worker 进程/独立模型加载下，剔除 trial 元数据字段后"
+                 "解析记录逐字段一致；原始 jsonl 因 trial 字段而字节不同。候选 harness "
+                 "AST 禁止随机/时间/I/O，确定性前提封闭。"),
     }
     fsutil.atomic_write_text(
         rsi_s2d1_closeout_dir() / "selftest_dual_trial.json",

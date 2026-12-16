@@ -58,6 +58,21 @@ def prep_round(*, round_id: str, parent_harness: Path, dev_eval_path: Path,
     hp = Path(history_path) if history_path else (rsi_s2d1_rounds_dir() / "history.json")
     if hp.is_file():
         history = json.loads(hp.read_text(encoding="utf-8"))
+    gate = AN.stage1_gate(baseline_val_eval_path=Path(
+        rsi_s2d1_evaluations_dir() / "baseline_val" / "eval_result.json"),
+        classified_path=Path(classified_path))
+    if gate["problems"]:
+        raise SystemExit("STAGE1_GATE_INVALID: " + "; ".join(gate["problems"]))
+    if gate["model_side_dominated"]:
+        fsutil.atomic_write_text(
+            rsi_s2d1_rounds_dir() / "stage1_gate.json",
+            json.dumps(gate, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+        raise SystemExit(
+            f"MODEL_SIDE_DOMINATED_STAGE1_GATE: validation C={gate['c_count']} < "
+            f"{S.MODEL_SIDE_MIN_C}; evolution rounds must not run")
+    fsutil.atomic_write_text(
+        rsi_s2d1_rounds_dir() / "stage1_gate.json",
+        json.dumps(gate, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     dev_c = EV.dev_c_failures(Path(classified_path))
     ws = PP.prepare_workspace(round_id=round_id, parent_harness=parent_harness,
                               dev_evidence_dir=ev_dir, dev_c_failures=dev_c,
@@ -79,86 +94,104 @@ def select_round(*, round_id: str, parent_eval: Path, child_eval: Path,
     shadow_path = rd / "shadow" / "shadow_gate.json"
     if not shadow_path.is_file():
         raise SystemExit(f"shadow gate missing: {shadow_path}")
+    meta = json.loads((rd / "round_meta.json").read_text(encoding="utf-8"))
+    exp_parent = meta.get("parent_harness_tree_sha256")
+    exp_child = None
+    cand_h = rd / "proposer" / "work" / "harness"
+    if cand_h.is_dir():
+        exp_child = PP.harness_tree_sha(cand_h)
     doc = AN.select_round(round_id=round_id, parent_eval_path=Path(parent_eval),
                           child_eval_path=Path(child_eval),
                           shadow_path=shadow_path,
-                          classified_path=Path(classified_path))
+                          classified_path=Path(classified_path),
+                          expected_parent_sha=exp_parent,
+                          expected_child_sha=exp_child)
     fsutil.atomic_write_text(
         rd / "selection.json",
         json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     return doc
 
 
-def finalize_round(*, round_id: str, sentinel_baseline_path: Path,
-                   sentinel_retest_ok: "bool | None" = None) -> dict:
+def finalize_round(*, round_id: str,
+                   sentinel_baseline_path: Path) -> dict:
     rd = rsi_s2d1_rounds_dir() / round_id
     meta = json.loads((rd / "round_meta.json").read_text(encoding="utf-8"))
     sel = json.loads((rd / "selection.json").read_text(encoding="utf-8"))
     pr_path = rd / "proposer_run.json"
     pr = json.loads(pr_path.read_text(encoding="utf-8")) if pr_path.is_file() else {}
-    props = ((pr.get("validation") or {}).get("proposal") or {})
+    iso = (pr.get("isolation") or {}).get("verdict")
+    val = pr.get("validation") or {}
+    props = (val.get("proposal") or {})
     mech = props.get("mechanism_classes")
-    # candidate 归档（若 proposer 校验通过）
-    work_h = rd / "proposer" / "work" / "harness"
-    cand = rd / "candidate" / "harness"
-    if (pr.get("validation") or {}).get("ok") and work_h.is_dir():
+    cache_problems = list(sel.get("problems") or [])
+    if iso != "CLEAN":
+        cache_problems.append(f"PROPOSER_ISOLATION:{iso}")
+    if val.get("ok") and iso == "CLEAN" and not cache_problems:
+        work_h = rd / "proposer" / "work" / "harness"
+        cand = rd / "candidate" / "harness"
         _copy_harness(work_h, cand)
-    pending = bool(sel.get("gate_ok_pending_sentinel"))
+    candidate_valid = bool(val.get("ok")) and iso == "CLEAN" and not cache_problems
+    pending = bool(sel.get("gate_ok_pending_sentinel")) and candidate_valid
     sentinel_ok_after = None
     regression_voided = False
     inherited_final = False
+    details: "dict[str, Any]" = {}
     if pending:
-        if sentinel_retest_ok is None:
-            # 读哨兵复测记录（tag=round_<id>）
-            base = json.loads(Path(sentinel_baseline_path).read_text(encoding="utf-8"))
-            ok_all = True
-            details = {}
-            for chain in ("maniskill_closedloop", "mujoco_closedloop"):
-                rp = rsi_s2d1_sentinel_dir() / chain / "runs" / f"round_{round_id}.json"
-                if not rp.is_file():
-                    ok_all = False
-                    details[chain] = {"missing": str(rp)}
-                    continue
-                rr = json.loads(rp.read_text(encoding="utf-8"))
-                b_rate = float((base.get(chain) or {}).get("rate", 1.0))
-                c_ok = rr.get("rc") == 0 and float(rr.get("rate", -1.0)) >= b_rate - 1e-9
-                ok_all = ok_all and c_ok
-                details[chain] = {"rate": rr.get("rate"), "baseline": b_rate,
-                                  "rc": rr.get("rc"), "ok": c_ok}
-            sentinel_ok_after = ok_all
-            sel["sentinel_details"] = details
-        else:
-            sentinel_ok_after = bool(sentinel_retest_ok)
-        if sentinel_ok_after:
+        base = json.loads(Path(sentinel_baseline_path).read_text(encoding="utf-8"))
+        ok_all = True
+        for chain in ("maniskill_closedloop", "mujoco_closedloop"):
+            rp = rsi_s2d1_sentinel_dir() / chain / "runs" / f"round_{round_id}.json"
+            if not rp.is_file():
+                ok_all = False
+                details[chain] = {"missing": str(rp)}
+                continue
+            rr = json.loads(rp.read_text(encoding="utf-8"))
+            b_rec = base.get(chain) or {}
+            b_rate = b_rec.get("rate")
+            c_ok = (rr.get("rc") == 0 and int(rr.get("n", 0)) == 20
+                    and b_rec.get("rc") == 0 and int(b_rec.get("n", 0)) == 20
+                    and b_rate is not None and float(rr.get("rate", -1.0)) >= float(b_rate) - 1e-9)
+            ok_all = ok_all and c_ok
+            details[chain] = {"rate": rr.get("rate"), "baseline": b_rate,
+                              "rc": rr.get("rc"), "n": rr.get("n"), "ok": c_ok,
+                              "run_file": str(rp)}
+        sentinel_ok_after = ok_all
+        sel["sentinel_details"] = details
+        if ok_all:
             inherited_final = True
         else:
             regression_voided = True
+    elif sel.get("gate_ok_pending_sentinel") and not candidate_valid:
+        cache_problems.append("PENDING_WITHOUT_VALID_CANDIDATE")
     doc = {
         "round_id": round_id,
         "finished_iso": utc_now_iso_z(),
         "parent_harness": meta["parent_harness"],
-        "candidate_valid": bool((pr.get("validation") or {}).get("ok")),
+        "candidate_valid": candidate_valid,
         "mechanism_classes": mech,
         "proposal": props,
         "shadow_passed": sel.get("shadow_passed"),
         "selection": sel,
+        "cache_problems": cache_problems,
         "sentinel_ok_after": sentinel_ok_after,
         "inherited_final": inherited_final,
         "regression_voided": regression_voided,
-        "candidate_harness": str(cand) if cand.is_dir() else None,
+        "invalid_contaminated": iso != "CLEAN",
+        "candidate_harness": (str(rd / "candidate" / "harness")
+                              if (rd / "candidate" / "harness").is_dir() else None),
         "proposer_sessions": pr.get("session_count"),
         "proposer_elapsed_s": pr.get("elapsed_s"),
-        "proposer_isolation": (pr.get("isolation") or {}).get("verdict"),
+        "proposer_isolation": iso,
         "proposer_usage": [s.get("usage") for s in (pr.get("sessions") or [])],
     }
     fsutil.atomic_write_text(
         rd / "round.json", json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
         mode=0o600)
-    # 更新 rounds/state.json 与 history（仅给 proposer 可见字段：不含 validation 细节）
     state_p = rsi_s2d1_rounds_dir() / "state.json"
     state = json.loads(state_p.read_text(encoding="utf-8")) if state_p.is_file() else {
         "current_parent_harness": meta["parent_harness"], "rounds": []}
     if inherited_final:
+        cand = rd / "candidate" / "harness"
         if cand.is_dir():
             acc = rd / "accepted" / "harness"
             _copy_harness(cand, acc)
@@ -294,7 +327,11 @@ def main(argv: "list[str] | None" = None) -> int:
     f = sub.add_parser("finalize-round")
     f.add_argument("--round", required=True)
     f.add_argument("--sentinel-baseline", default=str(rsi_s2d1_sentinel_dir() / "baseline.json"))
-    f.add_argument("--sentinel-ok", default="", help="true/false 覆盖（默认读复测件）")
+    g = sub.add_parser("stage1-gate")
+    g.add_argument("--baseline-val-eval", default=str(
+        rsi_s2d1_evaluations_dir() / "baseline_val" / "eval_result.json"))
+    g.add_argument("--classified", default=str(
+        rsi_s2d1_review_dir() / "classified_units.json"))
     sub.add_parser("record-sentinel-baseline")
     sub.add_parser("env-check")
     args = ap.parse_args(argv)
@@ -307,6 +344,12 @@ def main(argv: "list[str] | None" = None) -> int:
         res = select_round(round_id=args.round, parent_eval=Path(args.parent_eval),
                            child_eval=Path(args.child_eval),
                            classified_path=Path(args.classified))
+        if res.get("problems") or not res.get("gate"):
+            print(json.dumps({"round_id": args.round,
+                              "problems": res.get("problems"),
+                              "gate_ok_pending_sentinel": False},
+                             ensure_ascii=False, indent=2))
+            return 3
         print(json.dumps({"round_id": args.round,
                           "shadow_passed": res["shadow_passed"],
                           "gate": {k: res["gate"][k] for k in (
@@ -317,15 +360,19 @@ def main(argv: "list[str] | None" = None) -> int:
                           "gate_ok_pending_sentinel": res["gate_ok_pending_sentinel"]},
                          ensure_ascii=False, indent=2))
     elif args.cmd == "finalize-round":
-        ok = None
-        if args.sentinel_ok:
-            ok = args.sentinel_ok.lower() == "true"
         res = finalize_round(round_id=args.round,
-                             sentinel_baseline_path=Path(args.sentinel_baseline),
-                             sentinel_retest_ok=ok)
+                             sentinel_baseline_path=Path(args.sentinel_baseline))
         print(json.dumps({k: res[k] for k in (
-            "round_id", "inherited_final", "regression_voided",
-            "sentinel_ok_after", "mechanism_classes")}, ensure_ascii=False, indent=2))
+            "round_id", "candidate_valid", "inherited_final", "regression_voided",
+            "sentinel_ok_after", "mechanism_classes", "cache_problems")},
+            ensure_ascii=False, indent=2))
+    elif args.cmd == "stage1-gate":
+        gate = AN.stage1_gate(baseline_val_eval_path=Path(args.baseline_val_eval),
+                              classified_path=Path(args.classified))
+        fsutil.atomic_write_text(
+            rsi_s2d1_rounds_dir() / "stage1_gate.json",
+            json.dumps(gate, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+        print(json.dumps(gate, ensure_ascii=False, indent=2))
     elif args.cmd == "record-sentinel-baseline":
         res = record_sentinel_baseline()
         print(json.dumps({k: (v.get("rate") if isinstance(v, dict) else v)

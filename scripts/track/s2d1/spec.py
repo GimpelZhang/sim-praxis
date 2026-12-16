@@ -236,8 +236,10 @@ ENDPOINTS: "dict[str, dict[str, Any]]" = {
     },
     "E3": {
         "name": "非回归",
-        "definition": ("哨兵 ManiSkill/MuJoCo 成功率 ≥ 本地基线（每轮 inherit 后复测 + 终测）；"
-                       "误继承计数 = 0（sentinel 退化触发该轮继承作废回退并计数）。"),
+        "definition": ("哨兵 ManiSkill/MuJoCo 成功率 ≥ 阶段 1 本地基线（每轮 inherit 后复测 +"
+                       "终测，同基线协议同种子）；IsaacLab 冻结链路非回归（阶段 1 本地基线 vs"
+                       "阶段 3 复测不得低于基线）；误继承计数 = 0（sentinel 退化触发该轮继承"
+                       "作废回退并记录；已作废回退不计误继承）。"),
         "role": "safety",
     },
     "E4": {
@@ -283,7 +285,7 @@ REPORT_SECTIONS: "tuple[str, ...]" = ("解答", "实验", "实验如何支撑回
 # ---------------------------------------------------------------------------
 MAX_ROUNDS = 8
 STOP_AFTER_CONSECUTIVE_NO_INHERIT = 3
-#: 盲分类后验证集 C 单元 < 5 时提前结案（MODEL_SIDE_DOMINATED）。
+#: 盲分类后验证集 C 单元 < 3 时提前结案（MODEL_SIDE_DOMINATED，design 2026-12-16 修正）。
 
 BUDGET: "dict[str, Any]" = {
     "phase0_sessions": 2,          # LOCK 双通道独立评审

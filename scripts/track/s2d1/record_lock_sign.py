@@ -39,8 +39,11 @@ def main(argv: "list[str] | None" = None) -> int:
     doc = json.load(sys.stdin)
     lock_doc = json.loads(Path(args.lock).read_text(encoding="utf-8"))
     engine_head = lock_doc.get("engine_head")
-    if (args.head and engine_head and args.head != engine_head
-            and not args.allow_engine_mismatch):
+    if not args.head:
+        args.head = engine_head or ""
+    if not args.head:
+        raise SystemExit("SIGN_HEAD_MISSING: --head 为空且 LOCK 无 engine_head")
+    if engine_head and args.head != engine_head and not args.allow_engine_mismatch:
         raise SystemExit(f"SIGN_HEAD_MISMATCH: sign={args.head} "
                          f"lock_engine={engine_head}")
     verdict = doc.get("verdict")
