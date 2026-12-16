@@ -151,8 +151,24 @@ def offline_env():
         os.environ[var] = "1"
 
 
+@pytest.fixture()
+def frozen_era_db(monkeypatch, tmp_path):
+    """封存语料视图（方案 A，用户 2026-12-16 批准）。
+
+    语料扩容后「活库 == 冻结态」类断言必然漂移；本组测试的证明对象是
+    「r4/r3 算法给定当时输入能复现当时输出」，故回放到 v2 时代语料
+    （solution_chunks=106 行）的重建视图——重建来源证明在构造器内
+    （行数/id 集身份哈希逐字对冻结常量），活库只作只读源。
+    """
+    from tests.kb_support import build_frozen_era_db
+    uri = build_frozen_era_db(tmp_path / "era_lancedb")
+    monkeypatch.setenv("SIMPRAXIS_LANCEDB_URI", uri)
+    return uri
+
+
 @pytest.mark.kb_integration
-def test_live_lexical_corpus_identity(offline_env):
+def test_live_lexical_corpus_identity(offline_env, frozen_era_db):
+    """冻结语料身份在封存视图上逐字重建（来源证明在 frozen_era_db 构造器）。"""
     require_kb_integration(data=True)
     assert _sha256(PREDICTIONS) == PREDICTIONS_SHA256
     planner = _build()
@@ -167,7 +183,8 @@ def test_live_lexical_corpus_identity(offline_env):
 
 
 @pytest.mark.kb_integration
-def test_live_production_r4_equals_frozen_point_predictions(offline_env):
+def test_live_production_r4_equals_frozen_point_predictions(offline_env, frozen_era_db):
+    """r4 冻结点回放：封存语料视图上逐案复现 v2 冻结预测（历史主张不动）。"""
     require_kb_integration(data=True)
     assert _sha256(FIXTURE) == FIXTURE_SHA256
     assert _sha256(PREDICTIONS) == PREDICTIONS_SHA256      # v1 历史证据不动
@@ -233,7 +250,8 @@ def test_live_production_r4_equals_frozen_point_predictions(offline_env):
 
 
 @pytest.mark.kb_integration
-def test_live_r3_branch_reproduces_frozen_iter3(offline_env):
+def test_live_r3_branch_reproduces_frozen_iter3(offline_env, frozen_era_db):
+    """r3 冻结点回放：封存语料视图上逐案复现 iter3 冻结输出。"""
     require_kb_integration(data=True)
     assert _sha256(FIXTURE) == FIXTURE_SHA256
     fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))

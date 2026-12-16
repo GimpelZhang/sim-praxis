@@ -1194,13 +1194,29 @@ def test_live_four_table_invariants_1542_44_106_1(monkeypatch):
     assert ve.solution_table_exists() is True
 
 
+@pytest.fixture()
+def frozen_era_db(monkeypatch, tmp_path):
+    """封存语料视图（方案 A，用户 2026-12-16 批准）。
+
+    语料扩容后「活库 == 冻结快照」类断言必然漂移；本组测试的证明对象是
+    「算法给定当时输入能复现当时输出」，故回放到 v2 时代语料
+    （solution_chunks=106 行）的重建视图——重建来源证明在构造器内
+    （行数/id 集身份哈希逐字对冻结常量），活库只作只读源。
+    """
+    from tests.kb_support import build_frozen_era_db
+    uri = build_frozen_era_db(tmp_path / "era_lancedb")
+    monkeypatch.setenv("SIMPRAXIS_LANCEDB_URI", uri)
+    return uri
+
+
 @pytest.mark.kb_integration
-def test_live_task6_3_libero_scoped_seam_12_prod_union_3(monkeypatch):
+def test_live_task6_3_libero_scoped_seam_12_prod_union_3(monkeypatch, frozen_era_db):
     """AC-T6-3 双轨：作用域缝并集 12/12 两轨皆活（几何无关内容覆盖）；
     mpnet 轨生产距离合并活值锚攢批128 机产快照（r3 规则 8/12；r1/r2 的
     3/12 保留为 PROD_UNION_3 单调包含常量），qwen 轨只保留几何无关真断言
     （fcb3fcd6 §3.4 缺口双轨适配，2026-11-01 用户当日裁决；qwen 入座活值
-    禁人手填，归 iter4/门日志）。"""
+    禁人手填，归 iter4/门日志）。回放基座为封存语料视图（方案 A，2026-12-16；
+    快照产在 106 行语料上，视图逐字重建该语料）。"""
     require_kb_integration(data=True)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
@@ -1332,13 +1348,15 @@ def _assert_gold_eval_geometry_free(data: dict, results: list, metrics: dict):
 
 
 @pytest.mark.kb_integration
-def test_live_gold_eval_frozen_negative_recompute(monkeypatch):
-    """AC-T6-4 双轨：mpnet 轨活库重算须逐案逐字等于 iter3 r3 机产报告
+def test_live_gold_eval_frozen_negative_recompute(monkeypatch, frozen_era_db):
+    """AC-T6-4 双轨：mpnet 轨回放重算须逐案逐字等于 iter3 r3 机产报告
     （f1c0e7f4；攢批119 的 35/0.7447 是 r1/r2 负结论，只随 iter1/iter2 报告
     文件证据链对账，见 test_live_iter_reports_frozen_and_chained——攢批128
     修正：126 曾误把 r1/r2 常量钉在 r3 活路径，回滚后首跑曝光）；
     qwen 轨端到端实跑但只断言几何无关不变量（fcb3fcd6 §3.4 缺口双轨适配，
-    2026-11-01 用户当日裁决；qwen 几何活值禁人手填，活证据归 iter4）。"""
+    2026-11-01 用户当日裁决；qwen 几何活值禁人手填，活证据归 iter4）。
+    回放基座为封存语料视图（方案 A，2026-12-16；iter3 报告产在 106 行
+    语料上，视图逐字重建该语料）。"""
     require_kb_integration(data=True)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
