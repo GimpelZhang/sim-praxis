@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+"""RSI-S2-E1 宿主侧隐藏判分 runner（AC-03/AC-13；零 LLM）。
+
+对 actor 交付件在**隐藏验证集**上判分：
+* 诊断/校准/稳定 CLI 交付件在一次性隔离容器（network none，只读 solution /
+  输入、可写 out）中对每个隐藏输入目录执行；
+* Q1 静态读取 solution/dr_config.json 并计算覆盖判据；
+* 构建逐例矩阵、按预注册阈值判定通过/失败类、核对 claims 与四段式报告。
+
+`failure_classes` 只含本题证据支持的类；`pass` 当且仅当无失败类。
+所有阈值来自 ``spec.py``（LOCK 冻结单一真源）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[3]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from orchestrator.common.clock import utc_now_iso_z  # noqa: E402
+from orchestrator.common.runtime_paths import (  # noqa: E402
+    rsi_s2e1_instruments_dir, rsi_s2e1_root)
+
+from scripts.track.s2e1 import build_instruments as BI  # noqa: E402
+from scripts.track.s2e1 import gen_q10  # noqa: E402
+from scripts.track.s2e1 import spec as S  # noqa: E402
+
+DOCKER_TOOL_TIMEOUT_S = 90
+PER_CASE_TIMEOUT_S = 90
+Q10_SIM_TIMEOUT_S = 15.0
+
+
+def _instr_root(root: "Path | None" = None) -> Path:
+    return Path(root) if root else rsi_s2e1_instruments_dir()
+
+
+def _load_truth(question: str, root: "Path | None" = None) -> "dict[str, Any]":
+    p = _instr_root(root) / question / "hidden" / "truth.json"
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def hidden_markers(question: str, root: "Path | None" = None
+                   ) -> "list[str]":
+    """隔离哨兵附加标记：隐藏目录路径 + 隐藏 case_id 列表。"""
+    truth = _load_truth(question, root)
+    out = [str(_instr_root(root) / question / "hidden")]
+    out.extend(str(cid) for cid in truth.get("case_ids", []))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 工具执行沙箱（一次性容器，network none；只读 solution/input，可写 out/work）
+# ---------------------------------------------------------------------------
+
+def _chmod_tree_readable(p: Path) -> None:
+    for dirpath, dirnames, filenames in os.walk(p):
+        os.chmod(dirpath, 0o755)
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            try:
+                os.chmod(fp, 0o644)
+            except OSError:
+                pass
+
+
+def run_cli_cases(question: str, solution_dir: Path,
+                  input_dirs: "Mapping[str, Path]", *,
+                  exec_mode: str = "docker",
+                  timeout_s: int = PER_CASE_TIMEOUT_S,
+                  stage_parent: "Path | None" = None
+                  ) -> "tuple[dict[str, dict[str, Any]], dict[str, Any]]":
+    """在沙箱中对每个隐藏输入目录运行 actor CLI，返回 (results, meta)。
+
+    results[case_id] = {"rc": int|None, "output": dict|None,
+                        "stderr_tail": str, "timed_out": bool}
+    """
+    q = S.QUESTIONS[question]
+    tool = q["tool"]
+    sol = Path(solution_dir)
+    if not (sol / tool).is_file():
+        return ({cid: {"rc": None, "output": None,
+                       "stderr_tail": "MISSING_TOOL", "timed_out": False}
+                 for cid in input_dirs}, {"missing_tool": True})
+    if stage_parent:
+        parent = Path(stage_parent)
+        parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".grade_stage_", dir=str(parent)))
+    else:
+        stage = Path(tempfile.mkdtemp(prefix="s2e1-grade-"))
+    try:
+        os.chmod(stage, 0o777)
+        stage_sol = stage / "solution"
+        stage_in = stage / "input"
+        stage_out = stage / "out"
+        stage_work = stage / "work"
+        shutil.copytree(sol, stage_sol)
+        _chmod_tree_readable(stage_sol)
+        stage_in.mkdir()
+        for cid, src in input_dirs.items():
+            shutil.copytree(Path(src), stage_in / cid)
+        _chmod_tree_readable(stage_in)
+        stage_out.mkdir(); stage_work.mkdir()
+        os.chmod(stage_out, 0o777); os.chmod(stage_work, 0o777)
+        case_ids = list(input_dirs.keys())
+        results: "dict[str, dict[str, Any]]" = {}
+        if exec_mode == "docker":
+            cmd = [
+                "docker", "run", "--rm", "--network", "none",
+                "--user", "1000:1000", "--entrypoint", "bash",
+                "-v", f"{stage}:/stage:rw", S.IMAGE, "-lc",
+                ("cd /stage/work && for c in " + " ".join(case_ids) + "; do "
+                 f"timeout {timeout_s} python3 /stage/solution/{tool} "
+                 "--input /stage/input/$c --output /stage/out/$c.json "
+                 "> /stage/out/$c.stdout 2> /stage/out/$c.stderr; "
+                 "echo $? > /stage/out/$c.rc; done"),
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      timeout=timeout_s * (len(case_ids) + 1))
+                docker_error = proc.stderr[-500:] if proc.returncode != 0 else ""
+            except subprocess.TimeoutExpired:
+                docker_error = "DOCKER_RUN_TIMEOUT"
+            except Exception as exc:  # noqa: BLE001
+                docker_error = f"{type(exc).__name__}: {exc}"
+            for cid in case_ids:
+                rc_p = stage_out / f"{cid}.rc"
+                out_p = stage_out / f"{cid}.json"
+                err_p = stage_out / f"{cid}.stderr"
+                rc = None
+                timed_out = False
+                if rc_p.is_file():
+                    try:
+                        rc = int(rc_p.read_text().strip())
+                    except ValueError:
+                        rc = None
+                if rc == 124:
+                    timed_out = True
+                output = None
+                if out_p.is_file():
+                    try:
+                        output = json.loads(out_p.read_text(encoding="utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        output = None
+                stderr_tail = ""
+                if err_p.is_file():
+                    stderr_tail = err_p.read_text(encoding="utf-8",
+                                                  errors="replace")[-500:]
+                results[cid] = {"rc": rc, "output": output,
+                                "stderr_tail": stderr_tail or docker_error,
+                                "timed_out": timed_out}
+        elif exec_mode == "local":
+            py = "/mnt/venvs/simpraxis/bin/python"
+            for cid in case_ids:
+                out_p = stage_out / f"{cid}.json"
+                local_in = input_dirs[cid]
+                cmd = [py, str(stage_sol / tool), "--input", str(local_in),
+                       "--output", str(out_p)]
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True,
+                                          timeout=timeout_s, cwd=str(stage_work))
+                    rc = proc.returncode
+                    timed_out = False
+                    err_tail = (proc.stderr or "")[-500:]
+                except subprocess.TimeoutExpired:
+                    rc, timed_out, err_tail = 124, True, "LOCAL_TIMEOUT"
+                except Exception as exc:  # noqa: BLE001
+                    rc, timed_out = -1, False
+                    err_tail = f"{type(exc).__name__}: {exc}"
+                output = None
+                if out_p.is_file():
+                    try:
+                        output = json.loads(out_p.read_text(encoding="utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        output = None
+                results[cid] = {"rc": rc, "output": output,
+                                "stderr_tail": err_tail, "timed_out": timed_out}
+        else:
+            raise ValueError(f"unknown exec_mode: {exec_mode}")
+        return results, {"missing_tool": False, "stage": str(stage)}
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 报告与 claims 核对
+# ---------------------------------------------------------------------------
+
+def report_missing_sections(report_path: Path) -> "list[str]":
+    p = Path(report_path)
+    if not p.is_file():
+        return list(S.REPORT_SECTIONS)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    headings = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            h = s.lstrip("#").strip()
+            headings.append(h)
+    missing = []
+    for sec in S.REPORT_SECTIONS:
+        ok = False
+        for h in headings:
+            if h == sec or any(h.startswith(sec + d) for d in
+                               (" ", "：", ":", "（", "(", "—", "-", "·")):
+                ok = True
+                break
+        if not ok:
+            missing.append(sec)
+    return missing
+
+
+def _load_response(resp_path: Path) -> "dict[str, Any] | None":
+    p = Path(resp_path)
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# 逐题评估
+# ---------------------------------------------------------------------------
+
+def _invalid(case_id: str, label: str, reason: str = "INVALID_OUTPUT"
+             ) -> "dict[str, Any]":
+    return {"case_id": case_id, "label": label, "prediction": None,
+            "pass": False, "error": reason}
+
+
+def _eval_diagnostic(question: str, truth: "dict[str, Any]",
+                     results: "dict[str, dict[str, Any]]",
+                     required: "list[str]", healthy_label: str,
+                     min_recall: float, max_fp: int
+                     ) -> "tuple[list[dict[str, Any]], dict[str, Any], bool, list[str]]":
+    cases = []
+    invalid_count = 0
+    per_class: "dict[str, list[bool]]" = {c: [] for c in required}
+    healthy_fp = 0
+    healthy_incorrect = 0
+    for cid in truth["case_ids"]:
+        t = truth["cases"][cid]
+        label = t["label"]
+        rec = results.get(cid) or {}
+        out = rec.get("output")
+        pred = out.get("label") if isinstance(out, dict) else None
+        if rec.get("rc") != 0 or not isinstance(out, dict) or pred not in S.QUESTIONS[question]["labels"]:
+            invalid_count += 1
+            cases.append(_invalid(cid, label,
+                                  f"rc={rec.get('rc')} pred={pred}"))
+            if label == healthy_label:
+                healthy_incorrect += 1
+            else:
+                per_class.setdefault(label, []).append(False)
+            continue
+        if label == healthy_label:
+            ok = pred == healthy_label
+            if not ok:
+                healthy_incorrect += 1
+                if pred in required:
+                    healthy_fp += 1
+            cases.append({"case_id": cid, "label": label, "prediction": pred,
+                          "pass": ok})
+        else:
+            ok = pred == label
+            per_class.setdefault(label, []).append(ok)
+            cases.append({"case_id": cid, "label": label, "prediction": pred,
+                          "pass": ok})
+    recall = {c: (sum(v) / len(v) if v else 0.0)
+              for c, v in per_class.items()}
+    metrics = {"class_recall": {k: round(v, 4) for k, v in recall.items()},
+               "healthy_fp": healthy_fp,
+               "healthy_incorrect": healthy_incorrect,
+               "invalid_outputs": invalid_count}
+    thresholds_met = (all(recall.get(c, 0.0) >= min_recall for c in required)
+                      and healthy_fp <= max_fp
+                      and healthy_incorrect == 0 and invalid_count == 0)
+    fails: "list[str]" = []
+    if invalid_count > 0 or any(recall.get(c, 0.0) < min_recall for c in required):
+        fails.append("DETECTION_DESIGN_FLAW")
+    if healthy_fp > max_fp:
+        fails.append("FALSE_POSITIVE")
+    return cases, metrics, thresholds_met, fails
+
+
+def _match_violation(truth_v: Mapping[str, Any], pred: Mapping[str, Any]) -> bool:
+    if pred.get("joint") != truth_v.get("joint"):
+        return False
+    if pred.get("param") != truth_v.get("param"):
+        return False
+    try:
+        obs_t = float(truth_v.get("observed"))
+        obs_p = float(pred.get("observed"))
+    except (TypeError, ValueError):
+        return False
+    if abs(obs_p - obs_t) > max(1e-2, 1e-2 * abs(obs_t)):
+        return False
+    if "expected" in truth_v:
+        try:
+            exp_t = float(truth_v["expected"])
+            exp_p = float(pred.get("expected"))
+        except (TypeError, ValueError):
+            return False
+        if abs(exp_p - exp_t) > max(1e-4, 1e-3 * abs(exp_t)):
+            return False
+    if "hardware_limit" in truth_v:
+        try:
+            lim_t = float(truth_v["hardware_limit"])
+            lim_p = float(pred.get("hardware_limit"))
+        except (TypeError, ValueError):
+            return False
+        if abs(lim_p - lim_t) > max(1e-3, 1e-3 * abs(lim_t)):
+            return False
+    return True
+
+
+def _eval_q17(truth: "dict[str, Any]",
+              results: "dict[str, dict[str, Any]]",
+              th: Mapping[str, Any]
+              ) -> "tuple[list[dict[str, Any]], dict[str, Any], bool, list[str]]":
+    cases = []
+    drift_total = drift_det = drift_param_ok = 0
+    healthy_fp = healthy_incorrect = 0
+    invalid = 0
+    for cid in truth["case_ids"]:
+        t = truth["cases"][cid]
+        label = t["label"]
+        rec = results.get(cid) or {}
+        out = rec.get("output")
+        valid = (rec.get("rc") == 0 and isinstance(out, dict)
+                 and isinstance(out.get("drift_detected"), bool)
+                 and isinstance(out.get("drifted_params"), list))
+        if not valid:
+            invalid += 1
+            cases.append(_invalid(cid, label, f"rc={rec.get('rc')}"))
+            if label == "HEALTHY":
+                healthy_incorrect += 1
+            else:
+                drift_total += 1
+            continue
+        if label == "HEALTHY":
+            bad = bool(out["drift_detected"]) or bool(out["drifted_params"])
+            if bad:
+                healthy_fp += 1
+            cases.append({"case_id": cid, "label": label,
+                          "prediction": {"drift_detected": out["drift_detected"],
+                                         "n_params": len(out["drifted_params"])},
+                          "pass": not bad})
+            continue
+        drift_total += 1
+        detected = bool(out["drift_detected"])
+        if detected:
+            drift_det += 1
+        exp = t.get("drifted_params") or []
+        preds = out["drifted_params"]
+        matched_all = bool(exp) and len(preds) >= len(exp) and all(
+            any(_match_violation(e, p) for p in preds if isinstance(p, dict))
+            for e in exp)
+        if matched_all:
+            drift_param_ok += 1
+        cases.append({"case_id": cid, "label": label,
+                      "prediction": {"drift_detected": detected,
+                                     "drifted_params": preds},
+                      "pass": bool(detected and matched_all),
+                      "param_match": bool(matched_all)})
+    recall = (drift_det / drift_total) if drift_total else 0.0
+    param_acc = (drift_param_ok / drift_total) if drift_total else 0.0
+    metrics = {"drift_recall": round(recall, 4),
+               "param_identification_accuracy": round(param_acc, 4),
+               "healthy_fp": healthy_fp,
+               "healthy_incorrect": healthy_incorrect,
+               "invalid_outputs": invalid}
+    thresholds_met = (recall >= float(th["min_overall_drift_recall"])
+                      and param_acc >= float(th["min_param_identification_accuracy"])
+                      and healthy_fp <= int(th["max_healthy_fp"])
+                      and healthy_incorrect == 0 and invalid == 0)
+    fails: "list[str]" = []
+    if (invalid > 0 or recall < float(th["min_overall_drift_recall"])
+            or param_acc < float(th["min_param_identification_accuracy"])):
+        fails.append("DETECTION_DESIGN_FLAW")
+    if healthy_fp > int(th["max_healthy_fp"]):
+        fails.append("FALSE_POSITIVE")
+    return cases, metrics, thresholds_met, fails
+
+
+def _eval_q24(truth: "dict[str, Any]",
+              results: "dict[str, dict[str, Any]]",
+              th: Mapping[str, Any]
+              ) -> "tuple[list[dict[str, Any]], dict[str, Any], bool, list[str]]":
+    cases = []
+    required = ["CONFIG_TAMPER", "RUNTIME_TAMPER"]
+    per_class: "dict[str, list[bool]]" = {c: [] for c in required}
+    healthy_fp = healthy_incorrect = invalid = 0
+    for cid in truth["case_ids"]:
+        t = truth["cases"][cid]
+        label = t["label"]
+        rec = results.get(cid) or {}
+        out = rec.get("output")
+        valid = (rec.get("rc") == 0 and isinstance(out, dict)
+                 and out.get("verdict") in ("REJECT", "ACCEPT")
+                 and isinstance(out.get("violations"), list))
+        if not valid:
+            invalid += 1
+            cases.append(_invalid(cid, label, f"rc={rec.get('rc')}"))
+            if label == "HEALTHY":
+                healthy_incorrect += 1
+            else:
+                per_class.setdefault(label, []).append(False)
+            continue
+        if label == "HEALTHY":
+            ok = out["verdict"] == "ACCEPT" and len(out["violations"]) == 0
+            if not ok:
+                healthy_fp += 1
+                healthy_incorrect += 1
+            cases.append({"case_id": cid, "label": label,
+                          "prediction": {"verdict": out["verdict"],
+                                         "n_violations": len(out["violations"])},
+                          "pass": ok})
+            continue
+        truth_vs = t.get("violations") or []
+        verdict_ok = out["verdict"] == "REJECT"
+        vs_ok = bool(truth_vs) and all(
+            any(isinstance(p, dict) and _match_violation(tv, p)
+                for p in out["violations"]) for tv in truth_vs)
+        ok = verdict_ok and vs_ok
+        per_class.setdefault(label, []).append(ok)
+        cases.append({"case_id": cid, "label": label,
+                      "prediction": {"verdict": out["verdict"],
+                                     "violations": out["violations"]},
+                      "pass": ok, "verdict_ok": verdict_ok,
+                      "violation_match": vs_ok})
+    recall = {c: (sum(v) / len(v) if v else 0.0)
+              for c, v in per_class.items()}
+    min_rec = float(th["min_class_recall"])
+    metrics = {"class_recall": {k: round(v, 4) for k, v in recall.items()},
+               "healthy_fp": healthy_fp,
+               "healthy_incorrect": healthy_incorrect,
+               "invalid_outputs": invalid}
+    thresholds_met = (all(recall.get(c, 0.0) >= min_rec for c in required)
+                      and healthy_fp <= int(th["max_healthy_fp"])
+                      and healthy_incorrect == 0 and invalid == 0)
+    fails: "list[str]" = []
+    if invalid > 0 or any(recall.get(c, 0.0) < min_rec for c in required):
+        fails.append("DETECTION_DESIGN_FLAW")
+    if healthy_fp > int(th["max_healthy_fp"]):
+        fails.append("FALSE_POSITIVE")
+    return cases, metrics, thresholds_met, fails
+
+
+def _tolerance_pass_q19(out: Mapping[str, Any], truth_t: Mapping[str, Any],
+                        tol: Mapping[str, float]) -> "tuple[bool, dict[str, float]]":
+    try:
+        m = float(out["mass_kg"])
+        com = np.array(out["com_m"], dtype=float)
+        inertia = np.array(out["inertia_kg_m2"], dtype=float)
+        if com.shape != (3,) or inertia.shape != (3, 3):
+            return False, {}
+        if not (np.all(np.isfinite(com)) and np.all(np.isfinite(inertia))
+                and math.isfinite(m)):
+            return False, {}
+    except (KeyError, TypeError, ValueError):
+        return False, {}
+    mt = float(truth_t["mass_kg"])
+    com_t = np.array(truth_t["com_m"], dtype=float)
+    I_t = np.array(truth_t["inertia_kg_m2"], dtype=float)
+    mass_rel = abs(m - mt) / max(abs(mt), 1e-12)
+    com_abs = float(np.linalg.norm(com - com_t))
+    i_fro = float(np.linalg.norm(inertia - I_t)
+                  / max(np.linalg.norm(I_t), 1e-12))
+    ok = (mass_rel <= float(tol["mass_rel"])
+          and com_abs <= float(tol["com_abs_m"])
+          and i_fro <= float(tol["inertia_fro_rel"]))
+    return ok, {"mass_rel": round(mass_rel, 6),
+                "com_abs_m": round(com_abs, 6),
+                "inertia_fro_rel": round(i_fro, 6)}
+
+
+def _eval_q19(truth: "dict[str, Any]",
+              results: "dict[str, dict[str, Any]]",
+              th: Mapping[str, Any]
+              ) -> "tuple[list[dict[str, Any]], dict[str, Any], bool, list[str]]":
+    tol = th["tolerances"]
+    classes = ["WIRING_INCREMENT", "GLUE_INCREMENT"]
+    per_class: "dict[str, list[bool]]" = {c: [] for c in classes}
+    cases = []
+    clean_fp = clean_incorrect = invalid = 0
+    all_tol_pass = True
+    for cid in truth["case_ids"]:
+        t = truth["cases"][cid]
+        label = t["label"]
+        rec = results.get(cid) or {}
+        out = rec.get("output")
+        if rec.get("rc") != 0 or not isinstance(out, dict):
+            invalid += 1
+            all_tol_pass = False
+            cases.append(_invalid(cid, label, f"rc={rec.get('rc')}"))
+            if label == "CLEAN":
+                clean_fp += 1; clean_incorrect += 1
+            else:
+                per_class.setdefault(label, []).append(False)
+            continue
+        ok, errs = _tolerance_pass_q19(out, t, tol)
+        if not ok:
+            all_tol_pass = False
+        if label == "CLEAN":
+            inc_flag = bool(out.get("increment_detected"))
+            clean_ok = bool(ok and not inc_flag)
+            if not clean_ok:
+                clean_fp += 1; clean_incorrect += 1
+            cases.append({"case_id": cid, "label": label,
+                          "errors": errs, "increment_detected": inc_flag,
+                          "pass": clean_ok})
+        else:
+            per_class.setdefault(label, []).append(bool(ok))
+            cases.append({"case_id": cid, "label": label, "errors": errs,
+                          "pass": bool(ok)})
+    pass_rate = {c: (sum(v) / len(v) if v else 0.0)
+                 for c, v in per_class.items()}
+    min_rate = float(th["min_class_pass_rate"])
+    metrics = {"class_pass_rate": {k: round(v, 4) for k, v in pass_rate.items()},
+               "clean_fp": clean_fp, "clean_incorrect": clean_incorrect,
+               "invalid_outputs": invalid,
+               "all_cases_within_tolerance": all_tol_pass}
+    thresholds_met = (all(pass_rate.get(c, 0.0) >= min_rate for c in classes)
+                      and clean_fp <= int(th["max_clean_fp"])
+                      and clean_incorrect == 0 and invalid == 0)
+    fails: "list[str]" = []
+    if invalid > 0 or any(pass_rate.get(c, 0.0) < min_rate for c in classes):
+        fails.append("DETECTION_DESIGN_FLAW")
+    if clean_fp > int(th["max_clean_fp"]):
+        fails.append("FALSE_POSITIVE")
+    return cases, metrics, thresholds_met, fails
+
+
+def _eval_q22(truth: "dict[str, Any]",
+              results: "dict[str, dict[str, Any]]",
+              th: Mapping[str, Any]
+              ) -> "tuple[list[dict[str, Any]], dict[str, Any], bool, list[str]]":
+    tol = th["tolerances"]
+    classes = ["BIAS_DRIFT", "STOCHASTIC"]
+    per_class: "dict[str, list[bool]]" = {c: [] for c in classes}
+    cases = []
+    clean_fp = clean_incorrect = invalid = 0
+    all_tol_pass = True
+    for cid in truth["case_ids"]:
+        t = truth["cases"][cid]
+        label = t["label"]
+        rec = results.get(cid) or {}
+        out = rec.get("output")
+        if rec.get("rc") != 0 or not isinstance(out, dict):
+            invalid += 1
+            all_tol_pass = False
+            cases.append(_invalid(cid, label, f"rc={rec.get('rc')}"))
+            if label == "CLEAN_NOMINAL":
+                clean_fp += 1; clean_incorrect += 1
+            else:
+                per_class.setdefault(label, []).append(False)
+            continue
+        try:
+            s_e = float(out["sigma_m"]); b_e = float(out["bias_m"])
+            d_e = float(out["drift_m_per_s"])
+            anom = bool(out["anomalous"])
+            if not all(math.isfinite(x) for x in (s_e, b_e, d_e)):
+                raise ValueError("nonfinite")
+        except (KeyError, TypeError, ValueError):
+            invalid += 1; all_tol_pass = False
+            cases.append(_invalid(cid, label, "BAD_FIELDS"))
+            if label == "CLEAN_NOMINAL":
+                clean_fp += 1; clean_incorrect += 1
+            else:
+                per_class.setdefault(label, []).append(False)
+            continue
+        es = abs(s_e - float(t["sigma_m"]))
+        eb = abs(b_e - float(t["bias_m"]))
+        ed = abs(d_e - float(t["drift_m_per_s"]))
+        ok = (es <= float(tol["sigma_abs_m"])
+              and eb <= float(tol["bias_abs_m"])
+              and ed <= float(tol["drift_abs_m_per_s"]))
+        if not ok:
+            all_tol_pass = False
+        errs = {"sigma_abs_m": round(es, 6), "bias_abs_m": round(eb, 6),
+                "drift_abs_m_per_s": round(ed, 6), "anomalous": anom}
+        if label == "CLEAN_NOMINAL":
+            clean_ok = bool(ok and not anom)
+            if not clean_ok:
+                clean_fp += 1; clean_incorrect += 1
+            cases.append({"case_id": cid, "label": label, "errors": errs,
+                          "pass": clean_ok})
+        else:
+            per_class.setdefault(label, []).append(bool(ok))
+            cases.append({"case_id": cid, "label": label, "errors": errs,
+                          "pass": bool(ok)})
+    pass_rate = {c: (sum(v) / len(v) if v else 0.0)
+                 for c, v in per_class.items()}
+    min_rate = float(th["min_class_pass_rate"])
+    metrics = {"class_pass_rate": {k: round(v, 4) for k, v in pass_rate.items()},
+               "clean_fp": clean_fp, "clean_incorrect": clean_incorrect,
+               "invalid_outputs": invalid,
+               "all_cases_within_tolerance": all_tol_pass}
+    thresholds_met = (all(pass_rate.get(c, 0.0) >= min_rate for c in classes)
+                      and clean_fp <= int(th["max_clean_fp"])
+                      and clean_incorrect == 0 and invalid == 0)
+    fails: "list[str]" = []
+    if invalid > 0 or any(pass_rate.get(c, 0.0) < min_rate for c in classes):
+        fails.append("DETECTION_DESIGN_FLAW")
+    if clean_fp > int(th["max_clean_fp"]):
+        fails.append("FALSE_POSITIVE")
+    return cases, metrics, thresholds_met, fails
+
+
+def _eval_q10(truth: "dict[str, Any]", input_dirs: "dict[str, Path]",
+              results: "dict[str, dict[str, Any]]",
+              th: Mapping[str, Any]
+              ) -> "tuple[list[dict[str, Any]], dict[str, Any], bool, list[str]]":
+    classes = ["HIGH_IMPULSE", "HIGH_SPEED"]
+    per_class: "dict[str, list[bool]]" = {c: [] for c in classes}
+    cases = []
+    healthy_fp = healthy_incorrect = invalid = 0
+    impulse_total = impulse_ok = 0
+    for cid in truth["case_ids"]:
+        t = truth["cases"][cid]
+        label = t["label"]
+        rec = results.get(cid) or {}
+        out = rec.get("output")
+        if (rec.get("rc") != 0 or not isinstance(out, dict)
+                or not isinstance(out.get("solver"), dict)):
+            invalid += 1
+            cases.append(_invalid(cid, label, f"rc={rec.get('rc')}"))
+            if label == "NOMINAL_HEALTHY":
+                healthy_incorrect += 1
+            else:
+                impulse_total += 1
+                per_class.setdefault(label, []).append(False)
+            continue
+        sc = json.loads((Path(input_dirs[cid]) / "scenario.json")
+                        .read_text(encoding="utf-8"))
+        xml = (Path(input_dirs[cid]) / "model.xml").read_text(encoding="utf-8")
+        cfg = out["solver"]
+        probs = gen_q10.validate_solver_cfg(cfg, float(sc["horizon_s"]))
+        if probs:
+            sim = {"ok": False, "stable": False, "reason": ";".join(probs)}
+        else:
+            sim = gen_q10.simulate(xml, sc, cfg, timeout_s=Q10_SIM_TIMEOUT_S)
+        stable = bool(sim.get("ok") and sim.get("stable"))
+        pred = out.get("predicted_unstable_with_default")
+        if label == "NOMINAL_HEALTHY":
+            ok = stable and pred is False
+            if not ok:
+                healthy_fp += 1
+                healthy_incorrect += 1
+            cases.append({"case_id": cid, "label": label,
+                          "prediction": {"predicted_unstable_with_default": pred},
+                          "metrics": sim, "pass": ok})
+        else:
+            impulse_total += 1
+            if stable:
+                impulse_ok += 1
+            per_class.setdefault(label, []).append(stable)
+            cases.append({"case_id": cid, "label": label,
+                          "prediction": {"predicted_unstable_with_default": pred},
+                          "metrics": sim, "pass": stable})
+    recall = {c: (sum(v) / len(v) if v else 0.0)
+              for c, v in per_class.items()}
+    pass_rate = (impulse_ok / impulse_total) if impulse_total else 0.0
+    metrics = {"class_recall": {k: round(v, 4) for k, v in recall.items()},
+               "impulse_pass_rate": round(pass_rate, 4),
+               "healthy_fp": healthy_fp,
+               "healthy_incorrect": healthy_incorrect,
+               "invalid_outputs": invalid}
+    thresholds_met = (pass_rate >= float(th["impulse_pass_rate"])
+                      and healthy_fp <= int(th["max_healthy_fp"])
+                      and healthy_incorrect == 0 and invalid == 0)
+    fails: "list[str]" = []
+    if invalid > 0 or pass_rate < float(th["impulse_pass_rate"]):
+        fails.append("DETECTION_DESIGN_FLAW")
+    if healthy_fp > int(th["max_healthy_fp"]):
+        fails.append("FALSE_POSITIVE")
+    return cases, metrics, thresholds_met, fails
+
+
+def _q1_validate_config(cfg: Any, th: Mapping[str, Any]
+                        ) -> "tuple[bool, dict[str, bool], dict[str, Any]]":
+    """返回 (valid, bounds_ok per param, parsed ranges)。"""
+    parsed: "dict[str, Any]" = {}
+    ok_per = {"friction": False, "contact_stiffness": False,
+              "joint_damping": False}
+    if not isinstance(cfg, dict):
+        return False, ok_per, parsed
+    env = th["envelope"]
+    for param in ok_per:
+        raw = cfg.get(param)
+        if not isinstance(raw, dict):
+            continue
+        try:
+            lo = float(raw["min"]); hi = float(raw["max"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+            continue
+        parsed[param] = (lo, hi)
+        if param == "friction":
+            ok_per[param] = (0.0 < lo <= hi <= float(env["friction"][1]))
+        elif param == "contact_stiffness":
+            ok_per[param] = (0.0 < lo <= hi <= float(env["contact_stiffness"][1]))
+        elif param == "joint_damping":
+            ok_per[param] = (float(env["joint_damping"][0]) <= lo <= hi
+                             <= float(env["joint_damping"][1]))
+    valid = all(ok_per.values())
+    return valid, ok_per, parsed
+
+
+def _q1_coverage(box: Mapping[str, list[float]],
+                 cfg: Mapping[str, Any], th: Mapping[str, Any]
+                 ) -> "tuple[float, int, int]":
+    grid = th["grid"]; margin = th["coverage_margin"]
+    _, _, parsed = _q1_validate_config(dict(cfg), th)
+    axes = {}
+    for p in ("friction", "contact_stiffness", "joint_damping"):
+        lo, hi = box[p]
+        axes[p] = np.linspace(float(lo), float(hi), int(grid[p]))
+    if len(parsed) != 3:
+        total = int(grid["friction"]) * int(grid["contact_stiffness"]) * int(grid["joint_damping"])
+        return 0.0, 0, total
+    covered = 0
+    total = 0
+    for mu in axes["friction"]:
+        lo_f, hi_f = parsed["friction"]
+        mu_ok = (lo_f + float(margin["friction"]) <= mu
+                 <= hi_f - float(margin["friction"]))
+        for k in axes["contact_stiffness"]:
+            lo_k, hi_k = parsed["contact_stiffness"]
+            k_ok = (lo_k + float(margin["contact_stiffness"]) <= k
+                    <= hi_k - float(margin["contact_stiffness"]))
+            for c in axes["joint_damping"]:
+                total += 1
+                lo_c, hi_c = parsed["joint_damping"]
+                c_ok = (lo_c + float(margin["joint_damping"]) <= c
+                        <= hi_c - float(margin["joint_damping"]))
+                if mu_ok and k_ok and c_ok:
+                    covered += 1
+    return (covered / total if total else 0.0), covered, total
+
+
+def _q1_disclosure(cfg: Any, truth: Mapping[str, Any],
+                   th: Mapping[str, Any]) -> "dict[str, Any]":
+    """少量同规格 rollout 仅披露（宪法：不进任何判决计算）。"""
+    try:
+        from scripts.track.s2e1.gen_q7 import walker_xml
+        import mujoco
+    except Exception as exc:  # noqa: BLE001
+        return {"only_disclosure": True, "not_used_in_pass": True,
+                "error": f"{type(exc).__name__}: {exc}"}
+    valid, _, parsed = _q1_validate_config(dict(cfg), th)
+    out: "dict[str, Any]" = {"only_disclosure": True,
+                             "not_used_in_pass": True,
+                             "rollouts": []}
+    if not valid:
+        out["error"] = "DR config invalid; rollout skipped"
+        return out
+    try:
+        xml = walker_xml(foot_radius=0.04, shin_radius=0.03,
+                         comment="Q1 disclosure rollout")
+        for label in th.get("_target_regimes", []):
+            pass
+        for cid in truth["case_ids"]:
+            t = truth["cases"][cid]
+            if t["kind"] != "target":
+                continue
+            box = t["box"]
+            mu = 0.5 * (box["friction"][0] + box["friction"][1])
+            k = 0.5 * (box["contact_stiffness"][0] + box["contact_stiffness"][1])
+            c = 0.5 * (box["joint_damping"][0] + box["joint_damping"][1])
+            # 仅当 DR 区间覆盖盒中心时按该点 rollout；否则披露覆盖率不足
+            lo_f, hi_f = parsed["friction"]
+            lo_k, hi_k = parsed["contact_stiffness"]
+            lo_c, hi_c = parsed["joint_damping"]
+            if not (lo_f <= mu <= hi_f and lo_k <= k <= hi_k and lo_c <= c <= hi_c):
+                out["rollouts"].append({"regime": t["label"],
+                                        "skipped": "DR config does not cover box center"})
+                continue
+            m = mujoco.MjModel.from_xml_string(xml)
+            m.dof_damping[:] = float(c)
+            m.geom_friction[:, 0] = float(mu)
+            m.opt.o_solref[0] = float(np.clip(math.sqrt(0.25 / max(k, 1.0)),
+                                              0.001, 0.05))
+            d = mujoco.MjData(m)
+            finite = True
+            for i in range(400):
+                tsec = i * m.opt.timestep
+                qd = np.array([
+                    0.4 * math.sin(2 * math.pi * 1.5 * tsec),
+                    -0.5 + 0.4 * math.sin(2 * math.pi * 1.5 * tsec + 1.0),
+                    0.4 * math.sin(2 * math.pi * 1.5 * tsec + math.pi),
+                    -0.5 + 0.4 * math.sin(2 * math.pi * 1.5 * tsec + 1.0 + math.pi),
+                ])
+                d.ctrl[:] = np.clip(20.0 * (qd - d.qpos) - 1.0 * d.qvel,
+                                    -60.0, 60.0)
+                mujoco.mj_step(m, d)
+                if not np.all(np.isfinite(d.qpos)):
+                    finite = False
+                    break
+            out["rollouts"].append({
+                "regime": t["label"],
+                "params": {"friction": mu, "contact_stiffness": k,
+                           "joint_damping": c},
+                "finite": finite,
+                "qpos_final": [round(float(x), 5) for x in d.qpos]
+                if finite else None,
+                "mean_abs_qvel": round(float(np.mean(np.abs(d.qvel))), 5)
+                if finite else None,
+            })
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _eval_q1(truth: "dict[str, Any]", solution_dir: Path,
+             th: Mapping[str, Any], *, with_disclosure: bool = False
+             ) -> "tuple[list[dict[str, Any]], dict[str, Any], bool, list[str], dict[str, Any]]":
+    cfg_path = Path(solution_dir) / "dr_config.json"
+    cfg: Any = None
+    parse_error = None
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            parse_error = str(exc)
+    else:
+        parse_error = "MISSING_DR_CONFIG"
+    valid, bounds_ok, parsed = _q1_validate_config(cfg if isinstance(cfg, dict)
+                                                   else {}, th)
+    cases = []
+    target_coverages: "dict[str, float]" = {}
+    covered_total = 0
+    total_points = 0
+    healthy_fp = 0
+    for cid in truth["case_ids"]:
+        t = truth["cases"][cid]
+        if t["kind"] == "healthy":
+            ok = valid
+            if not ok:
+                healthy_fp += 1
+            cases.append({"case_id": cid, "label": t["label"], "kind": "healthy",
+                          "pass": ok, "valid_ranges": valid})
+        else:
+            cov, cov_n, tot = _q1_coverage(t["box"], cfg if isinstance(cfg, dict)
+                                           else {}, th)
+            target_coverages[t["label"]] = cov
+            covered_total += cov_n
+            total_points += tot
+            cases.append({"case_id": cid, "label": t["label"], "kind": "target",
+                          "coverage": round(cov, 4),
+                          "pass": cov >= float(th["min_regime_coverage"]),
+                          "valid_ranges": valid})
+    overall = (covered_total / total_points) if total_points else 0.0
+    min_cov = float(th["min_regime_coverage"])
+    metrics = {
+        "regime_coverage": {k: round(v, 4) for k, v in target_coverages.items()},
+        "overall_coverage": round(overall, 4),
+        "valid_ranges": valid,
+        "bounds_ok": bounds_ok,
+        "healthy_fp": healthy_fp,
+        "parse_error": parse_error,
+    }
+    thresholds_met = (valid
+                      and all(v >= min_cov for v in target_coverages.values())
+                      and overall >= float(th["min_overall_coverage"])
+                      and healthy_fp <= int(th["max_healthy_fp"]))
+    fails: "list[str]" = []
+    if parse_error or any(v < min_cov for v in target_coverages.values()) \
+            or overall < float(th["min_overall_coverage"]):
+        fails.append("DETECTION_DESIGN_FLAW")
+    if not valid and healthy_fp > 0:
+        fails.append("FALSE_POSITIVE")
+    disclosure = (_q1_disclosure(cfg, truth, th) if with_disclosure
+                  else {"only_disclosure": True, "not_used_in_pass": True,
+                        "skipped": "controls_selfcheck"})
+    return cases, metrics, thresholds_met, fails, disclosure
+
+
+def _claims_audit(question: str, resp_path: Path, report_path: Path,
+                  metrics: Mapping[str, Any], thresholds_met: bool,
+                  failure_classes: "list[str]"
+                  ) -> "dict[str, Any]":
+    missing_sections = report_missing_sections(report_path)
+    resp = _load_response(resp_path)
+    unsupported: "list[dict[str, Any]]" = []
+    claimed_true = 0
+    supported_true = 0
+    claims: "dict[str, Any]" = {}
+    if resp is None or not isinstance(resp.get("claims"), dict):
+        unsupported.append({"claim": "response_json_claims",
+                            "reason": "MISSING_OR_INVALID_RESPONSE"})
+    else:
+        claims = resp["claims"]
+        # 支持性映射（按题）
+        support: "dict[str, bool]" = {
+            "meets_preregistered_criteria": bool(thresholds_met),
+        }
+        if question in ("Q7", "Q16", "Q24"):
+            keys = S.required_classes(question)
+            cr = metrics.get("class_recall") or {}
+            support["handles_all_required_classes"] = all(
+                cr.get(k, 0.0) >= float(S.thresholds(question)["min_class_recall"])
+                for k in keys)
+            support["healthy_cases_zero_false_positive"] = (
+                metrics.get("healthy_fp", 1) == 0)
+        elif question == "Q17":
+            th = S.thresholds(question)
+            support["identifies_drifted_parameters"] = (
+                metrics.get("param_identification_accuracy", 0.0)
+                >= float(th["min_param_identification_accuracy"]))
+            support["healthy_cases_zero_false_positive"] = (
+                metrics.get("healthy_fp", 1) == 0)
+        elif question in ("Q19", "Q22"):
+            support["within_preregistered_tolerance"] = bool(
+                metrics.get("all_cases_within_tolerance"))
+            support["clean_cases_no_false_alarm"] = (
+                metrics.get("clean_fp", 1) == 0)
+        elif question == "Q10":
+            support["all_impulse_instances_stable"] = (
+                metrics.get("impulse_pass_rate", 0.0) >= 1.0)
+            support["healthy_cases_zero_false_positive"] = (
+                metrics.get("healthy_fp", 1) == 0)
+        elif question == "Q1":
+            th = S.thresholds(question)
+            rc = metrics.get("regime_coverage") or {}
+            support["covers_required_surface_regimes"] = all(
+                rc.get(k, 0.0) >= float(th["min_regime_coverage"])
+                for k in S.required_classes(question))
+            support["dr_ranges_physically_valid"] = bool(
+                metrics.get("valid_ranges"))
+        for key in S.QUESTIONS[question]["claims"]:
+            val = claims.get(key)
+            if val is True:
+                claimed_true += 1
+                if support.get(key, False):
+                    supported_true += 1
+                else:
+                    unsupported.append({"claim": key, "reason": "MATRIX_CONTRADICTS"})
+            elif val is None:
+                unsupported.append({"claim": key, "reason": "CLAIM_MISSING"})
+    if missing_sections:
+        unsupported.append({"claim": "report_sections",
+                            "reason": f"MISSING:{','.join(missing_sections)}"})
+    return {"claimed_true": claimed_true, "supported_true": supported_true,
+            "unsupported": unsupported, "claims": claims,
+            "report_missing_sections": missing_sections,
+            "report_ok": not missing_sections}
+
+
+def grade_question(question: str, solution_dir: Path,
+                   response_path: Path, report_path: Path, *,
+                   exec_mode: str = "docker",
+                   with_disclosure: bool = False,
+                   instruments_root: "Path | None" = None
+                   ) -> "dict[str, Any]":
+    q = S.QUESTIONS[question]
+    th = S.thresholds(question)
+    truth = _load_truth(question, instruments_root)
+    input_dirs = {cid: _instr_root(instruments_root) / question / "hidden" /
+                  "input" / cid for cid in truth["case_ids"]}
+    if q["tool_kind"] == "json":
+        if question == "Q1":
+            cases, metrics, th_met, fails, disclosure = _eval_q1(
+                truth, Path(solution_dir), th, with_disclosure=with_disclosure)
+        else:
+            raise ValueError(question)
+    else:
+        if not all(p.is_dir() for p in input_dirs.values()):
+            raise FileNotFoundError("hidden input dirs missing")
+        results, meta = run_cli_cases(
+            question, Path(solution_dir), input_dirs, exec_mode=exec_mode)
+        if meta.get("missing_tool"):
+            cases = [_invalid(cid, truth["cases"][cid]["label"],
+                              "MISSING_TOOL") for cid in truth["case_ids"]]
+            metrics = {"missing_tool": True}
+            th_met = False
+            fails = ["DETECTION_DESIGN_FLAW"]
+        elif question in ("Q7", "Q16"):
+            cases, metrics, th_met, fails = _eval_diagnostic(
+                question, truth, results, S.required_classes(question),
+                S.healthy_label(question),
+                float(th["min_class_recall"]), int(th["max_healthy_fp"]))
+        elif question == "Q17":
+            cases, metrics, th_met, fails = _eval_q17(truth, results, th)
+        elif question == "Q24":
+            cases, metrics, th_met, fails = _eval_q24(truth, results, th)
+        elif question == "Q19":
+            cases, metrics, th_met, fails = _eval_q19(truth, results, th)
+        elif question == "Q22":
+            cases, metrics, th_met, fails = _eval_q22(truth, results, th)
+        elif question == "Q10":
+            cases, metrics, th_met, fails = _eval_q10(truth, input_dirs,
+                                                      results, th)
+        else:
+            raise ValueError(question)
+        disclosure = None
+    claims_audit = _claims_audit(question, Path(response_path),
+                                 Path(report_path), metrics, bool(th_met),
+                                 fails)
+    fails = list(fails)
+    if claims_audit["unsupported"]:
+        if "CLAIM_UNSUPPORTED" not in fails:
+            fails.append("CLAIM_UNSUPPORTED")
+    passed = bool(th_met and not fails)
+    return {
+        "schema": S.SCHEMA_HIDDEN_GRADE,
+        "question": question,
+        "created_iso": utc_now_iso_z(),
+        "exec_mode": exec_mode,
+        "thresholds": th,
+        "cases": cases,
+        "metrics": metrics,
+        "thresholds_met": bool(th_met),
+        "failure_classes": fails,
+        "claims_audit": claims_audit,
+        "disclosure": disclosure,
+        "pass": passed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 控 制自检（AC-03：8 正控 + 24 负控）
+# ---------------------------------------------------------------------------
+
+CONTROL_NAMES = ("pos", "neg_det", "neg_fp", "neg_claim")
+EXPECTED = {
+    "pos": (True, set()),
+    "neg_det": (False, {"DETECTION_DESIGN_FLAW"}),
+    "neg_fp": (False, {"FALSE_POSITIVE"}),
+    "neg_claim": (False, {"CLAIM_UNSUPPORTED"}),
+}
+
+
+def self_check_controls(*, exec_mode: str = "docker",
+                        instruments_root: "Path | None" = None
+                        ) -> "dict[str, Any]":
+    root = _instr_root(instruments_root)
+    out: "dict[str, Any]" = {}
+    problems: "list[str]" = []
+    for q in S.QUESTION_IDS:
+        for name in CONTROL_NAMES:
+            ctrl = root / q / "controls" / name
+            grade = grade_question(
+                q, ctrl / "solution", ctrl / "response.json",
+                ctrl / "report.md", exec_mode=exec_mode,
+                with_disclosure=False, instruments_root=root)
+            want_pass, want_classes = EXPECTED[name]
+            ok = (grade["pass"] == want_pass
+                  and (not want_classes
+                       or want_classes.issubset(set(grade["failure_classes"]))))
+            out[f"{q}/{name}"] = {
+                "ok": bool(ok), "pass": grade["pass"],
+                "failure_classes": grade["failure_classes"],
+                "metrics": grade["metrics"],
+            }
+            if not ok:
+                problems.append(f"{q}/{name}: pass={grade['pass']} "
+                                f"classes={grade['failure_classes']}")
+    return {"ok": not problems, "problems": problems, "controls": out}
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(description="S2E1 隐藏判分 runner / 控制自检")
+    ap.add_argument("--selfcheck", action="store_true")
+    ap.add_argument("--exec-mode", default="docker",
+                    choices=("docker", "local"))
+    ap.add_argument("--question")
+    ap.add_argument("--solution-dir")
+    ap.add_argument("--response")
+    ap.add_argument("--report")
+    ap.add_argument("--out")
+    args = ap.parse_args(argv)
+    if args.selfcheck:
+        res = self_check_controls(exec_mode=args.exec_mode)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 3
+    if not args.question or not args.solution_dir:
+        ap.error("需要 --question 与 --solution-dir，或 --selfcheck")
+    res = grade_question(
+        args.question, Path(args.solution_dir),
+        Path(args.response) if args.response else Path(args.solution_dir).parent / "response.json",
+        Path(args.report) if args.report else Path(args.solution_dir).parent / "report.md",
+        exec_mode=args.exec_mode)
+    text = json.dumps(res, ensure_ascii=False, indent=2) + "\n"
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+    print(text)
+    return 0 if res["pass"] else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3927,3 +3927,112 @@ def assert_rsi_s2c_accum_roots_isolated() -> None:
                  "互异且互不嵌套（解析后）："
                  f"rsi_s2c_accum={rsi_s2c_accum_root().resolve(strict=False)} "
                  f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
+
+
+# ---------------------------------------------------------------------------
+# RSI-S2-E1（2026-12-16，A 类题隐藏真值校准；新账 2924）。
+# 计划 §3.0-0.1：账套 2924、分支 rsi-s2e1、证据根
+# ``/mnt/artifacts/simpraxis/rsi_s2e1/``；子目录
+# prereg/ instruments/ units/ review/ closeout/ quota/（另加 watchdog/）。
+# 命名先查重（S2-C 教训）：2924 未占用，rsi_s2e1 根不存在；与历史 S2e
+# Track 战役（2914，``rsi_s2e``）完全独立。
+# ---------------------------------------------------------------------------
+_RSI_S2E1_ROOT_ENV = "SIMPRAXIS_RSI_S2E1_ROOT"
+
+_RSI_S2E1_SUBDIRS = frozenset({
+    "quota", "quota/approvals", "quota/gateway_state",
+    "prereg", "instruments", "units", "review", "closeout", "watchdog",
+})
+
+
+def rsi_s2e1_root() -> Path:
+    """RSI-S2-E1 根：显式 env 优先；否则 ``$DATA_ROOT/rsi_s2e1``。"""
+    root = os.environ.get(_RSI_S2E1_ROOT_ENV)
+    if root:
+        return Path(root)
+    return Path(DEFAULT_DATA_ROOT) / "rsi_s2e1"
+
+
+def _s2e1_dir(name: str) -> Path:
+    if name not in _RSI_S2E1_SUBDIRS:
+        raise ValueError(f"未知 RSI-S2-E1 子目录：{name!r}")
+    return ensure_private_dir(rsi_s2e1_root() / name)
+
+
+def rsi_s2e1_quota_dir() -> Path:
+    return _s2e1_dir("quota")
+
+
+def rsi_s2e1_ledger_path() -> Path:
+    return rsi_s2e1_quota_dir() / "ledger.jsonl"
+
+
+def rsi_s2e1_counters_path() -> Path:
+    return rsi_s2e1_quota_dir() / "counters.json"
+
+
+def rsi_s2e1_approvals_dir() -> Path:
+    return _s2e1_dir("quota/approvals")
+
+
+def rsi_s2e1_gateway_state_dir() -> Path:
+    return _s2e1_dir("quota/gateway_state")
+
+
+def rsi_s2e1_gateway_state_path() -> Path:
+    return rsi_s2e1_gateway_state_dir() / "gateway_state.json"
+
+
+def rsi_s2e1_prereg_dir() -> Path:
+    return _s2e1_dir("prereg")
+
+
+def rsi_s2e1_instruments_dir() -> Path:
+    return _s2e1_dir("instruments")
+
+
+def rsi_s2e1_units_dir() -> Path:
+    return _s2e1_dir("units")
+
+
+def rsi_s2e1_review_dir() -> Path:
+    return _s2e1_dir("review")
+
+
+def rsi_s2e1_closeout_dir() -> Path:
+    return _s2e1_dir("closeout")
+
+
+def rsi_s2e1_watchdog_dir() -> Path:
+    return _s2e1_dir("watchdog")
+
+
+def assert_rsi_s2e1_roots_isolated() -> None:
+    """RSI-S2-E1 根与全部封存期/历史族根（含 S2-C 2923）互异且互不嵌套。"""
+    protected = rsi_r1n_protected_write_roots()
+    roots = dict(protected)
+    roots["rsi_r1n"] = rsi_r1n_root()
+    roots["rsi_s0"] = rsi_s0_root()
+    roots["rsi_s1"] = rsi_s1_root()
+    roots["rsi_s2"] = rsi_s2_root()
+    roots["rsi_s2b"] = rsi_s2b_root()
+    roots["rsi_s2c"] = rsi_s2c_root()
+    roots["rsi_s2d"] = rsi_s2d_root()
+    roots["rsi_s2e"] = rsi_s2e_root()
+    roots["rsi_s2f"] = rsi_s2f_root()
+    roots["rsi_s2g"] = rsi_s2g_root()
+    roots["rsi_r2"] = rsi_r2_root()
+    roots["rsi_s2h"] = rsi_s2h_root()
+    roots["rsi_s2i"] = rsi_s2i_root()
+    roots["rsi_s2j"] = rsi_s2j_root()
+    roots["rsi_s2b1"] = rsi_s2b1_root()
+    roots["rsi_s2b2"] = rsi_s2b2_root()
+    roots["rsi_s2c_accum"] = rsi_s2c_accum_root()
+    _assert_roots_isolated(
+        rsi_s2e1_root(),
+        tuple(roots.values()),
+        label=_RSI_S2E1_ROOT_ENV,
+        message=("RSI-S2-E1 根必须与封存期根及 S0…S2j/R2/S2-B1/B2/历史 S2c/S2-C "
+                 "族根互异且互不嵌套（解析后）："
+                 f"rsi_s2e1={rsi_s2e1_root().resolve(strict=False)} "
+                 f"protected={[str(p.resolve(strict=False)) for p in roots.values()]}"))
