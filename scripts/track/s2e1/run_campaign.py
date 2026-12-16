@@ -105,6 +105,8 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
                  wall_s: int = 14400, max_sessions: int = 3,
                  dry_run: bool = False, exec_mode: str = "docker"
                  ) -> "dict[str, Any]":
+    if exec_mode != "docker":
+        raise ValueError("actor 单元判分仅允许 docker（local 仅用于控件自检）")
     prereg = PR.load_prereg(prereg_path)
     problems = PR.validate_prereg(prereg)
     if problems:
@@ -130,6 +132,8 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
         "stopped": None,
         "reserve_used": _reserve_used(units_dir),
         "continuation_used": _continuation_used(units_dir),
+        "consecutive_instrument_defects": int(
+            prev_state.get("consecutive_instrument_defects") or 0),
         "results": {},
     }
     hb_stop = threading.Event()
@@ -196,6 +200,19 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
                     if err:
                         state["stopped"] = err
                         break
+                    if bad == "INSTRUMENT_DEFECT":
+                        streak = int(state.get(
+                            "consecutive_instrument_defects") or 0) + 1
+                        state["consecutive_instrument_defects"] = streak
+                        if streak >= 2:
+                            state["stopped"] = "INSTRUMENT_DEFECT_STREAK"
+                            break
+                    else:
+                        state["consecutive_instrument_defects"] = 0
+                    fsutil.atomic_write_text(
+                        units_dir / "campaign_state.json",
+                        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                        mode=0o600)
                     print(f"[s2e1] {q} stale invalid result ({bad}) archived as {tag}",
                           flush=True)
                 free = shutil.disk_usage("/mnt").free
@@ -251,6 +268,10 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
                         state["consecutive_instrument_defects"] = 0
                     print(f"[s2e1] {q} new invalid result ({bad}) archived as "
                           f"{tag}; retry same run", flush=True)
+                    fsutil.atomic_write_text(
+                        units_dir / "campaign_state.json",
+                        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                        mode=0o600)
                     continue
                 state["consecutive_instrument_defects"] = 0
                 state["completed"].append(q)
@@ -293,14 +314,13 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--units", default="", help="逗号分隔子集（默认全部）")
     ap.add_argument("--wall-s", type=int, default=14400)
     ap.add_argument("--max-sessions-per-unit", type=int, default=3)
-    ap.add_argument("--exec-mode", default="docker", choices=("docker", "local"))
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     state = run_campaign(
         prereg_path=Path(args.prereg), units_dir=Path(args.units_dir),
         units=[u.strip() for u in args.units.split(",") if u.strip()] or None,
         wall_s=args.wall_s, max_sessions=args.max_sessions_per_unit,
-        dry_run=args.dry_run, exec_mode=args.exec_mode)
+        dry_run=args.dry_run, exec_mode="docker")
     print(json.dumps(state, ensure_ascii=False, indent=2))
     return 0 if state.get("stopped") in (None, "") else 3
 

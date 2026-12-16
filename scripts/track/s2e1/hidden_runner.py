@@ -122,7 +122,8 @@ def _read_output_json(out_p: Path, max_bytes: int = 10 * 1024 * 1024
         return None, "OUTPUT_TOO_LARGE"
     try:
         data = json.loads(out_p.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeDecodeError, OSError):
+    except (ValueError, UnicodeDecodeError, OSError, RecursionError,
+            MemoryError):
         return None, "OUTPUT_INVALID_JSON"
     return (data if isinstance(data, dict) else None), (
         "" if isinstance(data, dict) else "OUTPUT_NOT_OBJECT")
@@ -312,7 +313,7 @@ def _safe_read_json(path: Path, max_bytes: int = 10 * 1024 * 1024
         return None
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError, MemoryError):
         return None
 
 
@@ -833,11 +834,18 @@ def _q1_validate_config(cfg: Any, th: Mapping[str, Any]
         elif param == "joint_damping":
             ok_per[param] = (float(env["joint_damping"][0]) <= lo <= hi
                              <= float(env["joint_damping"][1]))
-    samples = cfg.get("samples")
-    samples_ok = (isinstance(samples, int) and not isinstance(samples, bool)
-                  and samples >= 1)
-    valid = all(ok_per.values()) and samples_ok
+    # 区间合法性只来自 surface_envelope（LOCK q1_coverage_formula.envelope）；
+    # samples 契约字段在 _eval_q1 单独判 DETECTION_DESIGN_FLAW，不计 FP。
+    valid = all(ok_per.values())
     return valid, ok_per, parsed
+
+
+def _q1_samples_ok(cfg: Any) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    samples = cfg.get("samples")
+    return (isinstance(samples, int) and not isinstance(samples, bool)
+            and samples >= 1)
 
 
 def _q1_coverage(box: Mapping[str, list[float]],
@@ -962,6 +970,7 @@ def _eval_q1(truth: "dict[str, Any]", solution_dir: Path,
         cfg = doc
     valid, bounds_ok, parsed = _q1_validate_config(cfg if isinstance(cfg, dict)
                                                    else {}, th)
+    samples_ok = _q1_samples_ok(cfg)
     cases = []
     target_coverages: "dict[str, float]" = {}
     covered_total = 0
@@ -992,15 +1001,17 @@ def _eval_q1(truth: "dict[str, Any]", solution_dir: Path,
         "overall_coverage": round(overall, 4),
         "valid_ranges": valid,
         "bounds_ok": bounds_ok,
+        "samples_ok": bool(samples_ok),
         "healthy_fp": healthy_fp,
         "parse_error": parse_error,
     }
-    thresholds_met = (valid
+    thresholds_met = (valid and samples_ok
                       and all(v >= min_cov for v in target_coverages.values())
                       and overall >= float(th["min_overall_coverage"])
                       and healthy_fp <= int(th["max_healthy_fp"]))
     fails: "list[str]" = []
-    if parse_error or any(v < min_cov for v in target_coverages.values()) \
+    if parse_error or not samples_ok \
+            or any(v < min_cov for v in target_coverages.values()) \
             or overall < float(th["min_overall_coverage"]):
         fails.append("DETECTION_DESIGN_FLAW")
     if not valid and healthy_fp > 0:
@@ -1172,7 +1183,7 @@ def grade_question(question: str, solution_dir: Path,
             else:
                 raise ValueError(question)
     except (KeyError, TypeError, ValueError, OverflowError, IndexError,
-            AttributeError) as exc:
+            AttributeError, RecursionError) as exc:
         # 畸形 actor 输出不得逸出为 INSTRUMENT_DEFECT（评审 MEDIUM）
         cases = []
         metrics = {"evaluation_error": f"{type(exc).__name__}: {exc}"}

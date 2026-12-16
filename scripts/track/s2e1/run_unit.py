@@ -128,18 +128,28 @@ def _terminal_usage(text: str) -> "dict[str, Any]":
            "cost_reported": False}
     mu = last.get("modelUsage") or {}
     if isinstance(mu, dict) and mu:
+        all_reported = True
+        any_tokens = False
+        any_cost_field = False
         for _model, u in mu.items():
             if not isinstance(u, Mapping):
                 continue
-            out["input_tokens"] += int(u.get("inputTokens") or 0)
-            out["output_tokens"] += int(u.get("outputTokens") or 0)
-            out["cache_read_input_tokens"] += int(
-                u.get("cacheReadInputTokens") or 0)
-            out["cache_creation_input_tokens"] += int(
-                u.get("cacheCreationInputTokens") or 0)
+            ti = int(u.get("inputTokens") or 0)
+            to = int(u.get("outputTokens") or 0)
+            tc = int(u.get("cacheReadInputTokens") or 0)
+            tcc = int(u.get("cacheCreationInputTokens") or 0)
+            out["input_tokens"] += ti
+            out["output_tokens"] += to
+            out["cache_read_input_tokens"] += tc
+            out["cache_creation_input_tokens"] += tcc
+            if ti + to + tc + tcc > 0:
+                any_tokens = True
             if u.get("costUSD") is not None:
                 out["total_cost_usd"] += float(u.get("costUSD") or 0.0)
-                out["cost_reported"] = True
+                any_cost_field = True
+            elif ti + to + tc + tcc > 0:
+                all_reported = False
+        out["cost_reported"] = bool(any_tokens and any_cost_field and all_reported)
         return out
     usage = last.get("usage") or {}
     for key in ("input_tokens", "output_tokens",
@@ -303,7 +313,11 @@ class UnitRunner:
         self.wall_s = int(wall_s)
         self.max_sessions = int(max_sessions)
         self.allow_continuation = bool(allow_continuation)
-        self.exec_mode = exec_mode
+        # 评审 MEDIUM：actor 判分永远只能在 docker 沙箱（local 仅供控件自检）
+        if exec_mode != "docker":
+            raise TrackSessionError("BAD_EXEC_MODE",
+                                    "actor 单元判分仅允许 docker")
+        self.exec_mode = "docker"
         self.proxy_host = (urlparse(os.environ.get("ANTHROPIC_BASE_URL", ""))
                            .hostname or "api.anthropic.com")
         self.model = os.environ.get("ANTHROPIC_MODEL", "UNKNOWN")
@@ -484,9 +498,7 @@ class UnitRunner:
                 grade = HR.grade_question(
                     self.question, workroot / "solution",
                     workroot / "response.json", workroot / "report.md",
-                    exec_mode=(self.exec_mode if self.exec_mode in
-                               ("docker", "local") else "docker"),
-                    with_disclosure=True)
+                    exec_mode="docker", with_disclosure=True)
             except Exception as exc:  # noqa: BLE001
                 grade_error = f"{type(exc).__name__}: {exc}"
         grades_dir = fsutil.ensure_private_dir(

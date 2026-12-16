@@ -31,7 +31,7 @@ from scripts.track.s2e1 import spec as S
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path("/home/vipuser/文档/RSI_S2E1_Plan_detailed.md")
-VERSION = "rev4"
+VERSION = "rev5"
 REVISION_REASON = (
     "rev2（2026-12-16 评审通道 B REJECT 修复，全部在首个付费单元前）："
     "① HIGH：工作区/solution 内任何符号链接判 INVALID_CONTAMINATED 并由"
@@ -55,7 +55,14 @@ REVISION_REASON = (
     "与 Q19/Q22 clean claim 支撑条件加严（含 healthy/clean_incorrect 与 invalid）；"
     "③ compare_cold_run 计数解析修复；closure AC-15 从日志重算零新增红并校验三签"
     "绑定 presign 预检件 sha（新增 --presign 非循环流程）；④ E3 成本缺供应商报价"
-    "字段记 UNKNOWN（cost_reported）。")
+    "字段记 UNKNOWN（cost_reported）。"
+    "rev5（2026-12-16 rev4 评审通道 A/B 剩余意见收口，仍在首个付费单元前）："
+    "① Q1 区间合法性只来自 surface_envelope（恢复 LOCK 冻结公式），samples 契约"
+    "缺失/非法单独记 DETECTION_DESIGN_FLAW，不计健康 FP；② actor 单元判分硬绑 "
+    "docker（run_campaign 去掉 --exec-mode，UnitRunner 拒绝 local）；③ 判分器捕"
+    "RecursionError（深嵌套 JSON）；④ 连续仪器缺陷 streak 跨断点持久并含存量"
+    "归档；⑤ cost_reported 仅当全部有 token 条目都带 costUSD；⑥ closure AC-15 "
+    "核对 presign 件 repo_head/lock_sha256 与当前一致。")
 
 RULES: "dict[str, Any]" = {
     "scope": ("A 类隐藏真值校准一期：8 题固定 Q7/Q16/Q17/Q24/Q19/Q22/Q10/Q1"

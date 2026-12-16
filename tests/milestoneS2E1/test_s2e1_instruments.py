@@ -320,6 +320,24 @@ def test_malformed_actor_outputs_do_not_raise():
          "contact_stiffness": {"min": 1, "max": 2},
          "joint_damping": {"min": 0, "max": 1}}, th)
     assert valid is False
+    # 区间合法性只看 envelope；samples 契约单独判定（不影响 valid_ranges/FP）
+    valid2, _, _ = HR._q1_validate_config(
+        {"friction": {"min": 0.01, "max": 0.3},
+         "contact_stiffness": {"min": 1, "max": 2},
+         "joint_damping": {"min": 0, "max": 1}}, th)
+    assert valid2 is True
+    assert HR._q1_samples_ok({"samples": 1000}) is True
+    assert HR._q1_samples_ok({"samples": 1000.0}) is False
+    assert HR._q1_samples_ok({}) is False
+    # 深嵌套 JSON 不抛 RecursionError
+    deep = tmp = None
+    import tempfile as _tf
+    d = _tf.mkdtemp(prefix="s2e1-deep-")
+    p = Path(d) / "r.json"
+    p.write_text("[" * 2000 + "]" * 2000)
+    assert HR._safe_read_json(p) is None
+    import shutil as _sh
+    _sh.rmtree(d, ignore_errors=True)
 
 
 def test_match_violation_strict_relative():

@@ -398,8 +398,11 @@ def check(*, prereg_path: Path, lock_path: Path, units_dir: Path,
     presign_path = closeout_dir / "closure_check_presign.json"
     presign_sha = _sha(presign_path)
     presign_doc = _read(presign_path) if presign_path.is_file() else {}
-    closure_bound = bool(presign_sha) and all(
-        s.get("closure_sha256") == presign_sha for s in final_rows)
+    presign_consistent = (
+        presign_doc.get("repo_head") == head
+        and presign_doc.get("lock_sha256") == lv.get("lock_sha256"))
+    closure_bound = (bool(presign_sha) and presign_consistent and all(
+        s.get("closure_sha256") == presign_sha for s in final_rows))
     cold_log = closeout_dir / "cold_run.log"
     base_log = closeout_dir / "cold_run_baseline.log"
     compare_path = closeout_dir / "cold_run_compare.json"
@@ -422,6 +425,7 @@ def check(*, prereg_path: Path, lock_path: Path, units_dir: Path,
                        "verdict_sha_bound": verdict_bound,
                        "closure_sha_bound": closure_bound,
                        "presign_report_ok": bool(presign_doc.get("problems") == []),
+                       "presign_consistent": bool(presign_consistent),
                        "cold_log": cold_log.is_file(),
                        "cold_zero_new_red": cold_ok,
                        "cold_recomputed_new_failures": recomputed_new,
