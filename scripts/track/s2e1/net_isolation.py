@@ -19,7 +19,7 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parents[3]
 NET_NAME = "simpraxis-s2e1-int"
-SUBNET = "172.31.243.0/24"
+SUBNET = "172.31.244.0/24"
 PROXY_NAME = "simpraxis-s2e1-proxy"
 PROXY_PORT = 18998
 SIDECAR_IMAGE = "sim-praxis/track-base:1"
@@ -120,7 +120,7 @@ def start_sidecar_proxy(*, network: str, log_path: Path,
         ["docker", "inspect", "-f",
          "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", PROXY_NAME],
         capture_output=True, text=True).stdout.split()
-    internal = [ip for ip in ips if ip.startswith("172.31.243.")]
+    internal = [ip for ip in ips if ip.startswith("172.31.244.")]
     if not internal:
         stop_sidecar()
         raise RuntimeError(f"sidecar has no internal-network IP: {ips}")

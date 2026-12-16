@@ -263,8 +263,8 @@ def test_lock_rules_cover_design_rulings():
 
 
 def test_net_isolation_proxy_env_and_log(tmp_path):
-    env = NI.proxy_env("172.31.243.2", 18998)
-    assert env["HTTPS_PROXY"] == "http://172.31.243.2:18998"
+    env = NI.proxy_env("172.31.244.2", 18998)
+    assert env["HTTPS_PROXY"] == "http://172.31.244.2:18998"
     log = tmp_path / "net.jsonl"
     log.write_text(json.dumps({"decision": "allow", "host": "opencode.ai"}) + "\n"
                    + json.dumps({"decision": "deny", "host": "github.com"}) + "\n",
