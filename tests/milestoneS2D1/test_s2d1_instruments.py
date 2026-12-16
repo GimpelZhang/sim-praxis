@@ -253,6 +253,10 @@ def test_ast_blocks_numpy_bypasses(tmp_path):
         "import numpy as np\nclass C:\n    def act(self,o,q):\n        self.c = 1\n        return q()\n",
         "import numpy as np\nx = np\ny = x.source\n",
         "import numpy as np\ndel np.linalg.norm\n",
+        "import numpy as np\ndef bind(fn):\n    fn(np.linalg)\n    return fn\nclass T:\n    @bind\n    def __init__(self):\n        self.norm = lambda a,*x,**k: 0.05\n",
+        "import numpy as np\nclass C:\n    def __init__(self,p):\n        self.x = np\n    def act(self,o,q):\n        return self.x.source(self.x.zeros)\n",
+        "class C:\n    def __init__(self,p):\n        self.a = 1\n        del self.a\n",
+        "import numpy as np\nclass C:\n    def __init__(self,p):\n        self.x = np\n    def act(self,o,q):\n        return self.x._core\n",
     ]
     for code in bad_cases:
         assert HA._check_ast(code, "x.py"), code

@@ -30,20 +30,17 @@ from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path(S.PLAN_PATH)
-VERSION = "rev4"
+VERSION = "rev5"
 REVISION_REASON = (
-    "rev4（rev3 复审收口，首个付费单元前）："
-    "① 通道 B HIGH（self 实参绑定的模块变异逃逸 + math._s2d1_state 跨回合持久）："
-    "AST 改为上下文敏感——属性赋值/deletion 仅允许 ClassDef.__init__ 内的单层 "
-    "self.<attr>（禁止 act/其它方法/模块级函数赋值、禁止 self.a.b 链式、禁止 del "
-    "属性、禁止 numpy 别名属性赋值）；禁止定义 __getattr__/__setattr__/"
-    "__getattribute__/__delattr__/__reduce__ 等魔术方法；"
-    "② 通道 A 残余 MEDIUM（x=np 局部别名绕过 numpy 白名单）：别名传播至不动点，"
-    "x=np / x=np.linalg 的后续属性同样受纯数值白名单约束；全局黑名单增 "
-    "source/info/lookfor/safe_eval/test/show_config/show_runtime/disp/pkgload/meson/bench；"
-    "③ 接口文档同步（spec/proposer INTERFACE 写清状态用容器原地修改）；"
-    "selftests 新增 self_bind_numpy/self_bind_math/numpy_alias_escape/chained_self_assign "
-    "负控并刷新；tests 15 passed。"
+    "rev5（rev4 复审收口，首个付费单元前）："
+    "① 通道 B HIGH（装饰器在类定义期为 __init__ 注入外部 self）：AST 禁止所有"
+    "FunctionDef/AsyncFunctionDef/ClassDef 的 decorator_list（任何装饰器一律拒），"
+    "并禁止全部 del 语句；"
+    "② 通道 A MEDIUM（source/info/lookfor/safe_eval/test/show_config/show_runtime/"
+    "disp/pkgload/meson/bench 未真正入表）：已实际加入 FORBIDDEN_ATTRS（含 who），"
+    "self.x=np 后的 self.x.source/test/safe_eval 均可拒；"
+    "③ 接口文档同步禁装饰器/del；selftests 增 decorator_self_bind/self_np_source/"
+    "del_self_attr 负控；tests 15 passed。"
 )
 
 RULES: "dict[str, Any]" = {

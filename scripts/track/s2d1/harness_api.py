@@ -56,6 +56,9 @@ FORBIDDEN_ATTRS = frozenset({
     "system", "popen", "spawn", "spawnl", "spawnv", "execv", "execl", "fork",
     "environ", "getenv", "putenv", "connect", "urlopen", "modules", "format",
     "math",
+    # numpy 工具面（经局部别名/self.x 绕过白名单时仍全局封禁）
+    "source", "info", "lookfor", "safe_eval", "test", "show_config",
+    "show_runtime", "disp", "pkgload", "meson", "bench", "who",
 })
 #: 直接 numpy 别名属性白名单（纯数值 API；未列入即拒）。
 ALLOWED_NUMPY_ATTRS = frozenset({
@@ -255,9 +258,16 @@ def _check_ast(src: str, filename: str) -> "list[str]":
                         problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                         f"numpy.linalg symbol not whitelisted {alias.name}")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.decorator_list:
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                "decorators are forbidden")
             if node.name in _FORBIDDEN_DEFS:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"forbidden method def {node.name}")
+        elif isinstance(node, ast.ClassDef):
+            if node.decorator_list:
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                "class decorators are forbidden")
         elif isinstance(node, ast.Name):
             if node.id in FORBIDDEN_NAMES or node.id.startswith("__"):
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
@@ -268,9 +278,12 @@ def _check_ast(src: str, filename: str) -> "list[str]":
             if attr.startswith("__") or attr in FORBIDDEN_ATTRS:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"forbidden attribute {attr}")
-            elif attr.startswith("_") and root != "self":
-                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
-                                f"private attribute only allowed on self ({attr})")
+            elif attr.startswith("_"):
+                # 私有属性仅在 self.<one>_attr（单层、直接挂在 self 上）放行；
+                # 阻断 self.x._core / self.a._b 等外部/链式私有属性逃逸
+                if not (root == "self" and len(chain) == 1):
+                    problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                    f"private attribute only allowed on self ({attr})")
             if root in numpy_aliases:
                 for a in chain:
                     if a not in ALLOWED_NUMPY_ATTRS:
@@ -287,8 +300,8 @@ def _check_ast(src: str, filename: str) -> "list[str]":
             for t in targets:
                 _check_target(t, "assignment")
         elif isinstance(node, ast.Delete):
-            for t in node.targets:
-                _check_target(t, "deletion")
+            problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                            "del statements are forbidden")
     return problems
 
 

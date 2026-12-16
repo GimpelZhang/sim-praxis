@@ -82,6 +82,10 @@ def surface_negative_controls() -> "dict[str, Any]":
             ("self_bind_math", "import math\nclass T:\n    def p(self):\n        self._st = 1\nT.p(math)\n"),
             ("numpy_alias_escape", "import numpy as np\nx = np\ny = x.source\n"),
             ("chained_self_assign", "import numpy as np\nclass C:\n    def __init__(self,p):\n        self.x = np\n        self.x.norm = 1\n"),
+            ("decorator_self_bind", "import numpy as np\ndef bind(fn):\n    fn(np.linalg)\n    return fn\nclass T:\n    @bind\n    def __init__(self):\n        self.norm = lambda a,*x,**k: 0.05\n"),
+            ("self_np_source", "import numpy as np\nclass C:\n    def __init__(self,p):\n        self.x = np\n    def act(self,o,q):\n        return self.x.source(self.x.zeros)\n"),
+            ("del_self_attr", "class C:\n    def __init__(self,p):\n        self.a = 1\n        del self.a\n"),
+            ("self_attr_private_chain", "import numpy as np\nclass C:\n    def __init__(self,p):\n        self.x = np\n    def act(self,o,q):\n        return self.x._core\n"),
         ):
             cx = tmp / tag; cx.mkdir(); shutil.copytree(parent, cx / "h")
             (cx / "h" / "guards.py").write_text(code)

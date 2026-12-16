@@ -169,7 +169,8 @@ HARNESS_INTERFACE_NOTE = (
     "非 self 的私有属性（_开头）、str.format；**属性赋值仅允许在 ClassDef.__init__ 内的"
     "单层 self.<public>**（不得 self.a.b 链式、不得在其它方法/模块级函数赋值、不得 del 属性）；"
     "方法内状态请用初始化好的容器（dict/list）原地下标或方法修改；"
-    "模块名/ctypes/sys/os/io/source/info 等属性全禁。")
+    "禁止任何装饰器（@...）与 del 语句；禁止魔术方法定义；"
+    "模块名/ctypes/sys/os/io/source/info/safe_eval/test 等属性全禁。")
 
 # ---------------------------------------------------------------------------
 # 统计门（E1 口径 B，design 2026-12-16 冻结）
