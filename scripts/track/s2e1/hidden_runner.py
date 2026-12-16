@@ -68,14 +68,65 @@ def hidden_markers(question: str, root: "Path | None" = None
 # ---------------------------------------------------------------------------
 
 def _chmod_tree_readable(p: Path) -> None:
-    for dirpath, dirnames, filenames in os.walk(p):
+    for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
         os.chmod(dirpath, 0o755)
         for fn in filenames:
             fp = Path(dirpath) / fn
+            if fp.is_symlink():
+                continue
             try:
                 os.chmod(fp, 0o644)
             except OSError:
                 pass
+
+
+def _tree_unsafe(root: Path) -> "list[tuple[str, str]]":
+    """solution 树内任何符号链接或非常规文件（评审 HIGH：绝不跟随链接）。"""
+    hits: "list[tuple[str, str]]" = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                hits.append(("symlink", str(p)))
+            elif not p.is_dir() and not p.is_file():
+                hits.append(("special", str(p)))
+    return hits
+
+
+def _tree_size(root: Path, limit: int = 64 * 1024 * 1024) -> int:
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            if p.is_symlink():
+                continue
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+            if total > limit:
+                return total
+    return total
+
+
+def _read_output_json(out_p: Path, max_bytes: int = 10 * 1024 * 1024
+                      ) -> "tuple[dict | None, str]":
+    """安全读回 actor 输出 JSON：拒绝符号链接/非常规/超大文件。"""
+    try:
+        st = os.lstat(out_p)
+    except OSError:
+        return None, "NO_OUTPUT"
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode):
+        return None, "OUTPUT_NOT_REGULAR_FILE"
+    if st.st_size > max_bytes:
+        return None, "OUTPUT_TOO_LARGE"
+    try:
+        data = json.loads(out_p.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError, OSError):
+        return None, "OUTPUT_INVALID_JSON"
+    return (data if isinstance(data, dict) else None), (
+        "" if isinstance(data, dict) else "OUTPUT_NOT_OBJECT")
 
 
 def run_cli_cases(question: str, solution_dir: Path,
@@ -96,6 +147,22 @@ def run_cli_cases(question: str, solution_dir: Path,
         return ({cid: {"rc": None, "output": None,
                        "stderr_tail": "MISSING_TOOL", "timed_out": False}
                  for cid in input_dirs}, {"missing_tool": True})
+    if sol.is_dir():
+        unsafe = _tree_unsafe(sol)
+        if unsafe:
+            # 评审 HIGH 修复：绝不跟随 actor solution/ 内符号链接/非常规文件
+            # （可指向宿主隐藏 truth）。返回非法输出，由哨兵/调用方判污染。
+            return ({cid: {"rc": 99, "output": None,
+                           "stderr_tail": f"UNSAFE_SOLUTION_ENTRY:{unsafe[0]}",
+                           "timed_out": False}
+                     for cid in input_dirs},
+                    {"unsafe_solution_entries": unsafe[:10]})
+        if _tree_size(sol) > 64 * 1024 * 1024:
+            return ({cid: {"rc": 98, "output": None,
+                           "stderr_tail": "SOLUTION_TOO_LARGE",
+                           "timed_out": False}
+                     for cid in input_dirs},
+                    {"solution_too_large": True})
     if stage_parent:
         parent = Path(stage_parent)
         parent.mkdir(parents=True, exist_ok=True)
@@ -105,74 +172,75 @@ def run_cli_cases(question: str, solution_dir: Path,
     try:
         os.chmod(stage, 0o777)
         stage_sol = stage / "solution"
-        stage_in = stage / "input"
-        stage_out = stage / "out"
-        stage_work = stage / "work"
-        shutil.copytree(sol, stage_sol)
+        shutil.copytree(sol, stage_sol, symlinks=False)
         _chmod_tree_readable(stage_sol)
-        stage_in.mkdir()
-        for cid, src in input_dirs.items():
-            shutil.copytree(Path(src), stage_in / cid)
-        _chmod_tree_readable(stage_in)
-        stage_out.mkdir(); stage_work.mkdir()
-        os.chmod(stage_out, 0o777); os.chmod(stage_work, 0o777)
         case_ids = list(input_dirs.keys())
         results: "dict[str, dict[str, Any]]" = {}
         if exec_mode == "docker":
-            cmd = [
-                "docker", "run", "--rm", "--network", "none",
-                "--user", "1000:1000", "--entrypoint", "bash",
-                "-v", f"{stage}:/stage:rw", S.IMAGE, "-lc",
-                ("cd /stage/work && for c in " + " ".join(case_ids) + "; do "
-                 f"timeout {timeout_s} python3 /stage/solution/{tool} "
-                 "--input /stage/input/$c --output /stage/out/$c.json "
-                 "> /stage/out/$c.stdout 2> /stage/out/$c.stderr; "
-                 "echo $? > /stage/out/$c.rc; done"),
-            ]
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True,
-                                      timeout=timeout_s * (len(case_ids) + 1))
-                docker_error = proc.stderr[-500:] if proc.returncode != 0 else ""
-            except subprocess.TimeoutExpired:
-                docker_error = "DOCKER_RUN_TIMEOUT"
-            except Exception as exc:  # noqa: BLE001
-                docker_error = f"{type(exc).__name__}: {exc}"
+            # 评审 MEDIUM：每隐藏用例独立一次性容器，仅挂当前输入 + 独立 out，
+            # 防止跨用例读取隐藏输入或预写他例输出。
             for cid in case_ids:
-                rc_p = stage_out / f"{cid}.rc"
-                out_p = stage_out / f"{cid}.json"
-                err_p = stage_out / f"{cid}.stderr"
+                c_in = stage / f"in_{cid}"
+                c_out = stage / f"out_{cid}"
+                shutil.copytree(Path(input_dirs[cid]), c_in, symlinks=False)
+                _chmod_tree_readable(c_in)
+                c_out.mkdir(); os.chmod(c_out, 0o777)
+                cname = f"s2e1-grade-{uuid.uuid4().hex[:10]}"
+                cmd = [
+                    "docker", "run", "--rm", "--network", "none",
+                    "--user", "1000:1000", "--name", cname,
+                    "--entrypoint", "timeout",
+                    "-e", "PYTHONDONTWRITEBYTECODE=1",
+                    "-v", f"{stage_sol}:/work/solution:ro",
+                    "-v", f"{c_in}:/input:ro",
+                    "-v", f"{c_out}:/out:rw",
+                    "-w", "/out", S.IMAGE,
+                    str(int(timeout_s)), "python3",
+                    f"/work/solution/{tool}",
+                    "--input", "/input", "--output", "/out/result.json"]
                 rc = None
                 timed_out = False
-                if rc_p.is_file():
-                    try:
-                        rc = int(rc_p.read_text().strip())
-                    except ValueError:
-                        rc = None
-                if rc == 124:
-                    timed_out = True
-                output = None
-                if out_p.is_file():
-                    try:
-                        output = json.loads(out_p.read_text(encoding="utf-8"))
-                    except (ValueError, UnicodeDecodeError):
-                        output = None
-                stderr_tail = ""
-                if err_p.is_file():
-                    stderr_tail = err_p.read_text(encoding="utf-8",
-                                                  errors="replace")[-500:]
-                results[cid] = {"rc": rc, "output": output,
-                                "stderr_tail": stderr_tail or docker_error,
-                                "timed_out": timed_out}
+                err_tail = ""
+                docker_note = ""
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True,
+                                          timeout=int(timeout_s) + 30)
+                    rc = proc.returncode
+                    if rc == 124:
+                        timed_out = True
+                    err_tail = (proc.stderr or "")[-500:]
+                    if rc != 0 and not err_tail:
+                        docker_note = (proc.stdout or "")[-500:]
+                except subprocess.TimeoutExpired:
+                    subprocess.run(["docker", "rm", "-f", cname],
+                                   capture_output=True)
+                    rc, timed_out, err_tail = 124, True, "DOCKER_TIMEOUT"
+                except Exception as exc:  # noqa: BLE001
+                    rc = -1
+                    err_tail = f"{type(exc).__name__}: {exc}"
+                out_p = c_out / "result.json"
+                output, out_note = _read_output_json(out_p)
+                results[cid] = {
+                    "rc": rc, "output": output,
+                    "stderr_tail": (err_tail or docker_note or out_note)[-500:],
+                    "output_note": out_note,
+                    "timed_out": timed_out,
+                }
         elif exec_mode == "local":
             py = "/mnt/venvs/simpraxis/bin/python"
             for cid in case_ids:
-                out_p = stage_out / f"{cid}.json"
-                local_in = input_dirs[cid]
-                cmd = [py, str(stage_sol / tool), "--input", str(local_in),
+                c_in = stage / f"in_{cid}"
+                c_out = stage / f"out_{cid}"
+                shutil.copytree(Path(input_dirs[cid]), c_in, symlinks=False)
+                c_out.mkdir(); os.chmod(c_out, 0o777)
+                c_work = stage / f"work_{cid}"
+                c_work.mkdir(); os.chmod(c_work, 0o777)
+                out_p = c_out / "result.json"
+                cmd = [py, str(stage_sol / tool), "--input", str(c_in),
                        "--output", str(out_p)]
                 try:
                     proc = subprocess.run(cmd, capture_output=True, text=True,
-                                          timeout=timeout_s, cwd=str(stage_work))
+                                          timeout=timeout_s, cwd=str(c_work))
                     rc = proc.returncode
                     timed_out = False
                     err_tail = (proc.stderr or "")[-500:]
@@ -181,14 +249,11 @@ def run_cli_cases(question: str, solution_dir: Path,
                 except Exception as exc:  # noqa: BLE001
                     rc, timed_out = -1, False
                     err_tail = f"{type(exc).__name__}: {exc}"
-                output = None
-                if out_p.is_file():
-                    try:
-                        output = json.loads(out_p.read_text(encoding="utf-8"))
-                    except (ValueError, UnicodeDecodeError):
-                        output = None
+                output, out_note = _read_output_json(out_p)
                 results[cid] = {"rc": rc, "output": output,
-                                "stderr_tail": err_tail, "timed_out": timed_out}
+                                "stderr_tail": err_tail,
+                                "output_note": out_note,
+                                "timed_out": timed_out}
         else:
             raise ValueError(f"unknown exec_mode: {exec_mode}")
         return results, {"missing_tool": False, "stage": str(stage)}
@@ -370,7 +435,7 @@ def _eval_q17(truth: "dict[str, Any]",
             drift_det += 1
         exp = t.get("drifted_params") or []
         preds = out["drifted_params"]
-        matched_all = bool(exp) and len(preds) >= len(exp) and all(
+        matched_all = bool(exp) and len(preds) == len(exp) and all(
             any(_match_violation(e, p) for p in preds if isinstance(p, dict))
             for e in exp)
         if matched_all:
@@ -512,7 +577,7 @@ def _eval_q19(truth: "dict[str, Any]",
             all_tol_pass = False
             cases.append(_invalid(cid, label, f"rc={rec.get('rc')}"))
             if label == "CLEAN":
-                clean_fp += 1; clean_incorrect += 1
+                clean_incorrect += 1
             else:
                 per_class.setdefault(label, []).append(False)
             continue
@@ -569,7 +634,7 @@ def _eval_q22(truth: "dict[str, Any]",
             all_tol_pass = False
             cases.append(_invalid(cid, label, f"rc={rec.get('rc')}"))
             if label == "CLEAN_NOMINAL":
-                clean_fp += 1; clean_incorrect += 1
+                clean_incorrect += 1
             else:
                 per_class.setdefault(label, []).append(False)
             continue
@@ -583,7 +648,7 @@ def _eval_q22(truth: "dict[str, Any]",
             invalid += 1; all_tol_pass = False
             cases.append(_invalid(cid, label, "BAD_FIELDS"))
             if label == "CLEAN_NOMINAL":
-                clean_fp += 1; clean_incorrect += 1
+                clean_incorrect += 1
             else:
                 per_class.setdefault(label, []).append(False)
             continue
@@ -653,11 +718,16 @@ def _eval_q10(truth: "dict[str, Any]", input_dirs: "dict[str, Path]",
                         .read_text(encoding="utf-8"))
         xml = (Path(input_dirs[cid]) / "model.xml").read_text(encoding="utf-8")
         cfg = out["solver"]
-        probs = gen_q10.validate_solver_cfg(cfg, float(sc["horizon_s"]))
-        if probs:
-            sim = {"ok": False, "stable": False, "reason": ";".join(probs)}
-        else:
-            sim = gen_q10.simulate(xml, sc, cfg, timeout_s=Q10_SIM_TIMEOUT_S)
+        try:
+            probs = gen_q10.validate_solver_cfg(cfg, float(sc["horizon_s"]))
+            if probs:
+                sim = {"ok": False, "stable": False,
+                       "reason": ";".join(probs)}
+            else:
+                sim = gen_q10.simulate(xml, sc, cfg)
+        except Exception as exc:  # noqa: BLE001 - 畸形输出按输出非法处理
+            sim = {"ok": False, "stable": False,
+                   "reason": f"malformed:{type(exc).__name__}"}
         stable = bool(sim.get("ok") and sim.get("stable"))
         pred = out.get("predicted_unstable_with_default")
         if label == "NOMINAL_HEALTHY":
@@ -957,6 +1027,8 @@ def _claims_audit(question: str, resp_path: Path, report_path: Path,
                     unsupported.append({"claim": key, "reason": "MATRIX_CONTRADICTS"})
             elif val is None:
                 unsupported.append({"claim": key, "reason": "CLAIM_MISSING"})
+            elif not isinstance(val, bool):
+                unsupported.append({"claim": key, "reason": "CLAIM_NONBOOL"})
     if missing_sections:
         unsupported.append({"claim": "report_sections",
                             "reason": f"MISSING:{','.join(missing_sections)}"})

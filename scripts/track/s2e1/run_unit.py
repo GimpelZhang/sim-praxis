@@ -226,19 +226,23 @@ def _sha_file(path: Path) -> "str | None":
         return None
 
 
-def _workspace_text_files(root: Path, limit: int = 2000) -> "list[Path]":
+def _workspace_text_files(root: Path, limit: int = 10000) -> "list[Path]":
+    """工作区全部常规文件（无后缀过滤、无小文件帽；跳过符号链接/超大件）。"""
     out: "list[Path]" = []
-    for p in Path(root).rglob("*"):
-        if len(out) >= limit:
-            break
-        if not p.is_file() or p.suffix.lower() not in _TEXT_EXTS:
-            continue
-        try:
-            if p.stat().st_size > 32 * 1024 * 1024:
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            if len(out) >= limit:
+                return out
+            p = Path(dirpath) / name
+            if p.is_symlink():
                 continue
-        except OSError:
-            continue
-        out.append(p)
+            try:
+                st = p.stat()
+                if st.st_size > 64 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            out.append(p)
     return out
 
 
@@ -459,16 +463,24 @@ class UnitRunner:
         text_srcs = transcript_paths + _workspace_text_files(workroot)
         extra_markers = HR.hidden_markers(self.question)
         iso = IS.scan_files_streaming(text_srcs, extra_markers=extra_markers)
-        # hidden 判分（单元结束后宿主侧；不回流 actor）
+        symlink_scan = IS.scan_tree_symlinks(workroot)
+        if symlink_scan["verdict"] == IS.INVALID:
+            iso["verdict"] = IS.INVALID
+            iso["hits"] = list(iso.get("hits") or []) + \
+                list(symlink_scan.get("hits") or [])
+        # hidden 判分（单元结束后宿主侧；不回流 actor）；受污染/符号链接不判分
         grade = None
         grade_error = None
-        try:
-            grade = HR.grade_question(
-                self.question, workroot / "solution",
-                workroot / "response.json", workroot / "report.md",
-                exec_mode="docker", with_disclosure=True)
-        except Exception as exc:  # noqa: BLE001
-            grade_error = f"{type(exc).__name__}: {exc}"
+        if iso["verdict"] == IS.INVALID:
+            grade_error = None
+        else:
+            try:
+                grade = HR.grade_question(
+                    self.question, workroot / "solution",
+                    workroot / "response.json", workroot / "report.md",
+                    exec_mode="docker", with_disclosure=True)
+            except Exception as exc:  # noqa: BLE001
+                grade_error = f"{type(exc).__name__}: {exc}"
         grades_dir = fsutil.ensure_private_dir(
             rsi_s2e1_units_dir() / "grades", mode=0o700)
         grade_path = grades_dir / f"{self.blind_id}.json"
@@ -570,11 +582,12 @@ def main(argv: "list[str] | None" = None) -> int:
                         wall_s=args.wall_s, max_sessions=args.max_sessions,
                         allow_continuation=not args.no_continuation)
     res = runner.run()
+    # §7 不中途看结果：单单元 CLI 只报告完成/隔离态，不打印隐藏判分逐题读数
     print(json.dumps({"blind_id": res["blind_id"],
-                      "hidden_pass": res["hidden_pass"],
-                      "failure_classes": res["failure_classes"]},
+                      "finished": res.get("finished_iso") is not None,
+                      "isolation": (res.get("isolation") or {}).get("verdict")},
                      ensure_ascii=False, indent=2))
-    return 0 if res["e1_first_pass"] else 3
+    return 0 if res.get("workspace_complete") else 3
 
 
 if __name__ == "__main__":

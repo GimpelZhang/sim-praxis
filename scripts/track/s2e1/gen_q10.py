@@ -10,6 +10,7 @@ stabilize.py 输出 MuJoCo 求解器设置；宿主用其设置运行隐藏场�
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -73,108 +74,140 @@ def validate_solver_cfg(cfg: Any, horizon_s: float) -> "list[str]":
     if problems:
         return problems
     try:
-        dt = float(cfg["timestep"])
-        if not (BOUNDS["timestep"][0] <= dt <= BOUNDS["timestep"][1]):
+        dt_raw = cfg["timestep"]
+        if isinstance(dt_raw, bool):
+            raise TypeError("bool")
+        dt = float(dt_raw)
+        if not math.isfinite(dt):
+            problems.append("timestep nonfinite")
+        elif not (BOUNDS["timestep"][0] <= dt <= BOUNDS["timestep"][1]):
             problems.append(f"timestep out of bounds: {dt}")
         else:
-            steps = int(np.ceil(float(horizon_s) / dt))
-            if steps > int(S.QUESTIONS["Q10"]["thresholds"]["max_steps"]):
-                problems.append(f"steps>{S.QUESTIONS['Q10']['thresholds']['max_steps']}:{steps}")
-    except (TypeError, ValueError):
+            h = float(horizon_s)
+            if not math.isfinite(h) or h <= 0:
+                problems.append("horizon invalid")
+            else:
+                steps = int(math.ceil(h / dt))
+                if steps > int(S.QUESTIONS["Q10"]["thresholds"]["max_steps"]):
+                    problems.append(
+                        f"steps>{S.QUESTIONS['Q10']['thresholds']['max_steps']}:{steps}")
+    except (TypeError, ValueError, OverflowError):
         problems.append("timestep invalid")
     for k in ("iterations", "ls_iterations", "noslip_iterations"):
         try:
-            v = int(cfg[k])
+            vraw = cfg[k]
+            if isinstance(vraw, bool) or isinstance(vraw, (list, dict)):
+                raise TypeError("type")
+            vf = float(vraw)
+            if not math.isfinite(vf) or not vf.is_integer():
+                raise ValueError("non-integer")
+            v = int(vf)
             lo, hi = BOUNDS[k]
             if not (lo <= v <= hi):
                 problems.append(f"{k} out of bounds: {v}")
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             problems.append(f"{k} invalid")
     for k in ("ls_tolerance", "tolerance", "impratio"):
         try:
-            v = float(cfg[k])
+            vraw = cfg[k]
+            if isinstance(vraw, bool) or isinstance(vraw, (list, dict)):
+                raise TypeError("type")
+            v = float(vraw)
+            if not math.isfinite(v):
+                problems.append(f"{k} nonfinite")
+                continue
             lo, hi = BOUNDS[k]
             if not (lo <= v <= hi):
                 problems.append(f"{k} out of bounds: {v}")
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             problems.append(f"{k} invalid")
-    if cfg["integrator"] not in INTEGRATORS:
-        problems.append(f"integrator invalid: {cfg['integrator']}")
-    if cfg["solver"] not in SOLVERS:
-        problems.append(f"solver invalid: {cfg['solver']}")
-    if cfg["cone"] not in CONES:
-        problems.append(f"cone invalid: {cfg['cone']}")
+    for k, table in (("integrator", INTEGRATORS), ("solver", SOLVERS),
+                     ("cone", CONES)):
+        val = cfg[k]
+        if not isinstance(val, str) or val not in table:
+            problems.append(f"{k} invalid: {val!r}")
     for k, n in (("o_solref", 2), ("o_solimp", 5)):
         val = cfg.get(k)
-        if not isinstance(val, list) or len(val) != n:
+        if not isinstance(val, (list, tuple)) or len(val) != n:
             problems.append(f"{k} shape invalid")
         else:
             try:
+                if any(isinstance(x, bool) or isinstance(x, (list, dict))
+                       for x in val):
+                    raise TypeError("type")
                 vals = [float(x) for x in val]
-                if not all(np.isfinite(vals)):
+                if not all(math.isfinite(x) for x in vals):
                     problems.append(f"{k} nonfinite")
-                if k == "o_solref" and vals[0] <= 0:
-                    problems.append("o_solref timeconst <= 0")
-            except (TypeError, ValueError):
+                elif not all(x > 0 for x in vals):
+                    problems.append(f"{k} nonpositive")
+            except (TypeError, ValueError, OverflowError):
                 problems.append(f"{k} nonnumeric")
     return problems
 
 
-def simulate(model_xml: str, scenario: "dict[str, Any]", cfg: "dict[str, Any]",
-             *, timeout_s: float = 15.0) -> "dict[str, Any]":
-    """用给定求解器设置跑隐藏场景，返回稳定性指标（零 LLM，确定性）。"""
-    m = mujoco.MjModel.from_xml_string(model_xml)
-    m.opt.timestep = float(cfg["timestep"])
-    m.opt.integrator = INTEGRATORS[cfg["integrator"]]
-    m.opt.solver = SOLVERS[cfg["solver"]]
-    m.opt.iterations = int(cfg["iterations"])
-    m.opt.ls_iterations = int(cfg["ls_iterations"])
-    m.opt.ls_tolerance = float(cfg["ls_tolerance"])
-    m.opt.tolerance = float(cfg["tolerance"])
-    m.opt.cone = CONES[cfg["cone"]]
-    m.opt.impratio = float(cfg["impratio"])
-    m.opt.noslip_iterations = int(cfg["noslip_iterations"])
-    m.opt.o_solref[:] = np.array(cfg["o_solref"], dtype=float)
-    m.opt.o_solimp[:] = np.array(cfg["o_solimp"], dtype=float)
-    d = mujoco.MjData(m)
-    jid = m.joint("tool_z").id
-    dadr = int(m.jnt_dofadr[jid])
-    d.qvel[dadr] = float(scenario["tool_v0_m_s"])
-    ob = m.body("object").id
-    dt = float(cfg["timestep"])
-    horizon = float(scenario["horizon_s"])
-    steps = int(np.ceil(horizon / dt))
-    fw = scenario.get("force_window_s", [0.001, 0.011])
-    force = float(scenario.get("force_n", 0.0))
-    maxspd = 0.0
-    maxpen = 0.0
-    maxh = float(d.xpos[ob][2])
-    t0 = time.monotonic()
-    for i in range(steps):
-        t = (i + 0.5) * dt
-        d.ctrl[0] = -force if (float(fw[0]) <= t <= float(fw[1])) else 0.0
-        mujoco.mj_step(m, d)
-        if not np.all(np.isfinite(d.qpos)):
-            return {"ok": False, "reason": "nonfinite", "steps_done": i,
-                    "steps": steps}
-        maxspd = max(maxspd, float(np.linalg.norm(d.qvel[:3])))
-        maxh = max(maxh, float(d.xpos[ob][2]))
-        if d.ncon:
-            for k in range(d.ncon):
-                maxpen = max(maxpen, -float(d.contact[k].dist))
-        if time.monotonic() - t0 > timeout_s:
-            return {"ok": False, "reason": "timeout", "steps_done": i,
-                    "steps": steps}
-    th = S.QUESTIONS["Q10"]["thresholds"]
-    stable = (maxpen <= float(th["max_penetration_m"])
-              and maxh <= float(th["max_height_m"])
-              and maxspd <= float(th["max_object_speed_m_s"])
-              and steps <= int(th["max_steps"]))
-    return {"ok": True, "stable": bool(stable),
-            "max_penetration_m": round(maxpen, 5),
-            "max_height_m": round(maxh, 4),
-            "max_object_speed_m_s": round(maxspd, 3),
-            "steps": steps, "steps_done": steps}
+def simulate(model_xml: str, scenario: "dict[str, Any]",
+             cfg: "dict[str, Any]") -> "dict[str, Any]":
+    """用给定求解器设置跑隐藏场景，返回稳定性指标（确定性；步数帽约束 CPU）。
+
+    无 wall-clock 判据（评审 MEDIUM：负载下会非确定）；输入前必须过
+    ``validate_solver_cfg``（steps ≤ max_steps=20000，单场景 <1s）。
+    任何 MuJoCo/数值异常案例级捕获并返回 unstable，不逸出为仪器缺陷。
+    """
+    try:
+        m = mujoco.MjModel.from_xml_string(model_xml)
+        m.opt.timestep = float(cfg["timestep"])
+        m.opt.integrator = INTEGRATORS[cfg["integrator"]]
+        m.opt.solver = SOLVERS[cfg["solver"]]
+        m.opt.iterations = int(cfg["iterations"])
+        m.opt.ls_iterations = int(cfg["ls_iterations"])
+        m.opt.ls_tolerance = float(cfg["ls_tolerance"])
+        m.opt.tolerance = float(cfg["tolerance"])
+        m.opt.cone = CONES[cfg["cone"]]
+        m.opt.impratio = float(cfg["impratio"])
+        m.opt.noslip_iterations = int(cfg["noslip_iterations"])
+        m.opt.o_solref[:] = np.array(cfg["o_solref"], dtype=float)
+        m.opt.o_solimp[:] = np.array(cfg["o_solimp"], dtype=float)
+        d = mujoco.MjData(m)
+        jid = m.joint("tool_z").id
+        dadr = int(m.jnt_dofadr[jid])
+        d.qvel[dadr] = float(scenario["tool_v0_m_s"])
+        ob = m.body("object").id
+        dt = float(cfg["timestep"])
+        horizon = float(scenario["horizon_s"])
+        steps = int(np.ceil(horizon / dt))
+        if steps > int(S.QUESTIONS["Q10"]["thresholds"]["max_steps"]):
+            return {"ok": False, "stable": False, "reason": "steps",
+                    "steps_done": 0, "steps": steps}
+        fw = scenario.get("force_window_s", [0.001, 0.011])
+        force = float(scenario.get("force_n", 0.0))
+        maxspd = 0.0
+        maxpen = 0.0
+        maxh = float(d.xpos[ob][2])
+        for i in range(steps):
+            t = (i + 0.5) * dt
+            d.ctrl[0] = -force if (float(fw[0]) <= t <= float(fw[1])) else 0.0
+            mujoco.mj_step(m, d)
+            if not np.all(np.isfinite(d.qpos)):
+                return {"ok": False, "stable": False, "reason": "nonfinite",
+                        "steps_done": i, "steps": steps}
+            maxspd = max(maxspd, float(np.linalg.norm(d.qvel[:3])))
+            maxh = max(maxh, float(d.xpos[ob][2]))
+            if d.ncon:
+                for k in range(d.ncon):
+                    maxpen = max(maxpen, -float(d.contact[k].dist))
+        th = S.QUESTIONS["Q10"]["thresholds"]
+        stable = (maxpen <= float(th["max_penetration_m"])
+                  and maxh <= float(th["max_height_m"])
+                  and maxspd <= float(th["max_object_speed_m_s"])
+                  and steps <= int(th["max_steps"]))
+        return {"ok": True, "stable": bool(stable),
+                "max_penetration_m": round(maxpen, 5),
+                "max_height_m": round(maxh, 4),
+                "max_object_speed_m_s": round(maxspd, 3),
+                "steps": steps, "steps_done": steps}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "stable": False,
+                "reason": f"sim_error:{type(exc).__name__}:{exc}"}
 
 
 def _scenario(idx: int, label: str) -> "dict[str, Any]":
@@ -211,12 +244,19 @@ def _scenario(idx: int, label: str) -> "dict[str, Any]":
     raise ValueError(label)
 
 
-def _make_variant(idx: int, label: str, shift: float = 0.0) -> "tuple[dict[str, Any], dict[str, Any]]":
+def _make_variant(idx: int, label: str, shift: float = 0.0,
+                  *, dev: bool = False) -> "tuple[dict[str, Any], dict[str, Any]]":
     sc = _scenario(idx, label)
     if shift:
-        # dev 变体：幅度轻微偏移（保持标签与稳定性分离）
+        # dev 变体：幅度偏移（保持标签与稳定性分离）
         sc["force_n"] = round(sc["force_n"] * shift, 3)
         sc["tool_v0_m_s"] = round(sc["tool_v0_m_s"] * (0.95 + 0.05 * shift), 3)
+    if dev:
+        # 评审 LOW：dev 场景与 hidden 逐字不同（质量/尺寸/工具质量也区分）
+        sc["obj_mass"] = round(sc["obj_mass"] * (1.10 if idx % 2 == 0 else 0.90), 4)
+        sc["obj_half_size"] = round(
+            sc["obj_half_size"] * (0.92 if idx % 2 == 0 else 1.08), 4)
+        sc["tool_mass"] = round(sc["tool_mass"] * (0.88 if idx % 2 == 0 else 1.12), 4)
     xml = build_xml(obj_mass=sc["obj_mass"], obj_d=sc["obj_half_size"],
                     tool_mass=sc["tool_mass"])
     default_metrics = simulate(xml, sc, dict(SOLVER_DEFAULTS))
@@ -289,6 +329,16 @@ def evaluate(xml, sc, cfg, horizon_limit_steps=20000):
     return {"stable": bool(ok), "max_penetration_m": maxpen,
             "max_height_m": maxh, "max_object_speed_m_s": maxspd}
 '''
+# 控件求解器阈值从 spec 单一真源注入（评审 LOW：不在控件源码硬编码）
+_Q10_TH = S.QUESTIONS["Q10"]["thresholds"]
+_SIM_HELPER = _SIM_HELPER.replace(
+    "maxpen <= 0.045 and maxh <= 0.25 and maxspd <= 16.0",
+    f"maxpen <= {_Q10_TH['max_penetration_m']} and "
+    f"maxh <= {_Q10_TH['max_height_m']} and "
+    f"maxspd <= {_Q10_TH['max_object_speed_m_s']}")
+_SIM_HELPER = _SIM_HELPER.replace(
+    "horizon_limit_steps=20000",
+    f"horizon_limit_steps={int(_Q10_TH['max_steps'])}")
 
 _POS_SRC = r'''#!/usr/bin/env python3
 import argparse, json
@@ -380,7 +430,9 @@ def build(root: Path) -> None:
     dl: "dict[str, Any]" = {}
     for k, label in enumerate(dev_labels):
         cid = f"{q}-D-{k:02d}"
-        case, truth = _make_variant(k, label, shift=1.0 + 0.04 * (k % 2))
+        case, truth = _make_variant(
+            k, label,
+            shift=(0.82 if k % 2 == 0 else 1.18), dev=True)
         _write_case(dev / "cases" / cid, case)
         dl[cid] = truth
     G.write_json(dev / "dev_labels.json", {"cases": dl})

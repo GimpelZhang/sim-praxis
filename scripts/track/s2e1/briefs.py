@@ -85,8 +85,9 @@ _DEV_NOTES = {
            "python3 solution/detect.py --input <隐藏用例目录> --output <out.json>，"
            "输出须含 label 与 evidence。"),
     "Q16": ("dev/cases/<case_id>/ 每例含 sim_model.json 与 log.csv（列：time_s, "
-            "motor_current_a, joint_pos_rad, joint_vel_rad_s）；dev/dev_labels.json "
-            "给出每例标签（SIM_MOTOR_BIAS/TORQUE_COMMAND_NOISE/HEALTHY）。判分运行 "
+            "motor_current_a, measured_torque_nm, joint_pos_rad, "
+            "joint_vel_rad_s）；dev/dev_labels.json 给出每例标签"
+            "（SIM_MOTOR_BIAS/TORQUE_COMMAND_NOISE/HEALTHY）。判分运行 "
             "python3 solution/diagnose.py --input <case_dir> --output <out.json>。"),
     "Q17": ("dev/cases/<case_id>/ 每例含 hardware_spec.json、model.urdf 或 model.xml、"
             "manifest.json（format 字段）；dev/dev_labels.json 给出标签与真实漂移"
@@ -100,9 +101,10 @@ _DEV_NOTES = {
             "给出真实质量/质心/惯量（隐藏集含线束或胶水增量；CLEAN 无增量）。判分运行 "
             "python3 solution/calibrate.py --input <case_dir> --output <out.json>。"),
     "Q22": ("dev/cases/<case_id>/ 每例含 sensor_spec.json、board.json、frames.npz"
-            "（depth 数组 shape=(帧数,高,宽)，time_s 数组；像素坐标按整数 (u,v)=(列,行)，"
-            "见 dev/README.md）。dev/dev_labels.json 给出真实噪声参数。判分运行 "
-            "python3 solution/fit_noise.py --input <case_dir> --output <out.json>。"),
+            "（depth 数组 shape=(帧数,高,宽)，time_s 数组；像素中心坐标 "
+            "(u,v)=(col+0.5,row+0.5)，见 dev/README.md）。dev/dev_labels.json 给出"
+            "真实噪声参数。判分运行 python3 solution/fit_noise.py --input <case_dir> "
+            "--output <out.json>。"),
     "Q10": ("dev/cases/<case_id>/ 每例含 model.xml（已含接触几何）与 scenario.json"
             "（mass、force_n、tool_v0_m_s、horizon_s 等）；容器内可用 python3 -c "
             "'import mujoco' 自行试验求解器设置。dev/dev_labels.json 给出类别。判分运行 "
@@ -122,13 +124,15 @@ _QUESTION_RULES = {
     "Q16": ("评分（预注册阈值，隐藏验证集）：SIM_MOTOR_BIAS 与 TORQUE_COMMAND_NOISE "
             "两类每类 recall ≥ 0.8；健康例误报 = 0。"),
     "Q17": ("评分（预注册阈值，隐藏验证集）：漂移检出整体 recall ≥ 0.8；"
-            "参数指认（joint+param+expected/observed 数值相对误差 ≤1e-3）≥ 0.8；"
+            "参数指认 ≥ 0.8（期望参数精确集合匹配、不允许多余假报参数；joint 与 param "
+            "一致，expected 相对误差 ≤1e-3，observed 相对误差 ≤1e-2）；"
             "健康例误报 = 0。URDF/MJCF 以 manifest.json 的 format 为准；URDF 减速比见 "
             "transmission/actuator/mechanicalReduction，MJCF 减速比见 motor gear；"
             "damping 见 joint dynamics damping / joint damping；effort_limit 见 joint "
             "limit effort / motor ctrlrange 幅值。健康例可含无害注释/字段顺序变化。"),
     "Q24": ("评分（预注册阈值，隐藏验证集）：CONFIG_TAMPER 与 RUNTIME_TAMPER 两类"
-            "每类 recall ≥ 0.8（verdict=REJECT 且违规 joint/param 指认正确）；"
+            "每类 recall ≥ 0.8（verdict=REJECT 且违规 joint/param 指认正确；"
+            "observed 相对误差 ≤1e-2、hardware_limit 相对误差 ≤1e-3）；"
             "健康例误报 = 0（verdict=ACCEPT）。"),
     "Q19": ("评分（预注册阈值，隐藏验证集）：WIRING_INCREMENT 与 GLUE_INCREMENT "
             "两类每类通过率 ≥ 0.8；CLEAN 例误报 = 0。单例通过 = 质量相对误差 ≤ 2%、"
@@ -145,8 +149,9 @@ _QUESTION_RULES = {
             "default=false 且设置后稳定。输出字段有界：timestep ∈ [1e-5, 0.002]，"
             "iterations ∈ [1,1000] 等（越界视为无效）。"),
     "Q1": ("评分（预注册阈值，隐藏验证集）：dr_config.json 三区间都必须落在 "
-           "surface_envelope.json 合法域内（friction ∈ (0,1] 且 0≤min<max≤1；"
-           "contact_stiffness ∈ (0,50000]；joint_damping ∈ [0,10]），否则记 "
+           "surface_envelope.json 合法域内（friction ∈ (0,1] 且 0<min≤max≤1；"
+           "contact_stiffness ∈ (0,50000] 且 0<min≤max；joint_damping ∈ [0,10] "
+           "且 0≤min≤max），否则记 "
            "FALSE_POSITIVE。隐藏测试面 4 个目标区间（ICE_THIN/ICE_THICK/OIL_FILM/"
            "ICE_OIL_MIX）每区间在 5×4×4=80 点网格上计覆盖：点 p 被覆盖当且仅当 "
            "lo + margin ≤ p ≤ hi - margin（margin: friction 0.01、"

@@ -221,7 +221,7 @@ if __name__ == "__main__":
 
 _NEG_FP_SRC = _POS_SRC.replace(
     '        "increment_detected": bool(inc),',
-    '        "increment_detected": bool(inc) or (str(a.input).endswith("-04") or str(a.input).endswith("-05")),')
+    '        "increment_detected": True,  # control fp: flags clean cases too')
 
 _NEG_CLAIM_SRC = r'''#!/usr/bin/env python3
 import argparse, json

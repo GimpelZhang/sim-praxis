@@ -48,6 +48,12 @@ def build_all(root: Path) -> "dict[str, Any]":
     fsutil.ensure_private_dir(root, mode=0o700)
     for q in S.QUESTION_IDS:
         MODULES[q].build(root)
+    # 评审 LOW：宿主侧仪器（含 hidden/controls/dev）统一 0700/0600（父目录 0700）
+    import os as _os
+    for dirpath, dirnames, filenames in _os.walk(root):
+        _os.chmod(dirpath, 0o700)
+        for fn in filenames:
+            _os.chmod(Path(dirpath) / fn, 0o600)
     files = G.manifest_files(root)
     # 排除可能存在的旧 manifest 自身
     files = {k: v for k, v in files.items()

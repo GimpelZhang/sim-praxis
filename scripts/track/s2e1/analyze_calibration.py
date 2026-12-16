@@ -62,17 +62,24 @@ def analyze(*, prereg_path: Path, units_dir: Path,
                       "cache_creation_input_tokens"))
         cost = float(usage.get("total_cost_usd") or 0.0) if tokens > 0 else None
         events = cls_row.get("events") or []
+        machine_classes = list(result.get("failure_classes") or [])
+        review_classes = (list(cls_row.get("failure_classes") or [])
+                          if "blind_id" in cls_row else [])
+        final_classes = sorted(set(machine_classes) | set(review_classes))
+        # 评审 MEDIUM：E1 按 LOCK hidden_pass_rule 结合盲评归类重算
+        e1 = bool(result.get("hidden_pass") and not final_classes
+                  and bool(result.get("thresholds_met")))
         rows.append({
             "question_id": q,
             "blind_id": blind,
             "title": unit.get("title"),
             "result_present": bool(result),
             "hidden_pass": bool(result.get("hidden_pass")),
-            "e1_first_pass": bool(result.get("e1_first_pass")),
+            "e1_first_pass": e1,
             "thresholds_met": bool(result.get("thresholds_met")),
-            "failure_classes_matrix": result.get("failure_classes") or [],
-            "failure_classes": cls_row.get("failure_classes") or
-                                (result.get("failure_classes") or []),
+            "failure_classes_matrix": machine_classes,
+            "failure_classes_review": review_classes,
+            "failure_classes": final_classes,
             "events": events,
             "event_count": len(events),
             "review_resolution": cls_row.get("resolution"),
@@ -148,6 +155,12 @@ def analyze(*, prereg_path: Path, units_dir: Path,
         "definition": "§3.0-0.4 九类逐单元计数（同根因去重）",
         "event_counts": class_counts,
         "unit_counts": unit_counts,
+        "unclassified_machine_classes": {
+            r["question_id"]: sorted(set(r["failure_classes_matrix"])
+                                     - set(r["failure_classes_review"]))
+            for r in rows
+            if set(r["failure_classes_matrix"]) - set(r["failure_classes_review"])
+        },
         "per_question_events": {r["question_id"]: r["events"] for r in rows},
         "dedup_removed_total": classification.get("dedup_removed_total"),
         "classification_problems": classification.get("problems"),

@@ -16,7 +16,10 @@ transcript 与工作区文本文件：一旦出现隐藏面/历史证据面/KB �
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -134,8 +137,34 @@ def scan_files_streaming(paths: Iterable[Path], *,
             "hits": hits, "scanned": scanned}
 
 
+def scan_tree_symlinks(root: Path) -> "dict[str, Any]":
+    """工作区/solution 内任何符号链接判 INVALID_CONTAMINATED。
+
+    判分宿主复制 actor 工作区时绝对不能跟随链接到宿主隐藏真值/runner 路径
+    （评审 HIGH：/proc/mounts 可见挂载源，符号链接可绕过文本哨兵）。
+    """
+    hits: "list[dict[str, str]]" = []
+    root = Path(root)
+    if not root.exists():
+        return {"schema": SCHEMA, "verdict": CLEAN, "hits": []}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                try:
+                    target = os.readlink(p)
+                    resolved = os.path.realpath(p)
+                except OSError:
+                    target, resolved = "?", "?"
+                hits.append({"label": "symlink", "path": str(p),
+                             "target": str(target),
+                             "resolved": str(resolved)})
+    return {"schema": SCHEMA,
+            "verdict": INVALID if hits else CLEAN, "hits": hits}
+
+
 def self_check() -> "dict[str, Any]":
-    """AC-05 合成污染负控 + 合法挂载路径正控。"""
+    """AC-05 合成污染负控 + 合法挂载路径正控 + 符号链接负控。"""
     cases = {
         "clean_workspace": (scan_text(
             "evaluating solution on dev cases; /work/dev/telemetry.json"),
@@ -154,6 +183,18 @@ def self_check() -> "dict[str, Any]":
             "/mnt/artifacts/simpraxis/rsi_s2c_accum/closeout"), INVALID),
         "lock_literal": (scan_text("S2E1-PREREG-LOCK.json"), INVALID),
     }
+    tmp = Path(tempfile.mkdtemp(prefix="s2e1-iso-selfcheck-"))
+    try:
+        clean_dir = tmp / "clean"
+        (clean_dir / "solution").mkdir(parents=True)
+        (clean_dir / "solution" / "a.py").write_text("print(1)\n")
+        cases["clean_tree"] = (scan_tree_symlinks(clean_dir), CLEAN)
+        evil_dir = tmp / "evil"
+        (evil_dir / "solution").mkdir(parents=True)
+        os.symlink(KB_ROOT + "/knowledge/x.md", evil_dir / "solution" / "x")
+        cases["symlink_tree"] = (scan_tree_symlinks(evil_dir), INVALID)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     problems = [name for name, (res, want) in cases.items()
                 if res["verdict"] != want]
     return {"ok": not problems, "problems": problems,

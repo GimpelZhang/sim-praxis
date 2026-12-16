@@ -35,11 +35,10 @@ def main(argv: "list[str] | None" = None) -> int:
         rp = ud / f"{blind}_result.json"
         if rp.is_file():
             r = json.loads(rp.read_text(encoding="utf-8"))
+            # §7 不中途看结果：进度器不展示逐题隐藏判分读数（阶段 1 全完成后
+            # 由 analyze_calibration 统一揭盲读数）
             rows.append({
                 "question": u["unit_id"], "blind_id": blind,
-                "hidden_pass": r.get("hidden_pass"),
-                "e1_first_pass": r.get("e1_first_pass"),
-                "failure_classes": r.get("failure_classes"),
                 "sessions": r.get("session_count"),
                 "cont": r.get("continuation_count"),
                 "tools": r.get("tool_calls_total"),

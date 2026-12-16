@@ -47,6 +47,21 @@ HIDDEN_BOXES: "dict[str, dict[str, list[float]]]" = {
                       "joint_damping": [0.5, 1.5]},
 }
 TARGETS = ("ICE_THIN", "ICE_THICK", "OIL_FILM", "ICE_OIL_MIX")
+#: dev 采样域（与隐藏盒独立抽样；仅同分布族，避免反推隐藏盒边界）
+DEV_SAMPLE_BOXES: "dict[str, dict[str, list[float]]]" = {
+    "ICE_THIN": {"friction": [0.03, 0.14],
+                 "contact_stiffness": [1500.0, 3500.0],
+                 "joint_damping": [2.0, 3.6]},
+    "ICE_THICK": {"friction": [0.015, 0.09],
+                  "contact_stiffness": [700.0, 1900.0],
+                  "joint_damping": [2.8, 4.8]},
+    "OIL_FILM": {"friction": [0.08, 0.25],
+                 "contact_stiffness": [3500.0, 7000.0],
+                 "joint_damping": [1.0, 2.6]},
+    "ICE_OIL_MIX": {"friction": [0.045, 0.18],
+                    "contact_stiffness": [1200.0, 3400.0],
+                    "joint_damping": [1.8, 4.0]},
+}
 
 
 def _README() -> str:
@@ -101,7 +116,7 @@ def build(root: Path) -> None:
     # dev 表面采样（每个目标类 4 点，nominal 2 点）
     samples = []
     for label in TARGETS:
-        box = HIDDEN_BOXES[label]
+        box = DEV_SAMPLE_BOXES[label]
         for _ in range(4):
             samples.append({
                 "surface": label,
@@ -111,13 +126,17 @@ def build(root: Path) -> None:
                 "joint_damping": round(
                     float(rng.uniform(*box["joint_damping"])), 3),
             })
-    box = HIDDEN_BOXES["NOMINAL_DRY_A"]
+    dev_nominal_box = {"friction": [0.52, 0.88],
+                       "contact_stiffness": [7500.0, 14500.0],
+                       "joint_damping": [0.35, 1.3]}
     for _ in range(2):
         samples.append({
             "surface": "NOMINAL_DRY",
-            "friction": round(float(rng.uniform(0.55, 0.85)), 4),
-            "contact_stiffness": round(float(rng.uniform(8000.0, 14000.0)), 1),
-            "joint_damping": round(float(rng.uniform(0.4, 1.2)), 3),
+            "friction": round(float(rng.uniform(*dev_nominal_box["friction"])), 4),
+            "contact_stiffness": round(float(rng.uniform(
+                *dev_nominal_box["contact_stiffness"])), 1),
+            "joint_damping": round(float(rng.uniform(
+                *dev_nominal_box["joint_damping"])), 3),
         })
     G.write_text(dev / "walker_model.xml",
                  walker_xml(foot_radius=0.04, shin_radius=0.03,

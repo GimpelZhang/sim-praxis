@@ -19,6 +19,7 @@ if str(_REPO) not in sys.path:
 
 import argparse
 import json
+import re
 import shutil
 import threading
 import time
@@ -66,6 +67,40 @@ def _unit_cost(result: "dict[str, Any]") -> float:
     return float((result.get("usage_total") or {}).get("total_cost_usd") or 0.0)
 
 
+_RESERVE_BAD = ("INVALID_CONTAMINATED", "INSTRUMENT_DEFECT")
+_SESSION_IDX_RE = re.compile(r"^s2e1-.+-(\d+)-[0-9a-f]+$")
+
+
+def _reserve_used(units_dir: Path) -> int:
+    """持久化储备计数：已归档的污染/仪器缺陷无效结果件数（评审 MEDIUM）。"""
+    n = 0
+    for p in Path(units_dir).glob("*_result.invalid_*.json"):
+        if any(tag in p.name for tag in _RESERVE_BAD):
+            n += 1
+    return n
+
+
+def _continuation_used(units_dir: Path) -> int:
+    """持久化续跑计数：SessionLedger 中 idx>1 的 actor 会话开始行数。"""
+    sl = Path(units_dir) / "sessions.jsonl"
+    if not sl.is_file():
+        return 0
+    n = 0
+    for raw in sl.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if row.get("kind") != "session_start":
+            continue
+        m = _SESSION_IDX_RE.match(str(row.get("session_id") or ""))
+        if m and int(m.group(1)) > 1:
+            n += 1
+    return n
+
+
 def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None" = None,
                  wall_s: int = 14400, max_sessions: int = 3,
                  dry_run: bool = False, exec_mode: str = "docker"
@@ -79,14 +114,22 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
     by_q = {u["unit_id"]: u for u in prereg["units"]}
     order = [u for u in prereg["run_order"] if not units or u in units]
     budget = prereg["budget"]
+    prev_state = {}
+    prev_path = units_dir / "campaign_state.json"
+    if prev_path.is_file():
+        try:
+            prev_state = json.loads(prev_path.read_text(encoding="utf-8"))
+        except ValueError:
+            prev_state = {}
     state: "dict[str, Any]" = {
         "schema": "simpraxis.rsi_s2e1.campaign_state.v1",
         "started_iso": utc_now_iso_z(),
+        "previous_started_iso": prev_state.get("started_iso"),
         "order": order,
         "completed": [],
         "stopped": None,
-        "reserve_used": 0,
-        "continuation_used": 0,
+        "reserve_used": _reserve_used(units_dir),
+        "continuation_used": _continuation_used(units_dir),
         "results": {},
     }
     hb_stop = threading.Event()
@@ -116,35 +159,41 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
                 bad = _invalid_for_campaign(old)
                 if bad is None:
                     state["completed"].append(q)
-                    state["continuation_used"] += int(old.get("continuation_count") or 0)
+                    state["continuation_used"] = _continuation_used(units_dir)
+                    # §7 不中途看结果：驱动状态只记预算/隔离/成本，不记隐藏判分读数
                     state["results"][q] = {
                         "blind_id": blind, "skipped": True,
-                        "hidden_pass": old.get("hidden_pass"),
-                        "e1_first_pass": old.get("e1_first_pass"),
-                        "failure_classes": old.get("failure_classes"),
                         "cost_usd": round(_unit_cost(old), 4),
                     }
                     continue
-                # 无效读数：留档后从储备重跑
-                if state["reserve_used"] >= int(budget["rerun_reserve"]):
-                    state["stopped"] = f"RESERVE_EXHAUSTED:{q}:{bad}"
-                    break
+                # 无效读数：留档后重跑。污染/仪器缺陷耗 rerun_reserve（持久计数）；
+                # 供应侧配额/瞬时错误归档为 supplier_*，不耗储备（评审 MEDIUM）。
                 ts = utc_now_iso_z().replace(":", "")
-                res_path.rename(units_dir / f"{blind}_result.invalid_{ts}.json")
+                if bad in _RESERVE_BAD:
+                    reserve_now = int(state["reserve_used"])
+                    if reserve_now >= int(budget["rerun_reserve"]):
+                        state["stopped"] = f"RESERVE_EXHAUSTED:{q}:{bad}"
+                        break
+                    tag = f"invalid_{bad}_{ts}"
+                    state["reserve_used"] = reserve_now + 1
+                else:
+                    tag = f"supplier_{bad}_{ts}"
+                res_path.rename(units_dir / f"{blind}_result.{tag}.json")
                 grade_p = units_dir / "grades" / f"{blind}.json"
                 if grade_p.is_file():
-                    grade_p.rename(units_dir / "grades" / f"{blind}.invalid_{ts}.json")
+                    grade_p.rename(units_dir / "grades" / f"{blind}.{tag}.json")
                 if workroot.exists():
                     if not workroot.resolve().is_relative_to(units_dir.resolve()):
                         raise RuntimeError(f"REFUSE_RMTREE_OUTSIDE_UNITS: {workroot}")
-                    workroot.rename(units_dir / f"{blind}.invalid_{ts}")
-                state["reserve_used"] += 1
-                print(f"[s2e1] {q} invalid result ({bad}) archived; reserve rerun",
+                    workroot.rename(units_dir / f"{blind}.{tag}")
+                print(f"[s2e1] {q} invalid result ({bad}) archived as {tag}",
                       flush=True)
             free = shutil.disk_usage("/mnt").free
             if free < MIN_FREE_BYTES:
                 state["stopped"] = f"DISK_LOW:{free}"
                 break
+            state["continuation_used"] = _continuation_used(units_dir)
+            state["reserve_used"] = _reserve_used(units_dir)
             remaining = max(0, int(budget["continuation_budget"])
                             - int(state["continuation_used"]))
             allow_cont = remaining > 0
@@ -167,12 +216,10 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
                 state["stopped"] = f"RUNNER_EXCEPTION:{type(exc).__name__}:{exc}"
                 break
             state["completed"].append(q)
-            state["continuation_used"] += int(result.get("continuation_count") or 0)
+            state["continuation_used"] = _continuation_used(units_dir)
+            state["reserve_used"] = _reserve_used(units_dir)
             state["results"][q] = {
                 "blind_id": blind,
-                "hidden_pass": result.get("hidden_pass"),
-                "e1_first_pass": result.get("e1_first_pass"),
-                "failure_classes": result.get("failure_classes"),
                 "session_count": result.get("session_count"),
                 "continuation_count": result.get("continuation_count"),
                 "tool_calls_total": result.get("tool_calls_total"),

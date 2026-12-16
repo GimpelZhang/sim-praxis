@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -71,6 +72,7 @@ def test_instruments_build_manifest_and_controls(tmp_path):
     assert vm["ok"], vm["problems"]
     # 生成后再验仍一致
     assert BI.verify_manifest(root)["tree_sha256"] == manifest["tree_sha256"]
+    import os
     for q in S.QUESTION_IDS:
         truth = json.loads((root / q / "hidden" / "truth.json")
                            .read_text(encoding="utf-8"))
@@ -78,6 +80,23 @@ def test_instruments_build_manifest_and_controls(tmp_path):
         assert (root / q / "dev").is_dir()
         for c in ("pos", "neg_det", "neg_fp", "neg_claim"):
             assert (root / q / "controls" / c / "response.json").is_file()
+    # 生成仪器统一 0600/0700
+    checked = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        assert (os.stat(dirpath).st_mode & 0o777) == 0o700
+        for fn in filenames:
+            if fn == "instruments_manifest.json":
+                continue
+            assert (os.stat(os.path.join(dirpath, fn)).st_mode & 0o777) == 0o600
+            checked += 1
+    assert checked >= 390
+    # Q10 dev 与 hidden 场景/模型独立（无逐字节重合）
+    dev_models = {p.read_bytes() for p in (root / "Q10" / "dev" / "cases").rglob("model.xml")}
+    hid_models = {p.read_bytes() for p in (root / "Q10" / "hidden" / "input").rglob("model.xml")}
+    assert dev_models.isdisjoint(hid_models)
+    dev_sc = {p.read_bytes() for p in (root / "Q10" / "dev" / "cases").rglob("scenario.json")}
+    hid_sc = {p.read_bytes() for p in (root / "Q10" / "hidden" / "input").rglob("scenario.json")}
+    assert dev_sc.isdisjoint(hid_sc)
     res = HR.self_check_controls(exec_mode="local", instruments_root=root)
     assert res["ok"], res["problems"][:5]
     assert len(res["controls"]) == 32
@@ -222,6 +241,29 @@ def test_q10_solver_bounds():
     assert gen_q10.validate_solver_cfg(bad, 0.3)
     bad2 = dict(good, integrator="bogus")
     assert gen_q10.validate_solver_cfg(bad2, 0.3)
+    # 畸形输出不得抛异常：不可哈希/非有限/非正/布尔
+    for mutant in (
+        dict(good, integrator=["Euler"]),
+        dict(good, solver={"x": 1}),
+        dict(good, cone=None),
+        dict(good, iterations=float("inf")),
+        dict(good, ls_iterations=float("nan")),
+        dict(good, noslip_iterations=True),
+        dict(good, timestep=float("inf")),
+        dict(good, o_solref=[0.004, 0.0]),
+        dict(good, o_solimp=[0.9, 0.95, 0.0, 0.5, 2.0]),
+        dict(good, o_solimp=[0.9, 0.95, 0.001, 0.5]),
+    ):
+        res = gen_q10.validate_solver_cfg(mutant, 0.3)
+        assert res, mutant
+    # simulate 对非法配置/异常返回 unstable 而不逸出
+    cfg = dict(good, timestep=1e-5)  # steps>max_steps
+    xml = gen_q10.build_xml(obj_mass=0.2, obj_d=0.05, tool_mass=2.0)
+    sc = {"obj_mass": 0.2, "obj_half_size": 0.05, "tool_mass": 2.0,
+          "force_n": 800.0, "tool_v0_m_s": -1.5,
+          "force_window_s": [0.001, 0.011], "horizon_s": 0.30}
+    r = gen_q10.simulate(xml, sc, dict(good, timestep=1e-5))
+    assert r["ok"] is False and r["stable"] is False
 
 
 def test_extract_tool_calls_full_commands(tmp_path):
@@ -260,6 +302,75 @@ def test_lock_rules_cover_design_rulings():
     assert len(rules["negative_controls"]["definitions"]) == 8
     assert "P1-10" in json.dumps(rules, ensure_ascii=False)
     assert "2924" in json.dumps(rules["adjudications"], ensure_ascii=False)
+
+
+def test_solution_symlink_rejected(tmp_path):
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    (sol / "detect.py").write_text("print('x')\n")
+    inp = tmp_path / "inp"
+    inp.mkdir()
+    (inp / "a.txt").write_text("x")
+    # 干净目录可跑
+    res, meta = HR.run_cli_cases("Q7", sol, {"c1": inp}, exec_mode="local")
+    assert meta.get("missing_tool") is False
+    # 符号链接（文件或目录）→ 拒绝且不执行
+    os.symlink("/etc/passwd", sol / "leak")
+    res2, meta2 = HR.run_cli_cases("Q7", sol, {"c1": inp}, exec_mode="local")
+    assert res2["c1"]["rc"] == 99
+    assert meta2.get("unsafe_solution_entries")
+
+
+def test_claims_nonbool_and_analyze_e1_union(tmp_path):
+    import os
+    report = tmp_path / "report.md"
+    report.write_text("# 解答\n## 实验\n# 实验如何支撑回答\n# 边界\n",
+                      encoding="utf-8")
+    resp = tmp_path / "response.json"
+    resp.write_text(json.dumps({"ok": True, "claims": {
+        "meets_preregistered_criteria": "true",
+        "handles_all_required_classes": True,
+        "healthy_cases_zero_false_positive": True}}), encoding="utf-8")
+    audit = HR._claims_audit(
+        "Q7", resp, report,
+        {"class_recall": {"PHYSICS_PARAM": 1.0, "REWARD": 1.0,
+                          "COLLISION_MESH": 1.0}, "healthy_fp": 0},
+        True, [])
+    assert any(u["reason"] == "CLAIM_NONBOOL"
+               for u in audit["unsupported"])
+    # analyzer E1 结合盲评失败类重算
+    prereg = PR.build_prereg()
+    ppath = tmp_path / "prereg.json"
+    PR.write_prereg(prereg, ppath)
+    ud = tmp_path / "units"; (ud / "grades").mkdir(parents=True)
+    review = tmp_path / "review"; review.mkdir()
+    rows = []
+    for u in prereg["units"]:
+        b = u["blind_id"]
+        res = {"hidden_pass": True, "thresholds_met": True,
+               "e1_first_pass": True, "failure_classes": [],
+               "usage_total": {"total_cost_usd": 1.0},
+               "session_count": 1, "continuation_count": 0,
+               "tool_calls_total": 5, "elapsed_s_total": 1.0,
+               "workspace_complete": True, "handoff_present": True,
+               "isolation": {"verdict": "CLEAN"},
+               "claims_audit": {"claimed_true": 3, "supported_true": 3,
+                                "unsupported": []}}
+        (ud / f"{b}_result.json").write_text(json.dumps(res))
+        (ud / "grades" / f"{b}.json").write_text(json.dumps(
+            {"metrics": {}, "thresholds": u["thresholds"]}))
+        rows.append({"blind_id": b, "question_id": u["unit_id"],
+                     "events": [], "failure_classes": [],
+                     "resolution": "channels_agree"})
+    rows[0]["events"] = [{"class": "MODEL_SIDE", "root_cause": "x",
+                          "evidence": "e"}]
+    rows[0]["failure_classes"] = ["MODEL_SIDE"]
+    (review / "classified_units.json").write_text(json.dumps({
+        "rows": rows, "problems": [], "unadjudicated_disagreements": [],
+        "disagreements": {}, "dedup_removed_total": 0}))
+    doc = AC.analyze(prereg_path=ppath, units_dir=ud, review_dir=review)
+    assert doc["E1"]["k"] == 7
+    assert doc["per_question_table"][0]["e1_first_pass"] is False
 
 
 def test_net_isolation_proxy_env_and_log(tmp_path):

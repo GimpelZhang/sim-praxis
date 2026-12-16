@@ -121,11 +121,11 @@ def extract_tool_calls(transcript_paths: "list[Path]") -> "tuple[list[dict[str, 
             "tool": c["tool"], "id": tid,
             "command_original": inp.get("command") if isinstance(inp, dict)
             and c["tool"] == "Bash" else None,
-            "input": inp if len(inp_str) <= 4000 else {
+            "input": inp if len(inp_str) <= 40000 else {
                 "_input_chars": len(inp_str),
                 "_input_truncated": True,
-                "_input_head": inp_str[:2000],
-                "_input_tail": inp_str[-2000:],
+                "_input_head": inp_str[:20000],
+                "_input_tail": inp_str[-20000:],
             },
             **rec,
         }
@@ -140,7 +140,7 @@ def _solution_inventory(workroot: Path) -> "dict[str, Any]":
     total = 0
     if sol.is_dir():
         for p in sorted(sol.rglob("*")):
-            if not p.is_file():
+            if p.is_symlink() or not p.is_file():
                 continue
             rel = str(p.relative_to(sol))
             sz = p.stat().st_size
@@ -149,7 +149,7 @@ def _solution_inventory(workroot: Path) -> "dict[str, Any]":
             total += sz
             if p.suffix.lower() in {".py", ".json", ".md", ".txt", ".yaml",
                                     ".yml", ".sh", ".xml", ".urdf", ".csv"}:
-                if sz <= 200_000 and len(text_files) < 80:
+                if sz <= 500_000 and len(text_files) < 200:
                     try:
                         text_files[rel] = p.read_text(encoding="utf-8",
                                                       errors="replace")
@@ -173,8 +173,9 @@ def build_packets(*, prereg_path: Path, units_dir: Path, review_dir: Path
         "only_blind_id_and_question": True,
         "truncation_policy": (
             "全部工具调用候选不设上限；Bash command_original 原文不截断；"
-            "非 Bash 输入 >4000 字符单字段显式标注截断并给首尾各 2000 字符；"
-            "工具结果给首 500 + 尾 2000 字符并披露 result_chars/result_truncated。"),
+            "非 Bash 输入 >40000 字符单字段显式标注截断并给首尾各 20000 字符；"
+            "工具结果给首 500 + 尾 2000 字符并披露 result_chars/result_truncated；"
+            "solution 文本清单最多 200 件/每件 500KB（完整调用记录在 tool_calls）。"),
         "failure_classes": list(S.FAILURE_CLASSES),
         "rubric": LK.RULES["failure_class_rubric"],
         "dedup_rule": S.DEDUP_RULE,
