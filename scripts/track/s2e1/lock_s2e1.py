@@ -31,7 +31,7 @@ from scripts.track.s2e1 import spec as S
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path("/home/vipuser/文档/RSI_S2E1_Plan_detailed.md")
-VERSION = "rev2"
+VERSION = "rev3"
 REVISION_REASON = (
     "rev2（2026-12-16 评审通道 B REJECT 修复，全部在首个付费单元前）："
     "① HIGH：工作区/solution 内任何符号链接判 INVALID_CONTAMINATED 并由"
@@ -41,7 +41,14 @@ REVISION_REASON = (
     "（去掉 wall-clock 判据，步数帽 20000 约束 CPU）、隐藏/dev 场景参数区分；"
     "③ 分析器 E1 结合盲评失败类重算（machine∪review），E4 披露未归类机器类；"
     "④ 战役预算断点持久（reserve 按归档件计、continuation 按会话账计）；"
-    "⑤ 隔离代理脚本入 LOCK 冻结面；⑥ 题面/工程小不一致修正 + instruments 统一 0600。")
+    "⑤ 隔离代理脚本入 LOCK 冻结面；⑥ 题面/工程小不一致修正 + instruments 统一 0600。"
+    "rev3（2026-12-16 rev2 评审 MEDIUM 修复，仍在首个付费单元前）："
+    "① Q10 畸形/越界 solver 字典计输出非法（DETECTION_DESIGN_FLAW）且不计健康误报；"
+    "② run_campaign 对新产生污染/仪器缺陷结果同轮归档重试（耗持久储备）并加连续"
+    "两次仪器缺陷硬停；③ standalone 判分入口统一拒绝符号链接/非常规文件（含 "
+    "response/report/Q1 dr_config）；④ Q17/Q24 数值匹配容差严格按 LOCK 相对容差"
+    "（+1e-9 零基准）；⑤ Q17 参数指认须伴随 drift_detected；Q19/Q22/Q10 健康 claim "
+    "支撑条件加严；⑥ Q1 samples 字段/布尔类型校验；题面 Q10 有效 timestep 下界明示。")
 
 RULES: "dict[str, Any]" = {
     "scope": ("A 类隐藏真值校准一期：8 题固定 Q7/Q16/Q17/Q24/Q19/Q22/Q10/Q1"

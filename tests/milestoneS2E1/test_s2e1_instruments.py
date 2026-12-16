@@ -304,6 +304,24 @@ def test_lock_rules_cover_design_rulings():
     assert "2924" in json.dumps(rules["adjudications"], ensure_ascii=False)
 
 
+def test_match_violation_strict_relative():
+    t = {"joint": "knee", "param": "damping", "expected": 1.0, "observed": 0.55}
+    assert HR._match_violation(t, {"joint": "knee", "param": "damping",
+                                   "expected": 1.0, "observed": 0.55})
+    assert not HR._match_violation(t, {"joint": "knee", "param": "damping",
+                                       "expected": 1.0, "observed": 0.56})
+    t2 = {"joint": "shoulder", "param": "torque_limit",
+          "observed": 180.0, "hardware_limit": 120.0}
+    assert HR._match_violation(t2, {"joint": "shoulder",
+                                    "param": "torque_limit",
+                                    "observed": 180.5,
+                                    "hardware_limit": 120.0})
+    assert not HR._match_violation(t2, {"joint": "shoulder",
+                                        "param": "torque_limit",
+                                        "observed": 182.0,
+                                        "hardware_limit": 120.0})
+
+
 def test_solution_symlink_rejected(tmp_path):
     sol = tmp_path / "solution"
     sol.mkdir()

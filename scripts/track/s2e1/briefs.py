@@ -145,7 +145,8 @@ _QUESTION_RULES = {
     "Q10": ("评分（预注册阈值，隐藏验证集）：所有隐藏实例通过率 = 100%；健康例"
             "误报 = 0。稳定性阈值：全程有限；最大穿透 ≤ 0.045 m；物体中心最大高度 "
             "≤ 0.25 m（无起飞）；物体最大速度 ≤ 16.0 m/s（无爆炸）；总步数 ≤ 20000"
-            "（由 timestep 与 horizon_s 决定）。健康例要求 predicted_unstable_with_"
+            "（由 timestep 与 horizon_s 决定；horizon_s=0.3 且 steps≤20000 时"
+            "timestep 有效下界为 1.5e-5）。健康例要求 predicted_unstable_with_"
             "default=false 且设置后稳定。输出字段有界：timestep ∈ [1e-5, 0.002]，"
             "iterations ∈ [1,1000] 等（越界视为无效）。"),
     "Q1": ("评分（预注册阈值，隐藏验证集）：dr_config.json 三区间都必须落在 "

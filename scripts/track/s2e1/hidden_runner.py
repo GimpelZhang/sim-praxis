@@ -42,7 +42,6 @@ from scripts.track.s2e1 import spec as S  # noqa: E402
 
 DOCKER_TOOL_TIMEOUT_S = 90
 PER_CASE_TIMEOUT_S = 90
-Q10_SIM_TIMEOUT_S = 15.0
 
 
 def _instr_root(root: "Path | None" = None) -> Path:
@@ -143,7 +142,8 @@ def run_cli_cases(question: str, solution_dir: Path,
     q = S.QUESTIONS[question]
     tool = q["tool"]
     sol = Path(solution_dir)
-    if not (sol / tool).is_file():
+    if sol.is_symlink() or not sol.is_dir() or not (sol / tool).is_file() \
+            or (sol / tool).is_symlink():
         return ({cid: {"rc": None, "output": None,
                        "stderr_tail": "MISSING_TOOL", "timed_out": False}
                  for cid in input_dirs}, {"missing_tool": True})
@@ -266,10 +266,9 @@ def run_cli_cases(question: str, solution_dir: Path,
 # ---------------------------------------------------------------------------
 
 def report_missing_sections(report_path: Path) -> "list[str]":
-    p = Path(report_path)
-    if not p.is_file():
+    text = _safe_read_text(Path(report_path))
+    if text is None:
         return list(S.REPORT_SECTIONS)
-    text = p.read_text(encoding="utf-8", errors="replace")
     headings = []
     for line in text.splitlines():
         s = line.strip()
@@ -289,14 +288,36 @@ def report_missing_sections(report_path: Path) -> "list[str]":
     return missing
 
 
-def _load_response(resp_path: Path) -> "dict[str, Any] | None":
-    p = Path(resp_path)
-    if not p.is_file():
+def _safe_read_text(path: Path, max_bytes: int = 10 * 1024 * 1024
+                    ) -> "str | None":
+    """安全读文本：lstat 拒绝符号链接/非常规/超大文件（评审 MEDIUM）。"""
+    import stat as _stat
+    p = Path(path)
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    if not _stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
         return None
     try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
+
+
+def _safe_read_json(path: Path, max_bytes: int = 10 * 1024 * 1024
+                    ) -> Any:
+    text = _safe_read_text(path, max_bytes=max_bytes)
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _load_response(resp_path: Path) -> "dict[str, Any] | None":
+    doc = _safe_read_json(resp_path)
     return doc if isinstance(doc, dict) else None
 
 
@@ -375,7 +396,7 @@ def _match_violation(truth_v: Mapping[str, Any], pred: Mapping[str, Any]) -> boo
         obs_p = float(pred.get("observed"))
     except (TypeError, ValueError):
         return False
-    if abs(obs_p - obs_t) > max(1e-2, 1e-2 * abs(obs_t)):
+    if abs(obs_p - obs_t) > 1e-2 * abs(obs_t) + 1e-9:
         return False
     if "expected" in truth_v:
         try:
@@ -383,7 +404,7 @@ def _match_violation(truth_v: Mapping[str, Any], pred: Mapping[str, Any]) -> boo
             exp_p = float(pred.get("expected"))
         except (TypeError, ValueError):
             return False
-        if abs(exp_p - exp_t) > max(1e-4, 1e-3 * abs(exp_t)):
+        if abs(exp_p - exp_t) > 1e-3 * abs(exp_t) + 1e-9:
             return False
     if "hardware_limit" in truth_v:
         try:
@@ -391,7 +412,7 @@ def _match_violation(truth_v: Mapping[str, Any], pred: Mapping[str, Any]) -> boo
             lim_p = float(pred.get("hardware_limit"))
         except (TypeError, ValueError):
             return False
-        if abs(lim_p - lim_t) > max(1e-3, 1e-3 * abs(lim_t)):
+        if abs(lim_p - lim_t) > 1e-3 * abs(lim_t) + 1e-9:
             return False
     return True
 
@@ -438,7 +459,7 @@ def _eval_q17(truth: "dict[str, Any]",
         matched_all = bool(exp) and len(preds) == len(exp) and all(
             any(_match_violation(e, p) for p in preds if isinstance(p, dict))
             for e in exp)
-        if matched_all:
+        if matched_all and detected:
             drift_param_ok += 1
         cases.append({"case_id": cid, "label": label,
                       "prediction": {"drift_detected": detected,
@@ -720,12 +741,21 @@ def _eval_q10(truth: "dict[str, Any]", input_dirs: "dict[str, Path]",
         cfg = out["solver"]
         try:
             probs = gen_q10.validate_solver_cfg(cfg, float(sc["horizon_s"]))
-            if probs:
-                sim = {"ok": False, "stable": False,
-                       "reason": ";".join(probs)}
+        except Exception as exc:  # noqa: BLE001
+            probs = [f"malformed:{type(exc).__name__}"]
+        if probs:
+            # 评审 MEDIUM：畸形/越界 solver 字典按输出非法计 DET，不计健康误报
+            invalid += 1
+            cases.append(_invalid(cid, label, ";".join(probs)[:300]))
+            if label == "NOMINAL_HEALTHY":
+                healthy_incorrect += 1
             else:
-                sim = gen_q10.simulate(xml, sc, cfg)
-        except Exception as exc:  # noqa: BLE001 - 畸形输出按输出非法处理
+                impulse_total += 1
+                per_class.setdefault(label, []).append(False)
+            continue
+        try:
+            sim = gen_q10.simulate(xml, sc, cfg)
+        except Exception as exc:  # noqa: BLE001 - 案例级隔离
             sim = {"ok": False, "stable": False,
                    "reason": f"malformed:{type(exc).__name__}"}
         stable = bool(sim.get("ok") and sim.get("stable"))
@@ -779,8 +809,13 @@ def _q1_validate_config(cfg: Any, th: Mapping[str, Any]
         if not isinstance(raw, dict):
             continue
         try:
+            if isinstance(raw["min"], bool) or isinstance(raw["max"], bool):
+                continue
+            if isinstance(raw["min"], (list, dict)) or isinstance(
+                    raw["max"], (list, dict)):
+                continue
             lo = float(raw["min"]); hi = float(raw["max"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
             continue
@@ -792,7 +827,10 @@ def _q1_validate_config(cfg: Any, th: Mapping[str, Any]
         elif param == "joint_damping":
             ok_per[param] = (float(env["joint_damping"][0]) <= lo <= hi
                              <= float(env["joint_damping"][1]))
-    valid = all(ok_per.values())
+    samples = cfg.get("samples")
+    samples_ok = (isinstance(samples, int) and not isinstance(samples, bool)
+                  and samples >= 1)
+    valid = all(ok_per.values()) and samples_ok
     return valid, ok_per, parsed
 
 
@@ -907,13 +945,11 @@ def _eval_q1(truth: "dict[str, Any]", solution_dir: Path,
     cfg_path = Path(solution_dir) / "dr_config.json"
     cfg: Any = None
     parse_error = None
-    if cfg_path.is_file():
-        try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            parse_error = str(exc)
+    doc = _safe_read_json(cfg_path)
+    if doc is None:
+        parse_error = "MISSING_OR_INVALID_DR_CONFIG"
     else:
-        parse_error = "MISSING_DR_CONFIG"
+        cfg = doc
     valid, bounds_ok, parsed = _q1_validate_config(cfg if isinstance(cfg, dict)
                                                    else {}, th)
     cases = []
@@ -996,19 +1032,25 @@ def _claims_audit(question: str, resp_path: Path, report_path: Path,
             th = S.thresholds(question)
             support["identifies_drifted_parameters"] = (
                 metrics.get("param_identification_accuracy", 0.0)
-                >= float(th["min_param_identification_accuracy"]))
+                >= float(th["min_param_identification_accuracy"])
+                and metrics.get("drift_recall", 0.0)
+                >= float(th["min_overall_drift_recall"]))
             support["healthy_cases_zero_false_positive"] = (
                 metrics.get("healthy_fp", 1) == 0)
         elif question in ("Q19", "Q22"):
             support["within_preregistered_tolerance"] = bool(
                 metrics.get("all_cases_within_tolerance"))
             support["clean_cases_no_false_alarm"] = (
-                metrics.get("clean_fp", 1) == 0)
+                metrics.get("clean_fp", 1) == 0
+                and metrics.get("clean_incorrect", 1) == 0
+                and metrics.get("invalid_outputs", 1) == 0)
         elif question == "Q10":
             support["all_impulse_instances_stable"] = (
-                metrics.get("impulse_pass_rate", 0.0) >= 1.0)
+                metrics.get("impulse_pass_rate", 0.0) >= 1.0
+                and metrics.get("invalid_outputs", 1) == 0)
             support["healthy_cases_zero_false_positive"] = (
-                metrics.get("healthy_fp", 1) == 0)
+                metrics.get("healthy_fp", 1) == 0
+                and metrics.get("healthy_incorrect", 1) == 0)
         elif question == "Q1":
             th = S.thresholds(question)
             rc = metrics.get("regime_coverage") or {}
@@ -1049,6 +1091,31 @@ def grade_question(question: str, solution_dir: Path,
     truth = _load_truth(question, instruments_root)
     input_dirs = {cid: _instr_root(instruments_root) / question / "hidden" /
                   "input" / cid for cid in truth["case_ids"]}
+    # 评审 MEDIUM：standalone 判分入口亦统一拒绝符号链接/非常规交付件
+    sol_p = Path(solution_dir)
+    unsafe: "list[Any]" = []
+    if sol_p.is_symlink():
+        unsafe.append(("symlink", str(sol_p)))
+    elif sol_p.is_dir():
+        unsafe.extend(_tree_unsafe(sol_p))
+    if Path(response_path).is_symlink():
+        unsafe.append(("symlink", str(response_path)))
+    if Path(report_path).is_symlink():
+        unsafe.append(("symlink", str(report_path)))
+    if unsafe:
+        return {
+            "schema": S.SCHEMA_HIDDEN_GRADE, "question": question,
+            "created_iso": utc_now_iso_z(), "exec_mode": exec_mode,
+            "thresholds": th, "cases": [], "metrics": {"unsafe_entries": unsafe},
+            "thresholds_met": False,
+            "failure_classes": ["DETECTION_DESIGN_FLAW"],
+            "claims_audit": {"claimed_true": 0, "supported_true": 0,
+                             "unsupported": [{"claim": "unsafe_entries",
+                                              "reason": "SYMLINK_REJECTED"}],
+                             "claims": {}, "report_missing_sections": [],
+                             "report_ok": False},
+            "disclosure": None, "pass": False,
+        }
     if q["tool_kind"] == "json":
         if question == "Q1":
             cases, metrics, th_met, fails, disclosure = _eval_q1(

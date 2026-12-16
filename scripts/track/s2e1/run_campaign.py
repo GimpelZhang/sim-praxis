@@ -149,93 +149,128 @@ def run_campaign(*, prereg_path: Path, units_dir: Path, units: "list[str] | None
     try:
         ledger = SessionLedger(units_dir / "sessions.jsonl",
                                hard_cap_sessions=int(budget["actor_session_cap"]))
+
+        def _archive_invalid(blind: str, bad: str) -> "tuple[str | None, str | None]":
+            """留档无效结果；返回 (tag, error_code)。"""
+            res_p = units_dir / f"{blind}_result.json"
+            wr = units_dir / blind
+            ts = utc_now_iso_z().replace(":", "")
+            if bad in _RESERVE_BAD:
+                reserve_now = _reserve_used(units_dir)
+                if reserve_now >= int(budget["rerun_reserve"]):
+                    return None, f"RESERVE_EXHAUSTED:{blind}:{bad}"
+                tag = f"invalid_{bad}_{ts}"
+            else:
+                tag = f"supplier_{bad}_{ts}"
+            if res_p.is_file():
+                res_p.rename(units_dir / f"{blind}_result.{tag}.json")
+            grade_p = units_dir / "grades" / f"{blind}.json"
+            if grade_p.is_file():
+                grade_p.rename(units_dir / "grades" / f"{blind}.{tag}.json")
+            if wr.exists():
+                if not wr.resolve().is_relative_to(units_dir.resolve()):
+                    raise RuntimeError(f"REFUSE_RMTREE_OUTSIDE_UNITS: {wr}")
+                wr.rename(units_dir / f"{blind}.{tag}")
+            state["reserve_used"] = _reserve_used(units_dir)
+            return tag, None
+
         for q in order:
             unit = by_q[q]
             blind = unit["blind_id"]
             res_path = units_dir / f"{blind}_result.json"
             workroot = units_dir / blind
-            old = _load_result(res_path)
-            if old is not None:
-                bad = _invalid_for_campaign(old)
-                if bad is None:
-                    state["completed"].append(q)
-                    state["continuation_used"] = _continuation_used(units_dir)
-                    # §7 不中途看结果：驱动状态只记预算/隔离/成本，不记隐藏判分读数
-                    state["results"][q] = {
-                        "blind_id": blind, "skipped": True,
-                        "cost_usd": round(_unit_cost(old), 4),
-                    }
-                    continue
-                # 无效读数：留档后重跑。污染/仪器缺陷耗 rerun_reserve（持久计数）；
-                # 供应侧配额/瞬时错误归档为 supplier_*，不耗储备（评审 MEDIUM）。
-                ts = utc_now_iso_z().replace(":", "")
-                if bad in _RESERVE_BAD:
-                    reserve_now = int(state["reserve_used"])
-                    if reserve_now >= int(budget["rerun_reserve"]):
-                        state["stopped"] = f"RESERVE_EXHAUSTED:{q}:{bad}"
+            while True:
+                old = _load_result(res_path)
+                if old is not None:
+                    bad = _invalid_for_campaign(old)
+                    if bad is None:
+                        state["completed"].append(q)
+                        state["continuation_used"] = _continuation_used(units_dir)
+                        # §7 不中途看结果：状态只记预算/隔离/成本，不记隐藏读数
+                        state["results"][q] = {
+                            "blind_id": blind, "skipped": True,
+                            "cost_usd": round(_unit_cost(old), 4),
+                        }
                         break
-                    tag = f"invalid_{bad}_{ts}"
-                    state["reserve_used"] = reserve_now + 1
-                else:
-                    tag = f"supplier_{bad}_{ts}"
-                res_path.rename(units_dir / f"{blind}_result.{tag}.json")
-                grade_p = units_dir / "grades" / f"{blind}.json"
-                if grade_p.is_file():
-                    grade_p.rename(units_dir / "grades" / f"{blind}.{tag}.json")
-                if workroot.exists():
-                    if not workroot.resolve().is_relative_to(units_dir.resolve()):
-                        raise RuntimeError(f"REFUSE_RMTREE_OUTSIDE_UNITS: {workroot}")
-                    workroot.rename(units_dir / f"{blind}.{tag}")
-                print(f"[s2e1] {q} invalid result ({bad}) archived as {tag}",
+                    tag, err = _archive_invalid(blind, bad)
+                    if err:
+                        state["stopped"] = err
+                        break
+                    print(f"[s2e1] {q} stale invalid result ({bad}) archived as {tag}",
+                          flush=True)
+                free = shutil.disk_usage("/mnt").free
+                if free < MIN_FREE_BYTES:
+                    state["stopped"] = f"DISK_LOW:{free}"
+                    break
+                state["continuation_used"] = _continuation_used(units_dir)
+                state["reserve_used"] = _reserve_used(units_dir)
+                remaining = max(0, int(budget["continuation_budget"])
+                                - int(state["continuation_used"]))
+                allow_cont = remaining > 0
+                unit_max_sessions = min(int(max_sessions),
+                                        (1 + remaining) if allow_cont else 1)
+                runner = RU.UnitRunner(
+                    question=q, blind_id=blind, workroot=workroot,
+                    ledger=ledger, wall_s=wall_s,
+                    max_sessions=unit_max_sessions,
+                    allow_continuation=allow_cont, exec_mode=exec_mode)
+                print(f"[s2e1] {utc_now_iso_z()} start {q} blind={blind} "
+                      f"order={unit['order']} cont_remaining={remaining}",
                       flush=True)
-            free = shutil.disk_usage("/mnt").free
-            if free < MIN_FREE_BYTES:
-                state["stopped"] = f"DISK_LOW:{free}"
+                try:
+                    result = runner.run()
+                except SessionLedgerError as exc:
+                    state["stopped"] = f"SESSION_CAP:{exc.code}"
+                    break
+                except TrackSessionError as exc:
+                    state["stopped"] = f"LAUNCH_FAILED:{exc.code}:{exc.detail[:200]}"
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    state["stopped"] = (f"RUNNER_EXCEPTION:"
+                                        f"{type(exc).__name__}:{exc}")
+                    break
+                # 评审 MEDIUM：新产生的无效结果（污染/仪器缺陷/供给错误）同轮处理
+                bad = _invalid_for_campaign(result)
+                if bad in ("SUPPLIER_QUOTA", "SUPPLIER_STALL"):
+                    state["continuation_used"] = _continuation_used(units_dir)
+                    state["stopped"] = bad
+                    break
+                if bad in _RESERVE_BAD:
+                    tag, err = _archive_invalid(blind, bad)
+                    if err:
+                        state["stopped"] = err
+                        break
+                    streak = int(state.get("consecutive_instrument_defects") or 0)
+                    if bad == "INSTRUMENT_DEFECT":
+                        streak += 1
+                        state["consecutive_instrument_defects"] = streak
+                        if streak >= 2:
+                            state["stopped"] = "INSTRUMENT_DEFECT_STREAK"
+                            break
+                    else:
+                        state["consecutive_instrument_defects"] = 0
+                    print(f"[s2e1] {q} new invalid result ({bad}) archived as "
+                          f"{tag}; retry same run", flush=True)
+                    continue
+                state["consecutive_instrument_defects"] = 0
+                state["completed"].append(q)
+                state["continuation_used"] = _continuation_used(units_dir)
+                state["reserve_used"] = _reserve_used(units_dir)
+                state["results"][q] = {
+                    "blind_id": blind,
+                    "session_count": result.get("session_count"),
+                    "continuation_count": result.get("continuation_count"),
+                    "tool_calls_total": result.get("tool_calls_total"),
+                    "cost_usd": round(_unit_cost(result), 4),
+                    "isolation": (result.get("isolation") or {}).get("verdict"),
+                }
+                fsutil.atomic_write_text(
+                    units_dir / "campaign_state.json",
+                    json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                    mode=0o600)
                 break
-            state["continuation_used"] = _continuation_used(units_dir)
-            state["reserve_used"] = _reserve_used(units_dir)
-            remaining = max(0, int(budget["continuation_budget"])
-                            - int(state["continuation_used"]))
-            allow_cont = remaining > 0
-            unit_max_sessions = min(int(max_sessions), (1 + remaining) if allow_cont else 1)
-            runner = RU.UnitRunner(
-                question=q, blind_id=blind, workroot=workroot, ledger=ledger,
-                wall_s=wall_s, max_sessions=unit_max_sessions,
-                allow_continuation=allow_cont, exec_mode=exec_mode)
-            print(f"[s2e1] {utc_now_iso_z()} start {q} blind={blind} "
-                  f"order={unit['order']} cont_remaining={remaining}", flush=True)
-            try:
-                result = runner.run()
-            except SessionLedgerError as exc:
-                state["stopped"] = f"SESSION_CAP:{exc.code}"
+            if state.get("stopped"):
                 break
-            except TrackSessionError as exc:
-                state["stopped"] = f"LAUNCH_FAILED:{exc.code}:{exc.detail[:200]}"
-                break
-            except Exception as exc:  # noqa: BLE001
-                state["stopped"] = f"RUNNER_EXCEPTION:{type(exc).__name__}:{exc}"
-                break
-            state["completed"].append(q)
-            state["continuation_used"] = _continuation_used(units_dir)
-            state["reserve_used"] = _reserve_used(units_dir)
-            state["results"][q] = {
-                "blind_id": blind,
-                "session_count": result.get("session_count"),
-                "continuation_count": result.get("continuation_count"),
-                "tool_calls_total": result.get("tool_calls_total"),
-                "cost_usd": round(_unit_cost(result), 4),
-                "isolation": (result.get("isolation") or {}).get("verdict"),
-            }
-            if result.get("supplier_quota"):
-                state["stopped"] = "SUPPLIER_QUOTA"
-                break
-            if result.get("transient_failure"):
-                state["stopped"] = "SUPPLIER_STALL"
-                break
-            fsutil.atomic_write_text(
-                units_dir / "campaign_state.json",
-                json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-                mode=0o600)
     finally:
         hb_stop.set()
         try:

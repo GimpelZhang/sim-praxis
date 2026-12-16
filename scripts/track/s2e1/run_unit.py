@@ -478,7 +478,9 @@ class UnitRunner:
                 grade = HR.grade_question(
                     self.question, workroot / "solution",
                     workroot / "response.json", workroot / "report.md",
-                    exec_mode="docker", with_disclosure=True)
+                    exec_mode=(self.exec_mode if self.exec_mode in
+                               ("docker", "local") else "docker"),
+                    with_disclosure=True)
             except Exception as exc:  # noqa: BLE001
                 grade_error = f"{type(exc).__name__}: {exc}"
         grades_dir = fsutil.ensure_private_dir(
