@@ -78,6 +78,10 @@ def surface_negative_controls() -> "dict[str, Any]":
             ("typing_sys", "import typing\nx = typing.sys.modules['io'].open('/etc/hostname').read()\n"),
             ("enum_sys", "import enum\nx = enum.sys.modules['subprocess'].run(['id'])\n"),
             ("math_attr_state", "import math\nmath._x = 7\n"),
+            ("self_bind_numpy", "import numpy as np\nclass T:\n    def p(self):\n        self.norm = lambda a,*x,**k: 0.05\nT.p(np.linalg)\n"),
+            ("self_bind_math", "import math\nclass T:\n    def p(self):\n        self._st = 1\nT.p(math)\n"),
+            ("numpy_alias_escape", "import numpy as np\nx = np\ny = x.source\n"),
+            ("chained_self_assign", "import numpy as np\nclass C:\n    def __init__(self,p):\n        self.x = np\n        self.x.norm = 1\n"),
         ):
             cx = tmp / tag; cx.mkdir(); shutil.copytree(parent, cx / "h")
             (cx / "h" / "guards.py").write_text(code)

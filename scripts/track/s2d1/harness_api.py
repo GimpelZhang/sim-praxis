@@ -129,6 +129,12 @@ class Observation:
 # AST 白名单
 # ---------------------------------------------------------------------------
 
+_FORBIDDEN_DEFS = frozenset({
+    "__getattr__", "__getattribute__", "__setattr__", "__delattr__",
+    "__reduce__", "__reduce_ex__", "__class_getitem__",
+})
+
+
 def _check_ast(src: str, filename: str) -> "list[str]":
     problems: "list[str]" = []
     try:
@@ -136,9 +142,12 @@ def _check_ast(src: str, filename: str) -> "list[str]":
     except SyntaxError as exc:
         return [f"{filename}: SYNTAX_ERROR: {exc}"]
     numpy_aliases: "set[str]" = set()
+    parent: "dict[ast.AST, ast.AST]" = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
 
     def _chain(node: ast.AST) -> "tuple[str | None, list[str]]":
-        """返回 (根 Name, 从根向外的属性链)。"""
         attrs: "list[str]" = []
         cur = node
         while isinstance(cur, ast.Attribute):
@@ -147,26 +156,69 @@ def _check_ast(src: str, filename: str) -> "list[str]":
         attrs.reverse()
         return (cur.id if isinstance(cur, ast.Name) else None), attrs
 
-    def _check_target(node: ast.AST) -> None:
+    def _enclosing_init(node: ast.AST) -> "bool":
+        """Target 是否位于某 ClassDef 内名为 __init__ 的方法体中（最近的函数）。"""
+        cur = parent.get(node)
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                if isinstance(cur, ast.Lambda) or cur.name != "__init__":
+                    return False
+                p = parent.get(cur)
+                return isinstance(p, ast.ClassDef)
+            cur = parent.get(cur)
+        return False
+
+    def _check_target(node: ast.AST, kind: str) -> None:
         if isinstance(node, ast.Attribute):
             root, attrs = _chain(node)
             last = attrs[-1] if attrs else ""
             if root in numpy_aliases:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"numpy attribute assignment forbidden ({last})")
-            elif root != "self":
-                # 只允许 self.<attr> 链或局部变量；禁止改模块/obs/外部对象属性
+                return
+            # 仅允许 ClassDef.__init__ 里的单层 self.<public|_attr> 赋值；
+            # 禁止 self.a.b 链式、ob/dist 外部对象、模块属性、非 __init__ 方法赋值
+            if not (_enclosing_init(node) and isinstance(node.value, ast.Name)
+                    and node.value.id == "self" and len(attrs) == 1):
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
-                                f"attribute assignment only allowed on self ({last})")
+                                f"attribute {kind} only allowed as self.<attr> in __init__ ({last})")
             if last.startswith("__") or last in FORBIDDEN_ATTRS:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"forbidden assignment target {last}")
-            _check_target(node.value)
+            _check_target(node.value, kind)
         elif isinstance(node, (ast.Tuple, ast.List)):
             for elt in node.elts:
-                _check_target(elt)
+                _check_target(elt, kind)
         elif isinstance(node, ast.Starred):
-            _check_target(node.value)
+            _check_target(node.value, kind)
+
+    # 先收集 numpy 别名（含简单重绑定 x = np / x = np.linalg）至不动点
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                if name == "numpy" or name.startswith("numpy."):
+                    numpy_aliases.add(alias.asname or name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "numpy":
+            for alias in node.names:
+                if alias.name in ("linalg",):
+                    numpy_aliases.add(alias.asname or alias.name)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name):
+                tgt = node.targets[0].id
+                val = node.value
+                if isinstance(val, ast.Name) and val.id in numpy_aliases:
+                    if tgt not in numpy_aliases:
+                        numpy_aliases.add(tgt); changed = True
+                elif isinstance(val, ast.Attribute):
+                    r, _ch = _chain(val)
+                    if r in numpy_aliases:
+                        if tgt not in numpy_aliases:
+                            numpy_aliases.add(tgt); changed = True
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -175,8 +227,6 @@ def _check_ast(src: str, filename: str) -> "list[str]":
                 if name not in ALLOWED_IMPORTS_EXACT:
                     problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                     f"forbidden import {name}")
-                if name == "numpy" or name.startswith("numpy."):
-                    numpy_aliases.add(alias.asname or name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 if node.level > 1:
@@ -204,6 +254,10 @@ def _check_ast(src: str, filename: str) -> "list[str]":
                     if mod == "numpy.linalg" and alias.name not in ALLOWED_NUMPY_ATTRS:
                         problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                         f"numpy.linalg symbol not whitelisted {alias.name}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in _FORBIDDEN_DEFS:
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"forbidden method def {node.name}")
         elif isinstance(node, ast.Name):
             if node.id in FORBIDDEN_NAMES or node.id.startswith("__"):
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
@@ -231,7 +285,10 @@ def _check_ast(src: str, filename: str) -> "list[str]":
         elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for t in targets:
-                _check_target(t)
+                _check_target(t, "assignment")
+        elif isinstance(node, ast.Delete):
+            for t in node.targets:
+                _check_target(t, "deletion")
     return problems
 
 

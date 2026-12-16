@@ -30,22 +30,20 @@ from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path(S.PLAN_PATH)
-VERSION = "rev3"
+VERSION = "rev4"
 REVISION_REASON = (
-    "rev3（rev2 双通道复审 REJECT 修复，仍在首个付费单元前）："
-    "① HIGH-1 残余（AST 沙箱）彻底封闭：允许模块收窄为 numpy / numpy.linalg / math /"
-    "__future__ + 包内相对导入（移除 dataclasses/typing/enum/json 等暴露 sys 的模块）；"
-    "numpy 属性改为纯数值白名单（含 linalg）；全局危险属性黑名单新增 fromregex、"
-    "ctypes、lib/testing/random/sys/os/io/builtins/subprocess/importlib 等全部模块名；"
-    "非 self 的私有属性（_开头）全禁、属性赋值仅允许 self.<attr>（禁 np.x=/math._x=/"
-    "obs.x= 等跨回合/外部状态写）；from numpy import 符号须在白名单；"
-    "② MEDIUM：make_verdict 对 FINAL eval 同 BASE 改 allow_harness_error=False（候选"
-    "harness_error 判 INSTRUMENT_DEFECT 而非静默算负）；dev 可见摘要 scene 字段同脱敏"
-    "（去 split/seed_root/scene_seed/attempt）；"
-    "③ LOW：scan_harness_tree/validate_diff 忽略 __pycache__（防评审/测试导入产生假红）；"
-    "precheck lock_path 变量次序修复（rev2 初次全量 precheck 崩溃点）；"
-    "新自检含 ndarray.ctypes/fromregex/dataclasses.sys/typing.sys/enum.sys/math._x 负控；"
-    "GPU 双试 2 单元自检与新 precheck（含资产段）在冻结前刷新。"
+    "rev4（rev3 复审收口，首个付费单元前）："
+    "① 通道 B HIGH（self 实参绑定的模块变异逃逸 + math._s2d1_state 跨回合持久）："
+    "AST 改为上下文敏感——属性赋值/deletion 仅允许 ClassDef.__init__ 内的单层 "
+    "self.<attr>（禁止 act/其它方法/模块级函数赋值、禁止 self.a.b 链式、禁止 del "
+    "属性、禁止 numpy 别名属性赋值）；禁止定义 __getattr__/__setattr__/"
+    "__getattribute__/__delattr__/__reduce__ 等魔术方法；"
+    "② 通道 A 残余 MEDIUM（x=np 局部别名绕过 numpy 白名单）：别名传播至不动点，"
+    "x=np / x=np.linalg 的后续属性同样受纯数值白名单约束；全局黑名单增 "
+    "source/info/lookfor/safe_eval/test/show_config/show_runtime/disp/pkgload/meson/bench；"
+    "③ 接口文档同步（spec/proposer INTERFACE 写清状态用容器原地修改）；"
+    "selftests 新增 self_bind_numpy/self_bind_math/numpy_alias_escape/chained_self_assign "
+    "负控并刷新；tests 15 passed。"
 )
 
 RULES: "dict[str, Any]" = {

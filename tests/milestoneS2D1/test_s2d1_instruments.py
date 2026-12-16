@@ -248,6 +248,11 @@ def test_ast_blocks_numpy_bypasses(tmp_path):
         "import enum\nx = enum.sys.modules['subprocess'].run(['id'])\n",
         "import math\nmath._x = 7\n",
         "import numpy as np\nx = np.array([1]).ctypes\n",
+        "import numpy as np\nclass T:\n    def p(self):\n        self.norm = lambda a,*x,**k: 0.05\nT.p(np.linalg)\n",
+        "import math\nclass T:\n    def p(self):\n        self._st = 1\nT.p(math)\n",
+        "import numpy as np\nclass C:\n    def act(self,o,q):\n        self.c = 1\n        return q()\n",
+        "import numpy as np\nx = np\ny = x.source\n",
+        "import numpy as np\ndel np.linalg.norm\n",
     ]
     for code in bad_cases:
         assert HA._check_ast(code, "x.py"), code

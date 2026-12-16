@@ -165,8 +165,11 @@ HARNESS_INTERFACE_NOTE = (
     "其余四模块（guards/recovery/pose_feedback/sparse_memory）供 stage_router 相对导入使用；"
     "每回合重载模块并新建 Controller（m_t 回合末天然清空）。禁止 I/O/网络/随机/动态执行："
     "AST 白名单仅允许 import numpy / numpy.linalg / math / __future__ 与包内相对导入；"
-    "numpy 属性仅限纯数值白名单；禁止一切双下划线属性、非 self 的私有属性（_开头）、"
-    "numpy 别名与非 self 对象属性赋值、str.format；模块名/ctypes/sys/os/io 等属性全禁。")
+    "numpy 属性仅限纯数值白名单（含局部别名 x=np 传播）；禁止一切双下划线属性、"
+    "非 self 的私有属性（_开头）、str.format；**属性赋值仅允许在 ClassDef.__init__ 内的"
+    "单层 self.<public>**（不得 self.a.b 链式、不得在其它方法/模块级函数赋值、不得 del 属性）；"
+    "方法内状态请用初始化好的容器（dict/list）原地下标或方法修改；"
+    "模块名/ctypes/sys/os/io/source/info 等属性全禁。")
 
 # ---------------------------------------------------------------------------
 # 统计门（E1 口径 B，design 2026-12-16 冻结）

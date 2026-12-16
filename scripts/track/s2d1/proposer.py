@@ -262,8 +262,11 @@ def _write_docs(work: Path, round_id: str, parent_info: dict) -> None:
 或在 `stage_router.py` 内 `from . import guards`）。
 禁止改动/新增其它路径；禁止符号链接；禁止 import 白名单外模块（只允许
 numpy / numpy.linalg / math / __future__ 与包内相对导入）；numpy 仅限纯数值白名单属性；
-禁止 open/eval/exec/getattr、双下划线属性、非 self 的 _ 开头私有属性、对非 self 对象的
-属性赋值、str.format、任何 I/O/RNG/网络/动态执行（AST 扫描 fail-closed）。
+禁止 open/eval/exec/getattr、双下划线属性、非 self 的 _ 开头私有属性、str.format、
+任何 I/O/RNG/网络/动态执行（AST 扫描 fail-closed）。**属性赋值仅允许在
+ClassDef.__init__ 内的单层 self.<public>**（不得 self.a.b 链式、不得在 act/其它方法或
+模块级函数里做 self.x = ...、不得 del 属性）；状态请用 __init__ 里建好的 dict/list
+原地下标或 append/update 修改（例：self.state["phase"] += 1）。
 """
     evo = f"""# EvolutionSpec（冻结）
 
