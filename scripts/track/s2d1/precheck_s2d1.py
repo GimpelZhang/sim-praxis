@@ -109,6 +109,7 @@ def precheck(*, with_gpu: bool = False, require_lock: bool = False,
         pre["h0_runtime_smoke"] = {"ok": False, "error": str(exc)}
         problems.append(f"H0 runtime smoke: {exc}")
     # 资产清单
+    lock_path = rsi_s2d1_prereg_dir() / "S2D1-PREREG-LOCK.json"
     if not skip_assets:
         am = AS.verify_assets_manifest()
         pre["assets"] = am
@@ -125,7 +126,6 @@ def precheck(*, with_gpu: bool = False, require_lock: bool = False,
         if require_lock and not lock_am:
             problems.append("assets manifest not bound in LOCK")
     # LOCK
-    lock_path = rsi_s2d1_prereg_dir() / "S2D1-PREREG-LOCK.json"
     if require_lock:
         if skip_assets:
             problems.append("REQUIRE_LOCK_WITH_ASSETS: --skip-assets not allowed with --require-lock")

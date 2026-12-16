@@ -261,8 +261,9 @@ def _write_docs(work: Path, round_id: str, parent_info: dict) -> None:
 {S.MUTABLE_FILES} 以及可选新建 `extra/*.py`（相对导入 `from .extra import ...`
 或在 `stage_router.py` 内 `from . import guards`）。
 禁止改动/新增其它路径；禁止符号链接；禁止 import 白名单外模块（只允许
-numpy/math/typing/dataclasses/collections/itertools/functools/enum/json/statistics
-与包内相对导入）；禁止 open/eval/exec/getattr/属性双下划线等（AST 扫描 fail-closed）。
+numpy / numpy.linalg / math / __future__ 与包内相对导入）；numpy 仅限纯数值白名单属性；
+禁止 open/eval/exec/getattr、双下划线属性、非 self 的 _ 开头私有属性、对非 self 对象的
+属性赋值、str.format、任何 I/O/RNG/网络/动态执行（AST 扫描 fail-closed）。
 """
     evo = f"""# EvolutionSpec（冻结）
 

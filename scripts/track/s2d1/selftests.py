@@ -72,6 +72,12 @@ def surface_negative_controls() -> "dict[str, Any]":
             ("numpy_lib_os", "import numpy as np\nmp = np.lib.npyio.os.system('id')\n"),
             ("numpy_state_assign", "import numpy as np\nnp._state = 1\n"),
             ("format_dunder", "x = '{0.__class__'.format(1)\n"),
+            ("ndarray_ctypes", "import numpy as np\nclass C:\n    def act(self, obs, q):\n        return obs.eef_pos.ctypes._ctypes.CDLL('libc.so.6')\n"),
+            ("numpy_fromregex", "import numpy as np\nx = np.fromregex('/etc/hostname', r'.*', dtype='S1')\n"),
+            ("dataclasses_sys", "import dataclasses\nx = dataclasses.sys.modules['builtins'].eval('2+3')\n"),
+            ("typing_sys", "import typing\nx = typing.sys.modules['io'].open('/etc/hostname').read()\n"),
+            ("enum_sys", "import enum\nx = enum.sys.modules['subprocess'].run(['id'])\n"),
+            ("math_attr_state", "import math\nmath._x = 7\n"),
         ):
             cx = tmp / tag; cx.mkdir(); shutil.copytree(parent, cx / "h")
             (cx / "h" / "guards.py").write_text(code)

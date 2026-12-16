@@ -240,6 +240,14 @@ def test_ast_blocks_numpy_bypasses(tmp_path):
         "from numpy import fromfile\n",
         "import numpy as np\nnp._state = 1\n",
         "x = '{0.__class__}'.format(1)\n",
+        "import numpy as np\nclass C:\n    def act(self, obs, q):\n        return obs.eef_pos.ctypes._ctypes.CDLL('libc.so.6')\n",
+        "import numpy as np\nx = np.fromregex('/etc/hostname', r'.*', dtype='S1')\n",
+        "from numpy import fromregex\n",
+        "import dataclasses\nx = dataclasses.sys.modules['builtins'].eval('2+3')\n",
+        "import typing\nx = typing.sys.modules['io'].open('/etc/hostname').read()\n",
+        "import enum\nx = enum.sys.modules['subprocess'].run(['id'])\n",
+        "import math\nmath._x = 7\n",
+        "import numpy as np\nx = np.array([1]).ctypes\n",
     ]
     for code in bad_cases:
         assert HA._check_ast(code, "x.py"), code

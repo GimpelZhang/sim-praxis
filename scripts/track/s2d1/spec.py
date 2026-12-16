@@ -163,9 +163,10 @@ HARNESS_INTERFACE_NOTE = (
     "query(obs=None) 执行一次真实 VLA 前向并返回已适配 env action(7,)；每回合最多 300 次、"
     "单步最多 2 次；返回动作每维将裁剪到 [-1,1]，非有限即候选失败。"
     "其余四模块（guards/recovery/pose_feedback/sparse_memory）供 stage_router 相对导入使用；"
-    "每回合重载模块并新建 Controller（m_t 回合末天然清空）。禁止 I/O/网络/随机/动态执行"
-    "（AST 白名单，仅允许 numpy/math/typing/dataclasses/collections/itertools/functools/"
-    "enum/json/statistics 与包内相对导入）。")
+    "每回合重载模块并新建 Controller（m_t 回合末天然清空）。禁止 I/O/网络/随机/动态执行："
+    "AST 白名单仅允许 import numpy / numpy.linalg / math / __future__ 与包内相对导入；"
+    "numpy 属性仅限纯数值白名单；禁止一切双下划线属性、非 self 的私有属性（_开头）、"
+    "numpy 别名与非 self 对象属性赋值、str.format；模块名/ctypes/sys/os/io 等属性全禁。")
 
 # ---------------------------------------------------------------------------
 # 统计门（E1 口径 B，design 2026-12-16 冻结）

@@ -332,7 +332,7 @@ def make_verdict(*, baseline_val_eval: Path, final_val_eval: Path,
     instrument_problems += [f"BASE:{x}" for x in validate_eval_doc(
         base, split="validation", manifest_sha=msha, allow_harness_error=False)]
     instrument_problems += [f"FINAL:{x}" for x in validate_eval_doc(
-        final, split="validation", manifest_sha=msha)]
+        final, split="validation", manifest_sha=msha, allow_harness_error=False)]
     cls = validate_classification(Path(classified_path), base)
     if not cls["ok"]:
         instrument_problems += [f"CLASSIFY:{x}" for x in cls["problems"]]

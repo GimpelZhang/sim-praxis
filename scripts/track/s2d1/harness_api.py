@@ -30,8 +30,7 @@ import numpy as np
 from scripts.track.s2d1 import spec as S
 
 ALLOWED_IMPORTS_EXACT = frozenset({
-    "numpy", "numpy.linalg", "math", "typing", "dataclasses", "collections",
-    "itertools", "functools", "enum", "json", "statistics", "__future__",
+    "numpy", "numpy.linalg", "math", "__future__",
 })
 FORBIDDEN_NAMES = frozenset({
     "open", "eval", "exec", "compile", "__import__", "getattr", "setattr",
@@ -39,17 +38,70 @@ FORBIDDEN_NAMES = frozenset({
     "type", "object", "SystemExit", "KeyboardInterrupt", "exit", "quit",
     "help", "license", "credits", "copyright", "format", "dir",
 })
-#: numpy / 通用 I/O、网络、随机、动态加载属性黑名单（评审 HIGH-1 修复）：
-#: 允许 import numpy 只代表纯数值计算；任何文件 I/O / RNG / 内部 os / ctypes 均拒。
+#: 全局危险属性黑名单（含 numpy I/O/随机/内部模块、模块名本身、动态加载）。
 FORBIDDEN_ATTRS = frozenset({
-    "fromfile", "tofile", "load", "save", "savez", "savez_compressed",
-    "loadtxt", "savetxt", "genfromtxt", "memmap", "ctypeslib", "random",
-    "testing", "lib", "f2py", "distutils", "core", "compat", "matlib",
-    "npyio", "format_parser", "DataSource", "recfromcsv", "recfromtxt",
-    "dump", "dumps", "system", "popen", "spawn", "spawnl", "spawnv",
-    "execv", "execl", "fork", "environ", "getenv", "putenv", "socket",
-    "connect", "urlopen", "subprocess", "builtins", "__builtins__",
-    "format",
+    # numpy I/O / RNG / 内部命名空间 / ctypes
+    "fromfile", "tofile", "fromregex", "load", "loads", "save", "savez",
+    "savez_compressed", "loadtxt", "savetxt", "genfromtxt", "memmap",
+    "ctypeslib", "random", "testing", "lib", "f2py", "distutils", "core",
+    "compat", "matlib", "npyio", "format_parser", "DataSource", "recfromcsv",
+    "recfromtxt", "dump", "dumps", "ctypes", "ctypeslib", "lib", "testing",
+    # 模块名属性逃逸（sibling_alias.np.fromfile 等）
+    "np", "numpy", "sys", "os", "io", "builtins", "__builtins__", "subprocess",
+    "importlib", "pathlib", "shutil", "socket", "urllib", "requests", "inspect",
+    "pickle", "marshal", "shelve", "tempfile", "glob", "threading", "signal",
+    "warnings", "types", "operator", "functools", "itertools", "collections",
+    "dataclasses", "typing", "enum", "json", "statistics", "path",
+    # 进程/环境/网络
+    "system", "popen", "spawn", "spawnl", "spawnv", "execv", "execl", "fork",
+    "environ", "getenv", "putenv", "connect", "urlopen", "modules", "format",
+    "math",
+})
+#: 直接 numpy 别名属性白名单（纯数值 API；未列入即拒）。
+ALLOWED_NUMPY_ATTRS = frozenset({
+    "array", "asarray", "asanyarray", "ascontiguousarray", "asfortranarray",
+    "zeros", "ones", "full", "empty", "zeros_like", "ones_like", "full_like",
+    "empty_like", "eye", "identity", "arange", "linspace", "logspace",
+    "geomspace", "meshgrid", "mgrid", "ogrid", "indices", "fromiter",
+    "frombuffer", "copy", "reshape", "transpose", "ravel", "concatenate",
+    "stack", "vstack", "hstack", "dstack", "column_stack", "row_stack", "split",
+    "array_split", "hsplit", "vsplit", "tile", "repeat", "pad", "roll", "flip",
+    "fliplr", "flipud", "rot90", "moveaxis", "swapaxes", "squeeze",
+    "expand_dims", "atleast_1d", "atleast_2d", "atleast_3d", "broadcast_to",
+    "broadcast_arrays", "broadcast_shapes", "abs", "absolute", "fabs", "sign",
+    "sqrt", "cbrt", "square", "power", "exp", "expm1", "exp2", "log", "log2",
+    "log10", "log1p", "logaddexp", "sin", "cos", "tan", "arcsin", "arccos",
+    "arctan", "arctan2", "hypot", "sinh", "cosh", "tanh", "arcsinh", "arccosh",
+    "arctanh", "deg2rad", "rad2deg", "degrees", "radians", "minimum", "maximum",
+    "clip", "round", "around", "floor", "ceil", "trunc", "rint", "nan_to_num",
+    "real", "imag", "conj", "angle", "isnan", "isinf", "isfinite", "isclose",
+    "allclose", "logical_and", "logical_or", "logical_not", "logical_xor",
+    "where", "select", "nonzero", "flatnonzero", "argwhere", "argmin", "argmax",
+    "argsort", "sort", "searchsorted", "lexsort", "sum", "nansum", "mean",
+    "nanmean", "median", "nanmedian", "std", "nanstd", "var", "nanvar", "ptp",
+    "percentile", "nanpercentile", "quantile", "nanquantile", "cumsum",
+    "nancumsum", "cumprod", "prod", "diff", "ediff1d", "gradient", "trapz",
+    "trapezoid", "histogram", "histogram2d", "bincount", "unique",
+    "intersect1d", "union1d", "setdiff1d", "isin", "in1d", "all", "any",
+    "count_nonzero", "einsum", "tensordot", "dot", "vdot", "inner", "outer",
+    "matmul", "cross", "kron", "trace", "diag", "diagflat", "tri", "tril",
+    "triu", "det", "slogdet", "inv", "pinv", "solve", "tensorsolve", "lstsq",
+    "svd", "eigh", "eigvalsh", "eig", "eigvals", "cholesky", "qr", "matrix_rank",
+    "cond", "linalg", "norm", "multi_dot", "eigvals", "linalg",
+    "float16", "float32", "float64", "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64", "bool_", "float_", "int_", "number",
+    "integer", "floating", "complex64", "complex128", "single", "double",
+    "half", "intc", "uintc", "intp", "uintp", "int0", "uint0", "byte", "ubyte",
+    "short", "ushort", "longlong", "ulonglong", "pi", "e", "inf", "nan",
+    "euler_gamma", "newaxis", "dtype", "shape", "ndim", "size", "take",
+    "choose", "compress", "extract", "put", "putmask", "copyto", "polyfit",
+    "polyval", "poly1d", "roots", "append", "delete", "insert", "resize",
+    "trim_zeros", "ndenumerate", "ndindex", "nditer", "vectorize",
+    "apply_along_axis", "apply_over_axes", "isreal", "iscomplex",
+    "iscomplexobj", "isrealobj", "alen", "rank", "result_type", "promote_types",
+    "can_cast", "min_scalar_type", "issubdtype", "block", "bmat", "asmatrix",
+    "real_if_close", "sort_complex", "choose", "datetime64", "timedelta64",
+    "str_", "bytes_", "string_", "finfo", "iinfo",
 })
 ACT_TIMEOUT_S = 10.0  # 单控制步 harness.act 墙钟帽（含 query 的 VLA 前向）
 
@@ -85,20 +137,30 @@ def _check_ast(src: str, filename: str) -> "list[str]":
         return [f"{filename}: SYNTAX_ERROR: {exc}"]
     numpy_aliases: "set[str]" = set()
 
-    def _root_name(node: ast.AST) -> "str | None":
+    def _chain(node: ast.AST) -> "tuple[str | None, list[str]]":
+        """返回 (根 Name, 从根向外的属性链)。"""
+        attrs: "list[str]" = []
         cur = node
         while isinstance(cur, ast.Attribute):
+            attrs.append(cur.attr)
             cur = cur.value
-        if isinstance(cur, ast.Name):
-            return cur.id
-        return None
+        attrs.reverse()
+        return (cur.id if isinstance(cur, ast.Name) else None), attrs
 
     def _check_target(node: ast.AST) -> None:
         if isinstance(node, ast.Attribute):
-            root = _root_name(node)
+            root, attrs = _chain(node)
+            last = attrs[-1] if attrs else ""
             if root in numpy_aliases:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
-                                f"numpy attribute assignment forbidden ({node.attr})")
+                                f"numpy attribute assignment forbidden ({last})")
+            elif root != "self":
+                # 只允许 self.<attr> 链或局部变量；禁止改模块/obs/外部对象属性
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"attribute assignment only allowed on self ({last})")
+            if last.startswith("__") or last in FORBIDDEN_ATTRS:
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"forbidden assignment target {last}")
             _check_target(node.value)
         elif isinstance(node, (ast.Tuple, ast.List)):
             for elt in node.elts:
@@ -114,15 +176,17 @@ def _check_ast(src: str, filename: str) -> "list[str]":
                     problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                     f"forbidden import {name}")
                 if name == "numpy" or name.startswith("numpy."):
-                    if alias.asname:
-                        numpy_aliases.add(alias.asname)
-                    else:
-                        numpy_aliases.add(name.split(".")[0])
+                    numpy_aliases.add(alias.asname or name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 if node.level > 1:
                     problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                     "relative import beyond package")
+                for alias in node.names:
+                    if alias.name in FORBIDDEN_ATTRS or alias.name.startswith("__") \
+                            or alias.name in FORBIDDEN_NAMES or alias.name == "*":
+                        problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                        f"forbidden relative import name {alias.name}")
             else:
                 mod = node.module or ""
                 if mod not in ALLOWED_IMPORTS_EXACT:
@@ -130,22 +194,35 @@ def _check_ast(src: str, filename: str) -> "list[str]":
                                     f"forbidden import from {node.module}")
                 for alias in node.names:
                     if (alias.name in FORBIDDEN_NAMES or alias.name in FORBIDDEN_ATTRS
-                            or alias.name == "*"):
+                            or alias.name.startswith("__") or alias.name == "*"):
                         problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                         f"forbidden imported name {alias.name}")
+                    if mod == "numpy" and alias.name not in ALLOWED_NUMPY_ATTRS \
+                            and alias.name != "linalg":
+                        problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                        f"numpy symbol not whitelisted {alias.name}")
+                    if mod == "numpy.linalg" and alias.name not in ALLOWED_NUMPY_ATTRS:
+                        problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                        f"numpy.linalg symbol not whitelisted {alias.name}")
         elif isinstance(node, ast.Name):
             if node.id in FORBIDDEN_NAMES or node.id.startswith("__"):
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"forbidden name {node.id}")
         elif isinstance(node, ast.Attribute):
             attr = node.attr
+            root, chain = _chain(node)
             if attr.startswith("__") or attr in FORBIDDEN_ATTRS:
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
                                 f"forbidden attribute {attr}")
-            root = _root_name(node)
-            if root in numpy_aliases and (attr.startswith("_") or attr in FORBIDDEN_ATTRS):
+            elif attr.startswith("_") and root != "self":
                 problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
-                                f"forbidden numpy attribute {attr}")
+                                f"private attribute only allowed on self ({attr})")
+            if root in numpy_aliases:
+                for a in chain:
+                    if a not in ALLOWED_NUMPY_ATTRS:
+                        problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                        f"numpy attribute not whitelisted: {a}")
+                        break
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in FORBIDDEN_NAMES:
@@ -203,6 +280,8 @@ def scan_harness_tree(harness_dir: "str | Path") -> "dict[str, Any]":
     # 其它任何文件都不允许
     allowed_paths = set(files.values()) | set(extra_files.values())
     for p in root.rglob("*"):
+        if "__pycache__" in p.parts:
+            continue
         if p.is_dir():
             if p == root or p == extra_dir:
                 continue
@@ -266,6 +345,8 @@ def _tree_files(root: Path) -> "dict[str, Path]":
     if not Path(root).is_dir():
         return out
     for p in sorted(Path(root).rglob("*")):
+        if "__pycache__" in p.parts:
+            continue
         if p.is_file() or p.is_symlink():
             out[str(p.relative_to(root))] = p
     return out

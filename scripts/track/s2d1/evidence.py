@@ -42,6 +42,9 @@ def _sanitize_summary_doc(doc: dict) -> dict:
     out = dict(doc)
     for k in _SUMMARY_DROP_KEYS:
         out.pop(k, None)
+    sc = out.get("scene")
+    if isinstance(sc, dict):
+        out["scene"] = {k: v for k, v in sc.items() if k not in _SCENE_DROP_KEYS}
     return out
 
 
