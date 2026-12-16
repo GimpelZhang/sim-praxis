@@ -84,7 +84,7 @@ def _containers() -> "list[str]":
 def check(*, prereg_path: Path, lock_path: Path, units_dir: Path,
           review_dir: Path, closeout_dir: Path,
           instruments_root: "Path | None" = None,
-          exec_mode: str = "docker") -> "dict[str, Any]":
+          exec_mode: str = "docker", presign: bool = False) -> "dict[str, Any]":
     problems: "list[str]" = []
     gaps: "list[str]" = []
     checks: "dict[str, Any]" = {}
@@ -384,7 +384,8 @@ def check(*, prereg_path: Path, lock_path: Path, units_dir: Path,
     if claims_missing:
         problems.append(f"AC-13 claims audit missing: {claims_missing}")
 
-    # AC-15 三签绑终树 + 冷跑零新增红
+    # AC-15 三签绑终树 + 冷跑零新增红（日志重算，不信自报）
+    from scripts.track.s2e1 import compare_cold_run as CCR
     head = _git("rev-parse", "HEAD")
     final_signs_path = closeout_dir / "signs.json"
     final_signs = _read(final_signs_path) if final_signs_path.is_file() else {}
@@ -394,21 +395,45 @@ def check(*, prereg_path: Path, lock_path: Path, units_dir: Path,
                   and str(s.get("verdict", "")).startswith("APPROVE")]
     roles = {s.get("role") for s in final_rows}
     verdict_bound = all(s.get("verdict_sha256") == verdict_sha for s in final_rows)
+    presign_path = closeout_dir / "closure_check_presign.json"
+    presign_sha = _sha(presign_path)
+    presign_doc = _read(presign_path) if presign_path.is_file() else {}
+    closure_bound = bool(presign_sha) and all(
+        s.get("closure_sha256") == presign_sha for s in final_rows)
     cold_log = closeout_dir / "cold_run.log"
+    base_log = closeout_dir / "cold_run_baseline.log"
     compare_path = closeout_dir / "cold_run_compare.json"
     cold_compare = _read(compare_path) if compare_path.is_file() else {}
     cold_ok = bool(cold_compare.get("zero_new_red"))
+    recomputed_new = None
+    if cold_log.is_file() and base_log.is_file():
+        try:
+            cur = CCR.parse(cold_log)
+            base = CCR.parse(base_log)
+            recomputed_new = sorted(set(cur["failed"]) - set(base["failed"]))
+            cold_ok = cold_ok and not recomputed_new
+        except Exception as exc:  # noqa: BLE001
+            cold_ok = False
+            recomputed_new = f"error:{type(exc).__name__}"
+    else:
+        cold_ok = False
     checks["AC-15"] = {"head": head, "final_roles": sorted(str(r) for r in roles),
                        "n_final_signs": len(final_rows),
                        "verdict_sha_bound": verdict_bound,
+                       "closure_sha_bound": closure_bound,
+                       "presign_report_ok": bool(presign_doc.get("problems") == []),
                        "cold_log": cold_log.is_file(),
                        "cold_zero_new_red": cold_ok,
+                       "cold_recomputed_new_failures": recomputed_new,
                        "cold_compare": {k: cold_compare.get(k) for k in
                                         ("zero_new_red", "new_failures")}}
-    if not {"executor", "reviewer", "verifier"} <= roles:
-        problems.append("AC-15 final three-role signs missing/not on HEAD")
-    if not verdict_bound:
-        problems.append("AC-15 final signs not bound to verdict sha")
+    if not presign:
+        if not {"executor", "reviewer", "verifier"} <= roles:
+            problems.append("AC-15 final three-role signs missing/not on HEAD")
+        if not verdict_bound:
+            problems.append("AC-15 final signs not bound to verdict sha")
+        if not closure_bound or not checks["AC-15"]["presign_report_ok"]:
+            problems.append("AC-15 final signs not bound to presign closure report")
     if not cold_log.is_file():
         problems.append("AC-15 cold run log missing")
     if not cold_ok:
@@ -462,6 +487,8 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--closeout-dir", default=str(rsi_s2e1_closeout_dir()))
     ap.add_argument("--instruments-root", default=str(rsi_s2e1_instruments_dir()))
     ap.add_argument("--exec-mode", default="docker", choices=("docker", "local"))
+    ap.add_argument("--presign", action="store_true",
+                    help="签名前预检：跳过三签自校验，产出供三签绑定的预检件")
     ap.add_argument("--report", default=None)
     args = ap.parse_args(argv)
     report = check(prereg_path=Path(args.prereg), lock_path=Path(args.lock),
@@ -469,7 +496,7 @@ def main(argv: "list[str] | None" = None) -> int:
                    review_dir=Path(args.review_dir),
                    closeout_dir=Path(args.closeout_dir),
                    instruments_root=Path(args.instruments_root),
-                   exec_mode=args.exec_mode)
+                   exec_mode=args.exec_mode, presign=args.presign)
     text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.report:
         fsutil.atomic_write_text(Path(args.report), text, mode=0o600)

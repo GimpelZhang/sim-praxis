@@ -11,21 +11,23 @@ import re
 from pathlib import Path
 
 _FAILED_RE = re.compile(r"^FAILED\s+(\S+)", re.M)
-_COUNT_RE = re.compile(
-    r"(\d+)\s+passed(?:,\s*(\d+)\s+failed)?(?:,\s*(\d+)\s+skipped)?"
-    r"(?:,\s*(\d+)\s+deselected)?")
+_COUNTS = ("passed", "failed", "skipped", "deselected", "errors")
 
 
 def parse(path: Path) -> "dict[str, object]":
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     failed = sorted(set(_FAILED_RE.findall(text)))
-    counts = {}
-    m = _COUNT_RE.search(text)
-    if m:
-        counts = {"passed": int(m.group(1) or 0),
-                  "failed": int(m.group(2) or 0),
-                  "skipped": int(m.group(3) or 0),
-                  "deselected": int(m.group(4) or 0)}
+    counts: "dict[str, int]" = {}
+    summary = None
+    for line in reversed(text.splitlines()):
+        if "passed" in line or "failed" in line:
+            summary = line
+            break
+    if summary:
+        for name in _COUNTS:
+            m = re.search(rf"(\d+)\s+{name}", summary)
+            if m:
+                counts[name] = int(m.group(1))
     return {"path": str(path), "failed": failed, "counts": counts}
 
 

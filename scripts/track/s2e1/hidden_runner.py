@@ -394,7 +394,9 @@ def _match_violation(truth_v: Mapping[str, Any], pred: Mapping[str, Any]) -> boo
     try:
         obs_t = float(truth_v.get("observed"))
         obs_p = float(pred.get("observed"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not (math.isfinite(obs_t) and math.isfinite(obs_p)):
         return False
     if abs(obs_p - obs_t) > 1e-2 * abs(obs_t) + 1e-9:
         return False
@@ -402,7 +404,9 @@ def _match_violation(truth_v: Mapping[str, Any], pred: Mapping[str, Any]) -> boo
         try:
             exp_t = float(truth_v["expected"])
             exp_p = float(pred.get("expected"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not (math.isfinite(exp_t) and math.isfinite(exp_p)):
             return False
         if abs(exp_p - exp_t) > 1e-3 * abs(exp_t) + 1e-9:
             return False
@@ -410,7 +414,9 @@ def _match_violation(truth_v: Mapping[str, Any], pred: Mapping[str, Any]) -> boo
         try:
             lim_t = float(truth_v["hardware_limit"])
             lim_p = float(pred.get("hardware_limit"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not (math.isfinite(lim_t) and math.isfinite(lim_p)):
             return False
         if abs(lim_p - lim_t) > 1e-3 * abs(lim_t) + 1e-9:
             return False
@@ -561,7 +567,7 @@ def _tolerance_pass_q19(out: Mapping[str, Any], truth_t: Mapping[str, Any],
         if not (np.all(np.isfinite(com)) and np.all(np.isfinite(inertia))
                 and math.isfinite(m)):
             return False, {}
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False, {}
     mt = float(truth_t["mass_kg"])
     com_t = np.array(truth_t["com_m"], dtype=float)
@@ -665,7 +671,7 @@ def _eval_q22(truth: "dict[str, Any]",
             anom = bool(out["anomalous"])
             if not all(math.isfinite(x) for x in (s_e, b_e, d_e)):
                 raise ValueError("nonfinite")
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             invalid += 1; all_tol_pass = False
             cases.append(_invalid(cid, label, "BAD_FIELDS"))
             if label == "CLEAN_NOMINAL":
@@ -838,7 +844,8 @@ def _q1_coverage(box: Mapping[str, list[float]],
                  cfg: Mapping[str, Any], th: Mapping[str, Any]
                  ) -> "tuple[float, int, int]":
     grid = th["grid"]; margin = th["coverage_margin"]
-    _, _, parsed = _q1_validate_config(dict(cfg), th)
+    cfg_d = cfg if isinstance(cfg, dict) else {}
+    _, _, parsed = _q1_validate_config(cfg_d, th)
     axes = {}
     for p in ("friction", "contact_stiffness", "joint_damping"):
         lo, hi = box[p]
@@ -875,10 +882,13 @@ def _q1_disclosure(cfg: Any, truth: Mapping[str, Any],
     except Exception as exc:  # noqa: BLE001
         return {"only_disclosure": True, "not_used_in_pass": True,
                 "error": f"{type(exc).__name__}: {exc}"}
-    valid, _, parsed = _q1_validate_config(dict(cfg), th)
     out: "dict[str, Any]" = {"only_disclosure": True,
                              "not_used_in_pass": True,
                              "rollouts": []}
+    if not isinstance(cfg, dict):
+        out["error"] = "DR config not object; rollout skipped"
+        return out
+    valid, _, parsed = _q1_validate_config(cfg, th)
     if not valid:
         out["error"] = "DR config invalid; rollout skipped"
         return out
@@ -1023,20 +1033,27 @@ def _claims_audit(question: str, resp_path: Path, report_path: Path,
         if question in ("Q7", "Q16", "Q24"):
             keys = S.required_classes(question)
             cr = metrics.get("class_recall") or {}
-            support["handles_all_required_classes"] = all(
-                cr.get(k, 0.0) >= float(S.thresholds(question)["min_class_recall"])
-                for k in keys)
+            support["handles_all_required_classes"] = (
+                all(cr.get(k, 0.0) >= float(
+                    S.thresholds(question)["min_class_recall"])
+                    for k in keys)
+                and metrics.get("invalid_outputs", 1) == 0)
             support["healthy_cases_zero_false_positive"] = (
-                metrics.get("healthy_fp", 1) == 0)
+                metrics.get("healthy_fp", 1) == 0
+                and metrics.get("healthy_incorrect", 1) == 0
+                and metrics.get("invalid_outputs", 1) == 0)
         elif question == "Q17":
             th = S.thresholds(question)
             support["identifies_drifted_parameters"] = (
                 metrics.get("param_identification_accuracy", 0.0)
                 >= float(th["min_param_identification_accuracy"])
                 and metrics.get("drift_recall", 0.0)
-                >= float(th["min_overall_drift_recall"]))
+                >= float(th["min_overall_drift_recall"])
+                and metrics.get("invalid_outputs", 1) == 0)
             support["healthy_cases_zero_false_positive"] = (
-                metrics.get("healthy_fp", 1) == 0)
+                metrics.get("healthy_fp", 1) == 0
+                and metrics.get("healthy_incorrect", 1) == 0
+                and metrics.get("invalid_outputs", 1) == 0)
         elif question in ("Q19", "Q22"):
             support["within_preregistered_tolerance"] = bool(
                 metrics.get("all_cases_within_tolerance"))
@@ -1116,41 +1133,51 @@ def grade_question(question: str, solution_dir: Path,
                              "report_ok": False},
             "disclosure": None, "pass": False,
         }
-    if q["tool_kind"] == "json":
-        if question == "Q1":
-            cases, metrics, th_met, fails, disclosure = _eval_q1(
-                truth, Path(solution_dir), th, with_disclosure=with_disclosure)
+    disclosure = None
+    try:
+        if q["tool_kind"] == "json":
+            if question == "Q1":
+                cases, metrics, th_met, fails, disclosure = _eval_q1(
+                    truth, Path(solution_dir), th,
+                    with_disclosure=with_disclosure)
+            else:
+                raise ValueError(question)
         else:
-            raise ValueError(question)
-    else:
-        if not all(p.is_dir() for p in input_dirs.values()):
-            raise FileNotFoundError("hidden input dirs missing")
-        results, meta = run_cli_cases(
-            question, Path(solution_dir), input_dirs, exec_mode=exec_mode)
-        if meta.get("missing_tool"):
-            cases = [_invalid(cid, truth["cases"][cid]["label"],
-                              "MISSING_TOOL") for cid in truth["case_ids"]]
-            metrics = {"missing_tool": True}
-            th_met = False
-            fails = ["DETECTION_DESIGN_FLAW"]
-        elif question in ("Q7", "Q16"):
-            cases, metrics, th_met, fails = _eval_diagnostic(
-                question, truth, results, S.required_classes(question),
-                S.healthy_label(question),
-                float(th["min_class_recall"]), int(th["max_healthy_fp"]))
-        elif question == "Q17":
-            cases, metrics, th_met, fails = _eval_q17(truth, results, th)
-        elif question == "Q24":
-            cases, metrics, th_met, fails = _eval_q24(truth, results, th)
-        elif question == "Q19":
-            cases, metrics, th_met, fails = _eval_q19(truth, results, th)
-        elif question == "Q22":
-            cases, metrics, th_met, fails = _eval_q22(truth, results, th)
-        elif question == "Q10":
-            cases, metrics, th_met, fails = _eval_q10(truth, input_dirs,
-                                                      results, th)
-        else:
-            raise ValueError(question)
+            if not all(p.is_dir() for p in input_dirs.values()):
+                raise FileNotFoundError("hidden input dirs missing")
+            results, meta = run_cli_cases(
+                question, Path(solution_dir), input_dirs, exec_mode=exec_mode)
+            if meta.get("missing_tool"):
+                cases = [_invalid(cid, truth["cases"][cid]["label"],
+                                  "MISSING_TOOL") for cid in truth["case_ids"]]
+                metrics = {"missing_tool": True}
+                th_met = False
+                fails = ["DETECTION_DESIGN_FLAW"]
+            elif question in ("Q7", "Q16"):
+                cases, metrics, th_met, fails = _eval_diagnostic(
+                    question, truth, results, S.required_classes(question),
+                    S.healthy_label(question),
+                    float(th["min_class_recall"]), int(th["max_healthy_fp"]))
+            elif question == "Q17":
+                cases, metrics, th_met, fails = _eval_q17(truth, results, th)
+            elif question == "Q24":
+                cases, metrics, th_met, fails = _eval_q24(truth, results, th)
+            elif question == "Q19":
+                cases, metrics, th_met, fails = _eval_q19(truth, results, th)
+            elif question == "Q22":
+                cases, metrics, th_met, fails = _eval_q22(truth, results, th)
+            elif question == "Q10":
+                cases, metrics, th_met, fails = _eval_q10(truth, input_dirs,
+                                                          results, th)
+            else:
+                raise ValueError(question)
+    except (KeyError, TypeError, ValueError, OverflowError, IndexError,
+            AttributeError) as exc:
+        # 畸形 actor 输出不得逸出为 INSTRUMENT_DEFECT（评审 MEDIUM）
+        cases = []
+        metrics = {"evaluation_error": f"{type(exc).__name__}: {exc}"}
+        th_met = False
+        fails = ["DETECTION_DESIGN_FLAW"]
         disclosure = None
     claims_audit = _claims_audit(question, Path(response_path),
                                  Path(report_path), metrics, bool(th_met),

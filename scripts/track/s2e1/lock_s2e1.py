@@ -31,7 +31,7 @@ from scripts.track.s2e1 import spec as S
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path("/home/vipuser/文档/RSI_S2E1_Plan_detailed.md")
-VERSION = "rev3"
+VERSION = "rev4"
 REVISION_REASON = (
     "rev2（2026-12-16 评审通道 B REJECT 修复，全部在首个付费单元前）："
     "① HIGH：工作区/solution 内任何符号链接判 INVALID_CONTAMINATED 并由"
@@ -48,7 +48,14 @@ REVISION_REASON = (
     "两次仪器缺陷硬停；③ standalone 判分入口统一拒绝符号链接/非常规文件（含 "
     "response/report/Q1 dr_config）；④ Q17/Q24 数值匹配容差严格按 LOCK 相对容差"
     "（+1e-9 零基准）；⑤ Q17 参数指认须伴随 drift_detected；Q19/Q22/Q10 健康 claim "
-    "支撑条件加严；⑥ Q1 samples 字段/布尔类型校验；题面 Q10 有效 timestep 下界明示。")
+    "支撑条件加严；⑥ Q1 samples 字段/布尔类型校验；题面 Q10 有效 timestep 下界明示。"
+    "rev4（2026-12-16 rev2 评审通道 B 剩余 MEDIUM/LOW 收口，仍在首个付费单元前）："
+    "① 判分器对畸形 actor 输出统一兜底（OverflowError/非 dict dr_config/披露入口），"
+    "一律归 DETECTION_DESIGN_FLAW 不逸出为 INSTRUMENT_DEFECT；② 诊断类健康 claim "
+    "与 Q19/Q22 clean claim 支撑条件加严（含 healthy/clean_incorrect 与 invalid）；"
+    "③ compare_cold_run 计数解析修复；closure AC-15 从日志重算零新增红并校验三签"
+    "绑定 presign 预检件 sha（新增 --presign 非循环流程）；④ E3 成本缺供应商报价"
+    "字段记 UNKNOWN（cost_reported）。")
 
 RULES: "dict[str, Any]" = {
     "scope": ("A 类隐藏真值校准一期：8 题固定 Q7/Q16/Q17/Q24/Q19/Q22/Q10/Q1"

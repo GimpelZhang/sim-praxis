@@ -304,6 +304,24 @@ def test_lock_rules_cover_design_rulings():
     assert "2924" in json.dumps(rules["adjudications"], ensure_ascii=False)
 
 
+def test_malformed_actor_outputs_do_not_raise():
+    th = S.thresholds("Q1")
+    res = HR._q1_disclosure([1, 2], {"case_ids": []}, th)
+    assert "error" in res and res["not_used_in_pass"] is True
+    big = int("9" * 400)
+    assert HR._match_violation(
+        {"joint": "knee", "param": "damping", "expected": 1.0,
+         "observed": 0.5},
+        {"joint": "knee", "param": "damping", "expected": big,
+         "observed": big}) is False
+    # Q1 非 dict / 溢出值不抛异常
+    valid, _, _ = HR._q1_validate_config(
+        {"friction": {"min": big, "max": big},
+         "contact_stiffness": {"min": 1, "max": 2},
+         "joint_damping": {"min": 0, "max": 1}}, th)
+    assert valid is False
+
+
 def test_match_violation_strict_relative():
     t = {"joint": "knee", "param": "damping", "expected": 1.0, "observed": 0.55}
     assert HR._match_violation(t, {"joint": "knee", "param": "damping",

@@ -120,10 +120,12 @@ def _terminal_usage(text: str) -> "dict[str, Any]":
     if not last:
         return {"input_tokens": 0, "output_tokens": 0,
                 "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 0, "total_cost_usd": 0.0}
+                "cache_creation_input_tokens": 0, "total_cost_usd": 0.0,
+                "cost_reported": False}
     out = {"input_tokens": 0, "output_tokens": 0,
            "cache_read_input_tokens": 0,
-           "cache_creation_input_tokens": 0, "total_cost_usd": 0.0}
+           "cache_creation_input_tokens": 0, "total_cost_usd": 0.0,
+           "cost_reported": False}
     mu = last.get("modelUsage") or {}
     if isinstance(mu, dict) and mu:
         for _model, u in mu.items():
@@ -135,7 +137,9 @@ def _terminal_usage(text: str) -> "dict[str, Any]":
                 u.get("cacheReadInputTokens") or 0)
             out["cache_creation_input_tokens"] += int(
                 u.get("cacheCreationInputTokens") or 0)
-            out["total_cost_usd"] += float(u.get("costUSD") or 0.0)
+            if u.get("costUSD") is not None:
+                out["total_cost_usd"] += float(u.get("costUSD") or 0.0)
+                out["cost_reported"] = True
         return out
     usage = last.get("usage") or {}
     for key in ("input_tokens", "output_tokens",
@@ -143,6 +147,7 @@ def _terminal_usage(text: str) -> "dict[str, Any]":
         out[key] = int(usage.get(key) or 0)
     if last.get("total_cost_usd") is not None:
         out["total_cost_usd"] = float(last["total_cost_usd"])
+        out["cost_reported"] = True
     return out
 
 
@@ -387,7 +392,8 @@ class UnitRunner:
         usage = terminal if _usage_total(terminal) else {
             "input_tokens": 0, "output_tokens": 0,
             "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 0, "total_cost_usd": 0.0}
+            "cache_creation_input_tokens": 0, "total_cost_usd": 0.0,
+            "cost_reported": False}
         try:
             self.ledger.finish(session_id=session_id,
                                usage=(usage if _usage_total(usage) else None),
@@ -520,6 +526,8 @@ class UnitRunner:
                                                for s in sessions),
             "total_cost_usd": round(sum(float((s.get("usage") or {}).get("total_cost_usd") or 0.0)
                                         for s in sessions), 6),
+            "cost_reported": bool(sessions) and all(
+                bool((s.get("usage") or {}).get("cost_reported")) for s in sessions),
         }
         hidden_pass = bool(grade is not None and grade.get("pass"))
         e1_first_pass = bool(hidden_pass and not failure_classes)

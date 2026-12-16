@@ -60,7 +60,14 @@ def analyze(*, prereg_path: Path, units_dir: Path,
                      ("input_tokens", "output_tokens",
                       "cache_read_input_tokens",
                       "cache_creation_input_tokens"))
-        cost = float(usage.get("total_cost_usd") or 0.0) if tokens > 0 else None
+        cost_reported = usage.get("cost_reported")
+        raw_cost = usage.get("total_cost_usd")
+        if (tokens > 0 and raw_cost is not None
+                and (cost_reported is True or cost_reported is None)
+                and float(raw_cost) > 0.0):
+            cost = float(raw_cost)
+        else:
+            cost = None  # 缺 usage 或供应商未报价格 → UNKNOWN，不补零
         events = cls_row.get("events") or []
         machine_classes = list(result.get("failure_classes") or [])
         review_classes = (list(cls_row.get("failure_classes") or [])
