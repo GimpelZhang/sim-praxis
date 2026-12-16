@@ -454,7 +454,18 @@ def test_load_manifest_symmetric_file_set(tmp_path):
 # 4e. QA L4：check_solutions 树卫生（游离目录/缓存目录报错；规范树干净）
 # ---------------------------------------------------------------------------
 
-def test_check_solutions_tree_hygiene(tmp_path):
+def test_check_solutions_tree_hygiene(tmp_path, monkeypatch):
+    # 本测试验证树卫生与 manifest 校验，比对集用 fixture 自身的方案集；
+    # 真实登记表与活 KB 的一致性由 kb_integration 的 discovered 对账测试覆盖。
+    # （fixture 树曾与 kb_pins.EXPECTED_SOLUTION_IDS 耦合，S2h 写回 5 包后
+    # 即红并被金标钉住；2026-12-16 修根因。）
+    from memory_flywheel import kb_pins as _kb_pins
+    _fixture_ids = tuple(sorted(
+        f"{cat.name}/{sol.name}"
+        for cat in sorted(FIXTURE_SOLUTIONS.iterdir()) if cat.is_dir()
+        for sol in sorted(cat.iterdir())
+        if sol.is_dir() and (sol / "manifest.yaml").is_file()))
+    monkeypatch.setattr(_kb_pins, "EXPECTED_SOLUTION_IDS", _fixture_ids)
     cs = _load_script("check_solutions.py")
 
     # 合成树：1 个规范方案 + 1 个缺 manifest 的游离目录 + 1 个缓存目录
@@ -540,9 +551,18 @@ def test_knowledge_hash_set_baseline():
     kb = require_kb_integration()
     from memory_flywheel import kb_pins
     assert kb_pins.check_layered_pins(kb) == []
-    # 基线集 32 md，Task0b 时追加登记为空
+    # 基线集 32 md（Task0b 只增不改）；追加登记 = S2-B1 双链包 2 + S2-B2 作答包 6
     assert len(kb_pins.KNOWLEDGE_BASELINE_FILES) == 32
-    assert kb_pins.KNOWLEDGE_ADDITIONS == {}
+    assert set(kb_pins.KNOWLEDGE_ADDITIONS) == {
+        "knowledge/robocasa_closedloop_vla.md",
+        "knowledge/isaaclab_closedloop_vla.md",
+        "knowledge/track2_q01_ice_floor_dr_answer.md",
+        "knowledge/track2_q03_soft_body_pipeline_answer.md",
+        "knowledge/track2_q07_gait_cicd_diagnosis_answer.md",
+        "knowledge/track2_q09_transparent_material_synthdata_answer.md",
+        "knowledge/track2_q10_impulse_contact_stability_answer.md",
+        "knowledge/track2_q11_solver_comparison_answer.md",
+    }
     assert kb_pins.is_descendant(kb_pins.MIGRATION_KB_SHA, kb)
 
 
@@ -604,17 +624,11 @@ def test_solution_chunks_recall_old_tables_frozen(monkeypatch):
 
     tbl = ing.table()
     df = tbl.to_pandas()
-    # 锁内适配（规格 §8 活表基线对账）：第五→第六方案。Phase 2.7 Task 6 的
-    # Gate2 三卡 approve（2026-11-04T12:00:13Z）之后按 AC-T6-5 回收
-    # track1_tools/04_libero_vla（KB b5de4bd），solution_chunks 94→106。
-    # 断言形态不变：仍是「活库 solution_id 集合与规范集全等」，只是基线前进。
-    assert set(df["solution_id"].unique()) == {
-        "track1_tools/01_maniskill_pushcube",
-        "track1_tools/02_mujoco_contact_push",
-        "track1_tools/03_libero",
-        "track1_tools/04_libero_vla",
-        "track2_questions/01_ice_floor_humanoid_dr",
-        "track2_questions/02_lidar_weather"}
+    # 锁内适配（规格 §8 活表基线对账）：集合断言改用 kb_pins 单一真值
+    # （2026-12-16；此前硬编码 6 方案集合，S2h 写回 5 包后即过时）。块数仍
+    # 逐方案精确锚定——方案集每前进一版须同步核对本表（红=强制复核，非缺陷）。
+    # 当前基线 17 方案 2458 块（S2h 5 包 + S2-B2 作答包 6 包写回后）。
+    assert set(df["solution_id"].unique()) == set(kb_pins.EXPECTED_SOLUTION_IDS)
     assert set(df["kind"].unique()) == {"readme", "manifest", "code"}
     # 显式 kb_root 必须钉死内容层为活 KB/solutions（env 改道 fail-closed），
     # 且每方案块数等于真实内容口径（fixture 合成方案仅 3/3/3/3/5，可直接揭穿写穿）。
@@ -624,8 +638,19 @@ def test_solution_chunks_recall_old_tables_frozen(monkeypatch):
         "track1_tools/02_mujoco_contact_push": 10,
         "track1_tools/03_libero": 12,
         "track1_tools/04_libero_vla": 12,
+        "track1_tools/05_gazebo": 21,
         "track2_questions/01_ice_floor_humanoid_dr": 22,
-        "track2_questions/02_lidar_weather": 35}
+        "track2_questions/02_lidar_weather": 35,
+        "track2_questions/03_tactile_sensor": 56,
+        "track2_questions/04_soft_body": 32,
+        "track2_questions/05_fluid_scale": 64,
+        "track2_questions/06_digital_twin_scaled": 36,
+        "track2_questions/07_ice_floor_dr_s2b2": 584,
+        "track2_questions/08_soft_body_pipeline": 122,
+        "track2_questions/09_gait_cicd_diagnosis": 467,
+        "track2_questions/10_transparent_material_synthdata": 165,
+        "track2_questions/11_impulse_contact_stability": 749,
+        "track2_questions/12_solver_comparison": 56}
 
     # 幂等重跑（本工具设计语义）：solution_chunks 行数不翻倍，老两表冻结
     total_before = ing.count()
@@ -637,15 +662,25 @@ def test_solution_chunks_recall_old_tables_frozen(monkeypatch):
     assert ing.count() == total_before
     assert ing.old_table_rows() == before
 
-    # Task0a 验收前置（plan L311）：Q2 README prose 经 solution_chunks 语义召回
+    # Task0a 验收前置（plan L311）：Q2 README prose 经 solution_chunks 语义召回。
+    # 锁内适配（2026-12-16）：原「全表排位 <15」按 106 块旧表定标；表涨至
+    # 2458 块（S2h 5 包 + S2-B2 作答包 6 包）后，同方案代码块与数据块自然
+    # 排到 readme 前（榜首 22 位中 9 个是 lidar 自身代码块），绝对深度窗口
+    # 失去意义。改断言为表规模不变式：①榜首命中即 lidar 方案；②lidar
+    # README 仍是 readme 类第一；③跨方案噪声窗口不变——其他方案块排在该
+    # README 之前的不超过 15 个（同方案块不计，原 15 口径平移）。
     hits = ing.query_solutions(
         "lidar rain fog snow weather carla", top_k=ing.count())
+    assert hits[0]["solution_id"] == "track2_questions/02_lidar_weather"
     readmes = [h for h in hits if h["kind"] == "readme"]
     assert readmes[0]["solution_id"] == "track2_questions/02_lidar_weather"
     rank = next(i for i, h in enumerate(hits)
                 if h["kind"] == "readme"
                 and h["solution_id"] == "track2_questions/02_lidar_weather")
-    assert rank < 15, f"Q2 README 全表排位 {rank + 1}，超出可召回口径"
+    foreign = sum(1 for h in hits[:rank]
+                  if h["solution_id"] != "track2_questions/02_lidar_weather")
+    assert foreign < 15, (
+        f"Q2 README 被跨方案块挤到第 {rank + 1} 位，跨方案噪声 {foreign} 超窗口")
 
 
 # ---------------------------------------------------------------------------

@@ -247,7 +247,10 @@ def test_ac_t6_5_gate2_and_recycle_order():
     out = proc.stdout.decode()
     assert proc.returncode == 0, out[-2000:]
     oks = [ln for ln in out.splitlines() if ln.startswith("[solutions OK]")]
-    assert len(oks) == 6, f"方案数应为 6（新增 04_libero_vla），实得 {len(oks)}：{oks}"
+    # 锁内适配（2026-12-16）：方案集基线 6→17（S2h 5 包 + S2-B2 作答包 6 包）。
+    # 本测核心语义（回收须在 Gate2 approve 之后）由 RECYCLE.json 时刻断言承载；
+    # 此处只断言 check_solutions 全过且方案集非空增长。
+    assert len(oks) == 17, f"方案数应为 17，实得 {len(oks)}：{oks}"
 
     counts = _load(TASK_ROOT / "manifests" / "table_counts_after_recycle.json")
     assert counts["kb_chunks"] == 1542, counts

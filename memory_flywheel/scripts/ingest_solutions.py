@@ -54,6 +54,10 @@ HEADER_CODE = "【方案代码】"
 _CODE_EXTENSIONS = (
     ".py", ".json", ".sdf", ".world", ".urdf", ".xml", ".sh", ".cc", ".cpp",
     ".h", ".hpp", ".txt", ".csv", ".yaml", ".yml", ".md", ".cfg", ".ini",
+    # 锁内适配（RSI-S2-B2 六题作答包，2026-12-16）：包内实证结果含运行日志
+    # 与网格资产——.log/.out/.jsonl/.obj 均为文本格式，同 D-03 扩白名单；
+    # 二进制/未知格式仍 fail-closed。
+    ".log", ".out", ".jsonl", ".obj",
 )
 
 
@@ -231,7 +235,7 @@ class SolutionIngester:
             chunks = _chunks_for_file(rel, raw)
             if not chunks:
                 raise SolutionIngestError(
-                    f"{rel} 未产出任何切块（files[] 只允许 md/yaml/py）")
+                    f"{rel} 未产出任何切块（files[] 扩展名须在 _CODE_EXTENSIONS 白名单内）")
             for idx, kind, text in chunks:
                 rid, chash = _stable_id(rel, idx, text)
                 records.append({

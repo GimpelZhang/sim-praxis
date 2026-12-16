@@ -82,6 +82,14 @@ KNOWLEDGE_ADDITIONS: dict[str, str] = {
     # kb_pins 纪律：新增 md 必须显式登记，改动既有文件仍 fail-closed）。
     "knowledge/robocasa_closedloop_vla.md": "48d95d3efeccb5fe997e954d84c7a5261eba05722e5d2659defa8fe4a530c15e",
     "knowledge/isaaclab_closedloop_vla.md": "b34aae9c340b8e0756cd4359e0efac2535254d123366d9d71fe2d0fa9c09662e",
+    # 2026-12-16 用户书面签收（RSI-S2-B2 六题第一轮作答，用户签收入库）：
+    # 正文为作答原文，仅将主机路径替换为占位符；实证脚本在同编号方案包。
+    "knowledge/track2_q01_ice_floor_dr_answer.md": "b3273a1578cbc21fc9f04c6868e260613bda925e0dd5692228a4fa9c59a4d864",
+    "knowledge/track2_q03_soft_body_pipeline_answer.md": "a8173393e838c65729d3d0b3dca1e64d686d672ade107fbbcf96ced9e4782b2d",
+    "knowledge/track2_q07_gait_cicd_diagnosis_answer.md": "702622970972657414ebe2f42e2cd1b383697fff91960bdbfa28ea79311ef48f",
+    "knowledge/track2_q09_transparent_material_synthdata_answer.md": "e76d34d1c4f686722ae786c46264141343965a2ba4ee12297b07862ed08080a8",
+    "knowledge/track2_q10_impulse_contact_stability_answer.md": "434ad665b10a29fdde6b978467afffed2a7fd4141955447b7ffb64ddedf673a5",
+    "knowledge/track2_q11_solver_comparison_answer.md": "94a5f59f6f41b80dd9a8ba9aa8be586f46d8aa381f244c3573be9a5bd6eac0ef",
 }
 
 # Task0b QA（M2）：solution_chunks 规范方案全集（单真值）。
@@ -107,6 +115,13 @@ EXPECTED_SOLUTION_IDS: tuple[str, ...] = (
     "track2_questions/05_fluid_scale",
     # 阶段 1 T2-4 降档重设计新答案（双审 PASS 后写；旧 FAIL 版答案不写，编号只增）。
     "track2_questions/06_digital_twin_scaled",
+    # RSI-S2-B2 六题作答的实证脚本包（2026-12-16 用户签收入库，07–12）。
+    "track2_questions/07_ice_floor_dr_s2b2",
+    "track2_questions/08_soft_body_pipeline",
+    "track2_questions/09_gait_cicd_diagnosis",
+    "track2_questions/10_transparent_material_synthdata",
+    "track2_questions/11_impulse_contact_stability",
+    "track2_questions/12_solver_comparison",
 )
 
 

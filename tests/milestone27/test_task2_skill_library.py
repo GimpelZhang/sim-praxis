@@ -285,7 +285,8 @@ def test_ac_t2_5_four_tables_unchanged(monkeypatch):
     # 锁内适配（Task 6 回收窗口 2026-11-04）：Task 2 自身的「不写表」语义不变
     # ——本测仍只读；94→106 是 Task 6 回收 04_libero_vla（12 块）后的活表基线
     # 纯事实前进。断言形态不变（仍是精确等值，不是 >=）。
-    assert db.open_table("solution_chunks").count_rows() == 106
+    # 2026-12-16 基线前进 106→2458：S2h 5 包 +209、S2-B2 作答包 6 包 +2143。
+    assert db.open_table("solution_chunks").count_rows() == 2458
     assert LearningStore().count() == 44
     assert EvolutionStore().count() == 1
 

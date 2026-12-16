@@ -20,8 +20,13 @@ from memory_flywheel.vector_engine import VectorEngine
 def source_q_sections(kb_root: Path):
     """返回 [(rel, qid, section_path, 全部正文行拼接)]，源文件侧真相。"""
     out = []
+    from memory_flywheel.kb_pins import KNOWLEDGE_BASELINE_FILES
+    # Qxx 完整性只对 kb_chunks 语料（32 基线 md）成立；根级追加 md
+    # （KNOWLEDGE_ADDITIONS）不入块，不在本扫描面（2026-12-16）。
     for p in sorted((kb_root / "knowledge").rglob("*.md")):
         rel = str(p.relative_to(kb_root))
+        if rel not in KNOWLEDGE_BASELINE_FILES:
+            continue
         lines = p.read_text(encoding="utf-8").splitlines()
         for path, sec_lines in parse_sections(lines):
             if Q_ENTRY_RE.search(path):

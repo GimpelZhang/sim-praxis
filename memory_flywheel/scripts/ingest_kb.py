@@ -278,8 +278,14 @@ def main() -> int:
     pin_errors = kb_pins.check_layered_pins(kb_root)
     assert not pin_errors, "KB 分层不变量校验失败，拒绝入库：\n" + "\n".join(pin_errors)
 
+    # kb_chunks 语料 = 32 基线 md（1542 行冻结不变量）。根级追加 md
+    # （kb_pins.KNOWLEDGE_ADDITIONS：closedloop 经验包、track2 作答等）
+    # 只登记哈希（check_layered_pins fail-closed）不入块，防止 kb_chunks
+    # 漂移；未登记 md 仍由 check_layered_pins 拒绝。
     files = sorted(str(p.relative_to(kb_root))
-                   for p in (kb_root / "knowledge").rglob("*.md"))
+                   for p in (kb_root / "knowledge").rglob("*.md")
+                   if str(p.relative_to(kb_root))
+                   in kb_pins.KNOWLEDGE_BASELINE_FILES)
     if args.limit:
         files = files[: args.limit]
     print(f"[ingest] {len(files)} 个文件，KB commit={commit}")

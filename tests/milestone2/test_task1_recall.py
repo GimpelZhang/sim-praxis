@@ -621,7 +621,8 @@ def test_live_phase1_table_not_written(tmp_path):
     # Gate2 三卡 approve 后回收 solutions/track1_tools/04_libero_vla
     # （KB b5de4bd，README 3 + manifest 1 + code 8 = 12 块）。本测只读，
     # before/after 恒等语义不动。
-    assert before["solution_chunks"] == 106
+    # 2026-12-16 基线前进 106→2458：S2h 5 包 +174、S2-B2 作答包 6 包 +2178。
+    assert before["solution_chunks"] == 2458
 
     ret = recall.retrieve(
         "MuJoCo EGL 无头渲染 接触求解 仿真失败 修复", site="direction")
