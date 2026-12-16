@@ -917,9 +917,9 @@ def test_live_four_table_counts():
     # 锁内适配（2026-11-04 Phase 2.7 Task 6 回收窗口）：94→106 纯事实刷新——
     # Gate2 三卡 approve 后回收 solutions/track1_tools/04_libero_vla（KB
     # b5de4bd）12 块；老两表 kb_chunks/phase1_learnings 冻结不变。
-    # 2026-12-16 基线前进 106→2458：S2h 写回 5 包（+174 块）+ RSI-S2-B2 六题
+    # 2026-12-16 基线前进 106→2531：S2h 写回 5 包（+174 块）+ RSI-S2-B2 六题 + S2E1 8 包（+81 块）
     # 作答回收 6 包（+2178 块）；老两表仍冻结。
-    assert tmap["solution_chunks"]["rows"] == 2458
+    assert tmap["solution_chunks"]["rows"] == 2531
     # 锁内适配（2026-10-27 攒批86 活表对账）：phase2_learnings 表已建——Task6
     # Gate2 accept 后 persist 首行落库（66bafb1d，run27，rung=3），M2 时点
     # 「未建表」断言随活表现实更新为恰 1 行。

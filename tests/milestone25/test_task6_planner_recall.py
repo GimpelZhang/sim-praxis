@@ -1185,8 +1185,8 @@ def test_live_four_table_invariants_1542_44_106_1(monkeypatch):
 
     db = lancedb.connect(kb_pins.default_lancedb_uri())
     assert db.open_table("kb_chunks").count_rows() == 1542
-    # 锁内适配（2026-12-16）：106→2458——S2h 5 包 + S2-B2 作答包 6 包写回后。
-    assert db.open_table("solution_chunks").count_rows() == 2458
+    # 锁内适配（2026-12-16）：106→2531——S2h 5 包 + S2-B2 作答包 6 包 + S2E1 8 包写回后。
+    assert db.open_table("solution_chunks").count_rows() == 2531
     assert LearningStore().count() == 44
     assert EvolutionStore().count() == 1
     # 活库只读红线：四路召回全程不建表、不写块。

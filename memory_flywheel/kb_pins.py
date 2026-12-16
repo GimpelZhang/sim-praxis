@@ -90,6 +90,16 @@ KNOWLEDGE_ADDITIONS: dict[str, str] = {
     "knowledge/track2_q09_transparent_material_synthdata_answer.md": "e76d34d1c4f686722ae786c46264141343965a2ba4ee12297b07862ed08080a8",
     "knowledge/track2_q10_impulse_contact_stability_answer.md": "434ad665b10a29fdde6b978467afffed2a7fd4141955447b7ffb64ddedf673a5",
     "knowledge/track2_q11_solver_comparison_answer.md": "94a5f59f6f41b80dd9a8ba9aa8be586f46d8aa381f244c3573be9a5bd6eac0ef",
+    # 2026-12-16 用户指示回收（RSI-S2E1 A 类题隐藏真值校准 8 题成果）：
+    # 正文为校准单元交付 report.md 原文（仅路径占位符替换），对应方案包 13–20。
+    "knowledge/track2_q01_ice_floor_dr_s2e1_answer.md": "6df13d6b3b51a114bc01331b230ab19de3657cc507a0f59fa7c26c7ee9c44a27",
+    "knowledge/track2_q07_gait_cicd_diagnosis_s2e1_answer.md": "138b8ee778fb7f48cd0abcd2a16b29df6e75f31200ce32f62ad501ff65715e5a",
+    "knowledge/track2_q10_impulse_contact_stability_s2e1_answer.md": "baa59be8a7cd7083458319b83f8839995badab102fb965f1f0c1fb2b6d51a50a",
+    "knowledge/track2_q16_motor_jitter_systemid_s2e1_answer.md": "040be693708974fd2d3ef3ec69b41895de4fa7ab6ab07c8897e640ca20225924",
+    "knowledge/track2_q17_gear_ratio_binding_s2e1_answer.md": "d9d60d06eaa2c291d9b69bee63fb709cb2484ca9d596e8e5f1eb70124dd76600",
+    "knowledge/track2_q19_inertia_calibration_s2e1_answer.md": "5752e82abef782c33dbc210a49b7c8e129597fb8a80bf9ce5798b359a4a93695",
+    "knowledge/track2_q22_depth_noise_fit_s2e1_answer.md": "9648f1f449fa70a13b135237a55c5a3aeb5a2fa5ec0258a324c66f6e40607f25",
+    "knowledge/track2_q24_torque_cheat_guard_s2e1_answer.md": "56bee528c96ca2938fbf19bab853a9091f1248ea73ddf5fa36c5fe35f3b119e5",
 }
 
 # Task0b QA（M2）：solution_chunks 规范方案全集（单真值）。
@@ -122,6 +132,8 @@ EXPECTED_SOLUTION_IDS: tuple[str, ...] = (
     "track2_questions/10_transparent_material_synthdata",
     "track2_questions/11_impulse_contact_stability",
     "track2_questions/12_solver_comparison",
+    # RSI-S2E1 8 题成果回收（2026-12-16 用户指示；13–20 续号，按题号升序）。
+    "track2_questions/13_ice_floor_dr_s2e1",    "track2_questions/14_gait_cicd_s2e1",    "track2_questions/15_impulse_stability_s2e1",    "track2_questions/16_motor_jitter_s2e1",    "track2_questions/17_gear_ratio_binding_s2e1",    "track2_questions/18_inertia_calibration_s2e1",    "track2_questions/19_depth_noise_fit_s2e1",    "track2_questions/20_torque_cheat_s2e1"
 )
 
 

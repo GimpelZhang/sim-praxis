@@ -560,9 +560,9 @@ def test_ac_t2_2b_t2_reachable_live_three_routes(tmp_path):
     # 锁内适配（2026-11-04 Phase 2.7 Task 6 回收窗口）：solution_chunks
     # 94→106（Gate2 三卡 approve 后回收 track1_tools/04_libero_vla 12 块）；
     # 「全程不变」的语义不变，只是基线随经批准的语料扩容前进。
-    # 2026-12-16 基线前进 106→2458：S2h 5 包 +174、S2-B2 作答包 6 包 +2178。
+    # 2026-12-16 基线前进 106→2531：S2h 5 包 +174、S2-B2 作答包 6 包 +2178、S2E1 8 包 +81。
     assert before["kb_chunks"] == 1542
-    assert before["solution_chunks"] == 2458
+    assert before["solution_chunks"] == 2531
     assert before["phase1_learnings"] == 44
     assert before == after, f"检索触发了写：{before} → {after}"
 

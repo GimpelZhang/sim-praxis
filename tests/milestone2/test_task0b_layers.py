@@ -551,17 +551,25 @@ def test_knowledge_hash_set_baseline():
     kb = require_kb_integration()
     from memory_flywheel import kb_pins
     assert kb_pins.check_layered_pins(kb) == []
-    # 基线集 32 md（Task0b 只增不改）；追加登记 = S2-B1 双链包 2 + S2-B2 作答包 6
+    # 基线集 32 md（Task0b 只增不改）；追加登记 = S2-B1 双链包 2 + S2-B2 作答包 6 + S2E1 8
     assert len(kb_pins.KNOWLEDGE_BASELINE_FILES) == 32
     assert set(kb_pins.KNOWLEDGE_ADDITIONS) == {
-        "knowledge/robocasa_closedloop_vla.md",
         "knowledge/isaaclab_closedloop_vla.md",
+        "knowledge/robocasa_closedloop_vla.md",
         "knowledge/track2_q01_ice_floor_dr_answer.md",
+        "knowledge/track2_q01_ice_floor_dr_s2e1_answer.md",
         "knowledge/track2_q03_soft_body_pipeline_answer.md",
         "knowledge/track2_q07_gait_cicd_diagnosis_answer.md",
+        "knowledge/track2_q07_gait_cicd_diagnosis_s2e1_answer.md",
         "knowledge/track2_q09_transparent_material_synthdata_answer.md",
         "knowledge/track2_q10_impulse_contact_stability_answer.md",
+        "knowledge/track2_q10_impulse_contact_stability_s2e1_answer.md",
         "knowledge/track2_q11_solver_comparison_answer.md",
+        "knowledge/track2_q16_motor_jitter_systemid_s2e1_answer.md",
+        "knowledge/track2_q17_gear_ratio_binding_s2e1_answer.md",
+        "knowledge/track2_q19_inertia_calibration_s2e1_answer.md",
+        "knowledge/track2_q22_depth_noise_fit_s2e1_answer.md",
+        "knowledge/track2_q24_torque_cheat_guard_s2e1_answer.md",
     }
     assert kb_pins.is_descendant(kb_pins.MIGRATION_KB_SHA, kb)
 
@@ -627,7 +635,7 @@ def test_solution_chunks_recall_old_tables_frozen(monkeypatch):
     # 锁内适配（规格 §8 活表基线对账）：集合断言改用 kb_pins 单一真值
     # （2026-12-16；此前硬编码 6 方案集合，S2h 写回 5 包后即过时）。块数仍
     # 逐方案精确锚定——方案集每前进一版须同步核对本表（红=强制复核，非缺陷）。
-    # 当前基线 17 方案 2458 块（S2h 5 包 + S2-B2 作答包 6 包写回后）。
+    # 当前基线 25 方案 2531 块（S2h 5 包 + S2-B2 作答包 6 包 + S2E1 8 包写回后）。
     assert set(df["solution_id"].unique()) == set(kb_pins.EXPECTED_SOLUTION_IDS)
     assert set(df["kind"].unique()) == {"readme", "manifest", "code"}
     # 显式 kb_root 必须钉死内容层为活 KB/solutions（env 改道 fail-closed），
@@ -650,7 +658,15 @@ def test_solution_chunks_recall_old_tables_frozen(monkeypatch):
         "track2_questions/09_gait_cicd_diagnosis": 467,
         "track2_questions/10_transparent_material_synthdata": 165,
         "track2_questions/11_impulse_contact_stability": 749,
-        "track2_questions/12_solver_comparison": 56}
+        "track2_questions/12_solver_comparison": 56,
+        "track2_questions/13_ice_floor_dr_s2e1": 15,
+        "track2_questions/14_gait_cicd_s2e1": 13,
+        "track2_questions/15_impulse_stability_s2e1": 9,
+        "track2_questions/16_motor_jitter_s2e1": 8,
+        "track2_questions/17_gear_ratio_binding_s2e1": 8,
+        "track2_questions/18_inertia_calibration_s2e1": 8,
+        "track2_questions/19_depth_noise_fit_s2e1": 5,
+        "track2_questions/20_torque_cheat_s2e1": 7}
 
     # 幂等重跑（本工具设计语义）：solution_chunks 行数不翻倍，老两表冻结
     total_before = ing.count()
@@ -664,7 +680,7 @@ def test_solution_chunks_recall_old_tables_frozen(monkeypatch):
 
     # Task0a 验收前置（plan L311）：Q2 README prose 经 solution_chunks 语义召回。
     # 锁内适配（2026-12-16）：原「全表排位 <15」按 106 块旧表定标；表涨至
-    # 2458 块（S2h 5 包 + S2-B2 作答包 6 包）后，同方案代码块与数据块自然
+    # 2531 块（S2h 5 包 + S2-B2 作答包 6 包 + S2E1 8 包）后，同方案代码块与数据块自然
     # 排到 readme 前（榜首 22 位中 9 个是 lidar 自身代码块），绝对深度窗口
     # 失去意义。改断言为表规模不变式：①榜首命中即 lidar 方案；②lidar
     # README 仍是 readme 类第一；③跨方案噪声窗口不变——其他方案块排在该
