@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""RSI-S2D1 Harness API（不可变运行时；EvolutionSpec 边界执行器）。
+
+可变面 = harness/ 五类模块文件 + params.json（+ 可选 harness/extra/*.py）。
+本模块负责：
+  * AST 白名单扫描（禁 I/O/网络/随机/动态执行/双下划线逃逸）；
+  * 变体 diff 越界校验（validate_diff；AC-03 负控）；
+  * 每回合重载模块 + 新建 Controller（m_t 回合末天然清空）；
+  * 动作校验（shape (7,)、有限、裁剪到 [-1,1]）与每步 wall 超时；
+  * query 次数限制（单步 ≤ MAX_QUERIES_PER_STEP、整回合 ≤ MAX_QUERIES_PER_EPISODE）。
+"""
+from __future__ import annotations
+
+import ast
+import importlib
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+import numpy as np
+
+from scripts.track.s2d1 import spec as S
+
+ALLOWED_ABS_IMPORTS = frozenset({
+    "numpy", "math", "typing", "dataclasses", "collections", "itertools",
+    "functools", "enum", "json", "statistics", "__future__",
+})
+FORBIDDEN_NAMES = frozenset({
+    "open", "eval", "exec", "compile", "__import__", "getattr", "setattr",
+    "delattr", "globals", "locals", "vars", "input", "breakpoint", "memoryview",
+    "type", "SystemExit", "KeyboardInterrupt", "exit", "quit", "object",
+})
+ACT_TIMEOUT_S = 10.0  # 单控制步 harness.act 墙钟帽（含 query 的 VLA 前向）
+
+
+class HarnessError(RuntimeError):
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+@dataclass
+class Observation:
+    step: int
+    eef_pos: np.ndarray
+    eef_quat: np.ndarray
+    gripper_qpos: np.ndarray
+    image: np.ndarray
+    wrist_image: np.ndarray
+    instruction: str
+    max_steps: int
+
+
+# ---------------------------------------------------------------------------
+# AST 白名单
+# ---------------------------------------------------------------------------
+
+def _check_ast(src: str, filename: str) -> "list[str]":
+    problems: "list[str]" = []
+    try:
+        tree = ast.parse(src, filename=filename)
+    except SyntaxError as exc:
+        return [f"{filename}: SYNTAX_ERROR: {exc}"]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root not in ALLOWED_ABS_IMPORTS:
+                    problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                    f"forbidden import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                if node.level > 1:
+                    problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                    "relative import beyond package")
+            else:
+                root = (node.module or "").split(".")[0]
+                if root not in ALLOWED_ABS_IMPORTS:
+                    problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                    f"forbidden import from {node.module}")
+        elif isinstance(node, ast.Name):
+            if node.id in FORBIDDEN_NAMES or node.id.startswith("__"):
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"forbidden name {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"forbidden attribute {node.attr}")
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in FORBIDDEN_NAMES:
+                problems.append(f"{filename}:{getattr(node,'lineno',0)}: "
+                                f"forbidden call {fn.id}")
+    return problems
+
+
+def scan_harness_tree(harness_dir: "str | Path") -> "dict[str, Any]":
+    """验证候选 harness 树形状 + AST 白名单；fail-closed。"""
+    root = Path(harness_dir)
+    problems: "list[str]" = []
+    if not root.is_dir():
+        return {"ok": False, "problems": [f"harness dir missing: {root}"]}
+    if root.is_symlink():
+        return {"ok": False, "problems": ["harness dir is symlink"]}
+    total = 0
+    files = {}
+    for name in S.MUTABLE_FILES:
+        p = root / name
+        if p.is_symlink() or not p.is_file():
+            problems.append(f"missing or symlink: {name}")
+            continue
+        if p.stat().st_size > (S.MAX_PARAMS_BYTES if name == "params.json"
+                               else S.MAX_MUTABLE_FILE_BYTES):
+            problems.append(f"file too large: {name}")
+            continue
+        files[name] = p
+        total += p.stat().st_size
+    extra_dir = root / "extra"
+    extra_files: "dict[str, Path]" = {}
+    if extra_dir.exists():
+        if extra_dir.is_symlink() or not extra_dir.is_dir():
+            problems.append("extra must be a real directory")
+        else:
+            for child in sorted(extra_dir.iterdir()):
+                if child.name == "__pycache__":
+                    problems.append("extra/__pycache__ not allowed")
+                    continue
+                if child.is_symlink() or not child.is_file() or child.suffix != ".py":
+                    problems.append(f"extra/ only allows .py files: {child.name}")
+                    continue
+                if child.stat().st_size > S.MAX_MUTABLE_FILE_BYTES:
+                    problems.append(f"extra file too large: {child.name}")
+                    continue
+                extra_files[f"extra/{child.name}"] = child
+                total += child.stat().st_size
+            extra_dir_init = extra_dir / "__init__.py"
+            if extra_dir_init.is_file() and not extra_dir_init.is_symlink():
+                problems.append("extra/__init__.py is reserved (runtime-created)")
+    # 其它任何文件都不允许
+    allowed_paths = set(files.values()) | set(extra_files.values())
+    for p in root.rglob("*"):
+        if p.is_dir():
+            if p == root or p == extra_dir:
+                continue
+            problems.append(f"unexpected dir: {p.relative_to(root)}")
+        elif p not in allowed_paths:
+            problems.append(f"unexpected file: {p.relative_to(root)}")
+    if total > S.MAX_HARNESS_TOTAL_BYTES:
+        problems.append(f"harness total bytes {total} > {S.MAX_HARNESS_TOTAL_BYTES}")
+    if "params.json" in files:
+        try:
+            params = json.loads(files["params.json"].read_text(encoding="utf-8"))
+            if not isinstance(params, dict):
+                problems.append("params.json must be a JSON object")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"params.json invalid: {exc}")
+    for rel, p in sorted({**{k: v for k, v in files.items() if k.endswith(".py")},
+                          **extra_files}.items()):
+        try:
+            text = p.read_text(encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{rel}: unreadable: {exc}")
+            continue
+        problems.extend(_check_ast(text, rel))
+    return {"ok": not problems, "problems": problems,
+            "files": sorted(list(files) + list(extra_files))}
+
+
+def validate_diff(parent_dir: "str | Path", child_dir: "str | Path") -> "dict[str, Any]":
+    """候选相对父代的 diff 越界校验（只许变更变异面）。"""
+    parent, child = Path(parent_dir), Path(child_dir)
+    problems: "list[str]" = []
+    scan = scan_harness_tree(child)
+    if not scan["ok"]:
+        problems.extend(scan["problems"])
+    p_files = _tree_files(parent)
+    c_files = _tree_files(child)
+    changed, added, removed = [], [], []
+    for rel in sorted(set(p_files) | set(c_files)):
+        if rel not in p_files:
+            added.append(rel)
+        elif rel not in c_files:
+            removed.append(rel)
+        elif p_files[rel].read_bytes() != c_files[rel].read_bytes():
+            changed.append(rel)
+    allowed = set(S.MUTABLE_FILES)
+    for rel in added + changed + removed:
+        ok = (rel in allowed or
+              (rel.startswith(S.MUTABLE_EXTRA_PREFIX) and rel.endswith(".py")
+               and rel != "extra/__init__.py" and "/" not in rel[len("extra/"):]))
+        if not ok:
+            problems.append(f"OUT_OF_SURFACE: {rel}")
+    for req in S.MUTABLE_FILES:
+        if req not in c_files:
+            problems.append(f"REMOVED_REQUIRED: {req}")
+    return {"ok": not problems, "problems": sorted(set(problems)),
+            "changed": changed, "added": added, "removed": removed}
+
+
+def _tree_files(root: Path) -> "dict[str, Path]":
+    out: "dict[str, Path]" = {}
+    if not Path(root).is_dir():
+        return out
+    for p in sorted(Path(root).rglob("*")):
+        if p.is_file() or p.is_symlink():
+            out[str(p.relative_to(root))] = p
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 运行时加载（每回合重载 → m_t 回合末清空）
+# ---------------------------------------------------------------------------
+
+class HarnessRuntime:
+    """把一个候选 harness 树加载成可复用的运行时（一个 worker 进程一份）。"""
+
+    def __init__(self, harness_dir: "str | Path") -> None:
+        self.scan = scan_harness_tree(harness_dir)
+        if not self.scan["ok"]:
+            raise HarnessError("HARNESS_SCAN_FAILED", "; ".join(self.scan["problems"]))
+        self.src_dir = Path(harness_dir)
+        self.tmp_root = Path(tempfile.mkdtemp(prefix="s2d1_harness_"))
+        self.pkg_dir = self.tmp_root / "harness"
+        self.pkg_dir.mkdir(parents=True)
+        for name in S.MUTABLE_FILES:
+            shutil.copy2(self.src_dir / name, self.pkg_dir / name)
+        (self.pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        extra_src = self.src_dir / "extra"
+        if extra_src.is_dir():
+            (self.pkg_dir / "extra").mkdir()
+            (self.pkg_dir / "extra" / "__init__.py").write_text("", encoding="utf-8")
+            for p in sorted(extra_src.glob("*.py")):
+                shutil.copy2(p, self.pkg_dir / "extra" / p.name)
+        self.params = json.loads((self.pkg_dir / "params.json").read_text(encoding="utf-8"))
+        self._pkg_counter = 0
+
+    def new_controller(self) -> "tuple[Any, str]":
+        """每回合重载模块（清空一切模块级状态）并新建 Controller。"""
+        self._pkg_counter += 1
+        pkg = f"s2d1_ep_{os.getpid()}_{uuid.uuid4().hex[:8]}_{self._pkg_counter}"
+        init = self.pkg_dir / "__init__.py"
+        spec = importlib.util.spec_from_file_location(
+            pkg, init, submodule_search_locations=[str(self.pkg_dir)])
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg] = mod
+        spec.loader.exec_module(mod)
+        try:
+            router = importlib.import_module(f"{pkg}.stage_router")
+        except Exception as exc:  # noqa: BLE001
+            self.close_controller(None, pkg)
+            raise HarnessError("IMPORT_ERROR",
+                               f"{type(exc).__name__}: {exc}") from exc
+        ctrl_cls = getattr(router, "Controller", None)
+        if ctrl_cls is None:
+            self.close_controller(None, pkg)
+            raise HarnessError("NO_CONTROLLER", "stage_router.Controller missing")
+        try:
+            controller = ctrl_cls(dict(self.params))
+        except Exception as exc:  # noqa: BLE001
+            self.close_controller(None, pkg)
+            raise HarnessError("INIT_ERROR", f"{type(exc).__name__}: {exc}") from exc
+        return controller, pkg
+
+    def close_controller(self, controller: Any, pkg: str) -> None:
+        for name in [n for n in list(sys.modules) if n == pkg or n.startswith(pkg + ".")]:
+            sys.modules.pop(name, None)
+
+    def step(self, controller: Any, obs: Observation,
+             query_fn: Callable[..., np.ndarray]) -> np.ndarray:
+        """调用 controller.act(obs, query_fn)，带 wall 超时与动作校验。"""
+        old_handler = None
+        try:
+            if hasattr(signal, "SIGALRM"):
+                def _alarm(_signum, _frame):
+                    raise HarnessError("ACT_TIMEOUT",
+                                       f"act exceeded {ACT_TIMEOUT_S}s at step {obs.step}")
+                old_handler = signal.signal(signal.SIGALRM, _alarm)
+                signal.setitimer(signal.ITIMER_REAL, ACT_TIMEOUT_S)
+            try:
+                action = controller.act(obs, query_fn)
+            finally:
+                if hasattr(signal, "SIGALRM"):
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+        except HarnessError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HarnessError("ACT_ERROR", f"{type(exc).__name__}: {exc}") from exc
+        try:
+            arr = np.asarray(action, dtype=np.float64)
+        except Exception as exc:  # noqa: BLE001
+            raise HarnessError("BAD_ACTION", f"cannot convert: {exc}") from exc
+        if arr.shape != (7,):
+            raise HarnessError("BAD_ACTION_SHAPE", f"shape={arr.shape}")
+        if not np.all(np.isfinite(arr)):
+            raise HarnessError("NONFINITE_ACTION", str(arr))
+        return np.clip(arr, -1.0, 1.0).astype(np.float32)
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.tmp_root, ignore_errors=True)
+
+
+class QueryGate:
+    """每回合 query 计数帽 + 每步帽。"""
+
+    def __init__(self, max_total: int = S.MAX_QUERIES_PER_EPISODE,
+                 max_per_step: int = S.MAX_QUERIES_PER_STEP) -> None:
+        self.max_total = int(max_total)
+        self.max_per_step = int(max_per_step)
+        self.total = 0
+        self.step_calls = 0
+
+    def begin_step(self) -> None:
+        self.step_calls = 0
+
+    def charge(self) -> None:
+        if self.step_calls >= self.max_per_step:
+            raise HarnessError("QUERY_PER_STEP_CAP",
+                               f">{self.max_per_step} queries in one step")
+        if self.total >= self.max_total:
+            raise HarnessError("QUERY_TOTAL_CAP", f">{self.max_total} queries per episode")
+        self.step_calls += 1
+        self.total += 1
+
+
+def harness_tree_sha(harness_dir: "str | Path") -> str:
+    """候选 harness 树摘要（相对路径 + 逐文件 sha256）。"""
+    import hashlib as _hl
+    root = Path(harness_dir)
+    h = _hl.sha256()
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            rel = str(p.relative_to(root))
+            h.update(rel.encode("utf-8") + b"\0")
+            h.update(_hl.sha256(p.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    return h.hexdigest()

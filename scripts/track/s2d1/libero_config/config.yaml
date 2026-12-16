@@ -1,0 +1,5 @@
+benchmark_root: /mnt/assets/simpraxis/tours/LIBERO_tour/libero/libero
+bddl_files: /mnt/assets/simpraxis/tours/LIBERO_tour/libero/libero/bddl_files
+init_states: /mnt/assets/simpraxis/tours/LIBERO_tour/libero/libero/init_files
+datasets: /mnt/assets/simpraxis/tours/LIBERO_tour/libero/libero/datasets
+assets: /mnt/assets/simpraxis/tours/LIBERO_tour/libero/libero/assets
