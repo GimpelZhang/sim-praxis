@@ -72,7 +72,9 @@ def main(argv: list[str] | None = None) -> int:
                  "/mnt/assets", "/mnt/caches", "/mnt/cache", "/mnt/containerd-data",
                  "/mnt/docker-data", "/mnt/artifacts/simpraxis/phase1",
                  "/mnt/artifacts/simpraxis/phase2", "/mnt/artifacts/simpraxis/phase25",
-                 "/mnt/artifacts/simpraxis/phase26", "/mnt/artifacts/simpraxis/phase27"]
+                 "/mnt/artifacts/simpraxis/phase26", "/mnt/artifacts/simpraxis/phase27",
+                 "/mnt/artifacts/simpraxis/rsi_s2d1/closeout",
+                 "/mnt/artifacts/simpraxis/rsi_s2d1/review"]
     checks["protected_present"] = {p: os.path.exists(p) for p in protected}
     for p, ok in checks["protected_present"].items():
         if not ok:

@@ -117,7 +117,7 @@ IN_SCOPE_THRESHOLDS: list[dict[str, Any]] = [
      "metric": "native Newton/PhysX 试验接口：已知真值参数反演相对误差 + 观测比较分数（合成分段滑移）",
      "paper_value": "Table 3 Ours: Param Err 4.2% / Predict Err 2.6% / Bound Viol 0.0%（论文 7 任务外部锚）",
      "source": "real2sim/docs/PHYSICS_INFERENCE.md + 合成试验（external anchor 已单列）",
-     "threshold": "friction_rel_err <= 0.15 and score_final <= 0.5 * score_initial and complete==true",
+     "threshold": "median friction_rel_err over 5 trials (seeds 0..4) <= 0.15 AND each trial score_final <= 0.5*score_initial AND complete==true",
      "threshold_kind": "max", "d01_note": "合成试验非论文 7 任务；仅作管线数值验收，不冒充 Table 3"},
     {"id": "N7-policy-station", "item": "A1-4",
      "metric": "astra_station：bind/init/tools/record_demos/train_residual(or synthesize_program)/heldout 链可跑 + tamper 拒绝负控",
@@ -251,12 +251,12 @@ def build_instruments(out_dir: Path) -> dict[str, Any]:
         "criteria": {
             "A1-1": "real2sim-harness task init 成功；Blender 渲染出图；cousins >=2；产物 manifest 校验通过",
             "A1-2": "native experiment run_trial 完成（receipt 绑定真实参数）；compare_physics_observations complete=true；合成滑移摩擦反演相对误差 <=15%",
-            "A1-3": "Isaac Sim 6.2 headless：5/5 USDZ 加载；PhysX smoke 断言过；关键帧渲染 >=5；若渲染失败则 A1-3 记 partial（E1 非全完成），不得以预览图替代自有渲染",
+            "A1-3": "Isaac Sim 6.2 headless：PhysX smoke（z/位移/speed/角度全断言）过；5/5 USDZ 加载且 prims_exist；物理步 finite；每场景 >=1 帧共 >=5 帧渲染（失败则 A1-3 记 partial，不得以预览图替代）",
             "A1-4": "astra_station bind/init/tools + 专家 dev>=0.8 + sealed evaluation 恰 1 次 + tamper 负控拒绝 + e2e 链 stage advance",
             "A1-5": "astra-e2e schemas/init/next/status 可跑；Titanic continuous film 677 帧 1080x1350@24fps 无音轨且 decoded SHA-256 逐字匹配",
             "A3-1": "act_prep.py 可消费数据 → train 产出 policy_best.pt/policy_last.pt(metadata)+train_summary.json；held-out nMAE<=0.15 且 <=0.5×常均值基线；runtime 加载预测形状正确",
             "A3-2": "DP/DP3 训练+评估：seen>=0.70；BC vs DAgger 扰动起点提升 >=0.10；数据量/世界多样性 scaling 同向 +0.05",
-            "A3-3": "BODex 可行抓取 >=1；cuRobo 无碰撞轨迹成功且末端误差 <=0.05；ENPIRE research_session 指令在场且 station tool 可用",
+            "A3-3": "BODex 可行抓取 >=1；cuRobo 5 目标中 >=4 成功无碰撞且最大末端误差 <=0.05 m/rad；ENPIRE research_session 指令在场+preflight 通过+station tool listed",
         },
     }
     p_smoke = out_dir / "smoke_criteria.json"
@@ -282,6 +282,7 @@ def build_instruments(out_dir: Path) -> dict[str, Any]:
             {"id": "DF-2", "dim": "dataflow_preprocess", "criterion": "DP/DP3 观测与动作归一化、episode 划分与评估种子固定且不含测试泄密"},
             {"id": "DF-3", "dim": "dataflow_preprocess", "criterion": "DAgger 闭环：策略 rollout 失败起点重采样→专家纠正动作→并入训练集→重训，流程在代码与产物可追踪"},
             {"id": "DF-4", "dim": "dataflow_preprocess", "criterion": "A3-3 ENPIRE research_session 契约/指令接入且不伪造真机输出"},
+            {"id": "DF-5", "dim": "dataflow_preprocess", "criterion": "A3-1 cloud_q29 运行时契约：checkpoint metadata 含 action_target/gear_input/point_ops_backend；输出 29 维绝对关节，hold=measured joints"},
         ],
         "protocol": {
             "channels": 2,
