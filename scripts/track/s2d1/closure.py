@@ -253,8 +253,9 @@ def check(*, presign: bool = False) -> "dict[str, Any]":
                 return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
                     tzinfo=timezone.utc).timestamp()
             first_ep = _epoch(first_session_ts)
-            rules_pref = str(lock.get("rules_sha256") or "")[:12]
-            assets_pref = str(lock.get("assets_manifest_sha256") or "")[:12]
+            # 预评审件正文只记 8 位前缀（如 fff79e76…/b6d3e5a5…）：取 8 位
+            rules_pref = str(lock.get("rules_sha256") or "")[:8]
+            assets_pref = str(lock.get("assets_manifest_sha256") or "")[:8]
             pfiles = [rdir / "lock_review_rev5_A.json",
                       rdir / "lock_review_rev5_B.json"]
             details = []

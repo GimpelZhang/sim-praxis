@@ -30,12 +30,12 @@ from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path(S.PLAN_PATH)
-VERSION = "rev8"
+VERSION = "rev9"
 REVISION_REASON = (
-    "rev8（closure.py AC-06 pre-unit 证据块修正，仅修 rev7 引入的 TypeError 与绑定）："
-    "① `len({names})`（list 不可哈希崩溃）→ 明确文件集合 == {lock_review_rev5_A.json,"
-    " lock_review_rev5_B.json} 且 len(details)==2；② 逐件校验 doc.channel == 文件名"
-    "通道 A/B（消除同名/错通道漏检）。语义与 rev7 相同、仍严格化；其余不变。"
+    "rev9（closure.py AC-06 pre-unit 前缀长度修正）：rev8 以 rules/assets sha 前 12 位"
+    "在评审件正文匹配，但 lock_review_rev5_{A,B}.json 正文只记录 8 位前缀"
+    "（fff79e76…/b6d3e5a5…）→ 实际 substring 不命中。改为取 8 位前缀（与评审件正文"
+    "证据一致）；其余判定/严格度不变。"
 )
 
 RULES: "dict[str, Any]" = {
