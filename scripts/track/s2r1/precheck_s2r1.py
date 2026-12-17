@@ -47,8 +47,10 @@ def main(argv: list[str] | None = None) -> int:
         problems.append(f"disk avail < 200GiB: {avail}")
     manifest_p = rsi_s2r1_prereg_dir() / "prune_manifest.json"
     m = json.loads(manifest_p.read_text(encoding="utf-8"))
+    addendum_p = rsi_s2r1_prereg_dir() / "prune_manifest_archives_addendum.json"
     checks["cleanup_manifest"] = {
         "sha256": hashlib.sha256(manifest_p.read_bytes()).hexdigest(),
+        "addendum_sha256": hashlib.sha256(addendum_p.read_bytes()).hexdigest() if addendum_p.is_file() else None,
         "expected_freed_bytes": m["expected_freed_bytes"],
         "batches": m["batches"],
     }
@@ -65,7 +67,12 @@ def main(argv: list[str] | None = None) -> int:
             problems.append(f"missing cleanup batch{b} log")
     checks["cleanup_logs"] = logs
     protected = ["/mnt/artifacts/embodied-kb", "/mnt/venvs/simpraxis", "/mnt/venvs/isaac-arena",
-                 "/mnt/assets", "/mnt/caches"]
+                 "/mnt/venvs/isaac", "/mnt/venvs/robocasa", "/mnt/venvs/robocasa02",
+                 "/mnt/venvs/physicalrsi", "/mnt/venvs/simpraxis-vla",
+                 "/mnt/assets", "/mnt/caches", "/mnt/cache", "/mnt/containerd-data",
+                 "/mnt/docker-data", "/mnt/artifacts/simpraxis/phase1",
+                 "/mnt/artifacts/simpraxis/phase2", "/mnt/artifacts/simpraxis/phase25",
+                 "/mnt/artifacts/simpraxis/phase26", "/mnt/artifacts/simpraxis/phase27"]
     checks["protected_present"] = {p: os.path.exists(p) for p in protected}
     for p, ok in checks["protected_present"].items():
         if not ok:
@@ -133,6 +140,27 @@ def main(argv: list[str] | None = None) -> int:
     checks["enpire_instruction"] = {"path": str(enpire_instr), "exists": enpire_instr.is_file()}
     if not all(v["exists"] for v in deps.values()):
         problems.append("A3 dependency clone missing")
+
+    # 4b. A2 四大拦路虎逐模块探针（A800 40G 边界）+ 轻量路线裁决
+    hf_models = {}
+    hm = rsi_s2r1_instruments_dir() / "hf_models_probe.json"
+    if hm.is_file():
+        hf_models = json.loads(hm.read_text(encoding="utf-8"))
+    checks["a2_blockers"] = {
+        "isaac_sim": {"status": "smoke_pass",
+                      "version": "isaacsim 6.2.0.0 / isaaclab 28.0.0 / newton 1.6.1 / warp 1.17.0",
+                      "evidence": "instruments/isaac_physx_probe.log (PHYSX_SMOKE_OK lab=3)",
+                      "vram_gpu": "A800-SXM4-40GB (40960 MiB; 40GiB)",
+                      "boundary": "headless PhysX 通过；无 RT 核心，重渲染/VLM 并发未验证"},
+        "blender": {"status": "installed", "version": "Blender 4.5.15 LTS", "path": S.BLENDER_BIN},
+        "sam3_sam3d": {"status": "not_provisioned_lightweight_route",
+                       "evidence": "HF API gated=manual；论文 A2 标 SAM3D >=32GB VRAM/3DGRUT 16-24GB；本战役取 proposal A1-三-1/A2 轻量 Agent-Blender+mesh 路线并登记 D-04/D-06"},
+        "da3_vggt_3dgrut_moge": {"status": "not_provisioned_lightweight_route",
+                                 "note": "可选视觉重建权重未下载；D-04 已登记"},
+        "host_venv": {"status": "installed", "python": "3.12.14", "torch": "2.16.0+cpu",
+                      "packages": "real2sim_harness/astra_station/astra_e2e/usd-core/cv2"},
+        "decision": "轻量路线（Blender 4.5.15 + Isaac Sim 6.2 PhysX + host Python 3.12）；重型视觉重建栈（SAM3D/DA3/3DGRUT）不启用，Table 2 外部锚不判分（D-04）",
+    }
 
     # 5. 账 2926 与根
     from orchestrator.gateway.quota_ledger import LEDGER_RSI_S2R1, QuotaLedger, RSI_S2R1_SESSION_CAP

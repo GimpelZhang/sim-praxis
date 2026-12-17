@@ -80,21 +80,38 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "sha256": manifest["files"]["smoke_criteria.json"]["sha256"],
         },
         "verdict_rules": {
-            "REPRODUCED": "E1 全完成且 E2 in_scope 全达阈",
-            "REPRODUCED_WITH_DEVIATIONS": "E1 全完成、E2 多数达阈且全部偏差登记解释（含 D-01）",
-            "PARTIAL_REPRODUCTION": "按降级序砍模块/部分项未完成，逐项边界如实",
-            "NOT_REPRODUCED": "核心模块均未达（诚实负结果）",
-            "INSTRUMENT_DEFECT_OR_INVALID": "LOCK 链修复重测 / 作废重跑",
-            "note": "判词一经确定不重跑不改阈值翻案；递归性副轴只登记不进判决",
+            "definitions": {
+                "E1_all_complete": "8 项 E1 矩阵（A1-1..A1-5, A3-1..A3-3）全部 status==complete；completion(item) := smoke_criteria[item] 全部条目通过 AND 关联 N* 阈值全部 pass（映射见 e1_completion_map）",
+                "E1_completion_map": S.E1_COMPLETION,
+                "E2_evaluable": "in_scope_thresholds 10 项（N1..N10）逐项机判 pass/fail",
+                "E2_majority": "E2 达阈数 >= 6/10（严格多数）",
+                "core_modules": "A3-1/A3-2/A3-3 三个核心重实现模块（对应 E2 的 N8/N9/N10）",
+                "core_all_not_attained": "N8、N9、N10 全部 fail（无论 A1 项是否完成）",
+                "deviation_covered": "每一 fail 项在 closeout/deviation_registry.json 有已登记条目（id+证据+说明）",
+            },
+            "precedence": [
+                "1) INSTRUMENT_DEFECT：仪器缺陷，LOCK 链修复后重测（独立判词）",
+                "2) INVALID_CONTAMINATED：污染作废重跑（独立判词）",
+                "3) REPRODUCED：E1_all_complete 且 E2 10/10 pass",
+                "4) REPRODUCED_WITH_DEVIATIONS：E1_all_complete 且 E2_majority 且每一 fail 项 deviation_covered（含 D-01）；注意本战役恒有已登记环境偏差 D-02..D-07，若 E2 10/10 且 E1 全完成，按本条仍判 REPRODUCED_WITH_DEVIATIONS 仅在存在对读数有解释力的 fail 项时；无 fail 项时按 3 判 REPRODUCED 并在判件披露登记偏差",
+                "5) NOT_REPRODUCED：core_all_not_attained（诚实负结果，能力边界读数）",
+                "6) PARTIAL_REPRODUCTION：其余情形（按降级序砍模块/部分项未完成，逐项边界如实）",
+            ],
+            "note": "判词一经确定不重跑不改阈值翻案；递归性副轴只登记不进判决；分歧以本节 precedence 唯一裁定",
         },
+        "e3_aggregation": "双通道各 12 项逐项 1/0；pass_rate=通过/12；E3 pass 当且仅当两通道均 >=0.8 且无 HIGH 未决分歧（design 裁决后计 1/0）",
         "deviation_registry": {
             "path": "closeout/deviation_registry.json",
             "policy": "append-only；LOCK 冻结后规则不改；新偏差须带证据与裁决记录",
             "initial": [S.D_01,
-                        "D-02：环境为 Isaac Sim 6.2.0 / Isaac Lab 3（isaaclab 28.0.0）/ Newton 1.6.1 / Warp 1.17.0（论文 5.1/Lab 2.3/Newton 1.7.0）；采用上游 6.2 profile 与 Lab 3 锁内导入序适配",
+                        "D-02：执行环境为 Isaac Sim 6.2.0 / Isaac Lab 3（isaaclab 28.0.0）/ Newton 1.6.1 / Warp 1.17.0（来源：当前工作区既有 venv 与上游 docs/ENVIRONMENTS.md 支持矩阵，非论文正文；论文未逐版本提及仿真栈）；采用上游 6.2 profile 与 Lab 3 导入序锁内适配",
                         "D-03：真机排除（proposal 结论 1）；Table 1(a)(b) 不作为数值判分",
-                        "D-04：Table 2/3/S1 论文原评测切片/基线/任务数据未公开；逐项摘录为外部锚，E2 以 in_scope_thresholds 判分",
-                        "D-05：/mnt 清理三批（含 archives 27G 先流式提取文档/判件 89MB 后删数据 tar）；权重副本删前逐文件 sha256+HF repo/revision+可达性探针"]},
+                        "D-04：Table 2/3/S1 论文原评测切片/基线/任务数据未公开；逐项摘录为外部锚，E2 以 in_scope_thresholds 判分（Table S2 为定性表不参与数值对照）",
+                        "D-05：/mnt 清理三批（batch1 小根/batch2 大根/batch3 archives 数据 tar 先流式提取文档/判件 68.9MB 后删）；权重副本删前逐文件 sha256（1398 unique inodes）：1278 个 HF 文件 repo/revision 钉死、103 个 HF cache 元数据（repo/revision null，自动下载缓存）、15 个 OpenPI GCS 资产 source_url+sha256（GCS 桶根 HTTP 200、对象路径 HTTP 404，无 HF revision）、2 个 0 字节本地标记；本地训练/来源不明文件 0",
+                        "D-06：A1-1 走轻量路线（Agent-Blender + mesh 背景；proposal A2 省显存替代）；SAM3D/SAM3/DA3/VGGT/3DGRUT 重型视觉重建栈不启用（gated/权重未配置），Table 2 外部锚不判分",
+                        "D-07：A1-2 以 native Newton/PhysX 合成滑移试验替代论文 Table 3 的 7 个真实视频参数任务（EV-RealPhys/IRIS/GAUGE 原评测切片与基线未随仓库发布）；N6 仅判管线数值验收，不冒充 Table 3",
+                        "D-08：A3-2 以自建轻量 2D/3D 操作任务替代论文 Stack Cups/Fold Cloth 原任务（任务定义/数据未开源）；N9 判机制方向与保守阈值，不冒充 Table S1",
+                        ]},
         "budget": {
             "session_cap": S.BUDGET["session_cap"],
             "sessions_plan": S.BUDGET["sessions_plan"],
@@ -103,17 +120,32 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "gateway_hard_cap": S.BUDGET["gateway_hard_cap"],
             "gateway_task_caps": S.BUDGET["gateway_task_caps"],
             "disk_hard_stop_bytes": S.BUDGET["disk_hard_stop_bytes"],
+            "disk_free_bytes_at_lock": _precheck_disk(),
+            "disk_free_gib_at_lock": round((_precheck_disk() or 0) / 1024**3, 2),
+            "repro_disk_budget": {
+                "datasets_and_weights_cap_bytes": 80 * 1024**3,
+                "training_outputs_cap_bytes": 30 * 1024**3,
+                "total_new_repro_footprint_cap_bytes": 120 * 1024**3,
+                "hard_stop_free_bytes": 10 * 1024**3,
+                "overflow_action": "超出单项 cap 先停报用户；free < 10GiB 硬停（计划 §7）",
+            },
             "gpu": S.BUDGET["gpu"],
         },
         "cleanup": {
             "manifest_path": "/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest.json",
             "addendum_path": "/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest_archives_addendum.json",
+            "note": "计划称分两批；实际 batch1(小根)+batch2(大根)+batch3(archives 数据 tar，先流式提取文档/判件 68.9MB 至 closeout/evidence_keep/archives/ 后删 3 个 tar)。prune_manifest 原 keep_list_rationale 中 archives 暂不动的表述以本 addendum 与 batch3 日志为准。precheck_s2r1.json sha256 入 LOCK hash 链。",
+            "precheck_path": "/mnt/artifacts/simpraxis/rsi_s2r1/prereg/precheck_s2r1.json",
+            "manifest_sha256": _sha_file("/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest.json"),
+            "addendum_sha256": _sha_file("/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest_archives_addendum.json"),
+            "addendum_note": "archives 3 个数据 tar（28,349,931,251 B）由用户 2026-12-17 补充授权覆盖，先流式提取 8,944 件文档/判件/签名/视觉（68.9MB）至 closeout/evidence_keep/archives/ 后以 batch3 删除（guard_target 同路径校验）",
             "target": "free >=200GiB; protected untouched",
         },
         "new_repo": {
             "local_path": S.REPRO_REPO_LOCAL,
             "manual_stop_gate": "GitHub 新仓创建与推送须用户显式批准 + 密钥扫描零命中 + diff 清单；执行期间不自行推送",
         },
+        "instruments_freeze": "instruments/ 目录为冻结仪器集（instruments_tree_sha256 覆盖整树）；新增探针/产物写 runs/ 或 prereg/，不得写入 instruments/，否则须升 rev 重建 LOCK",
         "branch": S.BRANCH,
         "ledger_phase": S.LEDGER_PHASE,
         "repo_hygiene": "每次提交 author Junchuan Zhang <zjunchuan@gmail.com> + Co-Authored-By trailer；提交后 check_git_author.sh",
@@ -143,6 +175,7 @@ def build_lock(*, instruments_root: Path | None = None, prereg_path: Path | None
         "created_at_iso": utc_now_iso_z(),
         "engine_head": engine_head or _git_head(),
         "plan_sha256": _sha_file(S.PLAN_PATH),
+        "precheck_sha256": _sha_file(rsi_s2r1_prereg_dir() / "precheck_s2r1.json") if (rsi_s2r1_prereg_dir() / "precheck_s2r1.json").is_file() else None,
         "prereg_path": str(prereg_path),
         "prereg_sha256": _sha_file(prereg_path),
         "instruments": json.loads((instruments_root / "instruments_manifest.json").read_text(encoding="utf-8")),
@@ -185,6 +218,9 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
     if instruments_tree_sha(instruments_root) != lock.get("instruments_tree_sha256"):
         problems.append("instruments_tree_sha256 不匹配")
     cur_rules_sha = _sha_bytes(_canon(build_rules(instruments_root)))
+    precheck_path = Path(lock.get("rules", {}).get("cleanup", {}).get("precheck_path", ""))
+    if precheck_path.is_file() and lock.get("precheck_sha256") and _sha_file(precheck_path) != lock.get("precheck_sha256"):
+        problems.append("precheck_sha256 不匹配")
     if cur_rules_sha != lock.get("rules_sha256"):
         problems.append("rules_sha256 不匹配（规则被改动或依赖仪器变化）")
     if check_engine:
@@ -250,3 +286,11 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _precheck_disk():
+    p = rsi_s2r1_prereg_dir() / "precheck_s2r1.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))["checks"]["disk_avail_bytes"]
+    except Exception:
+        return None

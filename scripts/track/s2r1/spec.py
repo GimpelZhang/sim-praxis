@@ -41,14 +41,28 @@ PAPER_TABLES = ["Table 1(a)", "Table 1(b)", "Table 2", "Table 3", "Table S1"]
 
 # E1 完成矩阵（复现范围：A1-三 全链 + A3 三模块；排除真机）
 E1_ITEMS = {
-    "A1-1": {"name": "world_build_twin_asset", "title": "A1-三-1 资产/数字孪生构建（real2sim_harness + Blender；轻量 mesh 路线）"},
-    "A1-2": {"name": "physics_calibration", "title": "A1-三-2 视频物理参数反推与仿真校准（native Newton/PhysX 试验接口 + 观测比较）"},
-    "A1-3": {"name": "usdz_robot_platform", "title": "A1-三-3 5 个 USDZ 场景 + 机器人模型在 Isaac Sim 的物理仿真平台"},
-    "A1-4": {"name": "policy_station", "title": "A1-三-4 astra_station 策略开发工作站（工具/密封评测/e2e 链）"},
-    "A1-5": {"name": "cpu_orchestration_titanic", "title": "A1-三-5 astra-e2e CPU 编排 + Titanic 物理渲染示例"},
-    "A3-1": {"name": "train_act_pointcloud", "title": "A3-1 点云 ACT 训练器 train_act 重实现（CVAE+Transformer+点云编码器）"},
-    "A3-2": {"name": "dp_dp3_dagger", "title": "A3-2 Diffusion Policy / DP3 + 失败驱动 DAgger 闭环重实现"},
-    "A3-3": {"name": "bodex_curobo_enpire", "title": "A3-3 BODex 抓取优化 + cuRobo 规划 / ENPIRE 研究模块"},
+    "A1-1": {"name": "world_build_twin_asset", "title": "A1-三-1 资产/数字孪生构建（real2sim_harness + Blender；轻量 mesh 路线）",
+             "subitems": ["task_workspace_init", "editable_asset_build", "blender_render", "cousins_generation", "delivery_manifest"]},
+    "A1-2": {"name": "physics_calibration", "title": "A1-三-2 视频物理参数反推与仿真校准（native Newton/PhysX 试验接口 + 观测比较）",
+             "subitems": ["native_experiment_trial_receipt", "observation_compare_complete", "parameter_recovery"]},
+    "A1-3": {"name": "usdz_robot_platform", "title": "A1-三-3 5 个 USDZ 场景 + 机器人模型在 Isaac Sim 的物理仿真平台",
+             "subitems": ["isaac_physx_smoke", "usdz_5_scenes_load", "physics_step_finite", "keyframes_rendered"]},
+    "A1-4": {"name": "policy_station", "title": "A1-三-4 astra_station 策略开发工作站（工具/密封评测/e2e 链）",
+             "subitems": ["bind_init_tools", "demos_and_training_tool", "sealed_eval_once", "tamper_negative_control", "e2e_chain_advance"]},
+    "A1-5": {"name": "cpu_orchestration_titanic", "title": "A1-三-5 astra-e2e CPU 编排 + Titanic 物理渲染示例",
+             "subitems": ["astra_e2e_cli_schemas_init_next", "titanic_continuous_film", "film_picture_identity"]},
+    "A3-1": {"name": "train_act_pointcloud", "title": "A3-1 点云 ACT 训练器 train_act 重实现（CVAE+Transformer+点云编码器）",
+             "subitems": ["act_prep_consumption", "pointcloud_act_trainer", "runtime_inference_contract"]},
+    "A3-2": {"name": "dp_dp3_dagger", "title": "A3-2 Diffusion Policy / DP3 + 失败驱动 DAgger 闭环重实现",
+             "subitems": ["dp_2d_policy", "dp3_pointcloud_policy", "dagger_correction_loop", "scaling_direction"]},
+    "A3-3": {"name": "bodex_curobo_enpire", "title": "A3-3 BODex 抓取优化 + cuRobo 规划 / ENPIRE 研究模块",
+             "subitems": ["bodex_grasp_optimization", "curobo_motion_planning", "enpire_research_session"]},
+}
+E1_COMPLETION = {
+    "A1-1": ["N5-world-build"], "A1-2": ["N6-physics-calibration"],
+    "A1-3": ["N3-isaac-physx-smoke", "N4-usdz-scenes"], "A1-4": ["N7-policy-station"],
+    "A1-5": ["N1-titanic-film-sha", "N2-titanic-film-format"],
+    "A3-1": ["N8-train-act"], "A3-2": ["N9-dp-dp3-dagger"], "A3-3": ["N10-bodex-curobo-enpire"],
 }
 DEGRADATION_ORDER = ["A3-3", "A3-2", "A3-1"]  # 先砍 ③ 再 ② 保 ①
 
