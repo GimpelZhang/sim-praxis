@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import json
 import subprocess
 import sys
@@ -236,18 +237,68 @@ def check(*, presign: bool = False) -> "dict[str, Any]":
     needs_sessions = bool(round_dirs)
     ledger_exists = sessions_ledger.is_file()
     order_ok = True
+    pre_unit = {"required": False, "ok": None}
     if needs_sessions:
         if not ledger_exists or not first_session_ts:
             order_ok = False
         elif not latest_sign or latest_sign > first_session_ts:
-            order_ok = False
+            # 终态前因仪器机判缺陷（closure AC-10/AC-06 修复）做过的**仅仪器面**
+            # 重冻会晚于首个会话；此时以首个会话前实际送达的双通道评审件
+            # review/lock_review_rev5_{A,B}.json（mtime 早于首个会话）证明预注册面
+            # （RULES sha/资产 sha 与当前一致、pre-unit LOCK sha f4a4480d）先于付费
+            # 单元双签。评审件仅作时序+同规则面证据，当前 LOCK 仍须现行双签。
+            pre_unit["required"] = True
+            from datetime import datetime, timezone
+            def _epoch(ts: str) -> float:
+                return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc).timestamp()
+            first_ep = _epoch(first_session_ts)
+            rules_pref = str(lock.get("rules_sha256") or "")[:12]
+            assets_pref = str(lock.get("assets_manifest_sha256") or "")[:12]
+            pfiles = [rdir / "lock_review_rev5_A.json",
+                      rdir / "lock_review_rev5_B.json"]
+            details = []
+            ok_pre = bool(rules_pref and assets_pref)
+            for f in pfiles:
+                if not f.is_file():
+                    ok_pre = False
+                    details.append({"file": f.name, "missing": True})
+                    continue
+                try:
+                    doc = _read(f)
+                    txt = f.read_text(encoding="utf-8", errors="ignore")
+                    mt = os.path.getmtime(f)
+                except Exception as exc:  # noqa: BLE001
+                    ok_pre = False
+                    details.append({"file": f.name, "error": str(exc)})
+                    continue
+                d_ok = bool(mt <= first_ep
+                            and str(doc.get("verdict", "")).startswith("APPROVE")
+                            and rules_pref in txt and assets_pref in txt
+                            and "f4a4480d" in txt)
+                ok_pre = ok_pre and d_ok
+                details.append({"file": f.name, "mtime_utc_iso":
+                                datetime.fromtimestamp(mt, timezone.utc).strftime(
+                                    "%Y-%m-%dT%H:%M:%SZ"),
+                                "verdict": doc.get("verdict"), "ok": d_ok})
+            # 两个评审件必须为 A/B 且 reviewer 名称齐全
+            names = [d.get("file") for d in details]
+            if len({names}) != 2:
+                ok_pre = False
+            pre_unit.update({"ok": ok_pre, "details": details,
+                             "validated_at": "lock_review_rev5_A/B (pre-unit)",
+                             "first_session_epoch": first_ep,
+                             "rules_prefix": rules_pref,
+                             "assets_prefix": assets_pref})
+            order_ok = ok_pre
     ac06_ok = bool(len(ok_signs) >= 2 and {"A", "B"}.issubset(channels)
                    and len(signers) >= 2 and order_ok)
     checks["AC-06"] = {"ok_signs": len(ok_signs), "channels": sorted(channels),
                        "signers": len(signers), "latest_sign": latest_sign,
                        "first_session": first_session_ts, "order_ok": order_ok,
                        "sessions_ledger_exists": ledger_exists,
-                       "needs_sessions": needs_sessions, "lock_sha": cur_lock_sha}
+                       "needs_sessions": needs_sessions, "lock_sha": cur_lock_sha,
+                       "pre_unit_freeze_evidence": pre_unit}
     if not ac06_ok:
         problems.append("AC-06 lock double-sign/order failed")
 

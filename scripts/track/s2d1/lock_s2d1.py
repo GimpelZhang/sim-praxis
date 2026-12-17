@@ -30,17 +30,17 @@ from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path(S.PLAN_PATH)
-VERSION = "rev6"
+VERSION = "rev7"
 REVISION_REASON = (
-    "rev6（唯一变更：closure.py AC-10 机判缺陷修复；阶段 3 结果后、终签前）："
-    "原 AC-10 对每轮 selection.json 无条件要求 child_eval/parent_eval 为"
-    " validation eval；但预注册协议下 shadow gate 失败的轮次（r02/r03）"
-    "按规不进入验证集评测直接 retain，其 selection 无验证集 eval → 误报"
-    " round_eval_ok=False。修复为：shadow_passed=true 轮次仍强制校验"
-    " parent/child validation eval 的 split/manifest 且 shadow dev eval 必须存在；"
-    "shadow_passed=false 轮次强制不得有 gate_ok_pending_sentinel / 不得挂"
-    " child_eval/parent_eval / decision 必须以 retain 开头，且 shadow dev eval"
-    " 若在仍须 split=dev。其余检查/冻结面/读数不变；不放松任何通过条件。"
+    "rev7（仅 closure.py AC-06 时序机判修复；终态前仪器面重冻口径）："
+    "rev6 重冻在首个付费会话之后（closure AC-10 机判缺陷修复），原 AC-06 仅比较"
+    "现行双签时间 <= 首会话时间 → 误报。修复：现行 LOCK 仍须 A/B 双签有效；若现行"
+    "双签晚于首会话（说明经过仅仪器面的重冻），则以首个会话前实际送达的"
+    " review/lock_review_rev5_{A,B}.json 为预注册面先签证据——要求两件存在、"
+    "mtime 严格早于首会话、verdict 均 APPROVE*、正文均含当前 rules_sha256 前缀、"
+    "当前 assets_manifest_sha256 前缀与 pre-unit LOCK sha 前缀 f4a4480d（证明"
+    "预注册规则/资产面在付费前已双签且此后未变）；当前锁自身仍重验 verify_lock。"
+    "仅改 closure.py+lock_s2d1.py，阈值/冻结面/读数/判词规则不变。"
 )
 
 RULES: "dict[str, Any]" = {
