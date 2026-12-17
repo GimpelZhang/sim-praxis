@@ -94,3 +94,22 @@ def test_lock_build_verify_and_signs(tmp_path, monkeypatch):
     bad["rules"]["budget"]["usd_reckoning_line"] = 999999
     lp.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
     assert any("lock_sha256" in p or "rules_sha256" in p for p in LK.verify_lock(lp, check_engine=False))
+
+
+def test_verdict_precedence_and_axes():
+    from scripts.track.s2r1.closure import verdict_from
+    e1_all = {k: "complete" for k in ["A1-1", "A1-2", "A1-3", "A1-4", "A1-5", "A3-1", "A3-2", "A3-3"]}
+    e2_all = {f"N{i}": {"pass": True} for i in range(1, 11)}
+    e2_9 = dict(e2_all); e2_9["N9"] = {"pass": False}
+    e2_5 = {f"N{i}": {"pass": i <= 5} for i in range(1, 11)}
+    assert verdict_from(e1_all, e2_all) == "REPRODUCED"
+    assert verdict_from(e1_all, e2_9, deviations_cover_fail=True) == "REPRODUCED_WITH_DEVIATIONS"
+    # E1 部分完成但核心模块 N8/N9/N10 全 fail -> NOT_REPRODUCED
+    e1_part = dict(e1_all); e1_part["A1-1"] = "partial"
+    e2_core_fail = {f"N{i}": {"pass": i < 8} for i in range(1, 11)}
+    assert verdict_from(e1_part, e2_core_fail) == "NOT_REPRODUCED"
+    # E1 全完成但 E2 未达多数 -> PARTIAL（非 NOT，核心有过的）
+    e2_core_pass = {f"N{i}": {"pass": i in (8, 9)} for i in range(1, 11)}
+    assert verdict_from(e1_all, e2_core_pass) == "PARTIAL_REPRODUCTION"
+    assert verdict_from(e1_all, e2_all, instrument_defect=True) == "INSTRUMENT_DEFECT"
+    assert verdict_from(e1_all, e2_all, contaminated=True) == "INVALID_CONTAMINATED"
