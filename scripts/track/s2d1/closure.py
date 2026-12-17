@@ -272,7 +272,9 @@ def check(*, presign: bool = False) -> "dict[str, Any]":
                     ok_pre = False
                     details.append({"file": f.name, "error": str(exc)})
                     continue
+                exp_ch = "A" if f.name.endswith("_A.json") else "B"
                 d_ok = bool(mt <= first_ep
+                            and doc.get("channel") == exp_ch
                             and str(doc.get("verdict", "")).startswith("APPROVE")
                             and rules_pref in txt and assets_pref in txt
                             and "f4a4480d" in txt)
@@ -282,8 +284,8 @@ def check(*, presign: bool = False) -> "dict[str, Any]":
                                     "%Y-%m-%dT%H:%M:%SZ"),
                                 "verdict": doc.get("verdict"), "ok": d_ok})
             # 两个评审件必须为 A/B 且 reviewer 名称齐全
-            names = [d.get("file") for d in details]
-            if len({names}) != 2:
+            if len(details) != 2 or {d.get("file") for d in details} != {
+                    "lock_review_rev5_A.json", "lock_review_rev5_B.json"}:
                 ok_pre = False
             pre_unit.update({"ok": ok_pre, "details": details,
                              "validated_at": "lock_review_rev5_A/B (pre-unit)",

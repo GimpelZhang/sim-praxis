@@ -30,17 +30,12 @@ from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path(S.PLAN_PATH)
-VERSION = "rev7"
+VERSION = "rev8"
 REVISION_REASON = (
-    "rev7（仅 closure.py AC-06 时序机判修复；终态前仪器面重冻口径）："
-    "rev6 重冻在首个付费会话之后（closure AC-10 机判缺陷修复），原 AC-06 仅比较"
-    "现行双签时间 <= 首会话时间 → 误报。修复：现行 LOCK 仍须 A/B 双签有效；若现行"
-    "双签晚于首会话（说明经过仅仪器面的重冻），则以首个会话前实际送达的"
-    " review/lock_review_rev5_{A,B}.json 为预注册面先签证据——要求两件存在、"
-    "mtime 严格早于首会话、verdict 均 APPROVE*、正文均含当前 rules_sha256 前缀、"
-    "当前 assets_manifest_sha256 前缀与 pre-unit LOCK sha 前缀 f4a4480d（证明"
-    "预注册规则/资产面在付费前已双签且此后未变）；当前锁自身仍重验 verify_lock。"
-    "仅改 closure.py+lock_s2d1.py，阈值/冻结面/读数/判词规则不变。"
+    "rev8（closure.py AC-06 pre-unit 证据块修正，仅修 rev7 引入的 TypeError 与绑定）："
+    "① `len({names})`（list 不可哈希崩溃）→ 明确文件集合 == {lock_review_rev5_A.json,"
+    " lock_review_rev5_B.json} 且 len(details)==2；② 逐件校验 doc.channel == 文件名"
+    "通道 A/B（消除同名/错通道漏检）。语义与 rev7 相同、仍严格化；其余不变。"
 )
 
 RULES: "dict[str, Any]" = {
