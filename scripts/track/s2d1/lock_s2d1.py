@@ -30,17 +30,17 @@ from scripts.track.s2d1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
 PLAN_PATH = Path(S.PLAN_PATH)
-VERSION = "rev5"
+VERSION = "rev6"
 REVISION_REASON = (
-    "rev5（rev4 复审收口，首个付费单元前）："
-    "① 通道 B HIGH（装饰器在类定义期为 __init__ 注入外部 self）：AST 禁止所有"
-    "FunctionDef/AsyncFunctionDef/ClassDef 的 decorator_list（任何装饰器一律拒），"
-    "并禁止全部 del 语句；"
-    "② 通道 A MEDIUM（source/info/lookfor/safe_eval/test/show_config/show_runtime/"
-    "disp/pkgload/meson/bench 未真正入表）：已实际加入 FORBIDDEN_ATTRS（含 who），"
-    "self.x=np 后的 self.x.source/test/safe_eval 均可拒；"
-    "③ 接口文档同步禁装饰器/del；selftests 增 decorator_self_bind/self_np_source/"
-    "del_self_attr 负控；tests 15 passed。"
+    "rev6（唯一变更：closure.py AC-10 机判缺陷修复；阶段 3 结果后、终签前）："
+    "原 AC-10 对每轮 selection.json 无条件要求 child_eval/parent_eval 为"
+    " validation eval；但预注册协议下 shadow gate 失败的轮次（r02/r03）"
+    "按规不进入验证集评测直接 retain，其 selection 无验证集 eval → 误报"
+    " round_eval_ok=False。修复为：shadow_passed=true 轮次仍强制校验"
+    " parent/child validation eval 的 split/manifest 且 shadow dev eval 必须存在；"
+    "shadow_passed=false 轮次强制不得有 gate_ok_pending_sentinel / 不得挂"
+    " child_eval/parent_eval / decision 必须以 retain 开头，且 shadow dev eval"
+    " 若在仍须 split=dev。其余检查/冻结面/读数不变；不放松任何通过条件。"
 )
 
 RULES: "dict[str, Any]" = {

@@ -384,22 +384,42 @@ def check(*, presign: bool = False) -> "dict[str, Any]":
             sel = _read(sel_p)
             last_round_finish = max(last_round_finish or "",
                                     sel.get("created_iso") or "")
-            for key in ("child_eval", "parent_eval"):
-                ep = Path(sel.get(key) or "")
-                if not ep.is_file():
+            if sel.get("shadow_passed"):
+                for key in ("child_eval", "parent_eval"):
+                    ep = Path(sel.get(key) or "")
+                    if not ep.is_file():
+                        round_eval_ok = False
+                        continue
+                    ed = _read(ep)
+                    if ed.get("split") != "validation" or (
+                            ed.get("manifest_sha256") != AN.validation_manifest_sha()):
+                        round_eval_ok = False
+                        problems.append(f"AC-10 round eval split/manifest bad: {rd.name}:{key}")
+                sp = rd / "shadow" / "eval" / "eval_result.json"
+                if not sp.is_file():
                     round_eval_ok = False
-                    continue
-                ed = _read(ep)
-                if ed.get("split") != "validation" or (
-                        ed.get("manifest_sha256") != AN.validation_manifest_sha()):
+                    problems.append(f"AC-10 shadow eval missing (shadow passed): {rd.name}")
+                else:
+                    sd = _read(sp)
+                    if sd.get("split") != "dev":
+                        round_eval_ok = False
+                        problems.append(f"AC-10 shadow split bad: {rd.name}")
+            else:
+                # shadow gate 未过的轮按预注册不进入验证集评测、直接 retain：
+                # 不得挂验证集 eval 引用/不得为 pending inherit；shadow dev 评测须存在。
+                if sel.get("gate_ok_pending_sentinel") or sel.get("child_eval") \
+                        or sel.get("parent_eval"):
                     round_eval_ok = False
-                    problems.append(f"AC-10 round eval split/manifest bad: {rd.name}:{key}")
-            sp = rd / "shadow" / "eval" / "eval_result.json"
-            if sp.is_file():
-                sd = _read(sp)
-                if sd.get("split") != "dev":
+                    problems.append(f"AC-10 shadow-failed round has validation eval/pending: {rd.name}")
+                if not str(sel.get("decision") or "").startswith("retain"):
                     round_eval_ok = False
-                    problems.append(f"AC-10 shadow split bad: {rd.name}")
+                    problems.append(f"AC-10 shadow-failed round decision not retain: {rd.name}")
+                sp = rd / "shadow" / "eval" / "eval_result.json"
+                if sp.is_file():
+                    sd = _read(sp)
+                    if sd.get("split") != "dev":
+                        round_eval_ok = False
+                        problems.append(f"AC-10 shadow split bad: {rd.name}")
         for p in rd.rglob("*.json"):
             try:
                 if p.stat().st_size < 4 * 1024 * 1024:
