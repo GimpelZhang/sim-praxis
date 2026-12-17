@@ -248,15 +248,16 @@ def build_instruments(out_dir: Path) -> dict[str, Any]:
 
     smoke = {
         "schema": "simpraxis.s2r1.smoke_criteria.v1",
+        "note": "E1 完成轴只判交付/管线/契约证据（两值轴与 E2 N1-N10 数值轴正交）；任何数字阈值以 numeric_compare_table.in_scope_thresholds 为唯一真值。",
         "criteria": {
-            "A1-1": "real2sim-harness task init 成功；Blender 渲染出图；cousins >=2；产物 manifest 校验通过",
-            "A1-2": "native experiment run_trial 完成（receipt 绑定真实参数）；compare_physics_observations complete=true；合成滑移摩擦反演相对误差 <=15%",
-            "A1-3": "Isaac Sim 6.2 headless：PhysX smoke（z/位移/speed/角度全断言）过；5/5 USDZ 加载且 prims_exist；物理步 finite；每场景 >=1 帧共 >=5 帧渲染（失败则 A1-3 记 partial，不得以预览图替代）",
-            "A1-4": "astra_station bind/init/tools + 专家 dev>=0.8 + sealed evaluation 恰 1 次 + tamper 负控拒绝 + e2e 链 stage advance",
-            "A1-5": "astra-e2e schemas/init/next/status 可跑；Titanic continuous film 677 帧 1080x1350@24fps 无音轨且 decoded SHA-256 逐字匹配",
-            "A3-1": "act_prep.py 可消费数据 → train 产出 policy_best.pt/policy_last.pt(metadata)+train_summary.json；held-out nMAE<=0.15 且 <=0.5×常均值基线；runtime 加载预测形状正确",
-            "A3-2": "DP/DP3 训练+评估：seen>=0.70；BC vs DAgger 扰动起点提升 >=0.10；数据量/世界多样性 scaling 同向 +0.05",
-            "A3-3": "BODex 可行抓取 >=1；cuRobo 5 目标中 >=4 成功无碰撞且最大末端误差 <=0.05 m/rad；ENPIRE research_session 指令在场+preflight 通过+station tool listed",
+            "A1-1": "交付/管线：real2sim-harness task init 成功；可编辑资产构建；Blender 渲染出图；cousins 生成产物；manifest 校验通过（数量/数值门槛见 N5）",
+            "A1-2": "交付/管线：native experiment run_trial 完成且 receipt 绑定真实参数；compare_physics_observations complete=true；观测对比/反演读数产出（数值门槛见 N6）",
+            "A1-3": "交付/管线：Isaac Sim 6.2 headless PhysX smoke 断言通过；全部 5 个 USDZ 加载且 prims_exist；物理步 finite；每场景自有渲染关键帧产出（数值门槛见 N3/N4；渲染失败则 A1-3 partial）",
+            "A1-4": "交付/管线：astra_station bind/init/tools 可跑；脚本专家 dev 读数产出；sealed evaluation 恰 1 次；tamper 负控拒绝；e2e 链 stage advance（数值门槛见 N7）",
+            "A1-5": "交付/管线：astra-e2e schemas/init/next/status 可跑；Titanic continuous film 成片产出且 verify 校验通过（数值门槛见 N1/N2）",
+            "A3-1": "交付/管线：act_prep.py 可消费数据 → train 产出 policy_best.pt/policy_last.pt(metadata)+train_summary.json；station runtime 加载并预测形状正确（数值门槛见 N8）",
+            "A3-2": "交付/管线：DP/DP3 训练+评估管线可跑并产出固定种子读数；DAgger 闭环产出 BC/DAgger 对照读数；数据量/世界多样性 scaling 读数产出（数值门槛见 N9）",
+            "A3-3": "交付/管线：BODex 抓取优化产出可行 grasp；cuRobo 规划产出轨迹；ENPIRE research_session 指令在场且 preflight 通过且 station tool listed（数值门槛见 N10）",
         },
     }
     p_smoke = out_dir / "smoke_criteria.json"

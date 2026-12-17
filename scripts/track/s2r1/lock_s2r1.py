@@ -25,7 +25,7 @@ from scripts.track.s2r1 import prereg as PR  # noqa: E402
 from scripts.track.s2r1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
-VERSION = "rev3"
+VERSION = "rev4"
 LOCK_NAME = "S2R1-PREREG-LOCK.json"
 
 
@@ -90,7 +90,7 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
         },
         "verdict_rules": {
             "definitions": {
-                "E1_all_complete": "8 项 E1 矩阵（A1-1..A1-5, A3-1..A3-3）全部 status==complete；completion(item) := smoke_criteria[item] 全部条目通过（交付/smoke 证据轴；N* 数值由 E2 独立判定，两轴正交，与计划 §4 一致）",
+                "E1_all_complete": "8 项 E1 矩阵（A1-1..A1-5, A3-1..A3-3）全部 status==complete；completion(item) := smoke_criteria[item] 全部交付/管线/契约条目通过（smoke_criteria 文本不含数字阈值；所有数字门槛只由 E2 N1-N10 判定，两轴正交）",
                 "E2_evaluable": "in_scope_thresholds 10 项（N1..N10）逐项机判 pass/fail",
                 "E2_majority": "E2 达阈数 >= 6/10（严格多数）",
                 "core_modules": "A3-1/A3-2/A3-3 三个核心重实现模块（对应 E2 的 N8/N9/N10）",
