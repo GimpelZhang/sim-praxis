@@ -269,7 +269,7 @@ def build_instruments(out_dir: Path) -> dict[str, Any]:
         "dimensions": {
             "network_structure": "①网络结构对齐（ACT CVAE+Transformer+点云编码器；DP/DP3 UNet/点云条件；BODex 双层优化+cuRobo 规划接口）",
             "losses": "②损失项（ACT L1+KL β；DP/DP3 DDPM ε-MSE + 条件 mask；BODex 抓取目标）",
-            "dataflow_preprocess": "③数据流/预处理（cloud_q29→act_prep 归一化/动作 chunk 32/绝对关节 hold；DP 图像/状态归一化；DP3 点云采样；DAgger 失败起点重采样+专家纠正聚合）",
+            "dataflow_preprocess": "③数据流/预处理（cloud_q29 为 29 维绝对关节目标；ACT 运行契约为 delta_to_measured_state + hold=measured joints；act_prep 归一化/chunk 32；DP 图像/状态归一化；DP3 点云采样；DAgger 失败起点重采样+专家纠正聚合）",
         },
         "items": [
             {"id": "NS-1", "dim": "network_structure", "criterion": "ACT 策略含 CVAE 隐变量 + Transformer 编码/解码 + 点云编码器分支，动作 chunk=32"},
@@ -283,7 +283,7 @@ def build_instruments(out_dir: Path) -> dict[str, Any]:
             {"id": "DF-2", "dim": "dataflow_preprocess", "criterion": "DP/DP3 观测与动作归一化、episode 划分与评估种子固定且不含测试泄密"},
             {"id": "DF-3", "dim": "dataflow_preprocess", "criterion": "DAgger 闭环：策略 rollout 失败起点重采样→专家纠正动作→并入训练集→重训，流程在代码与产物可追踪"},
             {"id": "DF-4", "dim": "dataflow_preprocess", "criterion": "A3-3 ENPIRE research_session 契约/指令接入且不伪造真机输出"},
-            {"id": "DF-5", "dim": "dataflow_preprocess", "criterion": "A3-1 cloud_q29 运行时契约：checkpoint metadata 含 action_target/gear_input/point_ops_backend；输出 29 维绝对关节，hold=measured joints"},
+            {"id": "DF-5", "dim": "dataflow_preprocess", "criterion": "A3-1 cloud_q29 运行时契约：接口输出 29 维绝对关节目标（hold=measured joints）；stamped ACT metadata action_target==delta_to_measured_state（增量相对 measured state，或所选语义在 metadata 自洽）、gear_input.hand、point_ops_backend 齐备"},
         ],
         "protocol": {
             "channels": 2,

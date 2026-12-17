@@ -4,7 +4,7 @@
 子命令：
   build-manifest --provenance /tmp/s2r1_weights_provenance.json --out <prereg/prune_manifest.json>
       扫描候选删除区、保护判件引用（copy 到 closeout/evidence_keep）、写 manifest。
-  apply-batch --manifest <..> --batch 1|2 --log <..>
+  apply-batch --manifest <..> --batch 1|2|3 --log <..>
       逐目标 ls、守卫校验、删除、df 复验并写日志。
 """
 from __future__ import annotations

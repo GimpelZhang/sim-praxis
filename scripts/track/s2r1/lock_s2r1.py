@@ -25,7 +25,7 @@ from scripts.track.s2r1 import prereg as PR  # noqa: E402
 from scripts.track.s2r1 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
-VERSION = "rev4"
+VERSION = "rev5"
 LOCK_NAME = "S2R1-PREREG-LOCK.json"
 
 
@@ -112,10 +112,10 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "path": "closeout/deviation_registry.json",
             "policy": "append-only；LOCK 冻结后规则不改；新偏差须带证据与裁决记录",
             "initial": [S.D_01,
-                        "D-02：执行环境为 Isaac Sim 6.2.0 / Isaac Lab 3（isaaclab 28.0.0）/ Newton 1.6.1 / Warp 1.17.0（来源：当前工作区既有 venv 与上游 docs/ENVIRONMENTS.md 支持矩阵，非论文正文；论文未逐版本提及仿真栈）；采用上游 6.2 profile 与 Lab 3 导入序锁内适配",
+                        "D-02：执行环境为 Isaac Sim 6.2.0 / Isaac Lab 3（isaaclab 28.0.0）/ Newton 1.6.1 / Warp 1.17.0（来源：当前工作区既有 venv 与上游 real2sim/docs/ENVIRONMENTS.md 支持矩阵，非论文正文；论文未逐版本提及仿真栈）；采用上游 6.2 profile 与 Lab 3 导入序锁内适配",
                         "D-03：真机排除（proposal 结论 1）；Table 1(a)(b) 不作为数值判分",
                         "D-04：Table 2/3/S1 论文原评测切片/基线/任务数据未公开；逐项摘录为外部锚，E2 以 in_scope_thresholds 判分（Table S2 为定性表不参与数值对照）",
-                        "D-05：/mnt 清理三批（batch1 小根/batch2 大根/batch3 archives 数据 tar 先流式提取文档/判件 68.9MB 后删）；权重副本删前逐文件 sha256（1398 unique inodes）：1278 个 HF 文件 repo/revision 钉死、103 个 HF cache 元数据（repo/revision null，自动下载缓存）、15 个 OpenPI GCS 资产 source_url+sha256（GCS 桶根 HTTP 200、对象路径 HTTP 404，无 HF revision）、2 个 0 字节本地标记；本地训练/来源不明文件 0",
+                        "D-05：/mnt 清理三批（batch1 小根/batch2 大根/batch3 archives 数据 tar 先流式提取文档/判件 68.9MB 后删）；权重副本删前逐文件 sha256（1398 unique inodes）：1278 个 HF 文件 repo/revision 钉死、103 个 HF cache 元数据（repo/revision null，自动下载缓存）、15 个 OpenPI GCS 资产 source_url+sha256（GCS 桶根 HTTP 200、对象路径 HTTP 404，无 HF revision；恢复配方：openpi 官方资产/ DAVIAN-Robotics/pi05_droid_jointpos HF 转换仓库（README 指向 gs://openpi-assets-simeval/pi05_droid_jointpos），以 manifest sha256 逐件校验）、2 个 0 字节本地标记；本地训练/来源不明文件 0",
                         "D-06：A1-1 走轻量路线（Agent-Blender + mesh 背景；proposal A2 省显存替代）；SAM3D/SAM3/DA3/VGGT/3DGRUT 重型视觉重建栈不启用（gated/权重未配置），Table 2 外部锚不判分",
                         "D-07：A1-2 以 native Newton/PhysX 合成滑移试验替代论文 Table 3 的 7 个真实视频参数任务（EV-RealPhys/IRIS/GAUGE 原评测切片与基线未随仓库发布）；N6 仅判管线数值验收，不冒充 Table 3",
                         "D-08：A3-2 以自建轻量 2D/3D 操作任务替代论文 Stack Cups/Fold Cloth 原任务（任务定义/数据未开源）；N9 判机制方向与保守阈值，不冒充 Table S1",
@@ -144,11 +144,11 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
         "cleanup": {
             "manifest_path": "/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest.json",
             "addendum_path": "/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest_archives_addendum.json",
-            "note": "计划称分两批；实际 batch1(小根)+batch2(大根)+batch3(archives 数据 tar，先流式提取文档/判件 68,905,918 B 至 closeout/evidence_keep/archives/ 后删 3 个 tar；batch3 路径审计见 closeout/cleanup_batch3_guard_audit.json)。manifest 的 guards.protected_unchanged 已改为显式清单（不含 archives，archives 归 addendum 管辖）。precheck_s2r1.json sha256 入 LOCK hash 链。",
+            "note": "计划称分两批；实际 batch1(小根)+batch2(大根)+batch3(archives 数据 tar，先流式提取文档/判件 68,905,918 B 至 closeout/evidence_keep/archives/ 后删 3 个 tar；batch3 路径 post-hoc 审计见 closeout/cleanup_batch3_guard_audit.json)。manifest 的 guards.protected_unchanged 已改为显式清单（不含 archives，archives 归 addendum 管辖）。precheck_s2r1.json sha256 入 LOCK hash 链。",
             "precheck_path": "/mnt/artifacts/simpraxis/rsi_s2r1/prereg/precheck_s2r1.json",
             "manifest_sha256": _sha_file("/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest.json"),
             "addendum_sha256": _sha_file("/mnt/artifacts/simpraxis/rsi_s2r1/prereg/prune_manifest_archives_addendum.json"),
-            "addendum_note": "archives 3 个数据 tar（28,349,931,251 B）由用户 2026-12-17 补充授权覆盖，先流式提取 8,944 件文档/判件/签名/视觉（68,905,918 B 表观 / 约 89MB du 块占用）至 closeout/evidence_keep/archives/ 后以 batch3 删除；路径均通过 guard_target（审计件 closeout/cleanup_batch3_guard_audit.json）",
+            "addendum_note": "archives 3 个数据 tar（28,349,931,251 B）由用户 2026-12-17 补充授权覆盖，先流式提取 8,944 件文档/判件/签名/视觉（68,905,918 B 表观 / 约 89MB du 块占用）至 closeout/evidence_keep/archives/ 后以 batch3 删除；路径通过 guard_target 事后审计（post-hoc 复核件 closeout/cleanup_batch3_guard_audit.json；batch3 删除时 use same rm_rf_literal/guard 流程）",
             "target": "free >=200GiB; protected untouched",
         },
         "new_repo": {
