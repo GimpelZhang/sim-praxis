@@ -46,6 +46,14 @@ def _git_head() -> str:
                           capture_output=True, text=True, check=True).stdout.strip()
 
 
+
+def _precheck_disk():
+    p = rsi_s2r1_prereg_dir() / "precheck_s2r1.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))["checks"]["disk_avail_bytes"]
+    except Exception:
+        return None
+
 def build_rules(instruments_root: Path) -> dict[str, Any]:
     table = json.loads((instruments_root / "numeric_compare_table.json").read_text(encoding="utf-8"))
     manifest = json.loads((instruments_root / "instruments_manifest.json").read_text(encoding="utf-8"))
@@ -286,11 +294,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-def _precheck_disk():
-    p = rsi_s2r1_prereg_dir() / "precheck_s2r1.json"
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))["checks"]["disk_avail_bytes"]
-    except Exception:
-        return None
