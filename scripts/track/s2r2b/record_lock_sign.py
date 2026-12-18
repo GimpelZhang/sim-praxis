@@ -18,7 +18,7 @@ from scripts.track.s2r2b import lock_s2r2b as LK  # noqa: E402
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--channel", required=True, choices=("A", "B"))
+    ap.add_argument("--channel", required=True, choices=("A", "B", "D"))
     ap.add_argument("--signer", required=True)
     ap.add_argument("--head", default="")
     ap.add_argument("--lock", default=str(Path(rsi_s2r2b_prereg_dir()) / LK.LOCK_NAME))
@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     if verdict not in ("APPROVE", "APPROVE_WITH_COMMENTS", "REJECT"):
         raise SystemExit(f"BAD_VERDICT:{verdict}")
     review_dir = fsutil.ensure_private_dir(Path(rsi_s2r2b_review_dir()), mode=0o700)
-    out = review_dir / f"lock_review_{args.channel}.json"
+    out = review_dir / ("lock_review_design.json" if args.channel == "D" else f"lock_review_{args.channel}.json")
     fsutil.atomic_write_text(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     entry = LK.append_sign(Path(args.lock), channel=args.channel, signer=args.signer,
                            verdict=verdict, head=head, summary=str(doc.get("summary", "")),

@@ -139,26 +139,25 @@ def build_numeric_table() -> dict[str, Any]:
                 "scope_status": scope["status"], "scope_reason": scope["reason"],
                 "threshold": None, "evaluable": False,
             })
+    q34_tab_p = Path(S.Q34_ROOT + "/instruments/numeric_compare_table.json")
+    q34_tab = json.loads(q34_tab_p.read_text(encoding="utf-8")) if q34_tab_p.is_file() else {}
     return {
         "schema": "simpraxis.s2r2b.numeric_compare_table.v1",
         "paper": "arXiv:2611.31098v2 (Real2Worlds2Real)",
         "extraction_source": "Q34 冻结仪器（/mnt/artifacts/simpraxis/rsi_s2r2/instruments/numeric_compare_table.json）逐字继承；阈值不改",
         "inherited_from": {"q34_instrument": S.Q34_ROOT + "/instruments/numeric_compare_table.json",
-                           "sha256": _sha(S.Q34_ROOT + "/instruments/numeric_compare_table.json")
-                           if Path(S.Q34_ROOT + "/instruments/numeric_compare_table.json").is_file() else None},
-        "scope_note": ("Table 2 为外部论文锚（继承 Q34 D-04/D-07/D-08）；Table 3 属 R2，Q34b 计划 §1.2 明确不做（SL-01 沿用）。"),
+                           "sha256": _sha(q34_tab_p) if q34_tab_p.is_file() else None},
+        "scope_note": ("Table 2 为外部论文锚（继承 Q34 D-04/D-07/D-08）；Table 3 属 R2，Q34b 计划 §1.2 明确不做（SL-01 沿用）。"
+                       "datasets 块与 in_scope_thresholds/eval_protocols 逐字继承 Q34 仪器（review A-11）。"),
         "d01_note": S.D_01,
         "paper_table_rows": rows,
         "paper_table_rows_count": len(rows),
         "paper_table_rows_evaluated_count": 0,
         "appendix_d_formulas": APPENDIX_D_FORMULAS,
         "appendix_d_metrics": S.APPENDIX_D_METRICS,
-        "in_scope_thresholds": json.loads(
-            (Path(S.Q34_ROOT + "/instruments/numeric_compare_table.json").read_text(encoding="utf-8"))
-        ).get("in_scope_thresholds", []) if Path(S.Q34_ROOT + "/instruments/numeric_compare_table.json").is_file() else [],
-        "eval_protocols": json.loads(
-            (Path(S.Q34_ROOT + "/instruments/numeric_compare_table.json").read_text(encoding="utf-8"))
-        ).get("eval_protocols", {}) if Path(S.Q34_ROOT + "/instruments/numeric_compare_table.json").is_file() else {},
+        "datasets": q34_tab.get("datasets", {}),
+        "in_scope_thresholds": q34_tab.get("in_scope_thresholds", []),
+        "eval_protocols": q34_tab.get("eval_protocols", {}),
         "pinned_scenes": S.PINNED_SCENES,
         "acceptance_baseline": {"path": S.BASELINE_PATH,
                                 "sha256": _sha(S.BASELINE_PATH) if Path(S.BASELINE_PATH).is_file() else None},
@@ -210,38 +209,48 @@ def build_acceptance_criteria() -> dict[str, Any]:
             "POINT8_INVALID_CONTAMINATED": "点 8 数据/证据污染作废重跑（独立判词）",
             "E5_reporting_axis": "E5 成本照报不进 POINT1/POINT8 判词；判件须列 E5 读数与 N12 状态",
             "Q34B_ESTABLISHED": ("点 1 判词 POINT1_ESTABLISHED（E1/E2/E3 全过）且 E4 全过且 SL-01 沿用生效（点 8 PARTIAL）且 blind_review_pass；"
-                                 "判词文本必须带限定语「在 SL-01 范围内」——防止被读成点 8 全量含 Table 3 已达成"),
-            "Q34B_PARTIAL": "点 1 判词 POINT1_PARTIAL（部分子判据达成，由生效 scope line 覆盖）且 blind_review_pass；SL-01 不影响点 1 判词",
-            "Q34B_PLATEAU": "未达标但按停止条件连续两轮无改善（passed_checks 不增且 failed_check 数不降且失败类实例数不降）提前收",
-            "Q34B_NOT_ESTABLISHED": "其余情形（含点 1 完全 NOT_ESTABLISHED；未达标诚实负结果）",
+                                 "判词文本必须带限定语「在 SL-01 范围内」——防止被读成点 8 全量含 Table 3 已达成；"
+                                 "closure 机判断言 verdict_text 包含该限定语子串并写入 qualifier_present=true（缺失则拒绝 ESTABLISHED）"),
+            "Q34B_PARTIAL": "点 1 判词 POINT1_PARTIAL（部分子判据达成，且每个失败 check 由其 CHECK_TO_CRITERION 映射子判据的生效用户签收 scope line 逐一覆盖）且 blind_review_pass；SL-01 不影响点 1 判词",
+            "Q34B_PLATEAU": ("未达标但按 plateau_definition 机算平台期提前收（len(rounds)>=min_rounds_before_stop=3 且最后两轮相对上一轮均无改善："
+                             "e1_e4_passed_checks 不增、failed_checks 不降、failure_class_instances 不降；closure 从 improvement_curve.json 机算，"
+                             "stop_record 须含 stop_reason/round/evidence_sha256）且 blind_review_pass==true"),
+            "Q34B_NOT_ESTABLISHED": "其余情形（含点 1 完全 NOT_ESTABLISHED；未达标诚实负结果；盲评未过且非仪器缺陷）",
             "INSTRUMENT_DEFECT": "仪器缺陷（LOCK 链修复后重测；独立判词）",
             "INVALID_CONTAMINATED": "数据/证据污染作废重跑（独立判词）",
             "precedence": [
                 "1) INSTRUMENT_DEFECT：仪器缺陷（重测）",
                 "2) INVALID_CONTAMINATED：污染作废",
-                "3) Q34B_ESTABLISHED：点1 ESTABLISHED + E4 全过 + SL-01 生效 + blind pass（带「在 SL-01 范围内」限定语）",
-                "4) Q34B_PARTIAL：点1 PARTIAL + blind pass",
-                "5) Q34B_PLATEAU：按停止条件平台期提前收",
-                "6) Q34B_NOT_ESTABLISHED：其余",
+                "3) Q34B_ESTABLISHED：点1 ESTABLISHED + E4 全过 + SL-01 生效 + blind pass（带「在 SL-01 范围内」限定语，机判子串）",
+                "4) Q34B_PARTIAL：点1 PARTIAL（逐 check 子判据覆盖）+ blind pass",
+                "5) Q34B_PLATEAU：机算 plateau_definition 成立 + blind pass",
+                "6) Q34B_NOT_ESTABLISHED：其余（含盲评未过的 PLATEAU 情形）",
             ],
+            "check_to_criterion": S.CHECK_TO_CRITERION,
+            "plateau_definition": S.ITERATION_PROTOCOL["plateau_definition"],
+            "q34b_established_qualifier": S.Q34B_ESTABLISHED_QUALIFIER,
+            "qualifier_machine_check": "verdict_text 必须包含 '在 SL-01 范围内' 子串并输出 qualifier_present=true",
             "scope_line_policy": "任何替代/降格/移出项必须在 closeout/scope_lines.json 登记并经用户签收；未签收即记未实现，不进入 PARTIAL",
             "freeze_after_verdict": "判词一经确定不重跑不改阈翻案；改进曲线如实记录不挑好的报",
         },
         "per_round_evaluation": {
-            "same_checks": True, "checks_total": S.CHECKS_TOTAL,
+            "same_checks": True, "checks_total": S.CHECKS_TOTAL, "e1_e4_total_checks": 23,
             "round0": S.Q34_BASELINE_READING,
             "record": "runs/round_<NN>/evaluation.json + runs/improvement_curve.json；每轮快照证据文件 sha256",
+            "evidence_tree_rule": S.ITERATION_PROTOCOL["evidence_tree_rule"],
+            "recompute_from_numbers": "eval_round/closure 必须由 rounds 的 round0/final 数值重算 E2 checks；由逐表亲条目重算 E3 functional/non-parametric；不得仅信任 summary 布尔",
+            "met_stage1": "E1–E4 23/23 通过（E5 报告轴在阶段 2 封板核验）；closure 终判要求 25/25",
         },
         "closure_ac_map": {
             "AC-01": "账套 2928 查重登记（LOCK ledger_phase/root/branch + precheck）",
             "AC-02": "失败分类与修复提案入 LOCK（failure_analysis.json + repair_proposals.json + rules）",
-            "AC-03": "LOCK 双签早于首个付费单元（账 2928 0 行 before signs）",
-            "AC-04": "每轮改进曲线记录（runs/improvement_curve.json，每轮 passed/failed/失败类计数）",
-            "AC-05": "停止条件执行有记录（stop_record.json：met/plateau/budget/hard_stop）",
+            "AC-03": "LOCK 双通道 A/B + design 终签早于首个付费单元（账 2928 0 行 before signs；verify_lock 校验每签绑定）",
+            "AC-04": "每轮改进曲线记录（runs/improvement_curve.json，每轮 passed/failed/e1_e4/失败类计数/newly_passed/cost）",
+            "AC-05": "停止条件执行有记录（stop_record.json：met/plateau/budget/hard_stop；plateau 由曲线机算+blind pass）",
             "AC-06": "终测对照验收基准 v2 全判据（终测 25 checks 读数）",
             "AC-07": "判件含 E1–E4、改进曲线、失败类分布",
-            "AC-08": "结案机判 problems=[]",
-            "AC-09": "三签绑终树、冷跑零新增红",
+            "AC-08": "结案机判 problems=[]（closure 自验 LOCK verify_lock + judge_code sha + baseline/scope sha）",
+            "AC-09": "三签绑终树、冷跑零新增红（基线 = Q34 冷跑日志 sha f15f63ca…，current_failed ⊆ baseline_failed）",
             "AC-10": "容器 0/显存收尾/零推送",
             "AC-11": "递归性副轴登记（改进曲线，第二篇复现对照用）",
             "AC-12": "复现工程代码入 real2worlds2real-repro 仓（s2r2b/，本地 commit；push 人工 STOP 门）",
@@ -258,11 +267,9 @@ def build_failure_analysis() -> dict[str, Any]:
         "failure_classes": S.FAILURE_CLASSES,
         "round0_failure_class_counts": S.Q34_BASELINE_READING["failure_class_counts_round0"],
         "round0_failure_class_instances": S.Q34_BASELINE_READING["failure_class_instances_round0"],
-        "mapping_to_failed_checks": {
-            "E1.recon_scenes_covered": ["FC-01（hope_scene_0001, arkit_40777079）", "FC-02（arkit_40753679）", "FC-03（hope_scene_0000, fruits_00）"],
-            "E2.error_decreases_to_threshold": ["FC-04（hope_scene_0000 loop）"],
-            "E3.upstream_cousins_mechanism_executed": ["FC-05（hope_scene_0000 cousins）"],
-        },
+        "round0_failure_class_counts_note": S.Q34_BASELINE_READING["failure_class_counts_note"],
+        "mapping_to_failed_checks": S.Q34_BASELINE_READING["mapping_failed_checks_to_failure_classes"],
+        "fc03_attribution": "FC-03 不直接阻塞 E1.recon_scenes_covered；为检查外能力缺口（上游交付链）与 FC-05 前置（review A-01/B-03 修正）",
         "note": "失败分类与根因 LOCK 冻结；每轮新增失败类/根因按 append-only 追加至 runs/round_<NN>/new_failures.json 并由 eval_round 记录",
     }
 
@@ -275,6 +282,8 @@ def build_repair_proposals() -> dict[str, Any]:
         "coverage_check": {fc["id"]: [rp["id"] for rp in S.REPAIR_PROPOSALS if rp["failure_class"] == fc["id"]]
                            for fc in S.FAILURE_CLASSES},
         "fallback_policy": "agent_blender 契约为先（RP-03）；--object-route template 仅当契约补齐一轮后仍失败才启用并登记降级（design 2026-12-18 裁决 3c）",
+        "locked_loop_protocol": [rp["locked_measurement_protocol"] for rp in S.REPAIR_PROPOSALS if rp["id"] == "RP-04"][0],
+        "fc03_resolution_contract": S.FC03_CONTRACT,
     }
 
 
@@ -284,6 +293,9 @@ def build_iteration_protocol() -> dict[str, Any]:
         **S.ITERATION_PROTOCOL,
         "q34b_verdicts": S.Q34B_VERDICTS,
         "q34b_established_qualifier": S.Q34B_ESTABLISHED_QUALIFIER,
+        "check_to_criterion": S.CHECK_TO_CRITERION,
+        "cold_run_baseline": S.COLD_RUN_BASELINE,
+        "fc03_resolution_contract": S.FC03_CONTRACT,
         "data_sources_allowed": {
             "datasets": "Q34 钉死三数据集（Fruits/HOPE-Video/ARKitScenes）",
             "sensor_metadata_allowed": ["HOPE-Video per-frame depth/extrinsics/intrinsics/object poses json",
@@ -304,6 +316,8 @@ def build_q34_baseline_reading() -> dict[str, Any]:
     closure = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     checks = closure.get("checks", {})
     passed = sum(1 for v in checks.values() if v)
+    e1e4 = {k: v for k, v in checks.items() if k.split(".")[0] in ("E1", "E2", "E3", "E4")}
+    e1e4_passed = sum(1 for v in e1e4.values() if v)
     return {
         "schema": "simpraxis.s2r2b.q34_baseline_reading.v1",
         "source": S.Q34_CLOSURE_PATH,
@@ -311,12 +325,14 @@ def build_q34_baseline_reading() -> dict[str, Any]:
         "expected": S.Q34_BASELINE_READING,
         "observed_from_q34_closure": {
             "checks_total": len(checks), "passed_checks": passed,
+            "e1_e4_total_checks": len(e1e4), "e1_e4_passed_checks": e1e4_passed,
             "failed_checks": len(checks) - passed,
             "failed_check_ids": sorted(k for k, v in checks.items() if not v),
             "e_status": closure.get("e_status"), "verdicts": closure.get("verdicts"),
         },
         "consistent_with_expected": (
             len(checks) == S.Q34_BASELINE_READING["checks_total"] and passed == S.Q34_BASELINE_READING["passed_checks"]
+            and e1e4_passed == S.Q34_BASELINE_READING["e1_e4_passed_checks"]
             and sorted(k for k, v in checks.items() if not v) == sorted(S.Q34_BASELINE_READING["failed_check_ids"])
         ),
     }
@@ -544,7 +560,10 @@ def build_prereg(instruments_root: Path) -> dict[str, Any]:
         },
         "failure_classes": S.FAILURE_CLASSES,
         "repair_proposals": S.REPAIR_PROPOSALS,
-        "iteration_protocol": S.ITERATION_PROTOCOL,
+        "iteration_protocol": build_iteration_protocol(),
+        "check_to_criterion": S.CHECK_TO_CRITERION,
+        "cold_run_baseline": S.COLD_RUN_BASELINE,
+        "fc03_resolution_contract": S.FC03_CONTRACT,
         "q34_baseline_reading": S.Q34_BASELINE_READING,
         "instruments": manifest,
         "numeric_table": "numeric_compare_table.json",

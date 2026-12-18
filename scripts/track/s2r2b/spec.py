@@ -243,7 +243,10 @@ FAILURE_CLASSES = [
         "q34_evidence": [Q34_ROOT + "/runs/stage1/recon_coverage.json",
                          Q34_ROOT + "/runs/stage1/hope_scene_0000",
                          Q34_ROOT + "/runs/stage1/fruits_00"],
-        "checks_blocked": ["E1.recon_scenes_covered"],
+        "checks_blocked": [],
+        "blocks": ["上游 twin_run/deliver 交付链（点 1-A 完整交付的非机判能力缺口；Q34 这两景已有程序化孪生，E1.recon_scenes_covered 计数为已建孪生，不受 FC-03 直接阻塞）",
+                   "FC-05 upstream_cousins_mechanism_executed 的前置（需已验收 twin_run/交付会话）"],
+        "attribution_note": "review A-01/B-03 修正：FC-03 不直接改 E1.recon_scenes_covered（Q34 closure.py 的 E1 计数已含 hope_scene_0000/fruits_00 两孪生）；round0 失败类实例计数 7 仍含 FC-03 2 例，如实登记为检查外能力缺口",
     },
     {
         "id": "FC-04",
@@ -320,10 +323,19 @@ REPAIR_PROPOSALS = [
                      "configs/<name>/agent/objects/<obj>/model.py（Blender 参数化模型）、agent/modeling_plan.json、agent/mechanisms.json、"
                      "agent/physics_priors.json、agent/object_understanding.json；运行上游 object_hull/object_fit/blender.pipeline（拟合）/object_refine（OBJ 轮）/support_marks/object_closeups，"
                      "生成并审查 OBJ 证据与原生 Isaac 被动/接触/材质证据，直至 routes --require-reviewed 通过；"
-                     "后备（design 裁决 3c）：仅当某对象契约补齐一轮后仍失败，才显式 --object-route template 并登记降级。"),
-        "expected_effect": ("hope_scene_0000 与 fruits_00 task_zone→deliver 完成上游交付链（USD/USDZ），孪生来源绑定 Q34b 会话与捕获 sha → E1 场景覆盖与交付完备；并为 cousins 提供父场景。"),
+                     "后备（design 裁决 3c）：仅当某对象契约补齐一轮后仍失败，才显式 --object-route template 并登记降级。"
+                     "完成证据契约（FC-03 解决判据，review B-10）：写 runs/stage1/<scene>/agent_contract.json，schema "
+                     "simpraxis.s2r2b.agent_contract.v1，字段 resolved(bool)、all_objects_reviewed_pass(bool)（由上游产物派生："
+                     "qa/model_requests.json 全部 route=agent_blender 对象 ready=true、OBJ.<obj> 当前 review round 经 gates/object_state 通过、"
+                     "routes --require-reviewed 返回 0）、model_requests_sha256、objects[{object,model_py,model_py_sha256,obj_review_files[],ready}]、"
+                     "upstream_deliver{usdz_path,usdz_sha256,open_evidence_path}、evidence_files[]（全部带存在性与 sha256 核对）。"),
+        "expected_effect": ("hope_scene_0000 与 fruits_00 完成上游 agent_blender 对象建模与 task_zone→deliver 交付链（USD/USDZ + OBJ/原生证据），"
+                            "runs/stage1/<scene>/agent_contract.json resolved=true；消除 FC-03 能力缺口并为上游 cousins（FC-05）提供父场景。"
+                            "注意（review A-01/B-03 修正）：FC-03 不改变 E1.recon_scenes_covered 计数（Q34 程序化孪生已计 2 景），"
+                            "其效果记入失败类实例下降与点 1-A 交付完备性/FC-05 解锁。"),
         "test_method": ("同 5 场景测试：hope_scene_0000/fruits_00 从 task_zone 起重跑至 deliver（或等价上游验收），"
-                        "核对 qa/model_requests.json ready、OBJ 证据、交付 USDZ 与 Isaac 断言/回放；按 25 checks 重新评估。"),
+                        "核对 qa/model_requests.json ready、OBJ 证据、交付 USDZ 与 Isaac 断言/回放；生成 runs/stage1/<scene>/agent_contract.json "
+                        "并核对其 schema/rederived 字段与引用文件 sha；按 25 checks 重新评估，FC-03 失败类实例数由 2→0。"),
     },
     {
         "id": "RP-04", "failure_class": "FC-04", "target_scene": "hope_scene_0000",
@@ -333,7 +345,21 @@ REPAIR_PROPOSALS = [
                      "接受准则要求 mask IoU 提升且 local_difference 下降且 PSNR/SSIM 不退化（至少一轮留颜色/材质参数调整使 PSNR/SSIM >= round0）；"
                      "轮数上限提高（≥8-12 轮）且逐轮保存渲染/mask/参数 diff；每轮三指标记录。阈值 N9 不变（IoU>=0.85, local<=0.02, ΔIoU>=0.05, PSNR/SSIM 不退化）。"),
         "expected_effect": ("final_mean_local_difference<=0.02 且 mask IoU>=0.85 与提升>=0.05 且 PSNR/SSIM 不退化 → E2.error_decreases_to_threshold 通过。"),
-        "test_method": ("同一 hope_scene_0000 can 参考掩码重跑闭环；核对 loop_rounds.json 逐轮三指标/接受记录与 checks 全 true；按 25 checks 重新评估。"),
+        "test_method": ("同一 hope_scene_0000 can 参考掩码重跑闭环；核对 loop_rounds.json 逐轮三指标/接受记录；"
+                        "eval_round/closure 由 rounds 数值独立重算 checks（不信任 summary 布尔），并核对参考文件 sha 与协议。"),
+        "locked_measurement_protocol": {
+            "scene_id": "hope_scene_0000", "label": "can", "instance_id": 4,
+            "ref_mask": "parsing/masks.npz['masks'][4] (bool, 480x640, area 8558 px)",
+            "ref_mask_sha256": "35c0a7b0d8926e13258d11b72fdd6b2c6d48ce7b2b01de7700b70e50a09a9be2",
+            "ref_rgb": "capture/rgb.png",
+            "ref_rgb_sha256": "6014d9376bc46c9240ace55af49db7e941154d90333a6e5f4624527bb624d48a",
+            "render_resolution": [640, 480],
+            "local_difference": "sum(share for pieces(ref_mask, cand_mask, 0.003)); share=3px-open-diff component area / ref_mask area (upstream object_refine.pieces, parameter 0.003 unchanged; >=2px thick)",
+            "psnr_ssim": "metrics_appendix_d.psnr / ssim on full-frame RGB in [0,1], candidate RGB render resized to reference resolution; same formulas as Q34 loop_rounds.json",
+            "thresholds": {"final_mask_iou_min": 0.85, "final_mean_local_difference_max": 0.02, "mask_iou_reduction_min": 0.05,
+                           "psnr_not_below_round0": True, "ssim_not_below_round0": True, "accepted_rounds_min": 2},
+            "anti_bypass": "不得更换参考对象/参考掩码/参考图、不得改变渲染分辨率或 pieces(...,0.003) 参数/口径；eval_round 必须按 rounds 的 round0 与 final 数值重算上述 checks，忽略自报布尔",
+        },
     },
     {
         "id": "RP-05", "failure_class": "FC-05", "target_scene": "hope_scene_0000",
@@ -341,7 +367,10 @@ REPAIR_PROPOSALS = [
         "approach": ("在 RP-03 交付链完成后：1) 优先运行 calibrated_scene_reconstruction.scene.cousins.variants（上游 run_session.sh cousins 阶段）生成 >=2 表亲（PBR/资产替换/结构变化）；"
                      "2) 若上游 twin_run（real2sim_harness）链路可得，亦运行 real2sim_harness cousins；"
                      "3) 逐表亲记录结构/部件/材质变化 diff、几何指纹、上游 compare_structure/validate_cousin 与运动/功能复验；"
-                     "使 upstream_cousins_mechanism_executed=true 且功能保持/非参数差异检查通过。"),
+                     "使 upstream_cousins_mechanism_executed=true 且功能保持/非参数差异检查通过。"
+                     "替代路径（review B 建议）：若 RP-03 未获已验收 twin_run，则走 calibrated_scene_reconstruction.scene.cousins.variants（交付会话路径）；"
+                     "两者任一执行均须在 cousins.json 写 upstream_mechanism 块：{executed(bool), command, log_path, log_sha256, "
+                     "generated_files[{path,sha256}], validator_outputs[]}，eval_round 校验 executed=true 且日志/产物文件存在与 sha 一致。"),
         "expected_effect": ("E3 三 checks 全 pass → 点 1-C 达成。"),
         "test_method": ("同 5 场景测试：hope_scene_0000 运行上游 cousins 机制；核对 cousins.json/cousin_*.json/manifest 与上游日志；按 25 checks 重新评估。"),
     },
@@ -366,16 +395,34 @@ ITERATION_PROTOCOL = {
         {"round": 2, "failure_classes": ["FC-02", "FC-01"], "note": "arkit_40753679 配准修复 + arkit_40777079 support slab"},
         {"round": 3, "failure_classes": ["FC-03"], "note": "agent_blender 对象建模契约补齐"},
         {"round": 4, "failure_classes": ["FC-05"], "note": "上游 cousins 机制（若 RP-03 已完成交付）"},
-        {"round": 5, "failure_classes": ["FC-01", "FC-02", "FC-03", "FC-04", "FC-05"], "note": "收口轮：针对残留失败定向修复"},
+        {"round": 5, "failure_classes": ["FC-01", "FC-02"], "note": "收口轮：仅限 ≤2 个残留失败类（按进展在 ≤2 上限内选取；review A-02/B-04 修正）"},
     ],
     "stop_conditions": {
-        "met": "25 checks 全通过（E1–E5 全 pass）→ 进入阶段 2 终测",
-        "plateau": "连续两轮无改善（passed_checks 不增且 failed_check 数不降且失败类实例数不降）→ 提前停 → Q34B_PLATEAU",
+        "met": ("E1–E4 全部 23 checks 通过（E5 为报告轴，其成本/递归件于阶段 2 封板产出；closure 终判要求 25/25 全过）→ 进入阶段 2 终测"),
+        "plateau": ("len(rounds)>=min_rounds_before_stop(3) 且最后两轮相对各自上一轮均无改善："
+                    "e1_e4_passed_checks_i <= e1_e4_passed_checks_{i-1} 且 failed_checks_i >= failed_checks_{i-1} 且 "
+                    "failure_class_instances_i >= failure_class_instances_{i-1}（由 improvement_curve.json 机算，closure 校验，不得只认自报字符串）"
+                    "→ 提前停 → Q34B_PLATEAU（blind_review_pass 为前置；盲评未过则 Q34B_NOT_ESTABLISHED）"),
         "budget": "会话/网关帽 26 用尽或 USD 超推算线 $800（超线先停报用户）",
         "hard_stops": ["磁盘可用 <20GiB", "连续两轮同一仪器缺陷", "供应商配额耗尽"],
     },
+    "plateau_definition": {
+        "min_rounds": 3, "consecutive_non_improving_rounds": 2, "compare_to": "previous_round",
+        "non_improving_round_criteria": ["e1_e4_passed_checks_i <= e1_e4_passed_checks_{i-1}",
+                                         "failed_checks_i >= failed_checks_{i-1}",
+                                         "failure_class_instances_i >= failure_class_instances_{i-1}"],
+        "machine_checked_from": "runs/improvement_curve.json",
+    },
     "improvement_curve_fields": ["round", "passed_checks", "failed_checks", "failed_check_ids",
-                                 "failure_class_instances", "failure_class_counts", "vc_met", "changes"],
+                                 "e1_e4_passed_checks", "e1_e4_total_checks",
+                                 "failure_class_instances", "failure_class_counts",
+                                 "newly_passed_checks", "changes", "cost"],
+    "cost_record_fields": ["tool_calls", "wallclock_s", "gpu_seconds", "usd", "sessions", "gateway_calls"],
+    "evidence_tree_rule": ("每轮评估在 Q34b 证据根 /mnt/artifacts/simpraxis/rsi_s2r2b/ 上进行："
+                           "Q34 只读产物（stage1/stage2/stage3/ablations/table2_deviations/scope_lines）经 runs/inherited_from_q34.json "
+                           "（逐文件 sha256）继承为工作树起点，新修复场景/闭环/表亲产物写入 Q34b 根（不改 Q34 原根）；"
+                           "round0 读数 = Q34 闭包 22/25（e1_e4 20/23）；每轮 eval_round 快照 25 checks 与证据文件 sha。"),
+    "newly_passed_checks_definition": "相对上一轮由 fail→pass 的 check id 列表（round1 相对 round0）",
 }
 
 # Q34 基线读数（round0；来自 Q34 closure_check.json）
@@ -383,7 +430,9 @@ Q34_BASELINE_READING = {
     "source": Q34_CLOSURE_PATH,
     "sha256_expect": Q34_CLOSURE_SHA_EXPECT,
     "checks_total": CHECKS_TOTAL,
+    "e1_e4_total_checks": 23,
     "passed_checks": 22,
+    "e1_e4_passed_checks": 20,
     "failed_checks": 3,
     "failed_check_ids": [
         "E1.recon_scenes_covered",
@@ -394,7 +443,64 @@ Q34_BASELINE_READING = {
     "verdicts": {"point1": "POINT1_NOT_ESTABLISHED", "point8": "POINT8_PARTIAL"},
     "failure_class_counts_round0": {"FC-01": 2, "FC-02": 1, "FC-03": 2, "FC-04": 1, "FC-05": 1},
     "failure_class_instances_round0": 7,
-    "note": "Q34 判词保留为第一次尝试读数不翻案；Q34b round0 = Q34 闭包 22/25",
+    "failure_class_counts_note": ("FC-03 的 2 个实例为「检查外能力缺口」（上游交付链未走），不直接阻塞 E1.recon_scenes_covered；"
+                                  "round0 失败 checks 3 项对应 FC-01(部分)/FC-02/FC-04/FC-05（review A-01/B-03 修正）"),
+    "mapping_failed_checks_to_failure_classes": {
+        "E1.recon_scenes_covered": ["FC-01（hope_scene_0001, arkit_40777079）", "FC-02（arkit_40753679）"],
+        "E2.error_decreases_to_threshold": ["FC-04（hope_scene_0000 loop）"],
+        "E3.upstream_cousins_mechanism_executed": ["FC-05（hope_scene_0000 cousins）"],
+    },
+    "note": "Q34 判词保留为第一次尝试读数不翻案；Q34b round0 = Q34 闭包 22/25（E1–E4 20/23）",
+}
+
+# check -> 验收基准 v2 子判据映射（review B-06：点 1 scope line 覆盖须逐子判据）
+CHECK_TO_CRITERION = {
+    "E1.recon_scenes_covered": "1-A", "E1.ablations_covered": "1-A",
+    "E1.twin_provenance_bound_to_recon_scene": "1-A",
+    "E1.collision_bodies_present_valid": "1-A",
+    "E1.joint_cap_revolute_limits_drive": "1-A", "E1.joint_gear_revolute_limits_drive": "1-A",
+    "E1.joint_drawer_prismatic_limits_drive": "1-A", "E1.soft_or_cloth_present": "1-A",
+    "E1.fluid_properties_present": "1-A",
+    "E1.clean_isaac_open_schema_assertions": "1-D",
+    "E1.physics_replay_finite_and_settled": "1-D",
+    "E2.reference_parse_tools_executed": "1-B", "E2.iterative_rounds_with_evidence": "1-B",
+    "E2.error_decreases_to_threshold": "1-B",
+    "E3.upstream_cousins_mechanism_executed": "1-C", "E3.functional_preservation_validated": "1-C",
+    "E3.non_parametric_variant_distinct": "1-C",
+    "E4.metrics_all_11_implemented": "8-impl", "E4.selfcheck_positive_controls": "8-impl",
+    "E4.selfcheck_negative_controls": "8-impl",
+    "E4.measured_on_twins": "8-measure-twin", "E4.table2_deviation_register": "8-measure-twin",
+    "E4.physcal_table3_deferred_scope_line": "8-measure-physcal",
+    "E5.stage_cost_records_complete": "E5", "E5.recursive_axis_registered": "E5",
+}
+
+# 冷跑基线（review B-13：钉死开工基线 = Q34 终树 9068a6f 的冷跑日志；零新增红 = 当前失败集 ⊆ 基线失败集）
+COLD_RUN_BASELINE = {
+    "source_head": "9068a6f9980a49ae3fbc7697ad25dc674bdc2345",
+    "log_path": Q34_ROOT + "/closeout/cold_run_current.log",
+    "log_sha256": "f15f63caecbbb46ed0ef33d14b0aeb16aa253195d4caeed3b8e5a76110eea4b4",
+    "counts": {"failed": 6, "passed": 5606, "skipped": 17, "deselected": 102},
+    "failed_ids": [
+        "tests/benchmark/test_phase281_foundation.py::test_ac_p281_0_01_repo_matches_baseline",
+        "tests/benchmark/test_phase281_foundation.py::test_ac_p281_0_10_freeze_check_detects_drift",
+        "tests/benchmark/test_phase281_foundation.py::test_ac_p281_0_11_p280_judge_unaffected",
+        "tests/benchmark/test_task0_intake.py::test_ac_p0_0_9_invariants_before",
+        "tests/milestoneS2D1/test_s2d1_instruments.py::test_splits_build_and_validation_reproduction",
+        "tests/milestoneS2D1/test_s2d1_instruments.py::test_prereg_and_lock_rules_consistency",
+    ],
+    "zero_new_red_definition": "current_failed_ids - baseline_failed_ids == []",
+    "command": "source scripts/00_env.sh; /mnt/venvs/simpraxis/bin/python -m pytest tests -q -k 'not test_04' -m 'not paid and not kb_integration'",
+}
+
+# FC-03 解决证据契约（review B-10；与 eval_round 一致）
+FC03_CONTRACT = {
+    "path_pattern": "runs/stage1/<scene>/agent_contract.json",
+    "schema": "simpraxis.s2r2b.agent_contract.v1",
+    "resolved_definition": ("resolved==true 且 all_objects_reviewed_pass==true 且 model_requests_sha256 与 session qa/model_requests.json 一致、"
+                            "objects[*].ready==true 且 obj_review_files 存在、upstream_deliver.usdz_path 存在且 sha 匹配、"
+                            "evidence_files 全部存在且 sha 匹配；派生于上游 routes --require-reviewed 通过（exit 0）"),
+    "required_fields": ["schema", "scene_id", "resolved", "all_objects_reviewed_pass", "model_requests_sha256",
+                        "objects", "upstream_deliver", "evidence_files"],
 }
 
 # 判词（design 2026-12-18 裁决 1：双轴保留 POINT1_*/POINT8_*；总判词 Q34B_*；ESTABLISHED 须带「在 SL-01 范围内」限定）
@@ -422,6 +528,7 @@ SL01_INHERITED = {
     "rationale": "Q34b 计划 §1.2 不做 R2；§0.2 Q35=R2 明确承接；数据源 EV-RealPhys/GAUGE/IRIS 列在基准 §3 点 2/8 行；SL-01 由 Q34 用户 2026-12-18 签收，Q34b 沿用",
     "status": "signed",
     "inherited_from": Q34_SCOPE_LINES_PATH,
+    "inherited_from_sha256": "a7acd5eb87ddb863e7b4285b98723c98319e0f985405a79b4011c9b6a4206488",
     "user_signoff": {
         "verdict": "APPROVE",
         "by": "用户（AskUserQuestion 结构化选项选择；design 转呈）",
@@ -450,9 +557,10 @@ INITIAL_DEVIATIONS = [
     "Q34B-D-05：继承 Q34 偏差登记 D-01..D-17（/mnt/artifacts/simpraxis/rsi_s2r2/closeout/deviation_registry.json）为基线偏差集；Q34b 新增偏差 append 至本战役 registry",
     "Q34B-D-06：Q34 判词与证据保留只读不翻案；Q34b 为新战役、新预注册、新判词；5 场景与阈值同 Q34 不改（D-07/D-08 继承）",
     "Q34B-D-07：预算/账 2928 按 design 2026-12-18 裁决 6：gateway 硬帽 26、会话帽 26、task caps 0/1/2/3=2/15/3/6（和=26）、费用估 $200–400、推算线 $800",
-    "Q34B-D-08：SL-01 由 Q34 用户 2026-12-18 签收，Q34b 沿用（quote_sha256 绑定，provenance 记入 closeout/scope_lines.json）；"
+    "Q34B-D-08：SL-01 由 Q34 用户 2026-12-18 签收，Q34b 沿用（quote_sha256 绑定，inherited_from_sha256=a7acd5eb… 记入 closeout/scope_lines.json）；"
     "Q34B_ESTABLISHED 判词文本必须带「在 SL-01 范围内」限定语（design 裁决 1）",
-    D_01,
+    "Q34-D-01（继承 Q34 偏差）：开发/评审/agentic 建景的 LLM 辅助以 deepseek-v4.1-flash 替代论文 GPT-6 Astra"
+    "（沿 S2-R1 用户 2026-12-17/18 授权）；非 LLM 面数值锚不变，数值偏差如实登记。（review A-14 去重号）",
 ]
 
 

@@ -41,15 +41,17 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
+    root = rsi_s2r2b_root()
+    root_existed_before = root.exists()
+    ledger_existed = (root / "quota/ledger.jsonl").exists()
     assert_rsi_s2r2b_roots_isolated()
     out_path = Path(args.out) if args.out else rsi_s2r2b_prereg_dir() / "precheck_q34b.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    root = rsi_s2r2b_root()
     problems: list[str] = []
     warnings: list[str] = []
     checks: dict = {}
 
-    # 0) 账 2928 查重（代码常量唯一 + 根/账文件不存在）
+    # 0) 账 2928 查重（代码常量唯一 + 根/账文件不存在；review A-09 在 mkdir 之前采样）
     from orchestrator.gateway import quota_ledger as QL
     ledger_consts = {}
     for name in dir(QL):
@@ -60,8 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         "phase": S.LEDGER_PHASE,
         "constants_with_this_value": dups,
         "unique": dups == ["LEDGER_RSI_S2R2B"],
-        "root_exists_before_work": Path(S.ROOT).exists(),
-        "ledger_file_exists": (Path(S.ROOT) / "quota/ledger.jsonl").exists(),
+        "root_exists_before_work": root_existed_before,
+        "ledger_file_exists": ledger_existed,
     }
     if dups != ["LEDGER_RSI_S2R2B"]:
         problems.append(f"ledger phase 2928 duplicate constants: {dups}")
@@ -141,12 +143,22 @@ def main(argv: list[str] | None = None) -> int:
         mesh = d / f"{vid}_3dod_mesh.ply"
         ann = d / f"{vid}_3dod_annotation.json"
         traj = d / "lowres_wide.traj"
+        lowres = d / "lowres_wide.zip"
+        pin = next(x for x in S.PINNED_SCENES["ARKitScenes"] if x["scene_id"] == f"arkit_{vid}")
+        mesh_sha = _sha_file(mesh)
+        lowres_sha = _sha_file(lowres)
         ds_checks[f"arkit_{vid}"] = {
             "mesh_exists": mesh.is_file(), "ann_exists": ann.is_file(), "traj_exists": traj.is_file(),
             "vga_exists": (d / "vga_wide.zip").is_file() or (d / "extracted_vga").exists(),
+            "mesh_sha256": mesh_sha, "mesh_sha256_ok": mesh_sha == pin["mesh_sha256"],
+            "lowres_wide_sha256": lowres_sha, "lowres_wide_sha256_ok": lowres_sha == pin["lowres_wide_sha256"],
         }
         if not (mesh.is_file() and ann.is_file() and traj.is_file()):
             problems.append(f"ARKitScenes {vid} assets missing")
+        if mesh_sha != pin["mesh_sha256"]:
+            problems.append(f"ARKitScenes {vid} mesh sha mismatch")
+        if lowres_sha != pin["lowres_wide_sha256"]:
+            problems.append(f"ARKitScenes {vid} lowres_wide sha mismatch")
     if not (ds_checks["fruits"]["exists"] and ds_checks["hope_zip"]["exists"]):
         problems.append("datasets missing under Q34 assets")
     ds_checks["hope_scene_0001_metadata_frame0"] = (

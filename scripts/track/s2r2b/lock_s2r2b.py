@@ -25,8 +25,18 @@ from scripts.track.s2r2b import prereg as PR  # noqa: E402
 from scripts.track.s2r2b import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
-VERSION = "rev1"
+VERSION = "rev2"
 LOCK_NAME = "S2R2B-PREREG-LOCK.json"
+# 判件/仪器代码（review B-02：入 LOCK 冻结，verify_lock 重算 sha；改动须升 rev 重建 LOCK）
+JUDGE_CODE_FILES = [
+    "scripts/track/s2r2b/spec.py",
+    "scripts/track/s2r2b/prereg.py",
+    "scripts/track/s2r2b/eval_round.py",
+    "scripts/track/s2r2b/closure.py",
+    "scripts/track/s2r2b/lock_s2r2b.py",
+    "scripts/track/s2r2b/precheck_s2r2b.py",
+    "scripts/track/s2r2b/record_lock_sign.py",
+]
 
 
 def _sha_bytes(b: bytes) -> str:
@@ -103,7 +113,9 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "proposals": rp["proposals"],
             "coverage_check": rp["coverage_check"],
             "fallback_policy": rp["fallback_policy"],
-            "freeze_rule": "每失败类 >=1 修复提案（含预期效果/测试方法）LOCK 冻结；实现按轮进行",
+            "locked_loop_protocol": rp.get("locked_loop_protocol"),
+            "fc03_resolution_contract": rp.get("fc03_resolution_contract"),
+            "freeze_rule": "每失败类 >=1 修复提案（含预期效果/测试方法）LOCK 冻结；实现按轮进行；RP-04 测量协议与反绕过条款冻结",
         },
         "iteration_structure": {
             "file": "instruments/iteration_protocol.json",
@@ -114,10 +126,21 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "per_round_procedure": itp["per_round_procedure"],
             "rounds_planned": itp["rounds_planned"],
             "improvement_curve_fields": itp["improvement_curve_fields"],
+            "cost_record_fields": itp["cost_record_fields"],
+            "newly_passed_checks_definition": itp["newly_passed_checks_definition"],
+            "plateau_definition": itp["plateau_definition"],
+            "evidence_tree_rule": itp["evidence_tree_rule"],
             "q34_baseline_reading": S.Q34_BASELINE_READING,
             "repair_surface": itp["repair_surface"],
+            "data_sources_allowed": itp["data_sources_allowed"],
+            "q34b_verdicts": itp["q34b_verdicts"],
+            "q34b_established_qualifier": itp["q34b_established_qualifier"],
+            "check_to_criterion": itp["check_to_criterion"],
+            "cold_run_baseline": itp["cold_run_baseline"],
+            "fc03_resolution_contract": itp["fc03_resolution_contract"],
         },
         "stop_conditions": itp["stop_conditions"],
+        "cold_run_baseline": S.COLD_RUN_BASELINE,
         "q34_baseline_reading": {
             "file": "instruments/q34_baseline_reading.json",
             "sha256": manifest["files"]["q34_baseline_reading.json"]["sha256"],
@@ -170,12 +193,21 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "point8": {"endpoints": ["E4"], "definitions": acc["verdict_rules"], "labels": S.POINT8_VERDICTS},
             "q34b": {"labels": S.Q34B_VERDICTS, "established_definition": acc["verdict_rules"]["Q34B_ESTABLISHED"],
                      "established_qualifier": S.Q34B_ESTABLISHED_QUALIFIER,
+                     "qualifier_machine_check": acc["verdict_rules"]["qualifier_machine_check"],
                      "partial_definition": acc["verdict_rules"]["Q34B_PARTIAL"],
                      "plateau_definition": acc["verdict_rules"]["Q34B_PLATEAU"],
-                     "not_established_definition": acc["verdict_rules"]["Q34B_NOT_ESTABLISHED"]},
+                     "not_established_definition": acc["verdict_rules"]["Q34B_NOT_ESTABLISHED"],
+                     "check_to_criterion": S.CHECK_TO_CRITERION},
             "precedence": acc["verdict_rules"]["precedence"],
-            "note": "判词一经确定不重跑不改阈翻案；改进曲线如实记录不挑好的报；scope line 未经用户签收不得自行降格",
+            "note": "判词一经确定不重跑不改阈翻案；改进曲线如实记录不挑好的报；scope line 未经用户签收不得自行降格；Q34B_ESTABLISHED 文本必须含「在 SL-01 范围内」",
         },
+        "sign_requirements": {
+            "lock_sign_channels": ["A", "B", "D"],
+            "lock_sign_note": "LOCK 需双通道 A/B（APPROVE 或 APPROVE_WITH_COMMENTS）且 design 终签（channel D，APPROVE 或 APPROVE_WITH_COMMENTS）；每签必须绑定当前 lock_sha256、rules_sha256、engine_head（verify_lock 校验）",
+            "final_signs": ["executor", "reviewer", "verifier(design)"],
+        },
+        "judge_code": {rel: {"sha256": _sha_file(REPO / rel)}
+                       for rel in JUDGE_CODE_FILES},
         "deviation_registry": {
             "path": "closeout/deviation_registry.json",
             "scope_lines_path": "closeout/scope_lines.json",
@@ -250,7 +282,8 @@ def build_lock(*, instruments_root: Path | None = None, prereg_path: Path | None
 
 
 def lock_digest(lock: dict[str, Any]) -> str:
-    body = {k: v for k, v in lock.items() if k not in ("signs", "lock_sha256")}
+    # signs / design_final_sign 为签后追加字段，不参与 lock_sha 计算（verify_lock 校验其绑定字段）
+    body = {k: v for k, v in lock.items() if k not in ("signs", "lock_sha256", "design_final_sign")}
     return _sha_bytes(_canon(body))
 
 
@@ -308,12 +341,45 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
         head = _git_head()
         if head != lock.get("engine_head"):
             problems.append(f"engine_head mismatch: lock={lock.get('engine_head')} repo={head}")
+    # judge_code 冻结（review B-02）
+    for rel, meta in (lock.get("rules", {}).get("judge_code") or {}).items():
+        fp = REPO / rel
+        if not fp.is_file():
+            problems.append(f"judge code missing: {rel}")
+        elif _sha_file(fp) != meta.get("sha256"):
+            problems.append(f"judge code sha mismatch: {rel}")
+    # 符号校验（review A-03/A-04/B-12）：A/B 双通道 + design 终签；每签绑定当前 lock_sha/rules_sha/head
     signs = lock.get("signs") or []
-    if len(signs) < 2 or {s.get("channel") for s in signs} != {"A", "B"}:
+    chans = {s.get("channel") for s in signs}
+    if not {"A", "B"} <= chans:
         problems.append("LOCK 双通道签名不足（需 A/B 各一）")
+    if "D" not in chans and not lock.get("design_final_sign"):
+        problems.append("LOCK 缺 design 终签（channel D）")
     for s in signs:
+        ch = s.get("channel")
         if s.get("verdict") not in ("APPROVE", "APPROVE_WITH_COMMENTS"):
-            problems.append(f"channel {s.get('channel')} verdict={s.get('verdict')}")
+            problems.append(f"channel {ch} verdict={s.get('verdict')}")
+        if s.get("lock_sha256") != lock.get("lock_sha256"):
+            problems.append(f"channel {ch} sign lock_sha256 mismatch")
+        if s.get("rules_sha256") != lock.get("rules_sha256"):
+            problems.append(f"channel {ch} sign rules_sha256 mismatch")
+        if s.get("head") != lock.get("engine_head"):
+            problems.append(f"channel {ch} sign head mismatch")
+    dfs = lock.get("design_final_sign")
+    if dfs:
+        if dfs.get("lock_sha256") != lock.get("lock_sha256") or dfs.get("rules_sha256") != lock.get("rules_sha256") \
+                or dfs.get("head") != lock.get("engine_head"):
+            problems.append("design_final_sign binding mismatch")
+        if dfs.get("verdict") not in ("APPROVE", "APPROVE_WITH_COMMENTS"):
+            problems.append(f"design_final_sign verdict={dfs.get('verdict')}")
+    # signs.json 与 LOCK 一致
+    signs_path = rsi_s2r2b_prereg_dir() / "signs.json"
+    if signs_path.is_file():
+        sj = json.loads(signs_path.read_text(encoding="utf-8"))
+        if sj.get("lock_sha256") != lock.get("lock_sha256") or sj.get("signs") != signs:
+            problems.append("signs.json 与 LOCK signs 不一致")
+    else:
+        problems.append("signs.json missing")
     return problems
 
 
@@ -324,7 +390,7 @@ def append_sign(lock_path: Path, *, channel: str, signer: str, verdict: str,
         raise SystemExit(f"SIGN_HEAD_MISMATCH sign={head} lock={lock.get('engine_head')}")
     if verdict not in ("APPROVE", "APPROVE_WITH_COMMENTS", "REJECT"):
         raise SystemExit(f"BAD_VERDICT {verdict}")
-    if channel not in ("A", "B"):
+    if channel not in ("A", "B", "D"):
         raise SystemExit("BAD_CHANNEL")
     signs = [s for s in (lock.get("signs") or []) if s.get("channel") != channel]
     entry = {"channel": channel, "signer": signer, "verdict": verdict, "head": head,
@@ -333,9 +399,12 @@ def append_sign(lock_path: Path, *, channel: str, signer: str, verdict: str,
     signs.append(entry)
     signs.sort(key=lambda s: s.get("channel", ""))
     lock["signs"] = signs
+    if channel == "D":
+        lock["design_final_sign"] = entry
     lock_path.write_text(json.dumps(lock, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     signs_path = rsi_s2r2b_prereg_dir() / "signs.json"
-    signs_path.write_text(json.dumps({"lock_sha256": lock["lock_sha256"], "signs": signs},
+    signs_path.write_text(json.dumps({"lock_sha256": lock["lock_sha256"], "signs": signs,
+                                      "design_final_sign": lock.get("design_final_sign")},
                                      ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return entry
 
