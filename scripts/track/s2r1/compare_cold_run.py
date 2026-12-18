@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-_FAILED_RE = re.compile(r"^FAILED\s+(\S+)", re.M)
+_FAILED_RE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)", re.M)
 _COUNTS = ("passed", "failed", "skipped", "deselected", "errors")
 
 

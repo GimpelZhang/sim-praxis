@@ -100,6 +100,8 @@ KNOWLEDGE_ADDITIONS: dict[str, str] = {
     "knowledge/track2_q19_inertia_calibration_s2e1_answer.md": "5752e82abef782c33dbc210a49b7c8e129597fb8a80bf9ce5798b359a4a93695",
     "knowledge/track2_q22_depth_noise_fit_s2e1_answer.md": "9648f1f449fa70a13b135237a55c5a3aeb5a2fa5ec0258a324c66f6e40607f25",
     "knowledge/track2_q24_torque_cheat_guard_s2e1_answer.md": "56bee528c96ca2938fbf19bab853a9091f1248ea73ddf5fa36c5fe35f3b119e5",
+    # 2026-12-18 用户书面签收（RSI-S2-R1 复现 playbook；新仓指针）：
+    "knowledge/real2worlds2real_repro_playbook.md": "9a6d822fce00ad30d0a53ba439116f8c9dca51428effd40f0ddd2494de3e3916",
 }
 
 # Task0b QA（M2）：solution_chunks 规范方案全集（单真值）。
