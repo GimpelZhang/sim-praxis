@@ -127,7 +127,10 @@ def evaluate_e1(items: dict[str, dict]) -> dict[str, str]:
 
 
 def verdict_from(e1: dict[str, str], e2: dict[str, dict], instrument_defect: bool = False,
-                 contaminated: bool = False, deviations_cover_fail: bool = False) -> str:
+                 contaminated: bool = False, deviations_cover_fail: bool = False,
+                 has_registered_deviations: bool = False) -> str:
+    """判词按计划 §4 与 design 2026-12-18 裁定：存在已登记实质偏差（D-01/D-04 等）时，
+    E1 全完成 + E2 全达阈/多数达阈判 REPRODUCED_WITH_DEVIATIONS（不裸签 REPRODUCED）。"""
     if instrument_defect:
         return "INSTRUMENT_DEFECT"
     if contaminated:
@@ -140,9 +143,14 @@ def verdict_from(e1: dict[str, str], e2: dict[str, dict], instrument_defect: boo
                 return bool(v.get("pass"))
         return False
     core_fail = all(not _core_pass(p) for p in ("N8", "N9", "N10"))
-    if all_complete and n_pass == len(e2):
+    if all_complete and n_pass == len(e2) and not has_registered_deviations:
         return "REPRODUCED"
-    if all_complete and n_pass >= 6 and deviations_cover_fail:
+    if all_complete and n_pass >= 6 and (has_registered_deviations or deviations_cover_fail):
+        if n_pass < len(e2) and not deviations_cover_fail:
+            pass
+        else:
+            return "REPRODUCED_WITH_DEVIATIONS"
+    if all_complete and n_pass == len(e2) and has_registered_deviations:
         return "REPRODUCED_WITH_DEVIATIONS"
     if core_fail:
         return "NOT_REPRODUCED"
@@ -266,7 +274,7 @@ def judge(*, compare_cold: bool = False) -> dict[str, Any]:
     dev_p = closeout / "deviation_registry.json"
     dev = _read(dev_p) if dev_p.is_file() else {}
     ids = {e.get("id") for e in dev.get("entries", [])}
-    need = {f"D-{i:02d}" for i in range(1, 12)}
+    need = {f"D-{i:02d}" for i in range(1, 15)}
     set_ac("AC-11", dev_p.is_file() and need <= ids, f"deviations={sorted(ids)}")
 
     # AC-12 report + visuals
@@ -315,7 +323,8 @@ def judge(*, compare_cold: bool = False) -> dict[str, Any]:
     dev_cover = bool(dev.get("entries"))
     verdict = verdict_from(e1, e2, instrument_defect=bool(dev.get("instrument_defect")),
                            contaminated=bool(dev.get("contaminated")),
-                           deviations_cover_fail=dev_cover)
+                           deviations_cover_fail=dev_cover,
+                           has_registered_deviations=bool(dev.get("entries")))
     report = {
         "schema": "simpraxis.s2r1.closure.v1",
         "created_at_iso": utc_now_iso_z(),

@@ -103,7 +103,9 @@ def test_verdict_precedence_and_axes():
     e2_9 = dict(e2_all); e2_9["N9"] = {"pass": False}
     e2_5 = {f"N{i}": {"pass": i <= 5} for i in range(1, 11)}
     assert verdict_from(e1_all, e2_all) == "REPRODUCED"
+    assert verdict_from(e1_all, e2_all, has_registered_deviations=True) == "REPRODUCED_WITH_DEVIATIONS"
     assert verdict_from(e1_all, e2_9, deviations_cover_fail=True) == "REPRODUCED_WITH_DEVIATIONS"
+    assert verdict_from(e1_all, e2_9, deviations_cover_fail=True, has_registered_deviations=True) == "REPRODUCED_WITH_DEVIATIONS"
     # E1 部分完成但核心模块 N8/N9/N10 全 fail -> NOT_REPRODUCED
     e1_part = dict(e1_all); e1_part["A1-1"] = "partial"
     e2_core_fail = {f"N{i}": {"pass": i < 8} for i in range(1, 11)}
