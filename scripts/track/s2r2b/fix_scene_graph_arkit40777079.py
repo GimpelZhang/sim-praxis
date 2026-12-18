@@ -60,6 +60,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     lo = np.percentile(top, 1, axis=0)
     hi = np.percentile(top, 99, axis=0)
+    area = float(max(0.0, hi[0] - lo[0]) * max(0.0, hi[1] - lo[1]))
+    slab_source = "top_surface_points_pct1_99"
+    if area < 0.04:
+        # 顶面点集过窄（只观测到顶缘条带）：取 auto 图中 cabinet_1 家具盒的顶部足迹作支撑 slab（几何水平面 + 盒顶）
+        fb = (sg.get("furniture") or {}).get("cabinet_1", {}).get("box")
+        if fb:
+            fb = np.asarray(fb, float)
+            lo = np.array([fb[0, 0], fb[0, 1], z_top - 0.04])
+            hi = np.array([fb[1, 0], fb[1, 1], z_top])
+            slab_source = "auto_graph_cabinet_1_box_top_footprint"
     box = [[float(lo[0]), float(lo[1]), float(z_top - 0.04)], [float(hi[0]), float(hi[1]), float(z_top)]]
     support_name = "cabinet_top_1"
     sg.setdefault("furniture", {})[support_name] = {
@@ -91,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
                      "annotation_has_table_desk": any(l in ("table", "desk", "counter", "dining_table", "coffee_table") for l in labels)}
     review = {"schema": "simpraxis.s2r2b.scene_graph_review.v1", "scene_id": "arkit_40777079",
               "support_slab": support_name, "box": box, "top_z": z_top, "top_points": int(len(top)),
+              "slab_source": slab_source, "top_points_area_m2": area,
               "cabinet_ids": cab_ids, "chair_ids": chair_ids, "annotation": ann_stats,
               "note": "3dod_annotation 标注为 cabinet/shelf（无 table/desk）；以柜顶水平面（z_top）作 support_top，chair 作 static object"}
     rp = Path(a.out_review)

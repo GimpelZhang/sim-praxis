@@ -16,7 +16,7 @@ import sys
 
 import bpy
 import numpy as np
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 
 def main():
@@ -28,7 +28,7 @@ def main():
     mat = None
 
     def out(obj_):
-        sys.stdout.write(json.dumps(obj_, ensure_ascii=False) + "\n")
+        sys.stdout.write("##S2R2B##" + json.dumps(obj_, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
     for line in sys.stdin:
@@ -87,9 +87,29 @@ def main():
             height = float(req["height"])
             obj.location = tuple(center)
             obj.scale = (radius / 0.05, radius / 0.05, height / 0.1)
+            axis = req.get("axis")
+            if axis:
+                obj.rotation_mode = "QUATERNION"
+                obj.rotation_quaternion = Vector([float(v) for v in axis]).normalized().to_track_quat("Z", "Y")
+            else:
+                obj.rotation_mode = "XYZ"
+                obj.rotation_euler = (0.0, 0.0, 0.0)
             bsdf = mat.node_tree.nodes.get("Principled BSDF")
             bg = world.node_tree.nodes["Background"]
+            if req["mode"] == "mask" and req.get("engine") == "workbench":
+                scene.render.engine = "BLENDER_WORKBENCH"
+                sh = scene.display.shading
+                sh.light = "FLAT"
+                sh.color_type = "SINGLE"
+                sh.single_color = (1.0, 1.0, 1.0)
+                sh.background_type = "VIEWPORT"
+                sh.background_color = (0.0, 0.0, 0.0)
+                scene.render.filepath = req["out"]
+                bpy.ops.render.render(write_still=True)
+                out({"ok": True, "out": req["out"]})
+                continue
             if req["mode"] == "mask":
+                scene.render.engine = "BLENDER_EEVEE_NEXT"
                 bsdf.inputs["Base Color"].default_value = (0, 0, 0, 1)
                 bsdf.inputs["Emission Color"].default_value = (1, 1, 1, 1)
                 bsdf.inputs["Emission Strength"].default_value = 1.0
