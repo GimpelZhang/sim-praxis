@@ -239,11 +239,17 @@ def main(argv: list[str] | None = None) -> int:
             if best["mask"]["local_difference"] <= 0.005 and best["mask"]["mask_iou"] >= 0.985:
                 break
         else:
-            rounds.append({**{**best["mask"], **{kk: best["rgb"][kk] for kk in ("psnr_db", "ssim", "rgb_mse", "rgb_path")}},
+            # review B-26：被拒轮证据也持久化到 out_dir/loop_rounds（不引用临时 workdir）
+            import shutil
+            mk_out = str(rdir / f"round_{k}_mask.png")
+            rgb_out = str(rdir / f"round_{k}_rgb.png")
+            shutil.copy2(best["mask"]["mask_path"], mk_out)
+            shutil.copy2(best["rgb"]["rgb_path"], rgb_out)
+            rounds.append({**{**best["mask"], **{kk: best["rgb"][kk] for kk in ("psnr_db", "ssim", "rgb_mse")}},
                            "params": {"center": [float(v) for v in best["p"]["center"]],
                                       "radius": float(best["p"]["radius"]), "height": float(best["p"]["height"]),
                                       "material_rgb": [float(c) for c in best["color"]]},
-                           "mask_path": best["mask"]["mask_path"],
+                           "mask_path": mk_out, "rgb_path": rgb_out,
                            "round": k, "accepted": False, "trials": trials,
                            "diff": f"geometry sweep scale {sc}: no improvement (rejected)"})
             k += 1

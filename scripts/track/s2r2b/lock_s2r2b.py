@@ -25,7 +25,7 @@ from scripts.track.s2r2b import prereg as PR  # noqa: E402
 from scripts.track.s2r2b import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
-VERSION = "rev3"
+VERSION = "rev4"
 LOCK_NAME = "S2R2B-PREREG-LOCK.json"
 # 判件/仪器代码（review B-02：入 LOCK 冻结，verify_lock 重算 sha；改动须升 rev 重建 LOCK）
 JUDGE_CODE_FILES = [

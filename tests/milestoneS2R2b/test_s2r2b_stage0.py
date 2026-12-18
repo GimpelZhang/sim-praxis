@@ -180,7 +180,7 @@ def test_lock_build_verify_and_signs(tmp_path, monkeypatch):
     assert any("lock_sha256" in p or "rules_sha256" in p for p in LK.verify_lock(lp, check_engine=False))
 
 
-def test_judge_recompute_and_plateau():
+def test_judge_recompute_and_plateau(tmp_path):
     from scripts.track.s2r2b import eval_round as ER
     from scripts.track.s2r2b import spec as S
     loop = {
@@ -205,11 +205,12 @@ def test_judge_recompute_and_plateau():
     assert ER._e2_reference_parse_ok(loop, S.ROOT)
     bad = json.loads(json.dumps(loop)); bad["reference_parse"]["ref_mask_sha256"] = "0" * 64
     assert not ER._e2_reference_parse_ok(bad, S.ROOT)
-    # 缺 optimizer 的 Q34b 新格式也不能走 legacy 旁路
+    # 缺 optimizer 的 Q34b 新格式仍按严格 reference_parse 校验
     bad2 = json.loads(json.dumps(loop)); bad2.pop("optimizer")
     assert ER._e2_reference_parse_ok(bad2, S.ROOT)
+    # 伪造旧 schema 写进无继承清单的根（sha 不符/未登记）→ 拒收；Q34b 根仅放行继承清单标记未修改的 Q34 基线文件
     bad3 = json.loads(json.dumps(bad2)); bad3["schema"] = "simpraxis.s2r2.loop_rounds.v1"
-    assert not ER._e2_reference_parse_ok(bad3, S.ROOT)
+    assert not ER._e2_reference_parse_ok(bad3, tmp_path)
     # 平台期机算（rev3：改进轮 round>=1 不含 round0，至少 3 轮改进）
     curve = {"rounds": [
         {"round": 0, "e1_e4_passed_checks": 20, "failed_checks": 3, "failure_class_instances": 7},
@@ -230,6 +231,36 @@ def test_judge_recompute_and_plateau():
         {"round": 2, "e1_e4_passed_checks": 21, "failed_checks": 2, "failure_class_instances": 6},
         {"round": 3, "e1_e4_passed_checks": 21, "failed_checks": 2, "failure_class_instances": 6},
     ]})["plateau"] is False
+
+
+def test_closure_smoke_with_review_files(tmp_path, monkeypatch):
+    """review A3-01/B-23 回归：closure.main 在 review 记录存在时不崩溃并输出判件。"""
+    import argparse
+    from scripts.track.s2r2b import lock_s2r2b as LK, prereg as PR, closure as CL
+    root = tmp_path / "rsi_s2r2b"
+    monkeypatch.setenv("SIMPRAXIS_RSI_S2R2B_ROOT", str(root))
+    inst = root / "instruments"
+    PR.build_instruments(inst)
+    lock = LK.build_lock(instruments_root=inst, prereg_path=root / "prereg" / "S2R2B-PREREG.json",
+                         engine_head="deadbeef")
+    lp = root / "prereg" / "S2R2B-PREREG-LOCK.json"
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    lp.write_text(json.dumps(lock, ensure_ascii=False), encoding="utf-8")
+    for ch, fn in (("A", "lock_review_A.json"), ("B", "lock_review_B.json"), ("D", "lock_review_design.json")):
+        LK.append_sign(lp, channel=ch, signer=f"rev-{ch}", verdict="APPROVE_WITH_COMMENTS",
+                       head="deadbeef", summary="ok")
+        rv = root / "review"
+        rv.mkdir(parents=True, exist_ok=True)
+        (rv / fn).write_text(json.dumps({"verdict": "APPROVE_WITH_COMMENTS", "_lock_sha256": lock["lock_sha256"]}),
+                             encoding="utf-8")
+    out = root / "closeout" / "closure_check.json"
+    rc = CL.main(["--root", str(root), "--out", str(out)])
+    assert rc == 1  # 证据树为空 → problems 非空
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert doc["schema"] == "simpraxis.s2r2b.closure_check.v1"
+    assert not any("UnboundLocalError" in str(p) for p in doc["problems"])
+    assert any("stop_record.json missing" in p for p in doc["problems"])
+    assert any("REVIEW" in p for p in doc["problems"]) is False  # 三件 review 均命中 _lock_sha256
 
 
 def test_scope_line_and_fc03_strict():

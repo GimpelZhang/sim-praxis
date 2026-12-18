@@ -433,6 +433,8 @@ ITERATION_PROTOCOL = {
                            "新修复场景/闭环/表亲产物写入 Q34b 根（不改 Q34 原根）；"
                            "round0 读数 = Q34 闭包 22/25（E1–E4 20/23）；stage1 各轮在 Q34b 根的 passed_checks 因 E5 报告轴件未产出而计 20–23/25，"
                            "故改进曲线主指标为 e1_e4_passed_checks（23 分母，跨轮与 round0 可比），passed_checks 照实记录；"
+                           "Q34b 根继承的 Q34 legacy loop_rounds.json 在继承清单标记未修改时按 Q34 基线口径通过 E2.reference_parse；"
+                           "round1 重跑 loop_optimize 生成 simpraxis.s2r2b 新格式（带 reference_parse）后按严格协议校验（review B-24）；"
                            "每轮 eval_round 快照 25 checks 与证据文件 sha。"),
     "newly_passed_checks_definition": "相对上一轮由 fail→pass 的 check id 列表（round1 相对 round0）",
 }
@@ -513,6 +515,8 @@ FC03_CONTRACT = {
                             "evidence_files 全部存在且 sha 匹配；派生于上游 routes --require-reviewed 通过（exit 0）"),
     "required_fields": ["schema", "scene_id", "resolved", "all_objects_reviewed_pass", "model_requests_sha256",
                         "objects", "upstream_deliver", "evidence_files"],
+    "evidence_files_rule": "evidence_files 必须为非空列表，每项 {path, sha256} 且文件存在与 sha 匹配",
+    "open_evidence_rule": "upstream_deliver.open_evidence_path 必须存在；若提供 open_evidence_sha256 则必须匹配（review A3-02）",
 }
 
 # 判词（design 2026-12-18 裁决 1：双轴保留 POINT1_*/POINT8_*；总判词 Q34B_*；ESTABLISHED 须带「在 SL-01 范围内」限定）

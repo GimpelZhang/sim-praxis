@@ -151,16 +151,37 @@ def _recompute_e2(loop: dict) -> dict:
     }
 
 
+def _inherited_unmodified(root: Path, rel: str) -> bool:
+    """runs/inherited_from_q34.json 标记该文件未修改（q34_sha256==current_sha256 且 modified=false）（review B-24）。"""
+    m = _load(Path(root) / "runs/inherited_from_q34.json", {}) or {}
+    cur = Path(root) / rel
+    if not cur.is_file():
+        return False
+    cur_sha = _sha(cur)
+    for e in m.get("files", []):
+        if e.get("rel") == rel:
+            return bool(e.get("modified") is False and e.get("q34_sha256") == cur_sha == e.get("current_sha256"))
+    return False
+
+
 def _e2_reference_parse_ok(loop: dict, root) -> bool:
-    """E2 参考解析/协议校验（review B-17/A2-02）：Q34b 新格式必须与 LOCK 协议一致并实测参考文件 sha；legacy 仅限 Q34 根。"""
+    """E2 参考解析/协议校验（review B-17/A2-02/B-24/B-25）：
+    - legacy Q34 格式仅允许 Q34 根或 Q34b 根中被继承清单标记未修改的 Q34 baseline 文件；
+    - Q34b 新格式必须与 LOCK 协议一致并按 Q34 只读会话（回退工作副本）实测参考文件 sha/分辨率。
+    """
     if not loop or loop.get("scene_id") not in S.PINNED_SCENE_IDS or not loop.get("rounds"):
         return False
     try:
         is_q34_root = Path(root).resolve() == Path(S.Q34_ROOT).resolve()
     except Exception:  # noqa: BLE001
         is_q34_root = False
-    if is_q34_root and loop.get("schema") == "simpraxis.s2r2.loop_rounds.v1" and loop.get("optimizer") is None:
-        return True
+    legacy_schema = loop.get("schema") == "simpraxis.s2r2.loop_rounds.v1" or loop.get("optimizer") is None
+    if legacy_schema and loop.get("schema") != "simpraxis.s2r2b.loop_rounds.v1":
+        if is_q34_root:
+            return True
+        if _inherited_unmodified(Path(root), "runs/stage2/hope_scene_0000/loop_rounds.json"):
+            return True
+        return False
     if loop.get("schema") != "simpraxis.s2r2b.loop_rounds.v1":
         return False
     rp = loop.get("reference_parse") or {}
@@ -171,22 +192,24 @@ def _e2_reference_parse_ok(loop: dict, root) -> bool:
             and list(rp.get("render_resolution", [])) == proto["render_resolution"]
             and rp.get("local_difference_impl") == "pieces(...,0.003)"):
         return False
-    # 实测工作会话参考文件（存在则必须一致）
+    # 参考源优先 Q34 只读会话（LOCK 参考 sha 来源，review B-25），缺失才回退工作副本
     import numpy as np
-    sess = Path(S.UPSTREAM_WORK) / "real2sim/sessions" / str(loop.get("scene_id"))
-    mp, ip, rpth = sess / "parsing/masks.npz", sess / "parsing/instances.json", sess / "capture/rgb.png"
-    gp = sess / "parsing/geometry.npz"
-    if not (mp.is_file() and ip.is_file() and rpth.is_file() and gp.is_file()):
+    cands = [Path(S.Q34_ASSETS_ROOT) / "upstream/real2worlds2real/real2sim/sessions" / str(loop.get("scene_id")),
+             Path(S.UPSTREAM_WORK) / "real2sim/sessions" / str(loop.get("scene_id"))]
+    sess = next((c for c in cands if (c / "parsing/masks.npz").is_file()
+                 and (c / "parsing/instances.json").is_file() and (c / "capture/rgb.png").is_file()
+                 and (c / "parsing/geometry.npz").is_file()), None)
+    if sess is None:
         return False
-    masks = np.load(mp)["masks"]
-    inst = json.loads(ip.read_text(encoding="utf-8"))
+    masks = np.load(sess / "parsing/masks.npz")["masks"]
+    inst = json.loads((sess / "parsing/instances.json").read_text(encoding="utf-8"))
     labels = [i.get("label") for i in inst]
     if loop.get("label") not in labels:
         return False
     ref = np.asarray(masks[labels.index(loop["label"])], bool)
     msha = hashlib.sha256(ref.astype(np.uint8).tobytes()).hexdigest()
-    rsha = _sha(rpth)
-    g = np.load(gp)
+    rsha = _sha(sess / "capture/rgb.png")
+    g = np.load(sess / "parsing/geometry.npz")
     res = [int(g["depth"].shape[1]), int(g["depth"].shape[0])]
     return (msha == proto["ref_mask_sha256"] == rp.get("ref_mask_sha256")
             and rsha == proto["ref_rgb_sha256"] == rp.get("ref_rgb_sha256")
@@ -308,7 +331,12 @@ def _fc03_resolved(ac: dict, scene_id: str) -> bool:
     ev = Path(ud.get("open_evidence_path", "")) if ud.get("open_evidence_path") else None
     if not (ev and ev.is_file()):
         return False
-    for f in (ac.get("evidence_files") or []):
+    if ud.get("open_evidence_sha256") and _sha(ev) != ud.get("open_evidence_sha256"):
+        return False
+    evf = ac.get("evidence_files")
+    if not isinstance(evf, list) or not evf:
+        return False
+    for f in evf:
         if not isinstance(f, dict) or not f.get("path") or not f.get("sha256"):
             return False
         fp = Path(f["path"])

@@ -83,9 +83,10 @@ def main(argv: list[str] | None = None) -> int:
     out_path = Path(a.out) if a.out else root / "closeout/closure_check.json"
     problems: list[str] = []
 
-    # 0) LOCK 链自验（review B-11）
+    # 0) LOCK 链自验（review B-11；lock 先加载，避免 review 校验引用未赋值变量——review A3-01/B-23）
     from scripts.track.s2r2b import lock_s2r2b as LK
     lock_path = root / "prereg/S2R2B-PREREG-LOCK.json"
+    lock = _load(lock_path, {})
     if lock_path.is_file():
         for p in LK.verify_lock(lock_path, check_engine=False):
             if p == "engine_head mismatch: " or p.startswith("engine_head mismatch"):
@@ -117,7 +118,6 @@ def main(argv: list[str] | None = None) -> int:
     acc = _load(root / "instruments/acceptance_criteria.json", {})
     if not acc:
         problems.append("acceptance_criteria.json missing")
-    lock = _load(lock_path, {})
     if Path(S.BASELINE_PATH).is_file() and _sha(S.BASELINE_PATH) != lock.get("baseline_sha256"):
         problems.append("baseline sha mismatch vs LOCK")
     if Path(S.Q34_CLOSURE_PATH).is_file() and _sha(S.Q34_CLOSURE_PATH) != S.Q34_CLOSURE_SHA_EXPECT:
@@ -174,12 +174,11 @@ def main(argv: list[str] | None = None) -> int:
             if stop_reason == "plateau" and not pstat["plateau"]:
                 problems.append("stop_record stop_reason=plateau but machine plateau_check=false")
 
-    established_ok = (verdict1 == "POINT1_ESTABLISHED" and not p8_fail and sl01_ok and not sl_applies_p1 and bp)
+    established_ok = (verdict1 == "POINT1_ESTABLISHED" and not p8_fail and sl01_ok and not sl_applies_p1
+                      and bp and stop_reason == "met")
     if established_ok:
         verdict_q = "Q34B_ESTABLISHED"
         verdict_text = f"Q34B_ESTABLISHED（{S.Q34B_ESTABLISHED_QUALIFIER}）"
-        if stop_reason != "met":
-            problems.append("Q34B_ESTABLISHED requires stop_reason=='met'")
     elif verdict1 == "POINT1_PARTIAL" and bp:
         verdict_q = "Q34B_PARTIAL"
         verdict_text = "Q34B_PARTIAL"
