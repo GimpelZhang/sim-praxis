@@ -182,8 +182,11 @@ def test_lock_build_verify_and_signs(tmp_path, monkeypatch):
 
 def test_judge_recompute_and_plateau():
     from scripts.track.s2r2b import eval_round as ER
+    from scripts.track.s2r2b import spec as S
     loop = {
-        "scene_id": "hope_scene_0000", "optimizer": {"kind": "x"},
+        "schema": "simpraxis.s2r2b.loop_rounds.v1",
+        "scene_id": "hope_scene_0000", "label": "can", "reference_mask_area_px": 8558,
+        "optimizer": {"kind": "x"},
         "reference_parse": {"ref_mask_sha256": "35c0a7b0d8926e13258d11b72fdd6b2c6d48ce7b2b01de7700b70e50a09a9be2",
                             "ref_rgb_sha256": "6014d9376bc46c9240ace55af49db7e941154d90333a6e5f4624527bb624d48a",
                             "render_resolution": [640, 480], "local_difference_impl": "pieces(...,0.003)"},
@@ -198,26 +201,53 @@ def test_judge_recompute_and_plateau():
     r = ER._recompute_e2(loop)
     assert r["final_mask_iou_ge_0p85"] and r["final_mean_local_difference_le_0p02"]
     assert r["final_psnr_ge_round0"] and r["final_ssim_ge_round0"]
-    assert not r["mask_iou_reduction_ge_0p05"] is False
-    assert ER._e2_reference_parse_ok(loop)
+    assert r["mask_iou_reduction_ge_0p05"] is True
+    assert ER._e2_reference_parse_ok(loop, S.ROOT)
     bad = json.loads(json.dumps(loop)); bad["reference_parse"]["ref_mask_sha256"] = "0" * 64
-    assert not ER._e2_reference_parse_ok(bad)
-    # 平台期机算：3 轮无改善（round1 之后连续两轮不改善）
+    assert not ER._e2_reference_parse_ok(bad, S.ROOT)
+    # 缺 optimizer 的 Q34b 新格式也不能走 legacy 旁路
+    bad2 = json.loads(json.dumps(loop)); bad2.pop("optimizer")
+    assert ER._e2_reference_parse_ok(bad2, S.ROOT)
+    bad3 = json.loads(json.dumps(bad2)); bad3["schema"] = "simpraxis.s2r2.loop_rounds.v1"
+    assert not ER._e2_reference_parse_ok(bad3, S.ROOT)
+    # 平台期机算（rev3：改进轮 round>=1 不含 round0，至少 3 轮改进）
     curve = {"rounds": [
         {"round": 0, "e1_e4_passed_checks": 20, "failed_checks": 3, "failure_class_instances": 7},
         {"round": 1, "e1_e4_passed_checks": 21, "failed_checks": 2, "failure_class_instances": 6},
         {"round": 2, "e1_e4_passed_checks": 21, "failed_checks": 2, "failure_class_instances": 6},
         {"round": 3, "e1_e4_passed_checks": 21, "failed_checks": 2, "failure_class_instances": 5},
     ]}
-    # round2 相对 round1 无改善，round3 相对 round2：e1_e4 不增、failed 不降、instances 5<6 -> 改善 → 非平台
+    # r1→r2 无改善，r2→r3 instances 5<6 改善 → 非平台
     assert ER.plateau_status(curve)["plateau"] is False
     curve2 = json.loads(json.dumps(curve)); curve2["rounds"][3]["failure_class_instances"] = 6
     assert ER.plateau_status(curve2)["plateau"] is True
-    curve3 = {"rounds": curve2["rounds"][:3]}
-    assert ER.plateau_status(curve3)["plateau"] is False  # min_rounds=3 需 3 轮且两段不改善（round0→1,1→2）?
-    # 2 轮不改善但只到 round2 时 len=3：round1 相对 round0 改善(21>20) → 非平台
+    # 只有 round0..2（2 个改进轮）不足 min_improvement_rounds=3
+    assert ER.plateau_status({"rounds": curve2["rounds"][:3]})["plateau"] is False
+    # 3 个改进轮但 r1→r2 改善，r2→r3 无改善 → 非平台（需连续两段）
     assert ER.plateau_status({"rounds": [
         {"round": 0, "e1_e4_passed_checks": 20, "failed_checks": 3, "failure_class_instances": 7},
         {"round": 1, "e1_e4_passed_checks": 20, "failed_checks": 3, "failure_class_instances": 7},
-        {"round": 2, "e1_e4_passed_checks": 20, "failed_checks": 3, "failure_class_instances": 6},
+        {"round": 2, "e1_e4_passed_checks": 21, "failed_checks": 2, "failure_class_instances": 6},
+        {"round": 3, "e1_e4_passed_checks": 21, "failed_checks": 2, "failure_class_instances": 6},
     ]})["plateau"] is False
+
+
+def test_scope_line_and_fc03_strict():
+    from scripts.track.s2r2b import eval_round as ER
+    from scripts.track.s2r2b import spec as S
+    sl = dict(S.SL01_INHERITED)
+    assert ER._scope_line_effective(sl)
+    bad = dict(sl); bad["rationale"] = ""
+    assert not ER._scope_line_effective(bad)
+    ac = {"schema": S.FC03_CONTRACT["schema"], "scene_id": "hope_scene_0000", "resolved": True,
+          "all_objects_reviewed_pass": True, "model_requests_sha256": "x", "objects": [], "upstream_deliver": {}}
+    assert not ER._fc03_resolved(ac, "hope_scene_0000")  # strict: empty objects + missing files
+    # E3 严格重算：缺 fingerprint/validator 时 false
+    cous = {"parent": {"geometry_fingerprint": "P"},
+            "cousins": [{"geometry_fingerprint": "P", "functional_preservation_pass": True,
+                         "structural_semantic_change": {"geometry_hash_changed": True,
+                                                        "non_uniform_or_topology_or_material_class_change": True,
+                                                        "diff_record": ["x"]}}]}
+    e3 = ER._recompute_e3(cous)
+    assert not e3["non_parametric_variant_distinct"]
+    assert not e3["upstream_cousins_mechanism_executed"]

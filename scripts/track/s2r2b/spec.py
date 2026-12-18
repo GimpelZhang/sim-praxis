@@ -340,10 +340,11 @@ REPAIR_PROPOSALS = [
     {
         "id": "RP-04", "failure_class": "FC-04", "target_scene": "hope_scene_0000",
         "title": "闭环优化升级：面向 local_difference 的细粒度参数优化 + 颜色/材质参数联合优化 + 不退化接受准则",
-        "approach": ("在脚本内自动参数优化（多起点/坐标下降或 Nelder-Mead；参数 center/radius/height/朝向 + 材质颜色）："
-                     "目标函数以 mask IoU 与上游 pieces(...,0.003) 的 local_difference 为主，分辨率提高（>=960 宽渲染或与参考同分辨率）；"
-                     "接受准则要求 mask IoU 提升且 local_difference 下降且 PSNR/SSIM 不退化（至少一轮留颜色/材质参数调整使 PSNR/SSIM >= round0）；"
-                     "轮数上限提高（≥8-12 轮）且逐轮保存渲染/mask/参数 diff；每轮三指标记录。阈值 N9 不变（IoU>=0.85, local<=0.02, ΔIoU>=0.05, PSNR/SSIM 不退化）。"),
+        "approach": ("在脚本内自动参数优化（坐标模式搜索；参数 center/radius/height + 材质颜色 material_rgb）："
+                     "目标函数以 mask IoU 与上游 pieces(...,0.003) 的 local_difference 为主；渲染分辨率沿用冻结协议 640×480（与参考同分辨率，不放大/不换口径）；"
+                     "接受准则要求 mask IoU 提升且 local_difference 下降且 PSNR/SSIM 不退化（颜色参数轮调整 material_rgb 使 PSNR/SSIM >= round0）；"
+                     "轮数上限提高（max_rounds=10）且逐轮保存渲染/mask/参数 diff；每轮三指标记录。阈值 N9 不变（IoU>=0.85, local<=0.02, ΔIoU>=0.05, PSNR/SSIM 不退化）。"
+                     "测量协议以本提案 locked_measurement_protocol 为唯一真值（review B-15 修正）。"),
         "expected_effect": ("final_mean_local_difference<=0.02 且 mask IoU>=0.85 与提升>=0.05 且 PSNR/SSIM 不退化 → E2.error_decreases_to_threshold 通过。"),
         "test_method": ("同一 hope_scene_0000 can 参考掩码重跑闭环；核对 loop_rounds.json 逐轮三指标/接受记录；"
                         "eval_round/closure 由 rounds 数值独立重算 checks（不信任 summary 布尔），并核对参考文件 sha 与协议。"),
@@ -370,7 +371,10 @@ REPAIR_PROPOSALS = [
                      "使 upstream_cousins_mechanism_executed=true 且功能保持/非参数差异检查通过。"
                      "替代路径（review B 建议）：若 RP-03 未获已验收 twin_run，则走 calibrated_scene_reconstruction.scene.cousins.variants（交付会话路径）；"
                      "两者任一执行均须在 cousins.json 写 upstream_mechanism 块：{executed(bool), command, log_path, log_sha256, "
-                     "generated_files[{path,sha256}], validator_outputs[]}，eval_round 校验 executed=true 且日志/产物文件存在与 sha 一致。"),
+                     "generated_files[{path,sha256}], validator_outputs[{tool,ok,path?,sha256?}]}；command 必须命中上游机制入口白名单"
+                     "（real2sim_harness cousins / calibrated_scene_reconstruction.cousins / calibrated_scene_reconstruction.scene.cousins.variants / "
+                     "run_session.sh cousins / scene-runner），validator_outputs 至少 1 条且 ok=true（带 path 者校验存在与 sha）；"
+                     "eval_round 校验 executed=true 且日志/产物/验证输出文件存在与 sha 一致。"),
         "expected_effect": ("E3 三 checks 全 pass → 点 1-C 达成。"),
         "test_method": ("同 5 场景测试：hope_scene_0000 运行上游 cousins 机制；核对 cousins.json/cousin_*.json/manifest 与上游日志；按 25 checks 重新评估。"),
     },
@@ -398,20 +402,25 @@ ITERATION_PROTOCOL = {
         {"round": 5, "failure_classes": ["FC-01", "FC-02"], "note": "收口轮：仅限 ≤2 个残留失败类（按进展在 ≤2 上限内选取；review A-02/B-04 修正）"},
     ],
     "stop_conditions": {
-        "met": ("E1–E4 全部 23 checks 通过（E5 为报告轴，其成本/递归件于阶段 2 封板产出；closure 终判要求 25/25 全过）→ 进入阶段 2 终测"),
-        "plateau": ("len(rounds)>=min_rounds_before_stop(3) 且最后两轮相对各自上一轮均无改善："
+        "met": ("E1–E4 全部 23 checks 通过（E5 为报告轴，其成本/递归件于阶段 2 封板产出）→ 进入阶段 2 终测；"
+                "closure 终判要求 25/25 checks（E5 报告轴 checks 须齐备，但不进 POINT 判词；E5 未齐 closure problems 非空）"),
+        "plateau": ("改进轮（round>=1，不含 round0 基线）至少 min_improvement_rounds=3 轮，且最后两轮相对各自上一轮均无改善："
                     "e1_e4_passed_checks_i <= e1_e4_passed_checks_{i-1} 且 failed_checks_i >= failed_checks_{i-1} 且 "
                     "failure_class_instances_i >= failure_class_instances_{i-1}（由 improvement_curve.json 机算，closure 校验，不得只认自报字符串）"
-                    "→ 提前停 → Q34B_PLATEAU（blind_review_pass 为前置；盲评未过则 Q34B_NOT_ESTABLISHED）"),
+                    "→ 提前停 → Q34B_PLATEAU（blind_review_pass 为前置；盲评未过则 Q34B_NOT_ESTABLISHED；"
+                    "若机算 plateau=false 而 stop_record 写 plateau，则不出 PLATEAU 落 NOT_ESTABLISHED）"),
         "budget": "会话/网关帽 26 用尽或 USD 超推算线 $800（超线先停报用户）",
         "hard_stops": ["磁盘可用 <20GiB", "连续两轮同一仪器缺陷", "供应商配额耗尽"],
     },
     "plateau_definition": {
-        "min_rounds": 3, "consecutive_non_improving_rounds": 2, "compare_to": "previous_round",
+        "min_improvement_rounds": 3, "round0_excluded": True,
+        "min_rounds_before_stop": 3, "consecutive_non_improving_rounds": 2, "compare_to": "previous_round",
         "non_improving_round_criteria": ["e1_e4_passed_checks_i <= e1_e4_passed_checks_{i-1}",
                                          "failed_checks_i >= failed_checks_{i-1}",
                                          "failure_class_instances_i >= failure_class_instances_{i-1}"],
         "machine_checked_from": "runs/improvement_curve.json",
+        "stop_record_required_fields": ["stop_reason", "round", "evidence_file", "evidence_sha256"],
+        "stop_record_stop_reason_allowed": ["met", "plateau", "budget", "hard_stop"],
     },
     "improvement_curve_fields": ["round", "passed_checks", "failed_checks", "failed_check_ids",
                                  "e1_e4_passed_checks", "e1_e4_total_checks",
@@ -420,8 +429,11 @@ ITERATION_PROTOCOL = {
     "cost_record_fields": ["tool_calls", "wallclock_s", "gpu_seconds", "usd", "sessions", "gateway_calls"],
     "evidence_tree_rule": ("每轮评估在 Q34b 证据根 /mnt/artifacts/simpraxis/rsi_s2r2b/ 上进行："
                            "Q34 只读产物（stage1/stage2/stage3/ablations/table2_deviations/scope_lines）经 runs/inherited_from_q34.json "
-                           "（逐文件 sha256）继承为工作树起点，新修复场景/闭环/表亲产物写入 Q34b 根（不改 Q34 原根）；"
-                           "round0 读数 = Q34 闭包 22/25（e1_e4 20/23）；每轮 eval_round 快照 25 checks 与证据文件 sha。"),
+                           "（逐文件 q34_sha256/current_sha256/modified/modification_note）继承为工作树起点并受 closure 机验；"
+                           "新修复场景/闭环/表亲产物写入 Q34b 根（不改 Q34 原根）；"
+                           "round0 读数 = Q34 闭包 22/25（E1–E4 20/23）；stage1 各轮在 Q34b 根的 passed_checks 因 E5 报告轴件未产出而计 20–23/25，"
+                           "故改进曲线主指标为 e1_e4_passed_checks（23 分母，跨轮与 round0 可比），passed_checks 照实记录；"
+                           "每轮 eval_round 快照 25 checks 与证据文件 sha。"),
     "newly_passed_checks_definition": "相对上一轮由 fail→pass 的 check id 列表（round1 相对 round0）",
 }
 
@@ -523,9 +535,9 @@ SL01_INHERITED = {
     "id": "SL-01",
     "criterion": "8-measure-physcal",
     "baseline_ref": "RSI_Q33_验收基准_v2.md 点 8：物理校准评测（Table 3 口径）在真实视频上跑并对照登记偏差",
-    "substitution": "不在 Q34/Q34b 执行 Table 3 物理校准视频评测，移至 Q35（R2）",
+    "substitution": "不在 Q34 执行 Table 3 物理校准视频评测，移至 Q35（R2）",
     "difference": "点 8 判据中的物理校准部分本战役不产出读数；仅做 Appendix D 指标实现/自检与 Table 2 孪生测量",
-    "rationale": "Q34b 计划 §1.2 不做 R2；§0.2 Q35=R2 明确承接；数据源 EV-RealPhys/GAUGE/IRIS 列在基准 §3 点 2/8 行；SL-01 由 Q34 用户 2026-12-18 签收，Q34b 沿用",
+    "rationale": "计划 §1.2 不做 R2；§0.2 Q35=R2 明确承接；数据源 EV-RealPhys/GAUGE/IRIS 列在基准 §3 点 2/8 行",
     "status": "signed",
     "inherited_from": Q34_SCOPE_LINES_PATH,
     "inherited_from_sha256": "a7acd5eb87ddb863e7b4285b98723c98319e0f985405a79b4011c9b6a4206488",

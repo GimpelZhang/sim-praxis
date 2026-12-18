@@ -2,25 +2,25 @@
 """RSI-S2-R2b 对比-修正闭环 v2（RP-04 / FC-04）：细粒度自动参数优化 + 颜色参数优化。
 
 对象：hope_scene_0000 重建会话中 SAM3 掩码实例 "can"（真实拍摄帧参考；与 Q34 同一对象与参考）。
-每轮：Blender（常驻 worker）按参考相机渲染候选圆柱 mask/RGB → 误差（mask IoU、PSNR、SSIM，
-local_difference 用上游 object_refine.pieces(..., 0.003) 口径）→ 自动修改参数（几何: center/radius/height；
-外观: material_rgb）→ 接受/拒绝并留逐轮证据。阈值（N9）不改：final_mask_iou>=0.85、
-final_mean_local_difference<=0.02、IoU 提升>=0.05、PSNR/SSIM 不退化、逐轮三指标记录。
-
-自动优化（轮内多次候选评估；只记轮与 trial 计数，逐轮产物落盘）：
-- 几何阶段：坐标模式搜索（每轮固定步长做一轮全参数扫描），loss = local_difference + (1 - mask_iou)；
-- 外观阶段：material_rgb 坐标搜索，loss = MSE(RGB渲染, 参考)（PSNR 单调等价）+ SSIM 约束不退化；
-- 接受准则：新参数使组合目标改善（几何: L 降；外观: MSE 降且 PSNR/SSIM 均 >= round0）。
+测量协议按 LOCK RP-04 locked_measurement_protocol 冻结：
+- 参考掩码 masks[4] bool 480x640 area 8558（sha256 35c0a7b0…）；
+- 参考 RGB capture/rgb.png（sha256 6014d937…）；渲染分辨率 640x480；
+- local_difference = sum(share for pieces(ref_mask, cand_mask, 0.003))（上游 object_refine.pieces）；
+- PSNR/SSIM = metrics_appendix_d 全帧 RGB [0,1] 公式（与 Q34 loop 相同）；
+- 阈值（N9）不改：final_mask_iou>=0.85、final_mean_local_difference<=0.02、ΔIoU>=0.05、
+  PSNR/SSIM 不退化、accepted rounds>=2、逐轮三指标记录。
+每轮：常驻 Blender worker 渲染候选 → 误差 → 自动改参数（几何: center/radius/height；
+外观: material_rgb）→ 接受/拒绝 → 逐轮落盘 round_k.json/mask/rgb。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import numpy as np
@@ -42,8 +42,7 @@ def _start_worker(cam: dict):
     proc.stdin.flush()
     line = proc.stdout.readline()
     if not line:
-        err = proc.stderr.read()[-1500:]
-        raise RuntimeError(f"blender worker init failed: {err}")
+        raise RuntimeError(f"blender worker init failed: {proc.stderr.read()[-1500:]}")
     r = json.loads(line)
     if not r.get("ok"):
         raise RuntimeError(f"blender worker init error: {r}")
@@ -55,8 +54,7 @@ def _ask(proc, req: dict) -> dict:
     proc.stdin.flush()
     line = proc.stdout.readline()
     if not line:
-        err = proc.stderr.read()[-1500:]
-        raise RuntimeError(f"blender worker died: {err}")
+        raise RuntimeError(f"blender worker died: {proc.stderr.read()[-1500:]}")
     r = json.loads(line)
     if not r.get("ok"):
         raise RuntimeError(f"blender worker error: {r}")
@@ -81,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--twin-meta", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--label", default="can")
-    ap.add_argument("--max-rounds", type=int, default=8)
+    ap.add_argument("--max-rounds", type=int, default=10)
     ap.add_argument("--max-evals", type=int, default=400)
     ap.add_argument("--seed-scene-id", default="hope_scene_0000")
     ap.add_argument("--seed-capture-sha256", default="6d5403b3d15bb56afae8e71b3653e09dee3bf0ae2efe1801280b857a6b5196e1")
@@ -107,7 +105,8 @@ def main(argv: list[str] | None = None) -> int:
     wf = json.loads((session / "parsing/world_frame.json").read_text(encoding="utf-8"))
     R_wc = np.asarray(wf["R_wc"], float)
     o = np.asarray(wf["o"], float)
-    ref_rgb = np.asarray(Image.open(session / "capture/rgb.png").convert("RGB"), float) / 255.0
+    ref_rgb_path = session / "capture/rgb.png"
+    ref_rgb = np.asarray(Image.open(ref_rgb_path).convert("RGB"), float) / 255.0
     if ref_rgb.shape[:2] != (H, W):
         ref_rgb = np.asarray(Image.fromarray((ref_rgb * 255).astype(np.uint8)).resize((W, H)), float) / 255.0
     material_rgb = ref_rgb[ref_mask].mean(axis=0).tolist() if ref_mask.any() else [0.5, 0.5, 0.5]
@@ -121,157 +120,163 @@ def main(argv: list[str] | None = None) -> int:
     proc = _start_worker(cam)
     evals = 0
 
-    def render_eval(p: dict, color: list[float], k: int | None = None, tag: str = "t") -> dict:
-        """渲染 mask + RGB 并计算三指标；k 非空时落盘 round_k_{mask,rgb}.png。"""
+    def _load_mask(path: str):
+        mimg = np.asarray(Image.open(path).convert("L"), float) / 255.0
+        cand = mimg > 0.5
+        if cand.shape != ref_mask.shape:
+            cand = np.asarray(Image.fromarray((cand * 255).astype(np.uint8)).resize((W, H))) > 127
+        return cand
+
+    def _load_rgb(path: str):
+        rimg = np.asarray(Image.open(path).convert("RGB"), float) / 255.0
+        if rimg.shape[:2] != (H, W):
+            rimg = np.asarray(Image.fromarray((rimg * 255).astype(np.uint8)).resize((W, H)), float) / 255.0
+        return rimg
+
+    def mask_metrics(cand) -> dict:
+        inter = int((ref_mask & cand).sum())
+        union = int((ref_mask | cand).sum())
+        iou = float(inter / union) if union else 0.0
+        local = float(sum(pc[0] for pc in pieces(ref_mask, cand, 0.003)))
+        return {"mask_iou": iou, "local_difference": local,
+                "candidate_area_px": int(cand.sum()), "reference_area_px": int(ref_mask.sum())}
+
+    def rgb_metrics(rimg) -> dict:
+        ps = float(M_psnr(rimg, ref_rgb))
+        if not math.isfinite(ps):
+            ps = 99.0
+        ss = float(M_ssim(rimg, ref_rgb))
+        mse = float(np.mean((rimg - ref_rgb) ** 2))
+        return {"psnr_db": ps, "ssim": ss, "rgb_mse": mse}
+
+    def render_mask(p: dict, tag: str, out_path: str | None = None) -> dict:
         nonlocal evals
         evals += 1
-        if k is not None:
-            mask_out = str(rdir / f"round_{k}_mask.png")
-            rgb_out = str(rdir / f"round_{k}_rgb.png")
-        else:
-            mask_out = str(workdir / f"{tag}_mask.png")
-            rgb_out = str(workdir / f"{tag}_rgb.png")
+        path = out_path or str(workdir / f"{tag}_mask.png")
+        _ask(proc, {"cmd": "render", "mode": "mask", "out": path,
+                    "center": [float(v) for v in p["center"]], "radius": float(p["radius"]),
+                    "height": float(p["height"])})
+        return {**mask_metrics(_load_mask(path)), "mask_path": path}
+
+    def render_rgb(p: dict, color: list[float], tag: str, out_path: str | None = None) -> dict:
+        nonlocal evals
+        evals += 1
+        path = out_path or str(workdir / f"{tag}_rgb.png")
+        _ask(proc, {"cmd": "render", "mode": "rgb", "out": path,
+                    "center": [float(v) for v in p["center"]], "radius": float(p["radius"]),
+                    "height": float(p["height"]), "material_rgb": [float(c) for c in color]})
+        return {**rgb_metrics(_load_rgb(path)), "rgb_path": path}
+
+    def full_round(p: dict, color: list[float], k: int) -> dict:
+        """落盘 round_k_mask/rgb 并返回完整读数。"""
+        nonlocal evals
+        evals += 1
+        mask_out = str(rdir / f"round_{k}_mask.png")
+        rgb_out = str(rdir / f"round_{k}_rgb.png")
         _ask(proc, {"cmd": "render", "mode": "mask", "out": mask_out,
                     "center": [float(v) for v in p["center"]], "radius": float(p["radius"]),
                     "height": float(p["height"])})
         _ask(proc, {"cmd": "render", "mode": "rgb", "out": rgb_out,
                     "center": [float(v) for v in p["center"]], "radius": float(p["radius"]),
                     "height": float(p["height"]), "material_rgb": [float(c) for c in color]})
-        mimg = np.asarray(Image.open(mask_out).convert("L"), float) / 255.0
-        cand = mimg > 0.5
-        if cand.shape != ref_mask.shape:
-            cand = np.asarray(Image.fromarray((cand * 255).astype(np.uint8)).resize((W, H))) > 127
-        inter = int((ref_mask & cand).sum())
-        union = int((ref_mask | cand).sum())
-        iou = float(inter / union) if union else 0.0
-        local = float(sum(pc[0] for pc in pieces(ref_mask, cand, 0.003)))
-        rimg = np.asarray(Image.open(rgb_out).convert("RGB"), float) / 255.0
-        if rimg.shape[:2] != (H, W):
-            rimg = np.asarray(Image.fromarray((rimg * 255).astype(np.uint8)).resize((W, H)), float) / 255.0
-        ps = float(M_psnr(rimg, ref_rgb))
-        if not math.isfinite(ps):
-            ps = 99.0
-        ss = float(M_ssim(rimg, ref_rgb))
-        mse = float(np.mean((rimg - ref_rgb) ** 2))
+        mm = mask_metrics(_load_mask(mask_out))
+        rm = rgb_metrics(_load_rgb(rgb_out))
         return {"params": {"center": [float(v) for v in p["center"]],
                            "radius": float(p["radius"]), "height": float(p["height"]),
                            "material_rgb": [float(c) for c in color]},
-                "mask_iou": iou, "local_difference": local, "psnr_db": ps, "ssim": ss,
-                "rgb_mse": mse, "mask_path": mask_out, "rgb_path": rgb_out,
-                "candidate_area_px": int(cand.sum()), "reference_area_px": int(ref_mask.sum())}
+                **mm, **rm, "mask_path": mask_out, "rgb_path": rgb_out}
 
     p = {"center": center0.copy(), "radius": float(size0[:2].mean() / 2), "height": float(size0[2])}
     color = list(material_rgb)
-    r0 = render_eval(p, color, k=0)
+    r0 = full_round(p, color, 0)
+    r0_psnr, r0_ssim = r0["psnr_db"], r0["ssim"]
     rounds = [{**r0, "round": 0, "accepted": True, "trials": 0, "diff": "initial (Q34 twin_meta bbox)"}]
     best = {"p": {"center": p["center"].copy(), "radius": p["radius"], "height": p["height"]},
-            "color": color[:], "m": r0, "L": r0["local_difference"] + (1.0 - r0["mask_iou"])}
-    r0_psnr, r0_ssim = r0["psnr_db"], r0["ssim"]
+            "color": color[:],
+            "mask": r0, "rgb": r0,
+            "L": r0["local_difference"] + (1.0 - r0["mask_iou"])}
     accepted = 0
     k = 1
-    geo_done = False
-    # 步长表（每轮一个步长做一次全参数坐标扫描；步长逐轮减半）
-    scales = [1.0, 1.0, 0.5, 0.5, 0.25, 0.25, 0.12, 0.12]
-    geo_step = {"cx": 0.010, "cy": 0.010, "cz": 0.008, "radius": 0.006, "height": 0.010}
-    # 先发现掩码边界（用相对尺度）
-    while not geo_done and k <= a.max_rounds and evals < a.max_evals:
-        sc = scales[min(k - 1, len(scales) - 1)]
-        cur = {"center": best["p"]["center"].copy(), "radius": best["p"]["radius"], "height": best["p"]["height"]}
-        cur_m = best["m"]
+    geo_step = {"cx": 0.012, "cy": 0.012, "cz": 0.010, "radius": 0.008, "height": 0.010}
+    scales = [0.5, 0.5, 0.25, 0.25, 0.12, 0.12, 0.06, 0.06, 0.03, 0.03]
+
+    # ---- 几何阶段：每轮固定步长做 1 次全参数坐标扫描（±step 取优），有改善即接受为新轮 ----
+    for ridx in range(len(scales)):
+        if k > a.max_rounds - 2 or evals >= a.max_evals:  # 留 2 轮给外观阶段
+            break
+        sc = scales[ridx]
+        changed_any = False
         trials = 0
-        for _sweep in range(2):
-            improved = False
-            for key in ("cx", "cy", "cz", "radius", "height"):
-                step = geo_step[key] * sc
-                for sgn in (+1.0, -1.0):
-                    q = {"center": cur["center"].copy(), "radius": cur["radius"], "height": cur["height"]}
-                    if key == "cx":
-                        q["center"][0] += sgn * step
-                    elif key == "cy":
-                        q["center"][1] += sgn * step
-                    elif key == "cz":
-                        q["center"][2] += sgn * step
-                    elif key == "radius":
-                        q["radius"] = max(0.005, q["radius"] + sgn * step)
-                    elif key == "height":
-                        q["height"] = max(0.005, q["height"] + sgn * step)
-                    m = render_eval(q, best["color"], tag=f"g{k}")
-                    trials += 1
-                    L = m["local_difference"] + (1.0 - m["mask_iou"])
-                    if L < best["L"] - 1e-4:
-                        best.update({"p": q, "m": m, "L": L})
-                        cur, cur_m = q, m
-                        improved = True
-                        break
-            if not improved:
-                break
-        if cur_m is not best["m"]:
-            # 本轮有改善：落盘当前最优参数为 accepted round（用已渲染的最优文件重存为 round_k）
-            is_new = best["m"]["mask_path"] != r0["mask_path"] and best["p"] != rounds[-1]["params"]
-            if is_new and best["p"] != (rounds[-1].get("_p") if isinstance(rounds[-1].get("_p"), dict) else None):
-                pass
-        # 比较轮起点（rounds[-1] 的参数）与 best：若 best 变化则接受为新轮
-        prev_params = rounds[-1]["params"]
-        cur_best = best["m"]
-        changed = (abs(cur_best["params"]["center"][0] - prev_params["center"][0]) +
-                   abs(cur_best["params"]["center"][1] - prev_params["center"][1]) +
-                   abs(cur_best["params"]["center"][2] - prev_params["center"][2]) +
-                   abs(cur_best["params"]["radius"] - prev_params["radius"]) +
-                   abs(cur_best["params"]["height"] - prev_params["height"])) > 1e-6
-        if changed:
-            rk = {**cur_best, "round": k, "accepted": True, "trials": trials,
-                  "diff": f"geometry pattern-search sweep (scale {sc})"}
-            # 重新用 round_k 路径渲染一次落盘（与 best 参数完全相同）
-            rk = render_eval(best["p"], best["color"], k=k)
+        for key in ("cx", "cy", "cz", "radius", "height"):
+            step = geo_step[key] * sc
+            for sgn in (+1.0, -1.0):
+                q = {"center": best["p"]["center"].copy(), "radius": best["p"]["radius"], "height": best["p"]["height"]}
+                if key == "cx":
+                    q["center"][0] += sgn * step
+                elif key == "cy":
+                    q["center"][1] += sgn * step
+                elif key == "cz":
+                    q["center"][2] += sgn * step
+                elif key == "radius":
+                    q["radius"] = max(0.005, q["radius"] + sgn * step)
+                elif key == "height":
+                    q["height"] = max(0.005, q["height"] + sgn * step)
+                mm = render_mask(q, f"g{k}")
+                trials += 1
+                L = mm["local_difference"] + (1.0 - mm["mask_iou"])
+                if L < best["L"] - 1e-5:
+                    best.update({"p": q, "mask": mm, "L": L})
+                    changed_any = True
+                    break
+        if changed_any:
+            rk = full_round(best["p"], best["color"], k)
+            best["rgb"] = rk
             rk.update({"round": k, "accepted": True, "trials": trials,
-                       "diff": f"geometry pattern-search sweep (scale {sc})"})
+                       "diff": f"geometry coordinate sweep (step scale {sc})"})
             rounds.append(rk)
             accepted += 1
             k += 1
+            if best["mask"]["local_difference"] <= 0.005 and best["mask"]["mask_iou"] >= 0.985:
+                break
         else:
-            rounds.append({**cur_best, "round": k, "accepted": False, "trials": trials,
+            rounds.append({**{**best["mask"], **{kk: best["rgb"][kk] for kk in ("psnr_db", "ssim", "rgb_mse", "rgb_path")}},
+                           "params": {"center": [float(v) for v in best["p"]["center"]],
+                                      "radius": float(best["p"]["radius"]), "height": float(best["p"]["height"]),
+                                      "material_rgb": [float(c) for c in best["color"]]},
+                           "mask_path": best["mask"]["mask_path"],
+                           "round": k, "accepted": False, "trials": trials,
                            "diff": f"geometry sweep scale {sc}: no improvement (rejected)"})
             k += 1
-            geo_done = True
-        # 收敛判据：L 足够低或步长已到最小且无改善 → 转外观阶段
-        if best["m"]["local_difference"] <= 0.005 and best["m"]["mask_iou"] >= 0.985:
-            geo_done = True
-        if len(rounds) >= a.max_rounds:
-            geo_done = True
+            break
 
-    # ---- 外观（material_rgb）优化：PSNR/SSIM 不退化 ----
-    # 目标：最小化整帧 MSE（PSNR 单调）；只接受 PSNR 与 SSIM 均 >= round0 的改善。
+    # ---- 外观阶段：material_rgb 坐标搜索最小化整帧 MSE（PSNR 单调），约束 PSNR/SSIM >= round0 ----
     c = list(best["color"])
-    cur_m = best["m"]
-    color_steps = [0.10, 0.05, 0.02]
-    for cs in color_steps:
+    cur_rgb = best["rgb"]
+    for cs in (0.10, 0.05, 0.02):
         if k > a.max_rounds or evals >= a.max_evals:
             break
         trials = 0
         improved_c = False
-        for _sweep in range(2):
-            for ci in range(3):
-                for sgn in (+1.0, -1.0):
-                    cand_c = list(c)
-                    cand_c[ci] = float(np.clip(cand_c[ci] + sgn * cs, 0.0, 1.0))
-                    m = render_eval(best["p"], cand_c, tag=f"c{k}")
-                    trials += 1
-                    better = (m["rgb_mse"] < cur_m["rgb_mse"] - 1e-9
-                              and m["psnr_db"] >= r0_psnr - 1e-9 and m["ssim"] >= r0_ssim - 1e-9)
-                    if better:
-                        c = cand_c
-                        cur_m = m
-                        improved_c = True
-                        break
-            if not improved_c:
-                break
+        for ci in range(3):
+            for sgn in (+1.0, -1.0):
+                cand_c = list(c)
+                cand_c[ci] = float(np.clip(cand_c[ci] + sgn * cs, 0.0, 1.0))
+                mm = render_rgb(best["p"], cand_c, f"c{k}")
+                trials += 1
+                better = (mm["rgb_mse"] < cur_rgb["rgb_mse"] - 1e-9
+                          and mm["psnr_db"] >= r0_psnr - 1e-9 and mm["ssim"] >= r0_ssim - 1e-9)
+                if better:
+                    c = cand_c
+                    cur_rgb = mm
+                    improved_c = True
+                    break
         if improved_c:
-            rk = render_eval(best["p"], c, k=k)
+            rk = full_round(best["p"], c, k)
+            best["color"] = c[:]
+            best["rgb"] = rk
             rk.update({"round": k, "accepted": True, "trials": trials,
                        "diff": f"material_rgb coordinate search step {cs}"})
             rounds.append(rk)
-            best["color"] = c[:]
-            best["m"] = rk
             accepted += 1
             k += 1
         else:
@@ -279,7 +284,6 @@ def main(argv: list[str] | None = None) -> int:
 
     _stop(proc)
 
-    # final = 最后一个 accepted round
     accepted_rounds = [r for r in rounds if r.get("accepted")]
     final = accepted_rounds[-1]
     checks = {
@@ -292,8 +296,8 @@ def main(argv: list[str] | None = None) -> int:
         "final_psnr_ge_round0": final["psnr_db"] >= rounds[0]["psnr_db"] - 1e-9,
         "final_ssim_ge_round0": final["ssim"] >= rounds[0]["ssim"] - 1e-9,
     }
-    for r in rounds:
-        r.pop("_p", None)
+    ref_mask_sha = hashlib.sha256(ref_mask.astype(np.uint8).tobytes()).hexdigest()
+    ref_rgb_sha = hashlib.sha256(ref_rgb_path.read_bytes()).hexdigest()
     doc = {
         "schema": "simpraxis.s2r2b.loop_rounds.v1",
         "scene_id": a.seed_scene_id,
@@ -302,6 +306,15 @@ def main(argv: list[str] | None = None) -> int:
         "label": a.label,
         "instance_id": idx,
         "reference_mask_area_px": int(ref_mask.sum()),
+        "reference_parse": {
+            "ref_mask_sha256": ref_mask_sha,
+            "ref_rgb_sha256": ref_rgb_sha,
+            "render_resolution": [W, H],
+            "local_difference_impl": "pieces(...,0.003)",
+            "psnr_ssim_impl": "metrics_appendix_d.psnr/ssim full-frame RGB [0,1]",
+            "tools": ["blender_worker.py (EEVEE mask/RGB render)", "calibrated_scene_reconstruction.scene.objects.object_refine.pieces"],
+            "protocol_source": "LOCK RP-04 locked_measurement_protocol",
+        },
         "accepted_modification_rounds": accepted,
         "best_round": final["round"],
         "rounds": rounds,

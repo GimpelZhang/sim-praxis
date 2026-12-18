@@ -21,7 +21,8 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from scripts.track.s2r2b import spec as S  # noqa: E402
-from scripts.track.s2r2b.eval_round import _scope_line_effective, evaluate, plateau_status  # noqa: E402
+from scripts.track.s2r2b.eval_round import (  # noqa: E402
+    _inherited_status, _scope_line_effective, evaluate, plateau_status)
 
 
 def _load(p, default=None):
@@ -48,6 +49,8 @@ def _sl01_inherited_ok(root: Path, sl01: dict | None) -> tuple[bool, list[str]]:
         return False, ["SL-01 missing"]
     if not _scope_line_effective(sl01):
         probs.append("SL-01 非生效（signed/APPROVE/quote_sha256 绑定不全）")
+    if sl01.get("inherited_from_sha256") != S.SL01_INHERITED["inherited_from_sha256"]:
+        probs.append("SL-01 inherited_from_sha256 missing/mismatch")
     q34p = Path(S.Q34_SCOPE_LINES_PATH)
     if not q34p.is_file():
         probs.append("Q34 scope_lines.json missing")
@@ -91,8 +94,25 @@ def main(argv: list[str] | None = None) -> int:
     else:
         problems.append("LOCK missing")
 
+    # 继承清单（review B-19）与 LOCK 评审记录（review A2-05）
+    inh = _inherited_status(root)
+    for p in inh.get("problems", []):
+        problems.append(f"INHERITED: {p}")
+    review_dir = root / "review"
+    for name in ("lock_review_A.json", "lock_review_B.json", "lock_review_design.json"):
+        rp = review_dir / name
+        rd = _load(rp)
+        if not rd:
+            problems.append(f"REVIEW: {name} missing")
+        elif lock.get("lock_sha256") and rd.get("_lock_sha256") != lock.get("lock_sha256"):
+            problems.append(f"REVIEW: {name} _lock_sha256 mismatch")
+        elif rd.get("verdict") not in ("APPROVE", "APPROVE_WITH_COMMENTS"):
+            problems.append(f"REVIEW: {name} verdict={rd.get('verdict')}")
+
     ev = evaluate(root, root / "instruments")
     checks = ev["checks"]
+    if not all(v for k, v in checks.items() if k.startswith("E5.")):
+        problems.append("E5 报告轴 checks 未全过（closure 要求 25/25 checks 齐备；E5 不进 POINT 判词）")
 
     acc = _load(root / "instruments/acceptance_criteria.json", {})
     if not acc:
@@ -131,25 +151,35 @@ def main(argv: list[str] | None = None) -> int:
     verdict8 = "POINT8_ESTABLISHED" if (not p8_fail and bp and not sl_applies_p8) else (
         "POINT8_PARTIAL" if (p8_covered and bp) else "POINT8_NOT_ESTABLISHED")
 
-    # 停止记录与平台期（机算，review B-05）
+    # 停止记录与平台期（机算，review B-05/A2-03/A2-07）
     curve = _load(root / "runs/improvement_curve.json", {})
     curve_rounds = curve.get("rounds", [])
     pstat = plateau_status(curve)
     stop = _load(root / "closeout/stop_record.json", {})
     stop_reason = stop.get("stop_reason") if isinstance(stop, dict) else None
-    stop_ok = bool(stop and stop.get("stop_reason") and stop.get("round") is not None
-                   and stop.get("evidence_file") and stop.get("evidence_sha256"))
-    if stop and not stop_ok:
-        problems.append("stop_record 字段不全（需 stop_reason/round/evidence_file/evidence_sha256）")
-    if stop_ok:
-        ef = Path(stop.get("evidence_file", ""))
-        if not ef.is_file() or _sha(ef) != stop.get("evidence_sha256"):
-            problems.append("stop_record evidence_sha256 mismatch")
+    allowed_reasons = set(S.ITERATION_PROTOCOL["plateau_definition"]["stop_record_stop_reason_allowed"])
+    if not isinstance(stop, dict) or not stop:
+        problems.append("stop_record.json missing（AC-05 要求 stop_record 齐备）")
+        stop_ok = False
+    else:
+        stop_ok = bool(stop_reason in allowed_reasons and stop.get("round") is not None
+                       and stop.get("evidence_file") and stop.get("evidence_sha256"))
+        if not stop_ok:
+            problems.append("stop_record 字段不全或 stop_reason 非法（需 stop_reason∈%s/round/evidence_file/evidence_sha256）"
+                            % sorted(allowed_reasons))
+        else:
+            ef = Path(stop.get("evidence_file", ""))
+            if not ef.is_file() or _sha(ef) != stop.get("evidence_sha256"):
+                problems.append("stop_record evidence_sha256 mismatch")
+            if stop_reason == "plateau" and not pstat["plateau"]:
+                problems.append("stop_record stop_reason=plateau but machine plateau_check=false")
 
     established_ok = (verdict1 == "POINT1_ESTABLISHED" and not p8_fail and sl01_ok and not sl_applies_p1 and bp)
     if established_ok:
         verdict_q = "Q34B_ESTABLISHED"
         verdict_text = f"Q34B_ESTABLISHED（{S.Q34B_ESTABLISHED_QUALIFIER}）"
+        if stop_reason != "met":
+            problems.append("Q34B_ESTABLISHED requires stop_reason=='met'")
     elif verdict1 == "POINT1_PARTIAL" and bp:
         verdict_q = "Q34B_PARTIAL"
         verdict_text = "Q34B_PARTIAL"
@@ -200,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
         "q34b_estimated_scope": S.Q34B_ESTABLISHED_QUALIFIER if verdict_q == "Q34B_ESTABLISHED" else None,
         "improvement_curve": curve_rounds,
         "plateau_check": pstat,
+        "inherited_from_q34": inh,
+        "review_records_required": ["review/lock_review_A.json", "review/lock_review_B.json", "review/lock_review_design.json"],
         "failure_class_counts_final": ev["failure_class_counts"],
         "failure_class_instances_final": ev["failure_class_instances"],
         "stop_record": stop,

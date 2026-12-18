@@ -212,9 +212,10 @@ def build_acceptance_criteria() -> dict[str, Any]:
                                  "判词文本必须带限定语「在 SL-01 范围内」——防止被读成点 8 全量含 Table 3 已达成；"
                                  "closure 机判断言 verdict_text 包含该限定语子串并写入 qualifier_present=true（缺失则拒绝 ESTABLISHED）"),
             "Q34B_PARTIAL": "点 1 判词 POINT1_PARTIAL（部分子判据达成，且每个失败 check 由其 CHECK_TO_CRITERION 映射子判据的生效用户签收 scope line 逐一覆盖）且 blind_review_pass；SL-01 不影响点 1 判词",
-            "Q34B_PLATEAU": ("未达标但按 plateau_definition 机算平台期提前收（len(rounds)>=min_rounds_before_stop=3 且最后两轮相对上一轮均无改善："
+            "Q34B_PLATEAU": ("未达标但按 plateau_definition 机算平台期提前收（改进轮 round>=1 不含 round0 至少 3 轮，且最后两轮相对各自上一轮均无改善："
                              "e1_e4_passed_checks 不增、failed_checks 不降、failure_class_instances 不降；closure 从 improvement_curve.json 机算，"
-                             "stop_record 须含 stop_reason/round/evidence_sha256）且 blind_review_pass==true"),
+                             "stop_record 须存在且含 stop_reason='plateau'/round/evidence_file/evidence_sha256）且 blind_review_pass==true；"
+                             "机算 plateau=false 而 stop_record 写 plateau 时不出 PLATEAU，落 Q34B_NOT_ESTABLISHED"),
             "Q34B_NOT_ESTABLISHED": "其余情形（含点 1 完全 NOT_ESTABLISHED；未达标诚实负结果；盲评未过且非仪器缺陷）",
             "INSTRUMENT_DEFECT": "仪器缺陷（LOCK 链修复后重测；独立判词）",
             "INVALID_CONTAMINATED": "数据/证据污染作废重跑（独立判词）",
@@ -239,17 +240,17 @@ def build_acceptance_criteria() -> dict[str, Any]:
             "record": "runs/round_<NN>/evaluation.json + runs/improvement_curve.json；每轮快照证据文件 sha256",
             "evidence_tree_rule": S.ITERATION_PROTOCOL["evidence_tree_rule"],
             "recompute_from_numbers": "eval_round/closure 必须由 rounds 的 round0/final 数值重算 E2 checks；由逐表亲条目重算 E3 functional/non-parametric；不得仅信任 summary 布尔",
-            "met_stage1": "E1–E4 23/23 通过（E5 报告轴在阶段 2 封板核验）；closure 终判要求 25/25",
+            "met_stage1": "E1–E4 23/23 通过（E5 报告轴在阶段 2 封板核验）；closure 终判要求 25/25 checks（E5 报告轴 checks 须齐备，E5 未齐 closure problems 非空；E5 不进 POINT 判词）",
         },
         "closure_ac_map": {
             "AC-01": "账套 2928 查重登记（LOCK ledger_phase/root/branch + precheck）",
             "AC-02": "失败分类与修复提案入 LOCK（failure_analysis.json + repair_proposals.json + rules）",
             "AC-03": "LOCK 双通道 A/B + design 终签早于首个付费单元（账 2928 0 行 before signs；verify_lock 校验每签绑定）",
             "AC-04": "每轮改进曲线记录（runs/improvement_curve.json，每轮 passed/failed/e1_e4/失败类计数/newly_passed/cost）",
-            "AC-05": "停止条件执行有记录（stop_record.json：met/plateau/budget/hard_stop；plateau 由曲线机算+blind pass）",
+            "AC-05": "停止条件执行有记录（stop_record.json 必存在且 stop_reason∈{met,plateau,budget,hard_stop}/round/evidence_file/evidence_sha256 校验；plateau 由曲线机算+blind pass）",
             "AC-06": "终测对照验收基准 v2 全判据（终测 25 checks 读数）",
             "AC-07": "判件含 E1–E4、改进曲线、失败类分布",
-            "AC-08": "结案机判 problems=[]（closure 自验 LOCK verify_lock + judge_code sha + baseline/scope sha）",
+            "AC-08": "结案机判 problems=[]（closure 自验 LOCK verify_lock + judge_code sha + baseline/scope sha + review 记录）",
             "AC-09": "三签绑终树、冷跑零新增红（基线 = Q34 冷跑日志 sha f15f63ca…，current_failed ⊆ baseline_failed）",
             "AC-10": "容器 0/显存收尾/零推送",
             "AC-11": "递归性副轴登记（改进曲线，第二篇复现对照用）",
@@ -307,6 +308,13 @@ def build_iteration_protocol() -> dict[str, Any]:
             "s2r2b_modules": "允许（scripts/track/s2r2b/）",
             "agent_blender_contract_first": True,
             "template_fallback": "仅契约补齐一轮后仍失败时显式启用并登记降级",
+        },
+        "implementation_modules": {
+            "frozen_judge_code": "LOCK rules.judge_code 7 文件（spec/prereg/eval_round/closure/lock/precheck/record_lock_sign）",
+            "evolvable_implementation_modules": ["scripts/track/s2r2b/loop_optimize.py", "scripts/track/s2r2b/blender_worker.py",
+                                                 "scripts/track/s2r2b/fix_world_frame_hope0001.py",
+                                                 "scripts/track/s2r2b/fix_scene_graph_arkit40777079.py"],
+            "note": "review B-22：实现模块可随轮演进（不属于 judge_code 冻结面）；判件物证由 judge_code 现算与文件 sha 校验",
         },
     }
 

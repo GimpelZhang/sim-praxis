@@ -25,7 +25,7 @@ from scripts.track.s2r2b import prereg as PR  # noqa: E402
 from scripts.track.s2r2b import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
-VERSION = "rev2"
+VERSION = "rev3"
 LOCK_NAME = "S2R2B-PREREG-LOCK.json"
 # 判件/仪器代码（review B-02：入 LOCK 冻结，verify_lock 重算 sha；改动须升 rev 重建 LOCK）
 JUDGE_CODE_FILES = [
@@ -138,6 +138,7 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "check_to_criterion": itp["check_to_criterion"],
             "cold_run_baseline": itp["cold_run_baseline"],
             "fc03_resolution_contract": itp["fc03_resolution_contract"],
+            "implementation_modules": itp["implementation_modules"],
         },
         "stop_conditions": itp["stop_conditions"],
         "cold_run_baseline": S.COLD_RUN_BASELINE,
@@ -294,6 +295,8 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
     if lock.get("schema") != SCHEMA:
         problems.append("schema mismatch")
+    if lock.get("version") != VERSION:
+        problems.append(f"version mismatch: lock={lock.get('version')} expected={VERSION}")
     if lock_digest(lock) != lock.get("lock_sha256"):
         problems.append("lock_sha256 不匹配（LOCK 被改动或损坏）")
     if _sha_file(S.PLAN_PATH) != lock.get("plan_sha256"):
@@ -353,8 +356,12 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
     chans = {s.get("channel") for s in signs}
     if not {"A", "B"} <= chans:
         problems.append("LOCK 双通道签名不足（需 A/B 各一）")
-    if "D" not in chans and not lock.get("design_final_sign"):
-        problems.append("LOCK 缺 design 终签（channel D）")
+    d_entries = [s for s in signs if s.get("channel") == "D"]
+    dfs = lock.get("design_final_sign")
+    if not d_entries or not dfs:
+        problems.append("LOCK 缺 design 终签（channel D / design_final_sign）")
+    elif d_entries[-1] != dfs:
+        problems.append("design_final_sign != signs 中 channel D 条目")
     for s in signs:
         ch = s.get("channel")
         if s.get("verdict") not in ("APPROVE", "APPROVE_WITH_COMMENTS"):
@@ -365,19 +372,19 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
             problems.append(f"channel {ch} sign rules_sha256 mismatch")
         if s.get("head") != lock.get("engine_head"):
             problems.append(f"channel {ch} sign head mismatch")
-    dfs = lock.get("design_final_sign")
     if dfs:
         if dfs.get("lock_sha256") != lock.get("lock_sha256") or dfs.get("rules_sha256") != lock.get("rules_sha256") \
                 or dfs.get("head") != lock.get("engine_head"):
             problems.append("design_final_sign binding mismatch")
         if dfs.get("verdict") not in ("APPROVE", "APPROVE_WITH_COMMENTS"):
             problems.append(f"design_final_sign verdict={dfs.get('verdict')}")
-    # signs.json 与 LOCK 一致
+    # signs.json 与 LOCK 一致（含 design_final_sign）
     signs_path = rsi_s2r2b_prereg_dir() / "signs.json"
     if signs_path.is_file():
         sj = json.loads(signs_path.read_text(encoding="utf-8"))
-        if sj.get("lock_sha256") != lock.get("lock_sha256") or sj.get("signs") != signs:
-            problems.append("signs.json 与 LOCK signs 不一致")
+        if sj.get("lock_sha256") != lock.get("lock_sha256") or sj.get("signs") != signs \
+                or sj.get("design_final_sign") != dfs:
+            problems.append("signs.json 与 LOCK signs/design_final_sign 不一致")
     else:
         problems.append("signs.json missing")
     return problems

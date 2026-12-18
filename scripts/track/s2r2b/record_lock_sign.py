@@ -33,6 +33,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"BAD_VERDICT:{verdict}")
     review_dir = fsutil.ensure_private_dir(Path(rsi_s2r2b_review_dir()), mode=0o700)
     out = review_dir / ("lock_review_design.json" if args.channel == "D" else f"lock_review_{args.channel}.json")
+    if isinstance(doc, dict):
+        doc = {**doc, "_lock_sha256": lock.get("lock_sha256"), "_rules_sha256": lock.get("rules_sha256"),
+               "_head": head, "_channel": args.channel}
     fsutil.atomic_write_text(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     entry = LK.append_sign(Path(args.lock), channel=args.channel, signer=args.signer,
                            verdict=verdict, head=head, summary=str(doc.get("summary", "")),
