@@ -298,6 +298,14 @@ from orchestrator.common.runtime_paths import (
     rsi_s2r2b_gateway_state_path,
     rsi_s2r2b_ledger_path,
     rsi_s2r2b_quota_dir,
+
+    assert_rsi_s2r2c_roots_isolated,  # RSI-S2-R2c：Q34c 平台期诊断+改进战役（新账 2929）
+    rsi_s2r2c_approvals_dir,
+    rsi_s2r2c_counters_path,
+    rsi_s2r2c_gateway_state_dir,
+    rsi_s2r2c_gateway_state_path,
+    rsi_s2r2c_ledger_path,
+    rsi_s2r2c_quota_dir,
 )
 from orchestrator.common.validators import validate_batch_id
 from orchestrator.gateway.router import (
@@ -1807,6 +1815,34 @@ RSI_S2R2B_NAMESPACE = _LedgerNamespace(
     normal_budget=RSI_S2R2B_NORMAL_BUDGET,
 )
 
+# RSI-S2-R2c（2026-12-18，Q34c 平台期诊断+改进战役；新账 2929）。
+# 计划 §6 + design 2026-12-18 裁决：会话 13–20（帽 24）；费用估 $200–400、推算线 $800；
+# 网关面（若发生）硬帽 24，task caps 0/1/2/3 = stage0 3 / stage1 12 / stage2 3 / reserve 6（和=24）。
+# 命名先查重：2929 未占用，rsi_s2r2c 根不存在。
+LEDGER_RSI_S2R2C = 2929
+RSI_S2R2C_HARD_CAP = 24
+RSI_S2R2C_NORMAL_BUDGET = 24
+RSI_S2R2C_TASK_CAPS = types.MappingProxyType({
+    0: 3,    # s2r2c_diagnose：阶段 0 平台期诊断/改进路径决策/LOCK 与双签
+    1: 12,   # s2r2c_rounds：阶段 1 改进轮
+    2: 3,    # s2r2c_closeout：阶段 2 终测/判件/封板
+    3: 6,    # s2r2c_reserve：仪器缺陷/污染重跑/余量
+})
+RSI_S2R2C_SESSION_CAP = 24    # 计划 §2：会话 13–20（上限 24）
+
+RSI_S2R2C_NAMESPACE = _LedgerNamespace(
+    phase=LEDGER_RSI_S2R2C,
+    quota_dir_fn=rsi_s2r2c_quota_dir,
+    ledger_path_fn=rsi_s2r2c_ledger_path,
+    counters_path_fn=rsi_s2r2c_counters_path,
+    approvals_dir_fn=rsi_s2r2c_approvals_dir,
+    pause_dir_fn=rsi_s2r2c_gateway_state_dir,
+    pause_path_fn=rsi_s2r2c_gateway_state_path,
+    task_caps=RSI_S2R2C_TASK_CAPS,
+    hard_cap=RSI_S2R2C_HARD_CAP,
+    normal_budget=RSI_S2R2C_NORMAL_BUDGET,
+)
+
 RSI_S2D1_NAMESPACE = _LedgerNamespace(
     phase=LEDGER_RSI_S2D1,
     quota_dir_fn=rsi_s2d1_quota_dir,
@@ -1912,6 +1948,8 @@ def _assert_namespace_roots_isolated(ns: "_LedgerNamespace") -> None:
         assert_rsi_s2r2_roots_isolated()
     elif ns.phase == LEDGER_RSI_S2R2B:
         assert_rsi_s2r2b_roots_isolated()
+    elif ns.phase == LEDGER_RSI_S2R2C:
+        assert_rsi_s2r2c_roots_isolated()
     elif ns.phase == LEDGER_PHASE:
         # 历史 Phase 2 缺省命名空间自 2.5 起就不参与根隔离检查——此处显式列名，
         # 只为让「未知期号」fail-fast 能区分「已知但豁免」与「真未知」。
@@ -2307,6 +2345,11 @@ class QuotaLedger:
     def rsi_s2r2b(cls) -> "QuotaLedger":
         """RSI-S2-R2b Q34b 失败驱动改进战役账（2928；硬帽 26 网关 + 会话帽 26）。"""
         return cls(RSI_S2R2B_NAMESPACE)
+
+    @classmethod
+    def rsi_s2r2c(cls) -> "QuotaLedger":
+        """RSI-S2-R2c Q34c 平台期诊断+改进战役账（2929；硬帽 24 网关 + 会话帽 24）。"""
+        return cls(RSI_S2R2C_NAMESPACE)
 
     @classmethod
     def rsi_track(cls) -> "QuotaLedger":
