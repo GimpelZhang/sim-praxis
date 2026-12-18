@@ -238,7 +238,19 @@ def _e2_round_evidence_ok(loop: dict, root) -> bool:
 
 
 def _recompute_e3(cous: dict) -> dict:
-    """由逐表亲条目重算 E3 checks（review B-21/A2-04）。"""
+    """由逐表亲条目与上游 validator 证据重算 E3 checks（rev2 收紧：不信任裸自报布尔/子串白名单）。
+
+    - functional_preservation_validated：每个表亲须 functional_preservation_pass is True 且
+      upstream_compare_structure.ok is True 且 upstream_validate_cousin.ok is True，且 >=2 表亲；
+    - upstream_cousins_mechanism_executed（design 裁决 4(d)/Q34C-D-05）：
+      command 必须经 shlex 规范化后含 `-m calibrated_scene_reconstruction.scene.cousins.variants`，
+      且不得含 real2sim_harness（被禁止的 LLM harness 链）；
+      log_path 存在且 sha 匹配；generated_files 非空且逐件 path+sha256 存在并匹配；
+      validator_outputs 非空且逐项 tool/path/sha256/ok is True，文件存在且 sha 匹配（json 件解析 ok true），
+      且工具集覆盖 compare_structure 与 validate_cousin。
+    """
+    import json as _json
+    import shlex
     cousins = cous.get("cousins") or []
     parent_fp = (cous.get("parent") or {}).get("geometry_fingerprint")
     fps = []
@@ -247,14 +259,19 @@ def _recompute_e3(cous: dict) -> dict:
     for c in cousins:
         fp = c.get("geometry_fingerprint")
         fps.append(fp)
-        if not c.get("functional_preservation_pass"):
+        cmp_ = c.get("upstream_compare_structure") or {}
+        val_ = c.get("upstream_validate_cousin") or {}
+        if not (c.get("functional_preservation_pass") is True
+                and isinstance(cmp_, dict) and cmp_.get("ok") is True
+                and isinstance(val_, dict) and val_.get("ok") is True):
             func = False
         ssc = c.get("structural_semantic_change") or {}
         dr = ssc.get("diff_record")
         nonempty = (isinstance(dr, list) and len(dr) > 0) or (isinstance(dr, str) and dr.strip() != "")
         if not fp or fp == parent_fp:
             diff_ok = False
-        if not (ssc.get("geometry_hash_changed") and ssc.get("non_uniform_or_topology_or_material_class_change")
+        if not (ssc.get("geometry_hash_changed") is True
+                and ssc.get("non_uniform_or_topology_or_material_class_change") is True
                 and nonempty):
             diff_ok = False
     if len(set(fps)) != len(fps):
@@ -263,23 +280,40 @@ def _recompute_e3(cous: dict) -> dict:
         diff_ok = False
     um = cous.get("upstream_mechanism") or {}
     cmd = str(um.get("command") or "")
-    whitelist = ("real2sim_harness cousins", "real2sim_harness.cousins", "calibrated_scene_reconstruction.cousins",
-                 "calibrated_scene_reconstruction.scene.cousins.variants", "run.sh cousins", "run_session.sh cousins",
-                 "scene-runner")
-    cmd_ok = any(tok in cmd for tok in whitelist)
-    log_p = Path(um.get("log_path", "")) if um.get("log_path") else None
-    log_ok = bool(log_p and log_p.is_file() and _sha(log_p) == um.get("log_sha256"))
+    allowed_module = "calibrated_scene_reconstruction.scene.cousins.variants"
+    try:
+        toks = shlex.split(cmd)
+    except Exception:  # noqa: BLE001
+        toks = []
+    module_invoked = any(toks[i] == "-m" and i + 1 < len(toks) and toks[i + 1] == allowed_module
+                         for i in range(len(toks) - 1))
+    cmd_ok = bool(module_invoked) and not any("real2sim_harness" in t for t in toks)
+    log_p = Path(um["log_path"]) if um.get("log_path") else None
+    log_ok = bool(log_p and log_p.is_file() and um.get("log_sha256") and _sha(log_p) == um.get("log_sha256"))
     gen = um.get("generated_files") or []
-    gen_ok = bool(gen) and all(isinstance(g, dict) and Path(g.get("path", "")).is_file()
-                               and _sha(g.get("path")) == g.get("sha256") for g in gen)
+    gen_ok = bool(gen) and all(isinstance(g, dict) and g.get("path") and g.get("sha256")
+                               and Path(g["path"]).is_file() and _sha(g["path"]) == g["sha256"] for g in gen)
     vals = um.get("validator_outputs") or []
     val_ok = bool(vals)
+    tools = set()
     for v in vals:
-        if not isinstance(v, dict) or v.get("ok") is not True:
+        if (not isinstance(v, dict) or v.get("ok") is not True or not v.get("path")
+                or not v.get("sha256") or not v.get("tool")):
             val_ok = False
-        if isinstance(v, dict) and v.get("path"):
-            if not (Path(v["path"]).is_file() and (not v.get("sha256") or _sha(v["path"]) == v["sha256"])):
+            continue
+        vp = Path(v["path"])
+        if not (vp.is_file() and _sha(vp) == v["sha256"]):
+            val_ok = False
+            continue
+        tools.add(str(v.get("tool")))
+        try:
+            doc = _json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("ok") is not True:
                 val_ok = False
+        except Exception:  # noqa: BLE001
+            pass
+    if not any("compare_structure" in t for t in tools) or not any("validate_cousin" in t for t in tools):
+        val_ok = False
     executed = bool(um.get("executed") is True and cmd_ok and log_ok and gen_ok and val_ok)
     if not um:
         executed = False
@@ -566,8 +600,15 @@ def record_round(root: Path, rnd: int, evaluation: dict, *, changes: str = "",
     rd.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cost = _cost_for(root, rnd)
+    fcs = list(failure_classes or [])
+    max_fc = S.ITERATION_PROTOCOL["per_round_failure_classes_max"]
+    valid_fc = {c["id"] for c in S.FAILURE_CLASSES}
+    if len(fcs) > max_fc:
+        raise SystemExit(f"failure_classes_targeted 超过每轮上限 {max_fc}: {fcs}")
+    if any(fc not in valid_fc for fc in fcs):
+        raise SystemExit(f"unknown failure class id: {fcs}")
     doc = {**evaluation, "round": rnd, "recorded_at_iso": now, "changes": changes,
-           "failure_classes_targeted": failure_classes or [], "cost": cost}
+           "failure_classes_targeted": fcs, "cost": cost}
     (rd / "evaluation.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     curve = _curve(root)
     prev = sorted([r for r in curve.get("rounds", []) if r.get("round", -1) < rnd], key=lambda r: r["round"])

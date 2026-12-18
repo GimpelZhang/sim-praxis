@@ -25,7 +25,7 @@ from scripts.track.s2r2c import prereg as PR  # noqa: E402
 from scripts.track.s2r2c import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
-VERSION = "rev1"
+VERSION = "rev2"
 LOCK_NAME = "S2R2C-PREREG-LOCK.json"
 # 判件/仪器代码（入 LOCK 冻结；verify_lock 重算 sha；改动须升 rev 重建 LOCK）
 JUDGE_CODE_FILES = [
@@ -228,6 +228,12 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
                      "not_established_definition": acc["verdict_rules"]["Q34C_NOT_ESTABLISHED"],
                      "stop_reasons_allowed": S.STOP_REASONS,
                      "fc03_not_verdict_threshold": "FC-03 只进失败类计数，不是判词门槛（design 裁决 5）",
+                     "instrument_status_mechanism": {
+                         "path": S.INSTRUMENT_STATUS_REL, "schema": S.INSTRUMENT_STATUS_SCHEMA,
+                         "effect": "instrument_defect=true -> INSTRUMENT_DEFECT; invalid_contaminated=true -> INVALID_CONTAMINATED; flagged true requires non-empty verified evidence_files"},
+                     "scope_line_policy": {
+                         "user_frozen": S.USER_FROZEN_SCOPE_LINES,
+                         "rule": "仅用户冻结清单（当前 SL-01）可生效；非冻结/自签生效 scope line 拒绝并记 problem；新增须新 LOCK rev + 用户签收"},
                      "check_to_criterion": S.CHECK_TO_CRITERION},
             "precedence": acc["verdict_rules"]["precedence"],
             "note": "判词一经确定不重跑不改阈翻案；改进曲线如实记录不挑好的报；scope line 未经用户签收不得自行降格；Q34C_ESTABLISHED 文本必须含「在 SL-01 范围内」；平台期仅记录不作停止",
@@ -261,6 +267,19 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
                 "zero_unauthorized_push": True,
                 "cleanup_order": "保留 evidence_keep → 删大件前复制引用件 → 删后 df 复验；不碰他方目录/在用 venv",
             },
+        },
+        "scope_line_policy": {
+            "user_frozen": S.USER_FROZEN_SCOPE_LINES,
+            "rule": "仅用户冻结清单（SL-01）可生效；非冻结/自签 scope line 被 closure 拒绝并记 problem；新增须新 LOCK rev + 用户签收",
+        },
+        "instrument_status": {
+            "path": S.INSTRUMENT_STATUS_REL, "schema": S.INSTRUMENT_STATUS_SCHEMA,
+            "effect": "instrument_defect=true -> INSTRUMENT_DEFECT; invalid_contaminated=true -> INVALID_CONTAMINATED",
+        },
+        "closeout_artifacts": {
+            "cost_report": {"path": S.COST_REPORT_REL, "schema": S.COST_REPORT_SCHEMA, "campaign": S.CAMPAIGN_ID},
+            "recursive_axis": {"path": S.RECURSIVE_AXIS_REL, "schema": S.RECURSIVE_AXIS_SCHEMA, "campaign": S.CAMPAIGN_ID},
+            "rule": "阶段 2 收尾须产 Q34c schema+campaign 的 cost_report/recursive_axis；Q34b 继承件仅作 round0/中间轮基线，closure 拒绝旧 schema",
         },
         "instruments_freeze": "instruments/ 目录为冻结仪器集（instruments_tree_sha256 覆盖整树含 paper）；新增产物写 runs/ 或 prereg/，不得写入 instruments/，否则须升 rev 重建 LOCK",
         "branch": S.BRANCH,
@@ -313,7 +332,7 @@ def build_lock(*, instruments_root: Path | None = None, prereg_path: Path | None
 
 
 def lock_digest(lock: dict[str, Any]) -> str:
-    body = {k: v for k, v in lock.items() if k not in ("signs", "lock_sha256", "design_final_sign")}
+    body = {k: v for k, v in lock.items() if k not in ("signs", "sign_history", "lock_sha256", "design_final_sign")}
     return _sha_bytes(_canon(body))
 
 
@@ -329,19 +348,21 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
         problems.append(f"version mismatch: lock={lock.get('version')} expected={VERSION}")
     if lock_digest(lock) != lock.get("lock_sha256"):
         problems.append("lock_sha256 不匹配（LOCK 被改动或损坏）")
-    if _sha_file(S.PLAN_PATH) != lock.get("plan_sha256"):
-        problems.append("plan_sha256 不匹配（计划文档已变化）")
-    if Path(S.BASELINE_PATH).is_file() and _sha_file(S.BASELINE_PATH) != lock.get("baseline_sha256"):
-        problems.append("baseline_sha256 不匹配（验收基准 v2 已变化）")
-    if Path(S.Q34B_CLOSURE_PATH).is_file() and _sha_file(S.Q34B_CLOSURE_PATH) != S.Q34B_CLOSURE_SHA_EXPECT:
-        problems.append("Q34b closure_check.json sha mismatch（Q34b 结案材料被改动）")
-    if Path(S.Q34B_SCOPE_LINES_PATH).is_file() and _sha_file(S.Q34B_SCOPE_LINES_PATH) != S.Q34B_SCOPE_LINES_SHA_EXPECT:
-        problems.append("Q34b scope_lines.json sha mismatch（Q34b 结案材料被改动）")
-    if Path(S.Q34_CLOSURE_PATH).is_file() and _sha_file(S.Q34_CLOSURE_PATH) != S.Q34_CLOSURE_SHA_EXPECT:
-        problems.append("Q34 closure_check.json sha mismatch（Q34 结案材料被改动）")
+    if not lock.get("plan_sha256") or _sha_file(S.PLAN_PATH) != lock.get("plan_sha256"):
+        problems.append("plan_sha256 不匹配或缺失（计划文档缺失/已变化）")
+    if not lock.get("baseline_sha256") or _sha_file(S.BASELINE_PATH) != lock.get("baseline_sha256"):
+        problems.append("baseline_sha256 不匹配或缺失（验收基准 v2 缺失/已变化）")
+    if _sha_file(S.Q34B_CLOSURE_PATH) != S.Q34B_CLOSURE_SHA_EXPECT:
+        problems.append("Q34b closure_check.json sha mismatch or missing（Q34b 结案材料缺失/被改动）")
+    if _sha_file(S.Q34B_SCOPE_LINES_PATH) != S.Q34B_SCOPE_LINES_SHA_EXPECT:
+        problems.append("Q34b scope_lines.json sha mismatch or missing（Q34b 结案材料缺失/被改动）")
+    if _sha_file(S.Q34_CLOSURE_PATH) != S.Q34_CLOSURE_SHA_EXPECT:
+        problems.append("Q34 closure_check.json sha mismatch or missing（Q34 结案材料缺失/被改动）")
+    if _sha_file(S.Q34_SCOPE_LINES_PATH) != S.Q34_SCOPE_LINES_SHA_EXPECT:
+        problems.append("Q34 scope_lines.json sha mismatch or missing（Q34 结案材料缺失/被改动）")
     prereg_path = Path(lock.get("prereg_path", ""))
-    if not prereg_path.is_file() or _sha_file(prereg_path) != lock.get("prereg_sha256"):
-        problems.append("prereg_sha256 不匹配")
+    if not lock.get("prereg_sha256") or not prereg_path.is_file() or _sha_file(prereg_path) != lock.get("prereg_sha256"):
+        problems.append("prereg_sha256 不匹配或缺失")
     instruments_root = rsi_s2r2c_instruments_dir()
     manifest = lock.get("instruments", {})
     disk_manifest_p = instruments_root / "instruments_manifest.json"
@@ -374,8 +395,8 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
         cur_rules_sha = None
         problems.append(f"build_rules failed: {exc}")
     precheck_p = rsi_s2r2c_prereg_dir() / "precheck_q34c.json"
-    if precheck_p.is_file() and lock.get("precheck_sha256") and _sha_file(precheck_p) != lock.get("precheck_sha256"):
-        problems.append("precheck_sha256 不匹配")
+    if not lock.get("precheck_sha256") or not precheck_p.is_file() or _sha_file(precheck_p) != lock.get("precheck_sha256"):
+        problems.append("precheck_sha256 不匹配或缺失")
     if cur_rules_sha != lock.get("rules_sha256"):
         problems.append("rules_sha256 不匹配（规则被改动或依赖仪器变化）")
     if check_engine:
@@ -434,6 +455,9 @@ def append_sign(lock_path: Path, *, channel: str, signer: str, verdict: str,
         raise SystemExit(f"BAD_VERDICT {verdict}")
     if channel not in ("A", "B", "D"):
         raise SystemExit("BAD_CHANNEL")
+    old_same = [s for s in (lock.get("signs") or []) if s.get("channel") == channel]
+    if old_same:
+        lock["sign_history"] = list(lock.get("sign_history") or []) + old_same
     signs = [s for s in (lock.get("signs") or []) if s.get("channel") != channel]
     entry = {"channel": channel, "signer": signer, "verdict": verdict, "head": head,
              "rules_sha256": lock["rules_sha256"], "lock_sha256": lock["lock_sha256"],

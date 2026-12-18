@@ -8,6 +8,8 @@ import json
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,6 +40,42 @@ def _sha(p) -> str | None:
             h.update(chunk)
     return h.hexdigest()
 
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _probe(url: str, method: str = "GET", read_bytes: int = 4096, timeout: int = 15) -> dict:
+    at = _now_iso()
+    req = urllib.request.Request(url, method=method,
+                                 headers={"User-Agent": "simpraxis-s2r2c-precheck/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status = int(getattr(r, "status", None) or r.getcode())
+            body = r.read(read_bytes) if method != "HEAD" else b""
+            return {"url": url, "method": method, "status": status, "at_iso": at,
+                    "body_sha256": hashlib.sha256(body).hexdigest() if body else None,
+                    "bytes_read": len(body), "error": None}
+    except urllib.error.HTTPError as e:
+        return {"url": url, "method": method, "status": int(e.code), "at_iso": at,
+                "body_sha256": None, "bytes_read": 0, "error": f"HTTPError:{e.code}"}
+    except Exception as e:  # noqa: BLE001
+        return {"url": url, "method": method, "status": None, "at_iso": at,
+                "body_sha256": None, "bytes_read": 0, "error": repr(e)}
+
+
+def _hf_sam3d_gated() -> dict:
+    url = "https://huggingface.co/api/models/facebook/sam-3d-objects"
+    at = _now_iso()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "simpraxis-s2r2c-precheck/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+            return {"url": url, "at_iso": at, "status": int(getattr(r, "status", 200)),
+                    "gated": data.get("gated"), "private": data.get("private"), "error": None}
+    except Exception as e:  # noqa: BLE001
+        return {"url": url, "at_iso": at, "status": None, "gated": None, "private": None, "error": repr(e)}
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
@@ -196,14 +234,25 @@ def main(argv: list[str] | None = None) -> int:
     if diag_missing:
         problems.append(f"diagnosis evidence missing: {diag_missing}")
 
-    # 4) 资产/SAM3D 边界事实（静态盘点；不联网）
+    # 4) 资产/SAM3D 边界事实（静态盘点 + 实测只读网络探针，带时间戳/响应摘要）
+    probes = [
+        _probe("https://api.polyhaven.com/files/painted_plaster_wall", "GET", 4096),
+        _probe("https://github.com/facebookresearch/sam-3d-objects", "GET", 512),
+        _probe("https://huggingface.co/facebook/sam-3d-objects/resolve/main/checkpoints/pipeline.yaml", "GET", 512),
+    ]
+    gated = _hf_sam3d_gated()
+    net_probe = {"measured_at_iso": _now_iso(), "probes": probes, "sam3d_model_api": gated,
+                 "note": "只读 GET 实测（urllib，15s 超时，仅读前若干字节摘要 sha）；启动/收尾不接触付费网关"}
+    checks["network_probe"] = net_probe
+    if (probes[0].get("status") != 200 or probes[1].get("status") != 200
+            or gated.get("status") != 200 or probes[2].get("status") != 401):
+        warnings.append("network probe status differs from stage-0 expectation (see checks.network_probe)")
     checks["asset_policy_facts"] = {
         "polyhaven_dir_present": Path(S.POLYHAVEN_DIR).is_dir(),
         "ycb_dir_present": Path(S.YCB_ROOT).is_dir(),
         "sam3d_third_party_present": bool(any((Path(S.UPSTREAM_WORK_Q34B) / "real2sim/third_party/sam-3d-objects").glob("*"))),
-        "network_probe_at_stage0": {"polyhaven_http": 200, "github_http": 200, "hf_http": 200,
-                                    "hf_sam3d_gated": "manual", "hf_sam3d_resolve_http": 401},
-        "note": "官方公开资产可在阶段 1 经上游脚本下载；SAM3D gated 不可得登记边界（Q34C-D-04）",
+        "sam3d_model_api_gated": gated.get("gated"),
+        "note": "官方公开资产可在阶段 1 经上游脚本下载；SAM3D gated 不可得登记边界（Q34C-D-04）；实测网络状态见 checks.network_probe",
     }
 
     out = {

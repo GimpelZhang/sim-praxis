@@ -161,6 +161,11 @@ DIAGNOSIS_EVIDENCE_FILES = [
     "diagnosis/can_shape_probe.py",
     "diagnosis/can_shape_probe.json",
     "diagnosis/can_pose_probe.py",
+    "diagnosis/can_pose_probe_result.json",
+    "diagnosis/mesh_cam_glue_probe.py",
+    "diagnosis/mesh_cam_glue_probe.json",
+    "diagnosis/fc05_contract_probe.py",
+    "diagnosis/fc05_contract_probe.json",
     "diagnosis/can_bad_frames.png",
     "diagnosis/can_masks_zoom.png",
     "diagnosis/bestfit_59.png",
@@ -177,38 +182,55 @@ DIAGNOSIS_REPORT = {
                                                           "E2.error_decreases_to_threshold",
                                                           "E3.upstream_cousins_mechanism_executed"],
          "fc_instances": 7, "outcome": "Q34 闭包基线"},
-        {"round": 1, "e1_e4_passed": 21, "failed_checks": ["E1.recon_scenes_covered",
-                                                          "E3.upstream_cousins_mechanism_executed"],
-         "fc_instances": 5, "outcome": "FC-04/FC-01 修复有效（E2 闭环全过）"},
-        {"round": 2, "e1_e4_passed": 22, "failed_checks": ["E3.upstream_cousins_mechanism_executed"],
-         "fc_instances": 3, "outcome": "FC-02/FC-01 修复有效（E1 5/5 场景）"},
-        {"round": 3, "e1_e4_passed": 22, "failed_checks": ["E3.upstream_cousins_mechanism_executed"],
+        {"round": 1, "e1_e4_passed": 21, "failed_checks": [
+            "E1.recon_scenes_covered", "E3.upstream_cousins_mechanism_executed",
+            "E5.recursive_axis_registered", "E5.stage_cost_records_complete"],
+         "fc_instances": 5, "outcome": "FC-04/FC-01 修复有效（E2 闭环全过）；E5 报告轴件阶段2前未产出"},
+        {"round": 2, "e1_e4_passed": 22, "failed_checks": [
+            "E3.upstream_cousins_mechanism_executed",
+            "E5.recursive_axis_registered", "E5.stage_cost_records_complete"],
+         "fc_instances": 3, "outcome": "FC-02/FC-01 修复有效（E1 5/5 场景）；E5 报告轴件阶段2前未产出"},
+        {"round": 3, "e1_e4_passed": 22, "failed_checks": [
+            "E3.upstream_cousins_mechanism_executed",
+            "E5.recursive_axis_registered", "E5.stage_cost_records_complete"],
          "fc_instances": 3, "outcome": "FC-03 修复无效（agent 拟合 local 0.109/0.098 >0.02；template 后备拟合过但 deliver 缺资产）"},
-        {"round": 4, "e1_e4_passed": 22, "failed_checks": ["E3.upstream_cousins_mechanism_executed"],
+        {"round": 4, "e1_e4_passed": 22, "failed_checks": [
+            "E3.upstream_cousins_mechanism_executed",
+            "E5.recursive_axis_registered", "E5.stage_cost_records_complete"],
          "fc_instances": 3, "outcome": "FC-05 修复无效（2 条命令即收，未做资产/契约分析）"},
     ],
+    "round_history_note": "failed_checks 列 Q34b improvement_curve 原样记录（含阶段2前尚未产出的 E5 报告轴失败项）",
     "questions": {
         "q1_repairable_or_fundamental": {
             "question": "剩余失败（E3 cousins 链 / FC-03 对象建模契约 + FC-05 cousins）是可修的还是根本的？",
             "answer": "repairable",
-            "summary": ("两处剩余失败均为接口/契约 + 资产预置 + 观测策略问题，不是上游机制根本不支持："
+            "verification_status": "path_hypothesis_pending_stage1_rounds",
+            "summary": ("两处剩余失败均落在接口/契约 + 资产预置 + 观测策略层面，不是上游机制根本不支持；"
+                        "结论为可修路径假设（静态契约已取证，动态执行留待阶段 1 验证）："
                         "(1) E3 白名单入口 calibrated_scene_reconstruction.scene.cousins.variants 是确定性上游机制"
-                        "（不依赖 LLM/API），其真实输入契约为 placed mesh_cam.glb + albedo + scene/twin.json + "
-                        "Poly Haven/YCB 上游资产库；Q34b r4 只报了下游症状（缺 mesh_cam.glb / 未预置资产），"
-                        "未做上游机制输入契约盘点。SAM3D 权重在 HF 为 gated(manual) 不可得是外部前置边界，"
-                        "但 agent/template 路线不依赖 SAM3D 即可经上游工具产出 objects/task/<obj>/mesh.glb 与 "
-                        "round mesh，只差按 manifest 相机变换转成 mesh_cam.glb/albedo.png 的 glue（往返误差 6.7e-16 已验）。"
-                        "(2) FC-03 agent 拟合失败的直接根因不是模型尺寸：48 帧观测缓存中仅约 10/48 帧 "
-                        "local<=0.03（中位 0.109）；逐帧 6-DOF+尺度自由拟合把坏帧 local 从 0.14–0.19 降到 "
-                        "0.016–0.048，单帧平移/缩放/倾角释放均不能解决——坏帧来自观测掩码污染/遮挡与边界偏差"
-                        "（如 0_00202 掩码把罐顶与相邻红橙物体连成一块）。上游为掩码污染/遮挡提供了正规机制"
-                        "（fit.observation_domain、observation_exclusions.json、semantic_query_policy.exclude_prompts、"
-                        "mask_component_gap_pixels、object_label_union、part_label_review），Q34b r3 仅用 2 参数"
-                        "圆柱 model.py + 默认观测策略，未做观测诊断。"),
+                        "（不依赖 LLM/API），真实输入契约经静态盘点（diagnosis/fc05_contract_probe.json）："
+                        "objects/<obj>/mesh_cam.glb（can + box_2）、objects/can/albedo.png（augment 复色）、"
+                        "scene/twin.json、Poly Haven index（hdris/models/meta rest_offset_m）或 YCB、configs/themes。"
+                        "Q34b r4 只报了 compat 下游症状（缺 mesh_cam.glb / 未预置资产），未按契约盘点。"
+                        "SAM3D 权重 HF gated(manual, resolve 401) 是外部前置边界，但 agent/template 路线不依赖 "
+                        "SAM3D 即可产出 objects/task/<obj>/mesh.glb 与 round mesh；按 manifest 相机转为 mesh_cam "
+                        "的 glue 已在静态探针验证（往返误差 6.67e-16；diagnosis/mesh_cam_glue_probe.json）。"
+                        "Poly Haven/YCB 下载、Isaac 6.2 gltf_to_usd/library_drop_test 转换与 variants 实跑尚未执行，"
+                        "属 round 1 待验证项（阶段 0 不先于 LOCK 实施）。"
+                        "(2) FC-03 agent 拟合失败：48 帧观测缓存复算 median local 0.1061（Q34b fit 自报 0.1091），"
+                        "仅约 10/48 帧 local<=0.03；逐帧 6-DOF+尺度自由拟合（8 代表帧：6 坏帧+2 好帧）把坏帧 "
+                        "0.140–0.188 降到 0.016–0.048（IoU 0.91–0.93；diagnosis/can_pose_probe_result.json），"
+                        "而单帧平移/缩放/倾角释放无效（12 坏帧 trans3 0.085–0.145、trans3+scale 0.076–0.125）；"
+                        "残差与观测掩码污染/边界偏差及可能的相机位姿误差一致（属受限假设，区分证据需阶段 1 用上游 "
+                        "observation policies 验证）。上游为掩码污染/遮挡提供正规机制（fit.observation_domain、"
+                        "observation_exclusions.json、semantic_query_policy.exclude_prompts、mask_component_gap_pixels、"
+                        "object_label_union、part_label_review）；Q34b r3 仅用 2 参数圆柱 model.py + 默认观测策略，"
+                        "未做观测诊断。"),
             "evidence_refs": DIAGNOSIS_EVIDENCE_FILES,
             "boundaries": [
-                "SAM3D Objects 权重：HF facebook/sam-3d-objects 为 gated: manual；无 HF token；resolve 401；third_party/sam-3d-objects 为空",
-                "Poly Haven API / GitHub 可达（HTTP 200）；上游自带 assets.polyhaven / assets.styles / apps/gltf_to_usd.py / apps/library_drop_test.py",
+                "SAM3D Objects 权重：HF facebook/sam-3d-objects 为 gated: manual；无 HF token；resolve 401；third_party/sam-3d-objects 为空（边界登记 Q34C-D-04）",
+                "Poly Haven / GitHub / HF 可达性以 precheck_q34c.json 的实测 network_probe 为准（含时间戳）；未用硬编码常量",
+                "阶段 0 未执行资产下载 / Isaac 转换 / variants 实跑 / 观测策略重采（LOCK 冻结先于阶段 1）；动态验证结果记入 round 证据",
             ],
         },
         "q2_proposals_exhausted_or_fixes_ineffective": {
@@ -225,8 +247,9 @@ DIAGNOSIS_REPORT = {
         "q3_loop_bottleneck": {
             "question": "改进循环的瓶颈在哪？（失败分析深度 / 修复实现 / 测试反馈速度）",
             "answer": ["failure_analysis_not_deep_enough", "fix_implementation_incomplete", "test_feedback_too_coarse"],
-            "summary": ("(a) 失败分析不够深：r3 未区分观测掩码污染 vs 模型几何 vs 相机位姿；r4 未读出 "
-                        "variants.py 的真实输入契约（mesh_cam.glb/albedo/twin.json/polyhaven index）。"
+            "summary": ("(a) 失败分析不够深：r3 未区分观测掩码污染 vs 模型几何 vs 相机位姿（阶段 0 的 48 帧复算与 "
+                        "逐帧拟合只支持「掩码/位姿假设」，待阶段 1 观测策略验证）；r4 未读出 variants.py 的"
+                        "真实输入契约（mesh_cam.glb/albedo/twin.json/polyhaven index）。"
                         "(b) 修复实现不完整：未利用上游已有观测策略/排除机制，未下载上游规定资产，未写 "
                         "mesh_cam/albedo glue，未跑上游 variants 与 validator。"
                         "(c) 测试反馈较粗：每轮只看 25 checks 总数与 FC 计数，没有逐帧/逐帧局部差诊断反馈。"
@@ -271,8 +294,10 @@ FAILURE_ANALYSIS_Q34C = {
         {
             "id": "FC-03",
             "q34b_r3_outcome": "fit local_difference 0.1091/0.0978 > 0.02（IoU 0.8759/0.8861）；template 后备拟合过但 deliver 缺 polyhaven/SAM3D 资产",
-            "q34c_diagnosis": ("观测掩码污染/遮挡导致 48 帧中约 38/48 帧 local 0.08–0.19（仅 ~10 帧 ≤0.03）；"
-                               "逐帧 6-DOF+尺度自由拟合可降至 0.016–0.048；单帧平移/缩放/倾角释放无效。"
+            "q34c_diagnosis": ("48 帧观测缓存复算 median local 0.1061（fit 自报 0.1091），仅 ~10/48 帧 ≤0.03；"
+                               "6-DOF+尺度逐帧自由拟合（8 代表帧）把坏帧 0.140–0.188 降到 0.016–0.048（IoU 0.91–0.93），"
+                               "单帧平移/缩放/倾角释放无效（12 坏帧 trans3 0.085–0.145、trans3+scale 0.076–0.125）"
+                               "→ 残差与掩码污染/边界偏差及可能相机位姿误差一致的受限假设，待阶段 1 验证。"
                                "上游存在 observation_domain/observation_exclusions/exclude_prompts/mask_component/"
                                "object_label_union/part_label_review 的合法策略；Q34b r3 未用。"
                                "deliver 缺资产（Poly Haven 可下载；SAM3D gated 边界；box/box_2 需 mesh_cam glue）。"),
@@ -281,12 +306,13 @@ FAILURE_ANALYSIS_Q34C = {
         {
             "id": "FC-05",
             "q34b_r4_outcome": "上游 cousins variants 缺 can/mesh_cam.glb 失败；real2sim_harness cousins 无已验收 twin_run",
-            "q34c_diagnosis": ("白名单确定性入口 scene.cousins.variants 的真实输入契约：objects/<obj>/mesh_cam.glb"
-                               "（can + box_2）、objects/can/albedo.png（augment）、scene/twin.json、polyhaven index"
-                               "（hdris/models/meta/rest_offset_m）或 YCB。缺件均可由上游工具/公开资产补齐："
-                               "mesh_cam 由 template/agent 上游拟合网格按 manifest 相机变换转换（往返误差 6.7e-16）；"
-                               "albedo 由上游纹理烘焙/材质色产出；资产用 assets.polyhaven/assets.styles/gltf_to_usd/"
-                               "library_drop_test 上游脚本下载转换。"),
+            "q34c_diagnosis": ("白名单确定性入口 scene.cousins.variants 的真实输入契约（静态盘点 fc05_contract_probe.json）："
+                               "objects/<obj>/mesh_cam.glb（can + box_2）、objects/can/albedo.png（augment）、"
+                               "scene/twin.json、polyhaven index（hdris/models/meta/rest_offset_m）或 YCB、themes。"
+                               "缺件拟由上游工具/公开资产补齐（待 round 1 验证）：mesh_cam 由 template/agent 上游"
+                               "拟合网格按 manifest 相机变换转换（静态探针往返误差 6.67e-16）；albedo 由上游纹理"
+                               "烘焙/材质色产出；资产用 assets.polyhaven/assets.styles/gltf_to_usd/library_drop_test "
+                               "上游脚本下载转换。"),
             "evidence_refs": DIAGNOSIS_EVIDENCE_FILES,
         },
     ],
@@ -368,8 +394,21 @@ REPAIR_PROPOSALS_Q34C = {
 # ---------------------------------------------------------------------------
 # 迭代协议（design 裁决 2：停止=达标或预算耗尽，平台期仅记录不作停止）
 # ---------------------------------------------------------------------------
-_PLATEAU_RECORD_ONLY = dict(S2B.ITERATION_PROTOCOL["plateau_definition"])
-_PLATEAU_RECORD_ONLY["role"] = "record_only_not_a_stop_condition (plan §3.1: 停止条件=达标或预算耗尽)"
+_PLATEAU_RECORD_ONLY = {
+    "role": "record_only_not_a_stop_condition (plan §3.1: 停止条件=达标或预算耗尽)",
+    "min_improvement_rounds": 3,
+    "round0_excluded": True,
+    "consecutive_non_improving_rounds": 2,
+    "compare_to": "previous_round",
+    "non_improving_round_criteria": [
+        "e1_e4_passed_checks_i <= e1_e4_passed_checks_{i-1}",
+        "failed_checks_i >= failed_checks_{i-1}",
+        "failure_class_instances_i >= failure_class_instances_{i-1}",
+    ],
+    "machine_checked_from": "runs/improvement_curve.json",
+    "stop_record_stop_reason_allowed": list(STOP_REASONS),
+    "note": "与顶层 stop_reasons_allowed 一致；平台期机算仅写入 improvement_curve.plateau_check，不作停止条件（design 裁决 2）",
+}
 
 ITERATION_PROTOCOL = {
     "schema": "simpraxis.s2r2c.iteration_protocol.v1",
@@ -457,3 +496,24 @@ COLD_RUN_BASELINE = {
 # ---------------------------------------------------------------------------
 SL01_INHERITED_FROM_Q34B_SHA = Q34B_SCOPE_LINES_SHA_EXPECT
 INITIAL_DEVIATIONS = list(REPAIR_PROPOSALS_Q34C["deviation_registry_initial"])
+
+# 用户冻结 scope line 白名单（B-06：非 SL-01 的“自签”生效 scope line 不得降格判词；新增须新 LOCK rev + 用户签收）
+USER_FROZEN_SCOPE_LINES = {
+    "SL-01": {
+        "criterion": "8-measure-physcal",
+        "quote_sha256": "3c84f00441ce48f486f567aec29db599bf89e0b34e38e52c46448cf60c92fb79",
+        "inherited_from_sha256": "a7acd5eb87ddb863e7b4285b98723c98319e0f985405a79b4011c9b6a4206488",
+        "q34b_scope_lines_sha256": Q34B_SCOPE_LINES_SHA_EXPECT,
+    }
+}
+
+# 仪器缺陷/污染状态件（A-07/B-05：closure 机判 INSTRUMENT_DEFECT / INVALID_CONTAMINATED 的输入）
+INSTRUMENT_STATUS_REL = "closeout/instrument_status.json"
+INSTRUMENT_STATUS_SCHEMA = "simpraxis.s2r2c.instrument_status.v1"
+
+# 阶段 2 Q34c 收尾件（B-08：不许 Q34b 继承件静默通过 E5；closure 校验 schema/campaign）
+COST_REPORT_REL = "closeout/cost_report.json"
+COST_REPORT_SCHEMA = "simpraxis.s2r2c.cost_report.v1"
+RECURSIVE_AXIS_REL = "closeout/recursive_axis.json"
+RECURSIVE_AXIS_SCHEMA = "simpraxis.s2r2c.recursive_axis.v1"
+CAMPAIGN_ID = "RSI-S2-R2c"

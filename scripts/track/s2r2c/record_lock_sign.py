@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -36,6 +37,12 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(doc, dict):
         doc = {**doc, "_lock_sha256": lock.get("lock_sha256"), "_rules_sha256": lock.get("rules_sha256"),
                "_head": head, "_channel": args.channel}
+    if out.is_file():
+        from datetime import datetime, timezone
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        sup = fsutil.ensure_private_dir(review_dir / "superseded", mode=0o700) / ts
+        fsutil.ensure_private_dir(sup, mode=0o700)
+        shutil.copyfile(out, sup / out.name)
     fsutil.atomic_write_text(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     entry = LK.append_sign(Path(args.lock), channel=args.channel, signer=args.signer,
                            verdict=verdict, head=head, summary=str(doc.get("summary", "")),

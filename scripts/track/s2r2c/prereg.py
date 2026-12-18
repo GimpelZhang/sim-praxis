@@ -57,19 +57,31 @@ def verdict_rules_q34c() -> dict:
                                  "E5_reporting_axis") if b.get(k)}
     out.update({
         "Q34C_ESTABLISHED": (
-            "点 1 判词 POINT1_ESTABLISHED（E1/E2/E3 全过）且 E4 全过且 SL-01 沿用生效（点 8 PARTIAL）且 "
-            "blind_review_pass 且 stop_record.stop_reason='met'；判词文本必须带限定语「在 SL-01 范围内」"
-            "（closure 机判 verdict_text 包含该子串并写入 qualifier_present=true；缺失则拒绝 ESTABLISHED）。"
-            "FC-03 不是判词门槛（design 2026-12-18 裁决 5）：point1 全过而 FC-03 未 resolved 仍 ESTABLISHED，"
-            "FC-03 记入失败类计数作为已知限制。"),
+            "点 1 判词 POINT1_ESTABLISHED（E1/E2/E3 全过且无生效 scope line 适用于点 1）且 E4 全过且 "
+            "SL-01 延续生效（点 8 PARTIAL）且 blind_review_pass（由 raw A/B 与 merged 逐项重算）且 "
+            "stop_record.stop_reason='met'（须同时无 point1/point8 失败检查）；判词文本必须带限定语"
+            "「在 SL-01 范围内」（closure 机判 verdict_text 包含该子串并写入 qualifier_present=true；"
+            "缺失则拒绝 ESTABLISHED）。FC-03 不是判词门槛（design 2026-12-18 裁决 5）：point1 全过而 FC-03 "
+            "未 resolved 仍 ESTABLISHED，FC-03 记入失败类计数作为已知限制。非用户冻结的生效 scope line 被拒绝"
+            "（不得自签降格）；instrument_status.json 置 instrument_defect/invalid_contaminated 时最高优先"
+            "输出 INSTRUMENT_DEFECT/INVALID_CONTAMINATED。"),
         "Q34C_PARTIAL": (
-            "点 1 判词 POINT1_PARTIAL（部分子判据达成，且每个失败 check 由其 CHECK_TO_CRITERION 映射子判据的"
-            "生效用户签收 scope line 逐一覆盖）且 blind_review_pass；SL-01 不影响点 1 判词。"),
+            "点 1 判词 POINT1_PARTIAL：点 1 checks 全部通过但存在适用于点 1 的用户冻结生效 scope line，"
+            "或存在失败 check 且每个均由 CHECK_TO_CRITERION 映射子判据的生效用户冻结 scope line 逐一覆盖；"
+            "且 blind_review_pass；SL-01 不影响点 1 判词；非冻结 scope line 不计入覆盖且记 problem。"),
         "Q34C_NOT_ESTABLISHED": "其余情形（未达标诚实负结果：含点 1 完全 NOT_ESTABLISHED、预算耗尽未达标、盲评未过且非仪器缺陷）。",
         "Q34C_DIAGNOSED_FUNDAMENTAL": (
             "阶段 0 诊断报告结论 conclusion=='fundamental'（剩余失败为根本能力边界）且 stop_record.stop_reason="
             "'diagnosed_fundamental' → 诚实收兵（本战役诊断结论=repairable，未触发）。"),
         "qualifier_machine_check": "verdict_text 子串检查「在 SL-01 范围内」；ESTABLISHED 必须含限定语",
+        "instrument_status_mechanism": {
+            "path": S.INSTRUMENT_STATUS_REL, "schema": S.INSTRUMENT_STATUS_SCHEMA,
+            "effect": "instrument_defect=true -> INSTRUMENT_DEFECT; invalid_contaminated=true -> INVALID_CONTAMINATED; flagged true requires non-empty verified evidence_files",
+        },
+        "scope_line_policy": {
+            "user_frozen": S.USER_FROZEN_SCOPE_LINES,
+            "rule": "仅用户冻结清单（当前 SL-01）可生效；非冻结/自签生效 scope line 拒绝并记 problem；新增须新 LOCK rev + 用户签收",
+        },
         "INSTRUMENT_DEFECT": b.get("INSTRUMENT_DEFECT", "仪器缺陷（LOCK 链修复后重测；独立判词）"),
         "INVALID_CONTAMINATED": b.get("INVALID_CONTAMINATED", "数据/证据污染作废重跑（独立判词）"),
         "check_to_criterion": S.CHECK_TO_CRITERION,
@@ -162,13 +174,18 @@ def build_instruments(instruments_root: Path) -> dict:
     itp["round0_baseline_reading"] = S.Q34B_BASELINE_READING
     itp["cold_run_baseline"] = S.COLD_RUN_BASELINE
     _write(instruments_root / "iteration_protocol.json", itp)
+    pre = _load(Path(S.ROOT) / "prereg/precheck_q34c.json", {}) or {}
+    measured_probe = (pre.get("checks") or {}).get("network_probe")
     _write(instruments_root / "asset_policy.json", {
         "schema": "simpraxis.s2r2c.asset_policy.v1",
         **S.REPAIR_PROPOSALS_Q34C["asset_policy"],
         "asset_roots": {"assets_lib_root": S.ASSETS_LIB_ROOT, "polyhaven": S.POLYHAVEN_DIR,
                         "ycb": S.YCB_ROOT, "abo": S.ABO_DIR},
-        "network_probe_at_stage0": {"polyhaven_http": 200, "github_http": 200, "hf_http": 200,
-                                    "hf_sam3d_resolve_http": 401, "hf_sam3d_gated": "manual"},
+        "measured_probe": measured_probe,
+        "measured_probe_source": ("prereg/precheck_q34c.json checks.network_probe (precheck_s2r2c.py 实测，"
+                                  "带 at_iso/url/status/body_sha256)" if measured_probe else
+                                  "not yet measured (run precheck_s2r2c.py before LOCK build)"),
+        "dynamic_verification": "stage-1 round1：官方资产下载 / Isaac 6.2 转换 / scene.cousins.variants 实跑（阶段 0 未实施）",
     })
     closure_q34b = _load(S.Q34B_CLOSURE_PATH, {})
     chk_map = closure_q34b.get("checks") or {}
@@ -281,8 +298,10 @@ def build_prereg(instruments_root: Path) -> dict:
             "file": "instruments/diagnosis_report.json",
             "sha256": manifest["files"]["diagnosis_report.json"]["sha256"],
             "conclusion": diag.get("conclusion"),
+            "verification_status": (diag.get("questions", {}).get("q1_repairable_or_fundamental", {}) or {}).get("verification_status"),
             "questions_answered": {q: (diag.get("questions", {}).get(q, {}) or {}).get("answer")
                                    for q in S.DIAGNOSIS_QUESTIONS},
+            "evidence_files_count": len(diag.get("evidence_files") or {}),
         },
         "improvement_path_decision": diag.get("improvement_path_decision"),
         "failure_classes": fa.get("failure_classes"),
@@ -313,7 +332,10 @@ def build_prereg(instruments_root: Path) -> dict:
         "d01": S.D_01,
         "initial_deviations": S.INITIAL_DEVIATIONS,
         "deviation_policy": "append-only；LOCK 冻结后规则不改；新偏差须带证据与裁决记录；scope line 须用户签收",
-        "scope_line_policy": "scope line 未经用户签收不得自行降格；ESTABLISHED 判词带「在 SL-01 范围内」限定语",
+        "scope_line_policy": {
+            "user_frozen": S.USER_FROZEN_SCOPE_LINES,
+            "rule": "scope line 未经用户签收不得自行降格；仅用户冻结清单（SL-01）可生效，非冻结/自签生效 scope line 被 closure 拒绝；ESTABLISHED 判词带「在 SL-01 范围内」限定语",
+        },
         "budget": S.BUDGET,
         "branch": S.BRANCH,
         "ledger_phase": S.LEDGER_PHASE,
