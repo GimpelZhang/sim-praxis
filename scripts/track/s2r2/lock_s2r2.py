@@ -25,7 +25,7 @@ from scripts.track.s2r2 import prereg as PR  # noqa: E402
 from scripts.track.s2r2 import spec as S  # noqa: E402
 
 SCHEMA = S.SCHEMA_LOCK
-VERSION = "rev1"
+VERSION = "rev2"
 LOCK_NAME = "S2R2-PREREG-LOCK.json"
 
 
@@ -75,6 +75,7 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "sha256": baseline_sha,
             "point1_and_point8_bound": True,
         },
+        "pinned_scenes": S.PINNED_SCENES,
         "datasets": S.DATASETS,
         "vision_weights": S.WEIGHTS,
         "vr_route": S.BUDGET["vr_route"],
@@ -137,20 +138,7 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "path": "closeout/deviation_registry.json",
             "scope_lines_path": "closeout/scope_lines.json",
             "policy": "append-only；LOCK 冻结后规则不改；新偏差须带证据与裁决记录；scope line 须用户签收",
-            "initial": [
-                S.D_01,
-                "D-02：执行环境为 Isaac Sim 6.2.0 / Isaac Lab 3（isaaclab 28.0.0）/ Newton 1.6.1 / Warp 1.17.0；"
-                "上游文档以 Isaac Sim 5.1/Lab 2.3 为默认 profile，6.2 适配按 S2-R1 锁内适配登记（LD_LIBRARY_PATH 清空+延迟导入）",
-                "D-03：本机 RAM 47GB < 基准 §3 建议 64GB；登记为边界（重建大场景降低帧数/并发，必要时显式记录）",
-                "D-04：Table 2 论文原评测 captures 切片与基线系统未公开；以公开三数据集抽样自测并逐项登记偏差，"
-                "不对论文原表数值做复现判分（外部锚）",
-                "D-05：选 24GB 路线（不启用 SAM 3D Objects 与 3DGRUT；mesh 背景 + Agent-Blender 默认路径；"
-                "A800 40GB 可容，符合计划 §3.0.1 二选一）",
-                "D-06：视觉权重许可：SAM 3 gated（token 已获访问）、DA3NESTED-GIANT-LARGE-1.1 为 CC BY-NC 4.0（研究用途）；"
-                "来源与许可逐项登记于 precheck_q34.json",
-                "D-07：开发/评审 LLM 以 deepseek-v4.1-flash 替代 GPT-6 Astra（沿 S2-R1 D-01 授权）",
-                "D-08：R2–R5 不做（Q35–Q38 承接）；真机排除（proposal 结论 1）",
-            ],
+            "initial": S.INITIAL_DEVIATIONS,
         },
         "budget": {
             "session_cap": S.BUDGET["session_cap"],
@@ -163,7 +151,15 @@ def build_rules(instruments_root: Path) -> dict[str, Any]:
             "disk_free_bytes_at_lock": _precheck_disk(),
             "disk_free_gib_at_lock": round((_precheck_disk() or 0) / 1024 ** 3, 2),
             "repro_disk_budget": S.BUDGET["repro_disk_budget"],
+            "disk_budget_warn_bytes": S.BUDGET["disk_budget_warn_bytes"],
             "gpu": S.BUDGET["gpu"],
+            "closing_checks": {
+                "containers": "docker ps -aq | wc -l == 0",
+                "gpu_used_mib": "<= 200",
+                "zero_unauthorized_push": True,
+                "cleanup_order": "保留 evidence_keep → 删大件前复制引用件 → 删后 df 复验；不碰他方目录/在用 venv",
+                "pat_rotation_account": "推送门批准时记录 PAT 轮换挂账状态（凭据不落盘/不回显）",
+            },
         },
         "instruments_freeze": "instruments/ 目录为冻结仪器集（instruments_tree_sha256 覆盖整树含 paper/probes）；新增产物写 runs/ 或 prereg/，不得写入 instruments/，否则须升 rev 重建 LOCK",
         "branch": S.BRANCH,
@@ -238,12 +234,28 @@ def verify_lock(lock_path: Path, *, check_engine: bool = True) -> list[str]:
         problems.append("prereg_sha256 不匹配")
     instruments_root = rsi_s2r2_instruments_dir()
     manifest = lock.get("instruments", {})
+    disk_manifest_p = instruments_root / "instruments_manifest.json"
+    if not disk_manifest_p.is_file():
+        problems.append("instruments_manifest.json missing")
+    else:
+        try:
+            disk_manifest = json.loads(disk_manifest_p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            disk_manifest = None
+        if disk_manifest != manifest:
+            problems.append("disk instruments_manifest.json != LOCK instruments manifest")
     for name, meta in manifest.get("files", {}).items():
         p = instruments_root / name
         if not p.is_file():
             problems.append(f"instrument missing: {name}")
         elif _sha_file(p) != meta.get("sha256"):
             problems.append(f"instrument sha mismatch: {name}")
+    for rel, meta in manifest.get("sources", {}).items():
+        sp = instruments_root / rel
+        if not sp.is_file():
+            problems.append(f"instrument source missing: {rel}")
+        elif _sha_file(sp) != meta.get("sha256"):
+            problems.append(f"instrument source sha mismatch: {rel}")
     if instruments_tree_sha(instruments_root) != lock.get("instruments_tree_sha256"):
         problems.append("instruments_tree_sha256 不匹配")
     cur_rules_sha = _sha_bytes(_canon(build_rules(instruments_root)))

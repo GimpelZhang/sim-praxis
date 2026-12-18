@@ -54,11 +54,16 @@ def test_prereg_tables_and_coverage(tmp_path):
     from scripts.track.s2r2 import prereg as PR
     from scripts.track.s2r2 import spec as S
     out = tmp_path / "instruments"
+    (out / "paper").mkdir(parents=True, exist_ok=True)
+    for rel in ("paper/2611.31098.txt", "paper/2611.31098.pdf"):
+        src = Path("/mnt/artifacts/simpraxis/rsi_s2r2/instruments") / rel
+        (out / rel).write_bytes(src.read_bytes() if src.is_file() else b"placeholder")
     manifest = PR.build_instruments(out)
     assert set(manifest["files"]) == {
         "numeric_compare_table.json", "acceptance_criteria.json",
         "smoke_criteria.json", "blind_review_checklist.json",
         "visual_spec.json", "citation_coverage_review.json"}
+    assert {"paper/2611.31098.txt", "paper/2611.31098.pdf"} <= set(manifest.get("sources", {}))
     table = json.loads((out / "numeric_compare_table.json").read_text(encoding="utf-8"))
     assert table["paper_table_rows_count"] == 6 * 11 == 66
     assert {r["scope_status"] for r in table["paper_table_rows"]} == {"external_anchor_not_evaluable"}
@@ -79,6 +84,24 @@ def test_prereg_tables_and_coverage(tmp_path):
     assert {c["id"] for c in cov["scope_line_candidates"]} == {"SL-01"}
     blind = json.loads((out / "blind_review_checklist.json").read_text(encoding="utf-8"))
     assert len(blind["items"]) == 12
+    assert blind["protocol"]["severity_definition"]["HIGH"]
+    assert "packet_neutral_path_rule" in blind["protocol"]
+    # 判词与 scope line 机判语义：签收 scope line => 最高 PARTIAL；未签收缺口 => NOT_ESTABLISHED
+    vr = acc["verdict_rules"]
+    for label in ("POINT1_ESTABLISHED", "POINT1_PARTIAL", "POINT1_NOT_ESTABLISHED",
+                  "POINT1_INSTRUMENT_DEFECT", "POINT1_INVALID_CONTAMINATED",
+                  "POINT8_ESTABLISHED", "POINT8_PARTIAL", "POINT8_NOT_ESTABLISHED",
+                  "POINT8_INSTRUMENT_DEFECT", "POINT8_INVALID_CONTAMINATED"):
+        assert label in vr
+    assert "生效" in vr["POINT1_PARTIAL"] and "blind_review_pass" in vr["POINT1_ESTABLISHED"]
+    assert "blind_review_pass" in vr["POINT8_PARTIAL"]
+    assert acc["scope_lines_schema"]["effective_definition"].find("quote_sha256") >= 0
+    # 钉死场景与 N5
+    assert S.PINNED_SCENE_COUNTS == {"Fruits": 1, "HOPE-Video": 2, "ARKitScenes": 2}
+    assert len(S.PINNED_SCENE_IDS) == 5
+    n5 = [t for t in table["in_scope_thresholds"] if t["id"] == "N5-recon-coverage"][0]
+    assert "scenes_total>=5" in n5["threshold"]
+    assert S.BUDGET["disk_hard_stop_bytes"] == 20 * 1024 ** 3
 
 
 def test_lock_build_verify_and_signs(tmp_path, monkeypatch):

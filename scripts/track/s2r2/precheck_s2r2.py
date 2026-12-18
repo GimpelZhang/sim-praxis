@@ -73,8 +73,10 @@ def main(argv: list[str] | None = None) -> int:
     avail = int(df["stdout"].split()[-1]) if df["rc"] == 0 else 0
     checks["disk_avail_bytes"] = avail
     checks["disk_avail_gib"] = round(avail / 1024 ** 3, 2)
-    if avail < 80 * 1024 ** 3:
-        problems.append(f"disk avail < 80GiB: {avail / 1024 ** 3:.1f}")
+    if avail < S.BUDGET["disk_hard_stop_bytes"]:
+        problems.append(f"disk avail < hard stop 20GiB: {avail / 1024 ** 3:.1f}")
+    if avail < S.BUDGET["disk_budget_warn_bytes"]:
+        warnings.append(f"disk avail < budget target 80GiB: {avail / 1024 ** 3:.1f}")
     mem_total = None
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -238,6 +240,20 @@ def main(argv: list[str] | None = None) -> int:
     checks["disk_budget"] = {
         "plan_disk_estimate_gb": [80, 150], "repro_disk_budget": S.BUDGET["repro_disk_budget"],
         "hard_stop_bytes": S.BUDGET["disk_hard_stop_bytes"],
+        "hard_stop_gib": S.BUDGET["disk_hard_stop_bytes"] / 1024 ** 3,
+        "warn_bytes": S.BUDGET["disk_budget_warn_bytes"],
+    }
+    checks["sample_slices"] = {
+        "Fruits": ["fruits_00 (datasets/fruits/Fruits.mp4)"],
+        "HOPE-Video": ["hope_scene_0000", "hope_scene_0001"],
+        "ARKitScenes": ["arkit_40753679", "arkit_40777079"],
+        "pinned_scenes": S.PINNED_SCENES,
+        "note": "D-08：Fruits 公开仅 1 段 capture；5 场景原配比 1+2+2，不凑数不换源",
+    }
+    checks["paper_files"] = {
+        rel: {"path": str(Path(S.ROOT) / "instruments" / rel),
+              "sha256": _sha_file(Path(S.ROOT) / "instruments" / rel)}
+        for rel in (S.PAPER_TXT, S.PAPER_PDF)
     }
     checks["baseline"] = {"path": S.BASELINE_PATH, "sha256": _sha_file(S.BASELINE_PATH)}
     checks["plan"] = {"path": S.PLAN_PATH, "sha256": _sha_file(S.PLAN_PATH)}
