@@ -282,6 +282,14 @@ from orchestrator.common.runtime_paths import (
     rsi_s2r1_gateway_state_path,
     rsi_s2r1_ledger_path,
     rsi_s2r1_quota_dir,
+
+    assert_rsi_s2r2_roots_isolated,  # RSI-S2-R2：Q34 真实采集→物理孪生与保真度基准（新账 2927）
+    rsi_s2r2_approvals_dir,
+    rsi_s2r2_counters_path,
+    rsi_s2r2_gateway_state_dir,
+    rsi_s2r2_gateway_state_path,
+    rsi_s2r2_ledger_path,
+    rsi_s2r2_quota_dir,
 )
 from orchestrator.common.validators import validate_batch_id
 from orchestrator.gateway.router import (
@@ -989,7 +997,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R2, LEDGER_RSI_S2H, LEDGER_RSI_S2I,
                               LEDGER_RSI_S2J, LEDGER_RSI_S2B2,
                               LEDGER_RSI_S2C_ACCUM, LEDGER_RSI_S2E1, LEDGER_RSI_S2D1,
-                              LEDGER_RSI_S2R1)
+                              LEDGER_RSI_S2R1, LEDGER_RSI_S2R2)
 
     def uses_batch_occupancy(self) -> bool:
         """blocked 行是否占批次（2.5 起签收口径：含 seq=null 行）。"""
@@ -1003,7 +1011,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R2, LEDGER_RSI_S2H, LEDGER_RSI_S2I,
                               LEDGER_RSI_S2J, LEDGER_RSI_S2B2,
                               LEDGER_RSI_S2C_ACCUM, LEDGER_RSI_S2E1, LEDGER_RSI_S2D1,
-                              LEDGER_RSI_S2R1)
+                              LEDGER_RSI_S2R1, LEDGER_RSI_S2R2)
 
     def in_sealed_set_for_read(self) -> bool:
         """读侧严格校验 + 放行开账 selfcheck 行（2.5/2.6/2.7 新账口径）。"""
@@ -1017,7 +1025,7 @@ class _LedgerNamespace:
                               LEDGER_RSI_R2, LEDGER_RSI_S2H, LEDGER_RSI_S2I,
                               LEDGER_RSI_S2J, LEDGER_RSI_S2B2,
                               LEDGER_RSI_S2C_ACCUM, LEDGER_RSI_S2E1, LEDGER_RSI_S2D1,
-                              LEDGER_RSI_S2R1)
+                              LEDGER_RSI_S2R1, LEDGER_RSI_S2R2)
 
 
 PHASE2_NAMESPACE = _LedgerNamespace(
@@ -1735,6 +1743,34 @@ RSI_S2R1_NAMESPACE = _LedgerNamespace(
     normal_budget=RSI_S2R1_NORMAL_BUDGET,
 )
 
+# RSI-S2-R2（2026-12-18，track_2 Q34 真实采集→物理孪生与保真度基准战役；新账 2927）。
+# 计划 §2/§6：会话 25（帽 30）；费用估 $300–600、推算线 $1,200；
+# 网关面（若发生）硬帽按阶段/储备分列、和=60。命名先查重：2927 未占用。
+LEDGER_RSI_S2R2 = 2927
+RSI_S2R2_HARD_CAP = 60
+RSI_S2R2_NORMAL_BUDGET = 60
+RSI_S2R2_TASK_CAPS = types.MappingProxyType({
+    1: 8,    # s2r2_prep：阶段 0 前置探针/仪器/LOCK 与双签
+    2: 14,   # s2r2_recon：阶段 1 三数据集重建管线 + 消融位
+    3: 16,   # s2r2_twin：阶段 2 物理孪生/对比修正闭环/cousins
+    4: 10,   # s2r2_closeout：阶段 3 Appendix D 指标/测量/报告/封板
+    5: 12,   # s2r2_reserve：仪器缺陷/污染重跑/余量
+})
+RSI_S2R2_SESSION_CAP = 30    # 计划 §2：会话 25（3/6/8/5/3）+ 余量 5
+
+RSI_S2R2_NAMESPACE = _LedgerNamespace(
+    phase=LEDGER_RSI_S2R2,
+    quota_dir_fn=rsi_s2r2_quota_dir,
+    ledger_path_fn=rsi_s2r2_ledger_path,
+    counters_path_fn=rsi_s2r2_counters_path,
+    approvals_dir_fn=rsi_s2r2_approvals_dir,
+    pause_dir_fn=rsi_s2r2_gateway_state_dir,
+    pause_path_fn=rsi_s2r2_gateway_state_path,
+    task_caps=RSI_S2R2_TASK_CAPS,
+    hard_cap=RSI_S2R2_HARD_CAP,
+    normal_budget=RSI_S2R2_NORMAL_BUDGET,
+)
+
 RSI_S2D1_NAMESPACE = _LedgerNamespace(
     phase=LEDGER_RSI_S2D1,
     quota_dir_fn=rsi_s2d1_quota_dir,
@@ -1836,6 +1872,8 @@ def _assert_namespace_roots_isolated(ns: "_LedgerNamespace") -> None:
         assert_rsi_s2d1_roots_isolated()
     elif ns.phase == LEDGER_RSI_S2R1:
         assert_rsi_s2r1_roots_isolated()
+    elif ns.phase == LEDGER_RSI_S2R2:
+        assert_rsi_s2r2_roots_isolated()
     elif ns.phase == LEDGER_PHASE:
         # 历史 Phase 2 缺省命名空间自 2.5 起就不参与根隔离检查——此处显式列名，
         # 只为让「未知期号」fail-fast 能区分「已知但豁免」与「真未知」。
@@ -2221,6 +2259,11 @@ class QuotaLedger:
     def rsi_s2r1(cls) -> "QuotaLedger":
         """RSI-S2-R1 Real2Worlds2Real 复现战役账（2926；硬帽 60 网关 + 会话帽 36）。"""
         return cls(RSI_S2R1_NAMESPACE)
+
+    @classmethod
+    def rsi_s2r2(cls) -> "QuotaLedger":
+        """RSI-S2-R2 Q34 真实采集→物理孪生与保真度基准账（2927；硬帽 60 网关 + 会话帽 30）。"""
+        return cls(RSI_S2R2_NAMESPACE)
 
     @classmethod
     def rsi_track(cls) -> "QuotaLedger":
