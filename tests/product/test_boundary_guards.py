@@ -30,6 +30,7 @@ _ALLOWED_IMPORT_ROOTS = {
     "pathlib", "re", "sys", "typing", "time", "sqlite3", "uuid", "os",
     "fcntl", "shutil", "hmac", "tempfile", "subprocess", "math",
     "collections", "urllib", "datetime", "yaml", "mujoco", "numpy",
+    "importlib", "http", "threading", "socket", "ssl",
 }
 _ALLOWED_ORCH_PREFIXES = (
     "orchestrator.product", "orchestrator.common.fsutil",
@@ -234,6 +235,8 @@ def test_product_import_does_not_pull_old_engines():
         "orchestrator.product.toy_task, "
         "orchestrator.product.worker, "
         "orchestrator.product.toy_pipeline, "
+        "orchestrator.product.migration, "
+        "orchestrator.product.session_launch, "
         "orchestrator.product.cli; "
         "bad=[m for m in sys.modules if m.startswith(("
         "'orchestrator.feishu_gateway', 'memory_flywheel', "

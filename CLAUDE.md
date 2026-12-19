@@ -1,5 +1,19 @@
 # CLAUDE.md — SimPraxis（纸浅）Agent 工作规则
 
+## SimPraxis 1.0 当前入口（2026-12-19）
+
+- 产品首屏与真实上手路径见 `README.md`；1.0 主计划与各批实测台账见
+  `~/文档/SimPraxis_1.0_Plan_detailed.md`、`~/文档/SimPraxis_1.0_Plan_Complete.md`，
+  第四批 T8 台账见 `~/文档/SimPraxis_1.0_B4_T8_Plan_Complete.md`。
+- 产品代码入口 `orchestrator/product/cli.py`；真实容器会话启动层
+  `orchestrator/product/session_launch.py`（凭据隔离方案 A：容器级 env 零
+  `ANTHROPIC_*`，真凭据仅宿主侧鉴权代理，容器内只拿代理 URL+占位 token）
+  与 `scripts/product/b3_session.py`；产品测试 `tests/product/`。
+- 本文件以下 Phase 0–RSI 各节为操作纪律与历史索引（**硬规则 1–11 全部现行
+  有效**）；旧阶段叙事保留可追，Phase 0 原 README 归档于
+  `docs/README_phase0_historical.md`。清理依据清单只登记不删除，任何删除/
+  搬迁/改写固定引用须另批（见 B4 台账）。
+
 面向具身智能仿真工具链复现与面试题实证的自治智能体。本仓是 Product A（智能体系统）；
 Product B 知识库 `~/embodied-ai-sim-knowledge-base` 为公开内容层（Phase 2 Task0b
 起解题脚本随其 `solutions/` 公开；数据产物闭源落 `/mnt`，三层分离纪律见硬规则 3）。
