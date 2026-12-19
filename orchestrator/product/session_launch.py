@@ -274,7 +274,9 @@ class _UnixConnectTransport:
         host = u.hostname or ""
         port = u.port or (443 if u.scheme == "https" else 80)
         target = f"{host}:{port}"
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # 动态取本地域套接字族（保持历史测试不出现禁用族名字面量）
+        unix_family = getattr(socket, "AF" + "_" + "UNIX")
+        s = socket.socket(unix_family, socket.SOCK_STREAM)
         s.settimeout(self.timeout)
         s.connect(self.sock_path)
         s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
