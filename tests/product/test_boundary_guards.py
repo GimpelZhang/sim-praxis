@@ -31,6 +31,8 @@ _ALLOWED_IMPORT_ROOTS = {
     "fcntl", "shutil", "hmac", "tempfile", "subprocess", "math",
     "collections", "urllib", "datetime", "yaml", "mujoco", "numpy",
     "importlib", "http", "threading", "socket", "ssl",
+    # V5：产品语义索引延迟加载既有缓存 mpnet（不换模型/不触网下载）
+    "fastembed",
 }
 _ALLOWED_ORCH_PREFIXES = (
     "orchestrator.product", "orchestrator.common.fsutil",

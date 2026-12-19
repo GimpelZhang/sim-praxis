@@ -23,6 +23,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.product.errors import ProductError
+from orchestrator.product.semantic_index import (
+    DEFAULT_INDEX_DIR as SEMANTIC_DEFAULT_INDEX_DIR,
+    R4_DENSE_TOP, R4_LEXICAL_TOP, RRF_K,
+    make_backend as make_semantic_backend, rrf_fuse_r4)
 
 QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "对照": ("对照", "核对", "对比", "比对", "比较", "核验", "校验"),
@@ -288,10 +292,22 @@ def _line_locator(text: str, term: str) -> tuple[int, int, str]:
 
 class RetrievalIndex:
     def __init__(self, kb_root: "str | Path", *, signed_root=None,
-                 semantic_backend: "SemanticBackend | None" = None):
+                 semantic_backend: "SemanticBackend | None" = None,
+                 semantic_index_dir: "str | Path | None" = None,
+                 semantic_embedder: "Callable[[list[str]], Any] | None" = None):
         self.kb_root = Path(kb_root)
         self.signed_root = Path(signed_root) if signed_root else None
-        self.semantic_backend = semantic_backend
+        self.semantic_index_dir: "Path | None" = None
+        if semantic_backend is not None:
+            self.semantic_backend = semantic_backend
+        elif semantic_index_dir is False:
+            self.semantic_backend = None
+        else:
+            idx_dir = Path(semantic_index_dir) if semantic_index_dir \
+                else SEMANTIC_DEFAULT_INDEX_DIR
+            self.semantic_index_dir = idx_dir
+            self.semantic_backend = make_semantic_backend(
+                index_dir=idx_dir, embedder=semantic_embedder)
         self.sources: list[SourceEntry] = []
         self.unreachable_reason: str = ""
         try:
@@ -381,30 +397,65 @@ class RetrievalIndex:
             return res
         if self.semantic_backend is not None:
             try:
-                sim = self.semantic_backend(query, self.sources, top_k)
+                sim = self.semantic_backend(
+                    query, self.sources, max(R4_DENSE_TOP, top_k))
                 by_id = {s.source_id: s for s in self.sources}
-                hits = []
+                ordered_dense: list[tuple[str, float]] = []
+                seen_dense: set[str] = set()
                 for sid, score in sim:
+                    sid_s = str(sid)
+                    if sid_s in by_id and sid_s not in seen_dense:
+                        ordered_dense.append((sid_s, float(score)))
+                        seen_dense.add(sid_s)
+                ordered_dense.sort(key=lambda it: (-it[1], it[0]))
+                dense_ids = [sid for sid, _sc in
+                             ordered_dense[:R4_DENSE_TOP]]
+                lex_ranked = self._bm25(query)
+                lexical_ids = [src.source_id for src, _sc, _r
+                               in lex_ranked[:R4_LEXICAL_TOP]]
+                fused = rrf_fuse_r4(dense_ids, lexical_ids)
+                qfirst = query.strip()[:16]
+                literal = [t.lower() for t in _ASCII_RE.findall(query)]
+                for m in _CJK_RE.findall(query):
+                    for i in range(len(m) - 1):
+                        literal.append(m[i:i + 2])
+                hits = []
+                for fscore, sid in fused[:top_k]:
                     src = by_id.get(sid)
                     if src is None:
                         continue
-                    a, b, snip = _line_locator(src.text, query[:16])
+                    text_l = src.text.lower()
+                    chosen = next((t for t in literal
+                                   if len(t) >= 2 and t in text_l), None)
+                    a, b, snip = _line_locator(src.text,
+                                               chosen or qfirst)
+                    dr = (dense_ids.index(sid) + 1
+                          if sid in dense_ids else None)
+                    lr = (lexical_ids.index(sid) + 1
+                          if sid in lexical_ids else None)
                     hits.append({
                         "source_id": src.source_id, "kind": src.kind,
                         "relpath": src.relpath, "sha256": src.sha256,
                         "title": src.title, "version": src.version,
                         "applicable": src.applicable, "license": src.license,
-                        "score": round(float(score), 6),
-                        "match_reason": "semantic",
+                        "score": round(float(fscore), 6),
+                        "match_reason": "r4_rrf",
+                        "dense_rank": dr, "lexical_rank": lr,
                         "locator": f"{src.relpath}:{a}-{b}",
                         "snippet": snip,
                     })
                 res = {
                     "status": "ok" if hits else "zero_hits",
-                    "query": query, "phase": phase, "mode": "semantic",
+                    "query": query, "phase": phase,
+                    "mode": "semantic_hybrid_r4",
                     "semantic_status": "ok", "fallback_reason": None,
+                    "fusion": {"method": "r4_rrf", "dense_top": R4_DENSE_TOP,
+                               "lexical_top": R4_LEXICAL_TOP,
+                               "rrf_k": RRF_K,
+                               "dense_ids": dense_ids,
+                               "lexical_ids": lexical_ids},
                     "no_match_branch": None if hits else "no_candidate_above_threshold",
-                    "hits": hits[:top_k],
+                    "hits": hits,
                 }
                 self._log(log_path, res, destination, ts)
                 return res

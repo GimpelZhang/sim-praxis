@@ -49,6 +49,10 @@ JSON
 
 ### 3. 一句话接单
 
+在 Claude Code 里也可以直接说「使用纸浅，帮我做一个…」或「用纸浅回答…」：项目 Skill
+`simpraxis`（`.claude/skills/simpraxis/SKILL.md`）会把原话薄转接到同一 CLI 入口 `run`，
+不维护第二套参数或状态（参数单一真值仍在本配置 JSON）。
+
 ```bash
 $PY -m orchestrator.product.cli --config ~/simpraxis-demo/config.json run \
   "用纸浅跑 MuJoCo 直线滑台的状态反馈停靠工具链：要能批量跑不同初态并给出视频。"
