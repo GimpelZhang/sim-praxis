@@ -1,0 +1,144 @@
+"""产品配置（一次显式配置提供受控根路径与预算上限，T2.1/T2.2）。
+
+不使用旧期环境变量作为默认根；所有持久化只落 ``config.root`` 之下。
+题库根必须显式配置；样例模式（``inputs/tracks/*``）与私有题库不混用。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from orchestrator.product.errors import ProductError
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SAMPLE_BANKS = {
+    1: REPO_ROOT / "inputs" / "tracks" / "track_1_samples.txt",
+    2: REPO_ROOT / "inputs" / "tracks" / "track_2_samples.txt",
+}
+#: 旧封存/数据层/旧战役路径前缀：产品根绝不允许落在其内
+FORBIDDEN_ROOT_PREFIXES = (
+    "/mnt/artifacts/embodied-kb/data",
+    "/mnt/artifacts/simpraxis/phase1",
+    "/mnt/artifacts/simpraxis/phase2",
+    "/mnt/artifacts/simpraxis/phase25",
+    "/mnt/artifacts/simpraxis/phase26",
+    "/mnt/artifacts/simpraxis/phase27",
+    "/mnt/artifacts/simpraxis/phase281",
+)
+
+
+@dataclass
+class ProductConfig:
+    root: Path
+    bank_mode: str = "private"          # private | sample
+    track1_bank: "Path | None" = None
+    track2_bank: "Path | None" = None
+    max_sessions: int = 6
+    max_repair_rounds: int = 2
+    max_active_seconds: int = 5400
+    max_disk_delta_bytes: int = 5 * 1024 ** 3
+    min_free_bytes: int = 20 * 1024 ** 3
+    external_contact_scope: list[str] = field(default_factory=list)
+    authorized_link_hosts: list[str] = field(default_factory=list)
+    human_approver_id: str = "human:owner"
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["root"] = str(self.root)
+        d["track1_bank"] = str(self.track1_bank) if self.track1_bank else None
+        d["track2_bank"] = str(self.track2_bank) if self.track2_bank else None
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ProductConfig":
+        return cls(
+            root=Path(d["root"]),
+            bank_mode=str(d.get("bank_mode", "private")),
+            track1_bank=(Path(d["track1_bank"])
+                         if d.get("track1_bank") else None),
+            track2_bank=(Path(d["track2_bank"])
+                         if d.get("track2_bank") else None),
+            max_sessions=int(d.get("max_sessions", 6)),
+            max_repair_rounds=int(d.get("max_repair_rounds", 2)),
+            max_active_seconds=int(d.get("max_active_seconds", 5400)),
+            max_disk_delta_bytes=int(d.get("max_disk_delta_bytes",
+                                          5 * 1024 ** 3)),
+            min_free_bytes=int(d.get("min_free_bytes", 20 * 1024 ** 3)),
+            external_contact_scope=list(d.get("external_contact_scope") or []),
+            authorized_link_hosts=list(d.get("authorized_link_hosts") or []),
+            human_approver_id=str(d.get("human_approver_id", "human:owner")),
+            extra=dict(d.get("extra") or {}),
+        )
+
+    @classmethod
+    def from_file(cls, path: "str | Path") -> "ProductConfig":
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        cfg = cls.from_dict(d)
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        if self.bank_mode not in ("private", "sample"):
+            raise ProductError("CONFIG_BANK_MODE",
+                               f"bank_mode 必须 private|sample，收到 {self.bank_mode!r}")
+        root = self.root.resolve()
+        for pref in FORBIDDEN_ROOT_PREFIXES:
+            if str(root) == pref or str(root).startswith(pref + "/"):
+                raise ProductError("CONFIG_ROOT_FORBIDDEN",
+                                   f"产品根不得落在旧封存/数据层：{root}")
+        if self.bank_mode == "sample":
+            # 样例模式强制仓库样例文件；不读取私有题库
+            pass
+        else:
+            for label, p in (("track1", self.track1_bank),
+                             ("track2", self.track2_bank)):
+                if p is None:
+                    continue
+                rp = Path(p).resolve()
+                for sample in SAMPLE_BANKS.values():
+                    if rp == sample.resolve():
+                        raise ProductError(
+                            "SAMPLE_BANK_IN_PRIVATE_MODE",
+                            f"{label} 私有题库不得指向样例文件：{rp}（样例仅显式 "
+                            "bank_mode=sample 模式可用）")
+                if rp.is_dir():
+                    raise ProductError("CONFIG_BANK_FILE",
+                                       f"{label} 题库必须是文件：{rp}")
+        for name in ("max_sessions", "max_repair_rounds", "max_active_seconds",
+                     "max_disk_delta_bytes", "min_free_bytes"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ProductError("CONFIG_BUDGET_INVALID",
+                                   f"{name} 必须为正整数，收到 {val!r}")
+
+    def bank_path(self, track: int) -> Path:
+        if track not in (1, 2):
+            raise ProductError("BAD_TRACK", f"track 必须为 1|2，收到 {track!r}")
+        if self.bank_mode == "sample":
+            return SAMPLE_BANKS[track]
+        p = self.track1_bank if track == 1 else self.track2_bank
+        if p is None:
+            raise ProductError("BANK_NOT_CONFIGURED",
+                               f"track_{track} 题库根未显式配置")
+        return Path(p)
+
+    @property
+    def tasks_root(self) -> Path:
+        return self.root / "tasks"
+
+    @property
+    def state_db_path(self) -> Path:
+        return self.root / "state" / "product_queue.sqlite"
+
+    @property
+    def budget_dict(self) -> dict[str, int]:
+        return {
+            "max_sessions": self.max_sessions,
+            "max_repair_rounds": self.max_repair_rounds,
+            "max_active_seconds": self.max_active_seconds,
+            "max_disk_delta_bytes": self.max_disk_delta_bytes,
+            "min_free_bytes": self.min_free_bytes,
+        }

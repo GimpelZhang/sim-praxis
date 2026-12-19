@@ -1,0 +1,147 @@
+"""本地命令入口原型（T2.3）：``python -m orchestrator.product.cli --config CFG ...``。
+
+命令：``run``（接单，立即返回任务号并显示理解的题面/轨道/验收目标/预算/
+外联/接收人）、``confirm``、``status``、``report``、``resume``、``cancel``、
+``worker --once``（独立工作进程跑一件）、``toy-e2e``（离线演示）。
+status/report/resume/cancel 共用同一任务号；不维护两套参数与状态。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from orchestrator.product.config import ProductConfig
+from orchestrator.product.errors import ProductError
+from orchestrator.product.question_bank import (
+    parse_request, submission_key)
+from orchestrator.product.task_store import TaskStore
+from orchestrator.product.toy_pipeline import ToyHandler, run_toy_e2e
+from orchestrator.product.worker import Worker
+
+
+def _print(obj: Any) -> None:
+    json.dump(obj, sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+
+
+def _store(cfg: ProductConfig) -> TaskStore:
+    cfg.validate()
+    return TaskStore(cfg.root)
+
+
+def cmd_run(cfg: ProductConfig, text: str) -> int:
+    decision = parse_request(text, cfg)
+    if decision.status == "needs_clarification":
+        _print({"status": "needs_clarification",
+                "clarifications": decision.clarifications})
+        return 0
+    store = _store(cfg)
+    key = submission_key(decision, mode=cfg.bank_mode)
+    task, created = store.create_task(
+        submission_key=key, statement=decision.statement,
+        track=decision.track, question_no=decision.question_no,
+        toolchain=decision.toolchain, title=decision.title,
+        bank_path=decision.bank_path, bank_sha256=decision.bank_sha256,
+        bank_version=decision.bank_version,
+        question_snapshot=decision.question_snapshot,
+        budget=cfg.budget_dict,
+        environment={"mode": "local", "containers": 0},
+        external_contact_scope=list(cfg.external_contact_scope),
+        media_scope=[])
+    _print({
+        "status": "accepted",
+        "task_id": task["task_id"],
+        "created": created,
+        "state": task["state"],
+        "understood": {
+            "statement": task["statement"],
+            "track": task["track"],
+            "question_no": task["question_no"],
+            "toolchain": task["toolchain"],
+            "bank_sha256": task["bank_sha256"],
+            "acceptance_target": "按任务包验收清单 + 宿主独立验证",
+            "budget_caps": task["budget"],
+            "expected_external_contact": task["external_contact_scope"],
+            "results_recipient": cfg.human_approver_id,
+            "media_scope": task["media_scope"],
+        },
+    })
+    return 0
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    p = argparse.ArgumentParser(prog="orchestrator.product.cli")
+    p.add_argument("--config", required=True,
+                   help="产品配置 JSON（显式根路径/题库/预算）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", aliases=["submit"])
+    r.add_argument("text")
+    for name in ("confirm", "status", "report", "resume"):
+        sp = sub.add_parser(name)
+        sp.add_argument("task_id")
+    c = sub.add_parser("cancel")
+    c.add_argument("task_id")
+    c.add_argument("--reason", default="")
+    w = sub.add_parser("worker")
+    w.add_argument("--once", action="store_true")
+    w.add_argument("--kb-root", default=None)
+    d = sub.add_parser("toy-e2e")
+    d.add_argument("--sandbox", required=True)
+    d.add_argument("--kb-root", default=None)
+    ns = p.parse_args(argv)
+    try:
+        cfg = ProductConfig.from_file(ns.config)
+        if ns.cmd in ("run", "submit"):
+            return cmd_run(cfg, ns.text)
+        if ns.cmd == "confirm":
+            store = _store(cfg)
+            _print(store.confirm_task(ns.task_id))
+            return 0
+        if ns.cmd == "status":
+            store = _store(cfg)
+            task = store.get_task(ns.task_id)
+            _print({"task": task,
+                    "events": store.events(ns.task_id)[-20:],
+                    "has_result": store.read_result(ns.task_id) is not None})
+            return 0
+        if ns.cmd == "report":
+            store = _store(cfg)
+            res = store.read_result(ns.task_id)
+            if res is None:
+                _print({"task_id": ns.task_id,
+                        "state": store.get_task(ns.task_id)["state"],
+                        "result": None})
+            else:
+                _print(res)
+            return 0
+        if ns.cmd == "resume":
+            store = _store(cfg)
+            _print(store.resume_task(ns.task_id))
+            return 0
+        if ns.cmd == "cancel":
+            store = _store(cfg)
+            _print(store.cancel_task(ns.task_id, ns.reason))
+            return 0
+        if ns.cmd == "worker":
+            kb_root = ns.kb_root or os.environ.get(
+                "KB_ROOT", "/home/vipuser/embodied-ai-sim-knowledge-base")
+            worker = Worker(cfg, ToyHandler(cfg, kb_root=kb_root))
+            _print(worker.run_once())
+            return 0
+        if ns.cmd == "toy-e2e":
+            kb_root = ns.kb_root or os.environ.get(
+                "KB_ROOT", "/home/vipuser/embodied-ai-sim-knowledge-base")
+            _print(run_toy_e2e(cfg, ns.sandbox, kb_root=kb_root))
+            return 0
+    except ProductError as exc:
+        _print({"error": exc.code, "detail": exc.detail})
+        return 2
+    return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

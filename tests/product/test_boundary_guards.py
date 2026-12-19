@@ -27,8 +27,22 @@ from orchestrator.product.report_render import render_all
 PRODUCT_DIR = Path(__file__).resolve().parents[2] / "orchestrator" / "product"
 _ALLOWED_IMPORT_ROOTS = {
     "__future__", "argparse", "dataclasses", "hashlib", "html", "json",
-    "pathlib", "re", "sys", "typing",
+    "pathlib", "re", "sys", "typing", "time", "sqlite3", "uuid", "os",
+    "fcntl", "shutil", "hmac", "tempfile", "subprocess", "math",
+    "collections", "urllib", "datetime", "yaml",
 }
+_ALLOWED_ORCH_PREFIXES = (
+    "orchestrator.product", "orchestrator.common.fsutil",
+    "orchestrator.common.clock", "orchestrator.common.validators",
+    "orchestrator.solutions.resolver",
+    "orchestrator.rsi_bridge.session_ledger",
+    "orchestrator.track.session_runner",
+)
+_FORBIDDEN_IMPORT_PREFIXES = (
+    "orchestrator.gateway", "orchestrator.graph",
+    "orchestrator.feishu_gateway", "orchestrator.common.runtime_paths",
+    "orchestrator.common.watched", "memory_flywheel",
+)
 
 
 def _product_files() -> list[Path]:
@@ -38,19 +52,23 @@ def _product_files() -> list[Path]:
 def test_product_imports_only_stdlib_and_own_package():
     for f in _product_files():
         tree = ast.parse(f.read_text(encoding="utf-8"))
+        def _ok(mod: str) -> bool:
+            for bad in _FORBIDDEN_IMPORT_PREFIXES:
+                assert not mod.startswith(bad), (f.name, mod)
+            if mod.split(".")[0] in _ALLOWED_IMPORT_ROOTS:
+                return True
+            return any(mod == p or mod.startswith(p + ".")
+                       for p in _ALLOWED_ORCH_PREFIXES)
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
-                    root = a.name.split(".")[0]
-                    assert root in _ALLOWED_IMPORT_ROOTS or a.name.startswith(
-                        "orchestrator.product"), (f.name, a.name)
+                    assert _ok(a.name), (f.name, a.name)
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 if node.level:
                     continue
-                root = mod.split(".")[0]
-                assert root in _ALLOWED_IMPORT_ROOTS or mod.startswith(
-                    "orchestrator.product"), (f.name, mod)
+                assert _ok(mod), (f.name, mod)
 
 
 def test_product_has_no_q34c_specific_branch():
@@ -185,10 +203,29 @@ def test_product_import_does_not_pull_old_engines():
         "import orchestrator.product.report_render, "
         "orchestrator.product.evidence_check, "
         "orchestrator.product.result_schema, "
-        "orchestrator.product.sanitize; "
+        "orchestrator.product.sanitize, "
+        "orchestrator.product.config, "
+        "orchestrator.product.errors, "
+        "orchestrator.product.question_bank, "
+        "orchestrator.product.task_store, "
+        "orchestrator.product.gate1, "
+        "orchestrator.product.budget, "
+        "orchestrator.product.session_meter, "
+        "orchestrator.product.isolation, "
+        "orchestrator.product.watchdog_adapter, "
+        "orchestrator.product.session_adapter, "
+        "orchestrator.product.retrieval, "
+        "orchestrator.product.host_verify, "
+        "orchestrator.product.writer, "
+        "orchestrator.product.usage, "
+        "orchestrator.product.feishu_offline, "
+        "orchestrator.product.toy_task, "
+        "orchestrator.product.worker, "
+        "orchestrator.product.toy_pipeline, "
+        "orchestrator.product.cli; "
         "bad=[m for m in sys.modules if m.startswith(("
         "'orchestrator.feishu_gateway', 'memory_flywheel', "
-        "'orchestrator.gateway'))]; "
+        "'orchestrator.gateway', 'orchestrator.graph'))]; "
         "assert not bad, bad"
     ) % str(PRODUCT_DIR.parents[1])
     r = subprocess.run([sys.executable, "-c", code], capture_output=True,
