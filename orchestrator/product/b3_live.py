@@ -47,6 +47,7 @@ def create_b3_task(store: TaskStore, *, submission_key: str,
     task, created = store.create_task(
         submission_key=submission_key, statement=statement, track=track,
         question_no=question_no, toolchain=toolchain, title=title,
+        question_snapshot=None,
         budget=b3_config().budget_dict,
         environment={"mode": "b3_live", "image": "simpraxis/track-base:t12-mujoco315",
                      "network": "internal+allowlist-proxy"},

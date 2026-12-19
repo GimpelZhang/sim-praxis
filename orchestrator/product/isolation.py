@@ -82,8 +82,12 @@ def validate_isolation(plan: IsolationPlan) -> None:
     ws = Path(plan.workspace)
     if not ws.is_absolute():
         problems.append(f"workspace 必须为绝对新目录：{ws}")
-    if ws.exists() and any(ws.iterdir()):
-        problems.append(f"workspace 不是空新目录：{ws}")
+    if ws.exists() and ws.is_symlink():
+        problems.append(f"workspace 不得为符号链接：{ws}")
+    if ws.exists() and ws.is_dir():
+        for child in ws.iterdir():
+            if child.is_symlink() or _is_forbidden_path(str(child)):
+                problems.append(f"workspace 含符号链接/禁区项：{child}")
     if _is_forbidden_path(str(ws)):
         problems.append(f"workspace 落在禁区：{ws}")
     # 挂载面
