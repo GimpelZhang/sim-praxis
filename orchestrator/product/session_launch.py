@@ -258,6 +258,33 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def normalize_upstream_unix(spec: str) -> str:
+    """侧车参数 ``unix:/path`` → 实际套接字路径 ``/path``（V1 修复）。"""
+    s = str(spec or "")
+    return s[5:] if s.startswith("unix:") else s
+
+
+def _decode_chunked(data: bytes) -> bytes:
+    out = []
+    i = 0
+    n = len(data)
+    while i < n:
+        j = data.find(b"\r\n", i)
+        if j < 0:
+            break
+        size_s = data[i:j].split(b";", 1)[0].strip()
+        try:
+            size = int(size_s, 16)
+        except ValueError:
+            break
+        i = j + 2
+        if size == 0:
+            break
+        out.append(data[i:i + size])
+        i += size + 2
+    return b"".join(out)
+
+
 class _UnixConnectTransport:
     """通过宿主中继 Unix 套接字（HTTP 代理）访问 HTTPS 上游。
 
@@ -300,6 +327,7 @@ class _UnixConnectTransport:
             path += "?" + u.query
         hdrs = {k: v for k, v in headers.items()}
         hdrs["Host"] = host if u.port is None else f"{host}:{port}"
+        hdrs["Connection"] = "close"
         req_lines = [f"{method} {path} HTTP/1.1"]
         req_lines += [f"{k}: {v}" for k, v in hdrs.items()]
         if body:
@@ -320,10 +348,17 @@ class _UnixConnectTransport:
         except (IndexError, ValueError):
             return 502, [], b""
         resp_headers: list[tuple[str, str]] = []
+        te_chunked = False
         for ln in lines[1:]:
             if ":" in ln:
                 k, v = ln.split(":", 1)
-                resp_headers.append((k.strip(), v.strip()))
+                k_s, v_s = k.strip(), v.strip()
+                resp_headers.append((k_s, v_s))
+                if k_s.lower() == "transfer-encoding" and \
+                        "chunked" in v_s.lower():
+                    te_chunked = True
+        if te_chunked:
+            payload = _decode_chunked(payload)
         return status, resp_headers, payload
 
 
@@ -468,9 +503,33 @@ class AuthInjectingProxy:
             def log_message(self, *_a, **_kw):  # 禁止默认 stderr 日志
                 return
 
-            def _handle(self) -> None:
+            def _read_body(self) -> bytes:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    chunks = []
+                    while True:
+                        line = self.rfile.readline(65536)
+                        if not line:
+                            break
+                        size_s = line.split(b";", 1)[0].strip()
+                        try:
+                            size = int(size_s, 16)
+                        except ValueError:
+                            break
+                        if size == 0:
+                            while True:
+                                tr = self.rfile.readline(65536)
+                                if tr in (b"\r\n", b"\n", b""):
+                                    break
+                            break
+                        chunks.append(self.rfile.read(size))
+                        self.rfile.read(2)
+                    return b"".join(chunks)
                 length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length) if length > 0 else b""
+                return self.rfile.read(length) if length > 0 else b""
+
+            def _handle(self) -> None:
+                body = self._read_body()
                 hdrs = {k: v for k, v in self.headers.items()}
                 status, rh, rb = proxy.forward(
                     self.command, self.path, hdrs, body)
@@ -721,7 +780,8 @@ def _serve_main(argv: "list[str] | None" = None) -> int:
         raise SystemExit("empty token on stdin")
     transport = None
     if ns.upstream_unix:
-        transport = _UnixConnectTransport(ns.upstream_unix)
+        transport = _UnixConnectTransport(
+            normalize_upstream_unix(ns.upstream_unix))
     proxy = AuthInjectingProxy(
         upstream_base_url=ns.upstream_base_url, real_token=token,
         allow_hosts=ns.allow_host or None, auth_scheme=ns.auth_scheme,

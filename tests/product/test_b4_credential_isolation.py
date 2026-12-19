@@ -202,3 +202,12 @@ def test_sidecar_spec_token_only_via_stdin(tmp_path):
     assert len(seen) == 2
     assert all(real not in a for argv, _kw in seen for a in argv)
     assert seen[1][1].get("input") == real
+
+
+def test_sidecar_upstream_unix_prefix_and_chunked_decode():
+    assert SL.normalize_upstream_unix("unix:/relay/relay.sock") == \
+        "/relay/relay.sock"
+    assert SL.normalize_upstream_unix("/relay/relay.sock") == \
+        "/relay/relay.sock"
+    assert SL._decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n") == \
+        b"Wikipedia"
