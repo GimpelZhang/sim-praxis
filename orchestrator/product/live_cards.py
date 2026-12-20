@@ -63,6 +63,45 @@ def _open_store(evidence_dir: Path) -> CallbackStore:
     return CallbackStore(fs / "callback_state.sqlite",
                          log_path=fs / "callbacks.jsonl")
 
+#: 同进程单 WS 通道：lark-oapi 1.7.4 WS 使用模块级 event loop，同进程二次
+#: start_ws 会触发 "This event loop is already running" 并留下自动重连的旧连接
+#: 持已关闭 CallbackStore（缺陷 #4）。卡片/等待统一复用同一通道。
+_CHANNELS: dict[str, Any] = {}
+
+
+def open_card_channel(evidence_dir: "str | Path") -> "tuple[Any, CallbackStore]":
+    key = str(Path(evidence_dir).resolve())
+    ent = _CHANNELS.get(key)
+    if ent is not None:
+        return ent
+    ev = Path(evidence_dir)
+    cstore = _open_store(ev)
+    from orchestrator.product.feishu_live import gateway_from_product_env
+    gw = gateway_from_product_env(
+        callback_store=cstore, evidence_dir=ev / "feishu_state",
+        run_dir=ev / "feishu_state", version_resolver=None, start_ws=True)
+    time.sleep(2.0)
+    ent = (gw, cstore)
+    _CHANNELS[key] = ent
+    return ent
+
+
+def close_card_channels() -> None:
+    for gw, cstore in list(_CHANNELS.values()):
+        try:
+            gw.stop_ws()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            gw.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cstore.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _CHANNELS.clear()
+
 
 def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
                      checklist: list[str], contract: Mapping[str, Any],
@@ -110,7 +149,6 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
                         evidence_dir: Path, timeout_s: int = DEFAULT_WAIT_S,
                         bound_digest: str | None = None) -> dict[str, Any]:
     """发 Gate1 真实飞书卡并等用户本人点击；已发则沿用不重发。"""
-    from orchestrator.product.feishu_live import gateway_from_product_env
     task = store.get_task(task_id)
     if task["state"] == "awaiting_confirmation":
         task = store.confirm_task(task_id)
@@ -130,20 +168,14 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
         bound_digest = str(task.get("gate1_digest") or "")
         if not bound_digest:
             raise ProductError("GATE1_NOT_READY", "无绑定摘要")
-    cstore = _open_store(evidence_dir)
+    gw, cstore = open_card_channel(evidence_dir)
     expires = _now_ms() + 24 * 3600 * 1000
     card = build_gate1_card(
         task=task, bound_digest=bound_digest, checklist=list(checklist),
         contract=contract, cfg=cfg, expires_at_ms=expires,
         callback_prefix=f"gate1-{task_id}-v{task['version']}")
-    gw = gateway_from_product_env(
-        callback_store=cstore, evidence_dir=evidence_dir / "feishu_state",
-        run_dir=evidence_dir / "feishu_state",
-        version_resolver=lambda _v, t=task: int(t["version"]),
-        start_ws=True)
     sent = None
     try:
-        time.sleep(2.0)
         prev_card = cstore.card(task_id, "gate1")
         if prev_card is None:
             sent = gw.send_product_card(
@@ -190,12 +222,7 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
                              "received_at_ms": cb["received_at_ms"]},
                 "decision": res.to_dict()}
     finally:
-        try:
-            gw.stop_ws()
-        except Exception:  # noqa: BLE001
-            pass
-        gw.close()
-        cstore.close()
+        pass
 
 
 def send_result_card(*, gw: Any, cstore: CallbackStore,
@@ -315,18 +342,12 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                                 timeout_s: int = DEFAULT_WAIT_S
                                 ) -> dict[str, Any]:
     """逐项发签收卡并等回调；已登记卡复用不重发。回调超时返回等待。"""
-    from orchestrator.product.feishu_live import gateway_from_product_env
-    cstore = _open_store(evidence_dir)
-    gw = gateway_from_product_env(
-        callback_store=cstore, evidence_dir=evidence_dir / "feishu_state",
-        run_dir=evidence_dir / "feishu_state",
-        version_resolver=lambda _v: int(task["version"]), start_ws=True)
+    gw, cstore = open_card_channel(evidence_dir)
     mapping_path = evidence_dir / "signoff_cards.json"
     mapping: dict[str, Any] = {}
     if mapping_path.is_file():
         mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
     try:
-        time.sleep(2.0)
         expires = _now_ms() + 24 * 3600 * 1000
         for cand in candidates:
             cid = str(cand["id"])
@@ -381,9 +402,4 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                 "candidate_version_digest": cand["candidate_version_digest"]}
         return {"status": "signoff_callbacks", "decisions": out}
     finally:
-        try:
-            gw.stop_ws()
-        except Exception:  # noqa: BLE001
-            pass
-        gw.close()
-        cstore.close()
+        pass

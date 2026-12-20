@@ -350,3 +350,111 @@ def test_budget_repair_cap_checked_by_caller_not_inner_session(tmp_path):
     assert "REPAIR_ROUND_CAP" in ei.value.detail
     # 第 2 修复轮已经调用方授权：内层会话检查不得再以 repairs_used>=max 拒绝
     svc._check_budget(task["task_id"], st, check_repair=False)
+
+
+def test_card_channel_singleton_reused_across_cards(tmp_path, monkeypatch):
+    from orchestrator.product import live_cards as LC
+    calls = []
+
+    class FakeGw:
+        def __init__(self):
+            self.stopped = False
+            self.closed = False
+
+        def stop_ws(self):
+            self.stopped = True
+
+        def close(self):
+            self.closed = True
+
+    class FakeStore:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    fake_gw = FakeGw()
+    fake_cs = FakeStore()
+
+    def fake_factory(**kw):
+        calls.append(kw)
+        return fake_gw
+
+    from orchestrator.product import feishu_live as FL
+    monkeypatch.setattr(FL, "gateway_from_product_env", fake_factory)
+    monkeypatch.setattr(LC.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(LC, "_open_store", lambda _ev: fake_cs)
+    LC._CHANNELS.clear()
+    ev = tmp_path / "ev"
+    g1, c1 = LC.open_card_channel(ev)
+    g2, c2 = LC.open_card_channel(ev)
+    assert g1 is g2 is fake_gw and c1 is c2 is fake_cs
+    assert len(calls) == 1 and calls[0]["start_ws"] is True
+    assert fake_gw.stopped is False and fake_gw.closed is False
+    LC.close_card_channels()
+    assert fake_gw.stopped and fake_gw.closed and fake_cs.closed
+
+
+def test_multi_candidate_write_refreshes_current_binding(tmp_path,
+                                                         monkeypatch):
+    svc, cfg, store, task = _service(tmp_path)
+    live = tmp_path / "live_data"
+    prod = live / "product"
+    prod.mkdir(parents=True)
+    monkeypatch.setattr(LS, "DATA_ROOT", str(live))
+    monkeypatch.setattr(LS, "DATA_PRODUCT_ROOT", str(prod))
+    monkeypatch.setattr(ProductionWriterAdapter,
+                        "LIVE_PRIVATE_PRODUCT_ROOT", str(live))
+    ad = ProductionWriterAdapter(str(prod), private_kb_root=str(live),
+                                 kb_source=None,
+                                 allow_live_private_root=True)
+    seed = {"id": "S1", "title": "seed", "problem": "p", "approach": "a",
+            "applicable_conditions": "c", "failed_attempts": "无",
+            "limitations": "l", "content": "# seed\n\nseed_unique\n",
+            "entry": None, "files": [],
+            "candidate_version_digest": "a" * 64}
+    ad.deliver(seed, {
+        "schema": "simpraxis.product.kb_approval.v1",
+        "kb_state": "已签收，待入库", "candidate_digest": "a" * 64,
+        "target_scope": "private_kb", "approver_id": "ou_owner",
+        "decision_id": "seed-cb",
+        "signoff_receipt": {
+            "schema": "simpraxis.product.signoff_receipt.v1",
+            "decision_id": "seed-cb", "approver_id": "ou_owner",
+            "candidate_digest": "a" * 64,
+            "candidate_summary_digest": candidate_summary_digest(seed),
+            "purpose": "private_kb_signoff",
+            "visibility_scope": "private"}})
+    cands = []
+    decs = {}
+    for i in (1, 2):
+        c = {"id": f"C{i}", "title": f"c{i}", "problem": "p",
+             "approach": "a", "applicable_conditions": "cond",
+             "failed_attempts": "无", "limitations": "l",
+             "content": f"# c{i}\n\nuniq_{i}\n", "entry": None,
+             "files": [], "candidate_version_digest": str(i) * 64}
+        cands.append(c)
+        decs[c["id"]] = {"operator_open_id": "ou_owner",
+                         "callback_id": f"cb-{i}"}
+    res = svc._write_candidates_to_kb(task["task_id"], task, cands, decs)
+    versions = [r["version"] for r in res["receipts"]]
+    assert versions == ["v0002", "v0003"]
+    assert res["current_version_before"] == "v0001"
+    assert res["current_version_after"] == "v0003"
+    assert res["prior_items_unchanged"] is True
+    assert res["prior_versions_unchanged"] is True
+
+
+def test_kb_summary_doc_for_design_is_metadata_only():
+    kb = {"query": "pendulum", "status": {"status": "ok"},
+          "hits": [{"source_id": "signed:x", "item_id": "x"}]}
+    staged = [{"source_id": "signed:x", "item_id": "x",
+               "version": "v0001", "files": ["a.py"], "entry": "a.py",
+               "destination": "kb_assets/x", "internal_content": "SECRET"}]
+    doc = LS.LiveProductionService._kb_summary_doc(kb, staged)
+    assert doc["schema"] == "simpraxis.product.kb_summary.v1"
+    assert doc["staged_assets"][0]["item_id"] == "x"
+    assert "internal_content" not in doc["staged_assets"][0]
+    assert "KB_SUMMARY.json" in LS.DESIGN_PROMPT or "KB 资产摘要" in \
+        LS.DESIGN_PROMPT

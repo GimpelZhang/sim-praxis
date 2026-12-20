@@ -81,6 +81,7 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 4) `hidden_inputs.json`：隐藏输入对象（宿主另存，绝不进求解者工作区）。
 5) 请在写完后自己用 Python 运行 verify.py 对照每个 control workspace（不联网），
    确认正控通过且假成功/边界错误被拒，再结束会话。不得在最终回复粘贴隐藏输入。
+【KB 资产摘要】/work/input/KB_SUMMARY.json 为经 KB 授权路径检索得到的公开/已签收资产摘要（清单与元数据，不含其它任务工作区/结果）；如与目标相关可纳入方案设计。
 【用户原话与 Gate1 约束】见 /work/input/USER_GOAL.md 与 /work/input/GATE1_CONTRACT.md。
 """
 
@@ -443,6 +444,24 @@ class LiveProductionService:
                         out.add(str(r[k]))
         return out
 
+    @staticmethod
+    def _kb_summary_doc(kb: Mapping[str, Any],
+                        kb_staged: list[dict[str, Any]]) -> dict[str, Any]:
+        """设计/求解输入用的 KB 授权摘要（仅清单/元数据，不含其它任务工作区）。"""
+        return {
+            "schema": "simpraxis.product.kb_summary.v1",
+            "query": kb.get("query", ""),
+            "status": kb.get("status", {}),
+            "hits": list(kb.get("hits") or []),
+            "staged_assets": [
+                {k: a[k] for k in ("source_id", "item_id", "version",
+                                   "candidate_digest", "files", "entry",
+                                   "destination", "error") if k in a}
+                for a in kb_staged],
+            "note": ("仅经 KB 授权检索路径取得；不包含其它任务工作区、聊天或"
+                     "求解结果；仅元数据摘要，文件内容在求解阶段按需投递。"),
+        }
+
     def _stage_kb_assets(self, tid: str, hits: list[dict[str, Any]],
                          input_dir: Path) -> list[dict[str, Any]]:
         """只读把主题命中已签收资产逐件校验复制到投递目录（不写活库）。"""
@@ -720,17 +739,33 @@ class LiveProductionService:
                                           "l3_frozen/freeze.json")
             freeze = json.loads(frozen.read_text(encoding="utf-8")) \
                 if frozen.is_file() else None
+            kb: dict[str, Any] | None = None
+            kb_stage_dir: Path | None = None
+            kb_staged: list[dict[str, Any]] = []
             if freeze is None:
                 self._check_budget(task_id, st)
+                # 设计会话也可见经 KB 授权路径检索的资产摘要（不读 A 单工作区/结果）
+                kb = self._retrieve_kb(task_id, task)
+                kb_stage_dir = self.store.task_path(
+                    task_id, "work", "kb_stage_tmp")
+                if kb_stage_dir.exists():
+                    shutil.rmtree(kb_stage_dir)
+                kb_stage_dir.mkdir(parents=True, mode=0o700)
+                kb_staged = self._stage_kb_assets(task_id, kb["hits"],
+                                                  kb_stage_dir)
                 ws = self.store.task_path(task_id, "work", "design")
                 prompt = DESIGN_PROMPT + (
                     "\n\n任务 ID：" + task_id +
                     "\n用户原话见 /work/input/USER_GOAL.md；约束见 "
-                    "/work/input/GATE1_CONTRACT.md。\n")
+                    "/work/input/GATE1_CONTRACT.md；KB 授权资产摘要见 "
+                    "/work/input/KB_SUMMARY.json。\n")
                 inputs = {
                     "USER_GOAL.md": str(task["statement"]),
                     "GATE1_CONTRACT.md":
-                        self._render_gate1_contract(self.contract)}
+                        self._render_gate1_contract(self.contract),
+                    "KB_SUMMARY.json": json.dumps(
+                        self._kb_summary_doc(kb, kb_staged),
+                        ensure_ascii=False, indent=2, sort_keys=True)}
                 sres = self._run_session(
                     task_id, st, phase="design", session_id=f"design-1",
                     workspace=ws, prompt=prompt, input_files=inputs,
@@ -768,14 +803,16 @@ class LiveProductionService:
             public_contract = json.loads(
                 (frozen_dir / "public_contract.json").read_text(
                     encoding="utf-8"))
-            kb = self._retrieve_kb(task_id, task)
-            kb_stage_dir = self.store.task_path(task_id, "work",
-                                                "kb_stage_tmp")
-            if kb_stage_dir.exists():
-                shutil.rmtree(kb_stage_dir)
-            kb_stage_dir.mkdir(parents=True, mode=0o700)
-            kb_staged = self._stage_kb_assets(task_id, kb["hits"],
-                                              kb_stage_dir)
+            if kb is None:
+                kb = self._retrieve_kb(task_id, task)
+                kb_stage_dir = self.store.task_path(task_id, "work",
+                                                    "kb_stage_tmp")
+                if kb_stage_dir.exists():
+                    shutil.rmtree(kb_stage_dir)
+                kb_stage_dir.mkdir(parents=True, mode=0o700)
+                kb_staged = self._stage_kb_assets(task_id, kb["hits"],
+                                                  kb_stage_dir)
+            assert kb_stage_dir is not None
             # ---- Solve/repair loop ----
             accepted = st.get("accepted_result")
             if isinstance(accepted, dict) and "result" not in accepted:
@@ -820,7 +857,7 @@ class LiveProductionService:
                         sort_keys=True),
                     "RESULT_SCHEMA.md": RESULT_SCHEMA_TEXT,
                     "KB_SUMMARY.json": json.dumps(
-                        {"hits": kb["hits"], "staged": kb_staged},
+                        self._kb_summary_doc(kb, kb_staged),
                         ensure_ascii=False, indent=2, sort_keys=True)}
                 if public_feedback:
                     inputs["PREVIOUS_FEEDBACK.md"] = (
@@ -1059,25 +1096,12 @@ class LiveProductionService:
                              video_path: Path | None,
                              cover_path: Path | None,
                              evidence_dir: Path) -> dict[str, Any]:
-        from orchestrator.product.feishu_live import gateway_from_product_env
-        cstore = _open_store(evidence_dir)
-        gw = gateway_from_product_env(
-            callback_store=cstore, evidence_dir=evidence_dir / "feishu_state",
-            run_dir=evidence_dir / "feishu_state",
-            version_resolver=lambda _v: int(task["version"]), start_ws=True)
-        try:
-            time.sleep(2.0)
-            return send_result_card(
-                gw=gw, cstore=cstore, task=task, result_doc=doc,
-                image_paths=image_paths, video_path=video_path,
-                cover_path=cover_path, evidence_dir=evidence_dir)
-        finally:
-            try:
-                gw.stop_ws()
-            except Exception:  # noqa: BLE001
-                pass
-            gw.close()
-            cstore.close()
+        from orchestrator.product.live_cards import open_card_channel
+        gw, cstore = open_card_channel(evidence_dir)
+        return send_result_card(
+            gw=gw, cstore=cstore, task=task, result_doc=doc,
+            image_paths=image_paths, video_path=video_path,
+            cover_path=cover_path, evidence_dir=evidence_dir)
 
     # -- real KB write -------------------------------------------------------
     def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],
@@ -1100,12 +1124,16 @@ class LiveProductionService:
         _write_json(ev / "backup_receipt.json", backup)
         current = json.loads(Path(DATA_PRODUCT_ROOT, "current.json").read_text(
             encoding="utf-8"))
+        current_before = current
         adapter = ProductionWriterAdapter(
             DATA_PRODUCT_ROOT, private_kb_root=DATA_ROOT,
             kb_source=KB_ROOT, allow_live_private_root=True)
         receipts = []
         for c in approved:
             dec = decisions[str(c["id"])]
+            # 每候选写前重读 current（缺陷#3 修复：顺序多写不得复用旧版本绑定）
+            current = json.loads(Path(DATA_PRODUCT_ROOT, "current.json")
+                                 .read_text(encoding="utf-8"))
             approval = {
                 "schema": "simpraxis.product.kb_approval.v1",
                 "kb_state": "已签收，待入库",
@@ -1168,7 +1196,7 @@ class LiveProductionService:
                            "verified_restorable": backup.get(
                                "verified_restorable")},
                 "receipts": receipts, "new_receipt_ids": new_receipts,
-                "current_version_before": current.get("version_name"),
+                "current_version_before": current_before.get("version_name"),
                 "current_version_after":
                     (inv_after.get("current_version")),
                 "prior_items_unchanged": old_unchanged,
