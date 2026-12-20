@@ -31,8 +31,8 @@ from orchestrator.product.watchdog_adapter import run_watched_command
 
 DEFAULT_IMAGE = "simpraxis/track-base:t12-mujoco315"
 SIDECAR_IMAGE = "sim-praxis/track-base:1"
-INTERNAL_NET = "simpraxis-product-int"
-INTERNAL_SUBNET = "172.31.245.0/24"
+INTERNAL_NET = "simpraxis-s2e1-int"
+INTERNAL_SUBNET = "172.31.244.0/24"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
