@@ -1333,11 +1333,12 @@ class LiveProductionService:
                 "inventory_after_consistent": True}
 
 
-RESULT_SCHEMA_TEXT = """# result_summary.json 契约（宿主通用输出格式）
-schema=`simpraxis.product.b_result_summary.v1`；字段与示例见 TASK.md 或提示；
-必须真实反映本任务实际产出；媒体文件与候选文件必须是 /work 内真实常规文件；
-候选 `content` 为可检索的完整知识正文（问题、做法、适用条件、失败尝试、局限、证据）；
-若引用 KB 资产请写 kb_usage（source_id/how）如实说明实际取用或未用。
+RESULT_SCHEMA_TEXT = """# result_summary.json 契约（宿主通用输出格式 v2）
+- 顶层**必须**包含 `"schema": "simpraxis.product.b_result_summary.v1"`（缺失即宿主校验拒绝）；字段与示例见 TASK.md 或提示；必须真实反映本任务实际产出。
+- `candidates[].id` 仅允许 `[A-Za-z0-9_.-]`，长度 **1–48 字符**（超长或非法字符即宿主校验拒绝）。
+- 路径基准：`media[].path`、候选 `files`/`entry`、`rerun_entry` 中的文件路径均相对 /work 工作区；媒体文件与候选文件必须是 /work 内真实常规文件（非符号链接/不越界）。
+- 若产出 `media_manifest.json`：其中 `video` 与 `frames[].file` 须明确相对基准，推荐相对 `media/<case_id>/`（如 `video.mp4`、`frames/frame_0000.png`）；宿主 verifier 亦对称接受等价的 /work 相对路径（如 `media/<case_id>/video.mp4`）；解析结果必须位于该用例媒体目录内，绝对路径/越界/跨用例路径、缺失文件、sha 不符或不可解码均拒绝。
+- 候选 `content` 为可检索的完整知识正文（问题、做法、适用条件、失败尝试、局限、证据）；若引用 KB 资产请写 kb_usage（source_id/how）如实说明实际取用或未用。
 """
 
 

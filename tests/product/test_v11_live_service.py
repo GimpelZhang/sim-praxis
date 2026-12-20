@@ -611,3 +611,12 @@ def test_multiple_revisions_archive_without_overwrite(tmp_path):
     assert json.loads(a1.read_text())["n"] == 1  # 旧归档不覆盖
     assert r2["prior_result_status"] == "negative"
     assert store.get_task(tid)["state"] == "queued"
+
+
+def test_result_schema_text_v2_states_schema_id_and_path_bases():
+    t = LS.RESULT_SCHEMA_TEXT
+    assert '"schema": "simpraxis.product.b_result_summary.v1"' in t
+    assert "1–48" in t and "48" in t
+    assert "media_manifest.json" in t
+    assert "media/<case_id>/" in t
+    assert "对称接受" in t and "越界" in t
