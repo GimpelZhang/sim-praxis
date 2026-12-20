@@ -48,8 +48,7 @@ DESIGN_PROMPT = """你是独立验收方案设计会话（L3），任务：为�
 Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与隐藏输入规格。
 你不得看到任何求解结果；不得读取 /work/input 之外的宿主路径；不得使用网络。
 
-【环境事实】本容器 /work 可写；Python 3.10 + mujoco 3.15.0 + numpy 1.26.4 + ffmpeg 可用；
-无 cv2/imageio；有 GPU（MUJOCO_GL=egl 可离屏渲染）。文件输入在 /work/input/ 只读。
+【环境事实】{ENVIRONMENT_FACTS}
 
 【必须产出】全部写入 /work/design_out/：
 1) `acceptance_design.json`，schema=`simpraxis.product.l3_acceptance_design.v1`，字段：
@@ -88,6 +87,8 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 SOLVE_PROMPT = """你是求解会话。请仅依据【用户原始目标 + Gate1 绑定约束 + 公开验收契约】
 在隔离工作区 /work 内完成真实仿真/代码工作并产出交付物。禁止访问 /work 以外宿主路径，
 禁止联网（只有模型代理）。不得伪造结果、不得只写自报/静态视频/只代公式；证据必须真实可复核。
+
+【环境事实】{ENVIRONMENT_FACTS}
 
 【输入】/work/input/ 只读：USER_GOAL.md、GATE1_CONTRACT.md、PUBLIC_CONTRACT.json、
 RESULT_SCHEMA.md、可用 KB 摘要与已签收资产（如有，位于 input/kb_assets/，仅可用于本任务），
@@ -408,6 +409,8 @@ class LiveProductionService:
                                  "hits": len(res["hits"])}}
             for h in res["hits"][:3]:
                 hits.append({"source": "public", "source_id": h["source_id"],
+                             "kind": h.get("kind", ""),
+                             "relpath": h.get("relpath", ""),
                              "title": h["title"], "version": h["version"],
                              "sha256": h["sha256"], "locator": h["locator"],
                              "snippet": h.get("snippet", "")[:500]})
@@ -479,9 +482,11 @@ class LiveProductionService:
             "status": kb.get("status", {}),
             "hits": list(kb.get("hits") or []),
             "staged_assets": [
-                {k: a[k] for k in ("source_id", "item_id", "version",
-                                   "candidate_digest", "files", "entry",
-                                   "destination", "error") if k in a}
+                {k: a[k] for k in ("source", "source_id", "item_id",
+                                   "solution_id", "title", "sim_engine",
+                                   "version", "candidate_digest", "sha256",
+                                   "files", "entry", "destination", "error")
+                 if k in a}
                 for a in kb_staged],
             "note": ("仅经 KB 授权检索路径取得；不包含其它任务工作区、聊天或"
                      "求解结果；仅元数据摘要，文件内容在求解阶段按需投递。"),
@@ -489,58 +494,95 @@ class LiveProductionService:
 
     def _stage_kb_assets(self, tid: str, hits: list[dict[str, Any]],
                          input_dir: Path) -> list[dict[str, Any]]:
-        """只读把主题命中已签收资产逐件校验复制到投递目录（不写活库）。"""
-        staged = []
-        signed_hits = [h for h in hits if h.get("source") == "signed"][:3]
-        if not signed_hits:
-            return staged
-        rootp = Path(DATA_PRODUCT_ROOT)
-        cur = json.loads((rootp / "current.json").read_text(encoding="utf-8"))
-        vdir = rootp / cur["version_dir"]
-        revoked = self._revoked_keys(rootp)
+        """只读把主题命中已签收资产与公开方案逐件校验复制到投递目录（不写活库）。"""
+        staged: list[dict[str, Any]] = []
         assets = input_dir / "kb_assets"
-        for h in signed_hits:
-            iid = str(h["item_id"])
+        signed_hits = [h for h in hits if h.get("source") == "signed"][:3]
+        if signed_hits:
+            rootp = Path(DATA_PRODUCT_ROOT)
+            cur = json.loads((rootp / "current.json").read_text(
+                encoding="utf-8"))
+            vdir = rootp / cur["version_dir"]
+            revoked = self._revoked_keys(rootp)
+            for h in signed_hits:
+                iid = str(h["item_id"])
+                dest = assets / iid
+                try:
+                    item = next((it for it in cur.get("items") or []
+                                 if str(it.get("id")) == iid), None)
+                    if item is None:
+                        raise ProductError("ASSET_NOT_FOUND", iid)
+                    if iid in revoked or str(item.get(
+                            "candidate_digest", "")) in revoked:
+                        raise ProductError("REVOKED_NO_DELIVERY", iid)
+                    if str(h.get("version", "")) not in (
+                            str(item.get("version", "")),
+                            str(cur.get("version_name", ""))):
+                        raise ProductError("VERSION_MISMATCH", iid)
+                    rels = [(str(item["relpath"]), str(item["sha256"]))]
+                    rels += [(str(f["relpath"]), str(f["sha256"]))
+                             for f in (item.get("files") or [])]
+                    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    imported = []
+                    for rel, want in rels:
+                        src = vdir / rel
+                        raw = src.read_bytes()
+                        if sha256_bytes(raw) != want:
+                            raise ProductError("DELIVERY_HASH_MISMATCH", rel)
+                        out_rel = rel
+                        if item.get("kind") == "solution_package" and \
+                                rel.startswith(f"packages/{iid}/"):
+                            out_rel = rel[len(f"packages/{iid}/"):]
+                        dst = dest / out_rel
+                        dst.parent.mkdir(parents=True, exist_ok=True,
+                                          mode=0o700)
+                        dst.write_bytes(raw)
+                        dst.chmod(0o600)
+                        imported.append(out_rel)
+                    staged.append({"source": "signed",
+                                   "source_id": h["source_id"],
+                                   "item_id": iid,
+                                   "version": h["version"],
+                                   "candidate_digest": item.get(
+                                       "candidate_digest"),
+                                   "files": sorted(imported),
+                                   "entry": str(item.get("entry", "")),
+                                   "destination": f"kb_assets/{iid}"})
+                except Exception as exc:  # noqa: BLE001
+                    staged.append({"source": "signed",
+                                   "source_id": h["source_id"],
+                                   "item_id": iid,
+                                   "error": f"{type(exc).__name__}: {exc}"})
+        # 公开方案（KB solutions/<track>/<nn_slug>）：经 resolver 的
+        # manifest 校验 + 逐件 sha256 stage 到投递目录（只读 KB，不写活库）
+        public_sol = [h for h in hits
+                      if h.get("source") == "public" and str(
+                          h.get("source_id", "")).startswith("solution:")][:3]
+        for h in public_sol:
+            sid = str(h["source_id"])[len("solution:"):]
+            iid = "public__" + sid.replace("/", "__")
             dest = assets / iid
             try:
-                item = next((it for it in cur.get("items") or []
-                             if str(it.get("id")) == iid), None)
-                if item is None:
-                    raise ProductError("ASSET_NOT_FOUND", iid)
-                if iid in revoked or str(item.get("candidate_digest", "")) in revoked:
-                    raise ProductError("REVOKED_NO_DELIVERY", iid)
-                if str(h.get("version", "")) not in (
-                        str(item.get("version", "")),
-                        str(cur.get("version_name", ""))):
-                    raise ProductError("VERSION_MISMATCH", iid)
-                rels = [(str(item["relpath"]), str(item["sha256"]))]
-                rels += [(str(f["relpath"]), str(f["sha256"]))
-                         for f in (item.get("files") or [])]
-                dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-                imported = []
-                for rel, want in rels:
-                    src = vdir / rel
-                    raw = src.read_bytes()
-                    if sha256_bytes(raw) != want:
-                        raise ProductError("DELIVERY_HASH_MISMATCH", rel)
-                    out_rel = rel
-                    if item.get("kind") == "solution_package" and \
-                            rel.startswith(f"packages/{iid}/"):
-                        out_rel = rel[len(f"packages/{iid}/"):]
-                    dst = dest / out_rel
-                    dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    dst.write_bytes(raw)
-                    dst.chmod(0o600)
-                    imported.append(out_rel)
-                staged.append({"source_id": h["source_id"], "item_id": iid,
-                               "version": h["version"],
-                               "candidate_digest": item.get(
-                                   "candidate_digest"),
-                               "files": sorted(imported),
-                               "entry": str(item.get("entry", "")),
-                               "destination": f"kb_assets/{iid}"})
+                from orchestrator.solutions.resolver import load_manifest
+                sdir = Path(KB_ROOT) / "solutions" / sid
+                man = load_manifest(sdir)
+                if dest.exists():
+                    shutil.rmtree(dest)
+                man.stage(dest)
+                staged.append({
+                    "source": "public", "source_id": h["source_id"],
+                    "item_id": iid, "solution_id": sid,
+                    "title": str(man.title),
+                    "sim_engine": f"{man.sim_slug}>={man.sim_min_version}",
+                    "version": h.get("version", ""),
+                    "sha256": h.get("sha256", ""),
+                    "files": sorted(f.relpath for f in man.files),
+                    "entry": str(man.entrypoint),
+                    "destination": f"kb_assets/{iid}"})
             except Exception as exc:  # noqa: BLE001
-                staged.append({"source_id": h["source_id"], "item_id": iid,
+                staged.append({"source": "public",
+                               "source_id": h["source_id"],
+                               "item_id": iid, "solution_id": sid,
                                "error": f"{type(exc).__name__}: {exc}"})
         return staged
 
@@ -675,6 +717,29 @@ class LiveProductionService:
             dst.chmod(0o600)
 
     # -- public helpers -----------------------------------------------------
+    def _environment_facts_text(self) -> str:
+        """平台中性环境事实：由平台 profile 注入，不在通用模板硬编码引擎。"""
+        env = self.contract.get("environment") or {}
+        if isinstance(env, Mapping):
+            direct = env.get("environment_description")
+            if isinstance(direct, str) and direct.strip():
+                return direct.strip()
+            pp = env.get("platform_profile")
+            if pp:
+                from orchestrator.product.platform_profile import \
+                    load_platform_profile
+                prof = load_platform_profile(pp)
+                desc = str(prof.get("environment_description") or "").strip()
+                if desc:
+                    return desc
+                return (f"本容器 /work 可写；平台镜像 {prof['image']}"
+                        f"（profile {prof['profile_id']}）；具体依赖以 "
+                        "/work/input/GATE1_CONTRACT.md 的 environment 为准；"
+                        "文件输入在 /work/input/ 只读。")
+        return ("本容器 /work 可写；平台与依赖以 /work/input/GATE1_CONTRACT.md "
+                "的 environment 字段为准（有 GPU 时可按平台清单设置离屏渲染）；"
+                "文件输入在 /work/input/ 只读。")
+
     @staticmethod
     def _render_gate1_contract(contract: Mapping[str, Any]) -> str:
         return ("# Gate1 绑定约束（用户原目标细化；已随 Gate1 冻结）\n\n" +
@@ -793,7 +858,8 @@ class LiveProductionService:
                 kb_staged = self._stage_kb_assets(task_id, kb["hits"],
                                                   kb_stage_dir)
                 ws = self.store.task_path(task_id, "work", "design")
-                prompt = DESIGN_PROMPT + (
+                prompt = DESIGN_PROMPT.replace(
+                    "{ENVIRONMENT_FACTS}", self._environment_facts_text()) + (
                     "\n\n任务 ID：" + task_id +
                     "\n用户原话见 /work/input/USER_GOAL.md；约束见 "
                     "/work/input/GATE1_CONTRACT.md；KB 授权资产摘要见 "
@@ -918,7 +984,8 @@ class LiveProductionService:
                                 fp.read_text(encoding="utf-8")
                         except UnicodeDecodeError:
                             continue
-                prompt = SOLVE_PROMPT + (
+                prompt = SOLVE_PROMPT.replace(
+                    "{ENVIRONMENT_FACTS}", self._environment_facts_text()) + (
                     "\n\n任务 ID：" + task_id +
                     f"\n本轮为第 {attempt_no} 轮（公开契约见 /work/input/"
                     "PUBLIC_CONTRACT.json）。\n")

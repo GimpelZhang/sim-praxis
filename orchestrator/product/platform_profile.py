@@ -185,9 +185,14 @@ def load_platform_profile(path: "str | Path") -> dict[str, Any]:
             raise ProductError("PLATFORM_PROFILE_INVALID",
                                f"平台清单 env 值必须为字符串：{ks}")
         env_out[ks] = v
+    env_desc = prof.get("environment_description", "")
+    if not isinstance(env_desc, str):
+        raise ProductError("PLATFORM_PROFILE_INVALID",
+                           "environment_description 必须为字符串")
     return {"schema": PROFILE_SCHEMA,
             "profile_id": str(prof["profile_id"]),
             "image": str(prof["image"]),
+            "environment_description": env_desc,
             "readonly_mounts": verified_ro,
             "writable_mounts": verified_rw,
             "env": env_out,

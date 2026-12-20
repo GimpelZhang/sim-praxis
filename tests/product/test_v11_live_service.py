@@ -528,3 +528,58 @@ def test_session_timeout_single_margin_and_active_cap(tmp_path, monkeypatch):
     assert seen["timeout_s"] == 120
     assert res["ok"] is True
     assert st["active_seconds"] <= 200.0
+
+
+def test_public_kb_solution_staged_to_solver_input(tmp_path, monkeypatch):
+    import shutil
+    kb = tmp_path / "kb"
+    src_fixture = Path("/home/vipuser/sim-praxis/tests/fixtures/solutions")
+    shutil.copytree(src_fixture, kb / "solutions")
+    monkeypatch.setattr(LS, "KB_ROOT", str(kb))
+    svc, cfg, store, task = _service(tmp_path)
+    hits = [{"source": "public",
+             "source_id": "solution:track1_tools/01_maniskill_pushcube",
+             "kind": "solution", "relpath": "solutions/track1_tools/01_maniskill_pushcube/manifest.yaml",
+             "title": "Fixture PushCube", "version": "sapien >= 3.0.3",
+             "sha256": "0" * 64, "locator": "x", "snippet": "x"}]
+    inp = tmp_path / "kb_stage_tmp"
+    inp.mkdir()
+    staged = svc._stage_kb_assets(task["task_id"], hits, inp)
+    assert len(staged) == 1 and "error" not in staged[0]
+    a = staged[0]
+    assert a["source"] == "public"
+    assert a["solution_id"] == "track1_tools/01_maniskill_pushcube"
+    assert a["item_id"] == "public__track1_tools__01_maniskill_pushcube"
+    assert "maniskill_pushcube.py" in a["files"]
+    assert "README.md" in a["files"]
+    dest = inp / "kb_assets" / a["item_id"]
+    assert (dest / "maniskill_pushcube.py").is_file()
+    assert (dest / "README.md").is_file()
+    assert a["entry"] == "maniskill_pushcube.py"
+    doc = svc._kb_summary_doc({"query": "q", "status": {}, "hits": hits}, staged)
+    assert doc["staged_assets"][0]["solution_id"].startswith("track1_tools/")
+
+
+def test_prompts_are_platform_neutral_and_injected_from_profile(tmp_path):
+    assert "mujoco 3.15" not in LS.DESIGN_PROMPT
+    assert "mujoco 3.15" not in LS.SOLVE_PROMPT
+    assert "{ENVIRONMENT_FACTS}" in LS.DESIGN_PROMPT
+    assert "{ENVIRONMENT_FACTS}" in LS.SOLVE_PROMPT
+    pp = tmp_path / "profile.json"
+    pp.write_text(json.dumps({
+        "schema": "simpraxis.product.platform_profile.v1",
+        "profile_id": "fixture",
+        "image": "fixture/image:1",
+        "environment_description": "平台注入事实：ManiSkill-X + SAPIEN-Y + GPU",
+        "readonly_mounts": [], "writable_mounts": [], "env": {}}),
+        encoding="utf-8")
+    svc, cfg, store, task = _service(
+        tmp_path, environment={"mode": "production",
+                               "image": "fixture/image:1",
+                               "platform_profile": str(pp)})
+    assert svc._environment_facts_text() == \
+        "平台注入事实：ManiSkill-X + SAPIEN-Y + GPU"
+    # 无 profile 时为中性事实，不硬编码 MuJoCo
+    svc2, _, _, _ = _service(tmp_path / "b2")
+    txt = svc2._environment_facts_text()
+    assert "MuJoCo" not in txt and "mujoco" not in txt
