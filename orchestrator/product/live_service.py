@@ -699,8 +699,8 @@ class LiveProductionService:
                     raise ProductError("SLOT_BUSY", "全局活动槽被占或任务不可启动")
             gen = int(leased["lease_generation"])
             # ---- L3 design (independent, before any solve result) ----
-            frozen = self.store.task_path(task_id, "state", "l3_frozen",
-                                          "freeze.json")
+            frozen = self.store.task_path(task_id, "state",
+                                          "l3_frozen/freeze.json")
             freeze = json.loads(frozen.read_text(encoding="utf-8")) \
                 if frozen.is_file() else None
             if freeze is None:
