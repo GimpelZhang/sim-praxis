@@ -43,6 +43,7 @@ class ProductConfig:
     external_contact_scope: list[str] = field(default_factory=list)
     authorized_link_hosts: list[str] = field(default_factory=list)
     human_approver_id: str = "human:owner"
+    run_mode: str = "preview"           # production | demo | preview（缺省=旧配置只读/预览）
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -70,6 +71,7 @@ class ProductConfig:
             external_contact_scope=list(d.get("external_contact_scope") or []),
             authorized_link_hosts=list(d.get("authorized_link_hosts") or []),
             human_approver_id=str(d.get("human_approver_id", "human:owner")),
+            run_mode=str(d.get("run_mode", "preview") or "preview"),
             extra=dict(d.get("extra") or {}),
         )
 
@@ -84,6 +86,14 @@ class ProductConfig:
         if self.bank_mode not in ("private", "sample"):
             raise ProductError("CONFIG_BANK_MODE",
                                f"bank_mode 必须 private|sample，收到 {self.bank_mode!r}")
+        from orchestrator.product.modes import normalize_run_mode
+        mode = normalize_run_mode(self.run_mode)
+        if mode == "production" and self.bank_mode == "sample":
+            raise ProductError("PRODUCTION_REJECTS_SAMPLE_BANK",
+                               "生产配置不得使用 bank_mode=sample（样例仅演示）")
+        if mode == "production" and not str(self.human_approver_id or "").strip():
+            raise ProductError("CONFIG_APPROVER_REQUIRED",
+                               "生产配置必须显式指定 human_approver_id")
         root = self.root.resolve()
         for pref in FORBIDDEN_ROOT_PREFIXES:
             if str(root) == pref or str(root).startswith(pref + "/"):
@@ -124,6 +134,24 @@ class ProductConfig:
             raise ProductError("BANK_NOT_CONFIGURED",
                                f"track_{track} 题库根未显式配置")
         return Path(p)
+
+    @property
+    def allowed_gate1_sources(self) -> "tuple[str, ...]":
+        """生产配置只接受真实真人卡回调；演示/预览允许离线 fixture。"""
+        from orchestrator.product.modes import normalize_run_mode
+        if normalize_run_mode(self.run_mode) == "production":
+            return ("human_card",)
+        return ("fixture_human", "human_card")
+
+    def require_run_mode(self, expected: "str | tuple[str, ...]") -> str:
+        from orchestrator.product.modes import normalize_run_mode
+        mode = normalize_run_mode(self.run_mode)
+        allowed = (expected,) if isinstance(expected, str) else tuple(expected)
+        if mode not in allowed:
+            raise ProductError(
+                "RUN_MODE_MISMATCH",
+                f"当前配置 run_mode={mode}，该命令要求 {list(allowed)}")
+        return mode
 
     @property
     def tasks_root(self) -> Path:

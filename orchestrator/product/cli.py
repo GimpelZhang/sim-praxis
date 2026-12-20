@@ -16,6 +16,8 @@ from typing import Any
 
 from orchestrator.product.config import ProductConfig
 from orchestrator.product.errors import ProductError
+from orchestrator.product.modes import (
+    claim_root_mode, normalize_run_mode, real_execution_capability)
 from orchestrator.product.question_bank import (
     parse_request, submission_key)
 from orchestrator.product.task_store import TaskStore
@@ -34,11 +36,14 @@ def _store(cfg: ProductConfig) -> TaskStore:
 
 
 def cmd_run(cfg: ProductConfig, text: str) -> int:
+    mode = normalize_run_mode(cfg.run_mode)
     decision = parse_request(text, cfg)
     if decision.status == "needs_clarification":
         _print({"status": "needs_clarification",
+                "run_mode": mode,
                 "clarifications": decision.clarifications})
         return 0
+    claim_root_mode(cfg.root, mode)
     store = _store(cfg)
     key = submission_key(decision, mode=cfg.bank_mode)
     task, created = store.create_task(
@@ -49,7 +54,8 @@ def cmd_run(cfg: ProductConfig, text: str) -> int:
         bank_version=decision.bank_version,
         question_snapshot=decision.question_snapshot,
         budget=cfg.budget_dict,
-        environment={"mode": "local", "containers": 0},
+        environment={"mode": mode, "run_mode": mode,
+                     "containers": 1 if mode == "production" else 0},
         external_contact_scope=list(cfg.external_contact_scope),
         media_scope=[])
     _print({
@@ -57,6 +63,7 @@ def cmd_run(cfg: ProductConfig, text: str) -> int:
         "task_id": task["task_id"],
         "created": created,
         "state": task["state"],
+        "run_mode": mode,
         "understood": {
             "statement": task["statement"],
             "track": task["track"],
@@ -89,6 +96,8 @@ def main(argv: "list[str] | None" = None) -> int:
     w = sub.add_parser("worker")
     w.add_argument("--once", action="store_true")
     w.add_argument("--kb-root", default=None)
+    wp = sub.add_parser("worker-prod")
+    wp.add_argument("--once", action="store_true")
     d = sub.add_parser("toy-e2e")
     d.add_argument("--sandbox", required=True)
     d.add_argument("--kb-root", default=None)
@@ -127,15 +136,42 @@ def main(argv: "list[str] | None" = None) -> int:
             _print(store.cancel_task(ns.task_id, ns.reason))
             return 0
         if ns.cmd == "worker":
+            # 演示/离线 worker：仅装配 ToyHandler；生产配置拒绝
+            mode = normalize_run_mode(cfg.run_mode)
+            if mode == "production":
+                raise ProductError("RUN_MODE_MISMATCH",
+                                   "生产配置不得走演示 worker（ToyHandler）")
+            if mode == "demo":
+                claim_root_mode(cfg.root, "demo")
             kb_root = ns.kb_root or os.environ.get(
                 "KB_ROOT", "/home/vipuser/embodied-ai-sim-knowledge-base")
             worker = Worker(cfg, ToyHandler(cfg, kb_root=kb_root))
-            _print(worker.run_once())
+            _print({"run_mode": mode, "demo_handler": "ToyHandler",
+                    **worker.run_once()})
+            return 0
+        if ns.cmd == "worker-prod":
+            # 生产 worker：显式生产配置；无真实能力即阻塞，绝不回退 ToyHandler
+            mode = normalize_run_mode(cfg.run_mode)
+            if mode != "production":
+                raise ProductError(
+                    "PRODUCTION_CONFIG_REQUIRED",
+                    f"worker-prod 需要 run_mode=production，当前 {mode}")
+            claim_root_mode(cfg.root, "production")
+            ok_cap, why = real_execution_capability(cfg)
+            _print({"status": "blocked" if not ok_cap else "ready_check",
+                    "run_mode": mode, "code": why if not ok_cap else "ok",
+                    "started": 0, "fallback": "none"})
             return 0
         if ns.cmd == "toy-e2e":
+            mode = normalize_run_mode(cfg.run_mode)
+            if mode == "production":
+                raise ProductError("RUN_MODE_MISMATCH",
+                                   "生产配置不得运行 toy-e2e 演示")
+            claim_root_mode(cfg.root, mode)
             kb_root = ns.kb_root or os.environ.get(
                 "KB_ROOT", "/home/vipuser/embodied-ai-sim-knowledge-base")
-            _print(run_toy_e2e(cfg, ns.sandbox, kb_root=kb_root))
+            out = run_toy_e2e(cfg, ns.sandbox, kb_root=kb_root)
+            _print({"run_mode": mode, "demo_only": True, **out})
             return 0
     except ProductError as exc:
         _print({"error": exc.code, "detail": exc.detail})

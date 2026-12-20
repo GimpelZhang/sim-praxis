@@ -89,7 +89,7 @@ class BudgetGuard:
             "min_free_bytes": self.config.min_free_bytes,
         }
 
-    def check(self) -> None:
+    def check(self, *, include_repair: bool = True) -> None:
         snap = self.snapshot()
         if snap["free_bytes"] < self.config.min_free_bytes:
             raise BudgetExceeded(
@@ -99,7 +99,8 @@ class BudgetGuard:
             raise BudgetExceeded(
                 "SESSION_CAP", f"会话数 {snap['sessions_used']} >= "
                 f"{self.config.max_sessions}", snapshot=snap)
-        if snap["repair_rounds_used"] >= self.config.max_repair_rounds:
+        if include_repair and \
+                snap["repair_rounds_used"] >= self.config.max_repair_rounds:
             raise BudgetExceeded(
                 "REPAIR_ROUND_CAP", f"修复轮 {snap['repair_rounds_used']} >= "
                 f"{self.config.max_repair_rounds}", snapshot=snap)
@@ -112,8 +113,8 @@ class BudgetGuard:
                 "DISK_DELTA_CAP", f"增量磁盘 {snap['disk_delta_bytes']} >= "
                 f"{self.config.max_disk_delta_bytes}", snapshot=snap)
 
-    def before_session(self) -> None:
-        self.check()
+    def before_session(self, *, include_repair: bool = True) -> None:
+        self.check(include_repair=include_repair)
 
     def note_session_started(self) -> None:
         self.sessions_used += 1

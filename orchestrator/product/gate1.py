@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
@@ -173,6 +174,14 @@ def apply_decision(store: TaskStore, task_id: str,
     if source not in HUMAN_SOURCES:
         return _reject(store, task_id, "NOT_HUMAN_CHANNEL",
                        f"来源 {source!r} 非真人通道（普通聊天/代理不可代批）", now)
+    allowed_sources = tuple(getattr(config, "allowed_gate1_sources",
+                                    HUMAN_SOURCES))
+    if source not in allowed_sources:
+        code = ("PRODUCTION_FIXTURE_APPROVAL_FORBIDDEN"
+                if source == "fixture_human" else "SOURCE_NOT_ALLOWED")
+        return _reject(store, task_id, code,
+                       f"当前配置不接受来源 {source!r}（允许 {list(allowed_sources)}）",
+                       now)
     action = str(payload.get("action", ""))
     if action not in DECISIONS:
         return _reject(store, task_id, "UNKNOWN_DECISION",
@@ -202,12 +211,28 @@ def apply_decision(store: TaskStore, task_id: str,
     human_text = str(payload.get("human_text", ""))
     decision = ("approve" if action == "approve" else "reject")
     with store._tx() as conn:  # noqa: SLF001
-        conn.execute(
-            "INSERT OR REPLACE INTO gate_decisions(task_id, gate, decision,"
-            " approver_id, bound_digest, expires_at_ms, nonce, source,"
-            " human_text, decided_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (task_id, 1, decision, approver, bound, expires, nonce, source,
-             human_text, now))
+        # 并发/重放保护：任何已有 Gate1 决定都不得被二次写入覆盖
+        prior = conn.execute(
+            "SELECT decision, nonce FROM gate_decisions WHERE task_id=? AND gate=1",
+            (task_id,)).fetchone()
+        if prior is not None:
+            store._event(conn, task_id, "gate1_decision_rejected",  # noqa: SLF001
+                         {"code": "GATE1_DECISION_REPLAY",
+                          "detail": f"已有决定 {prior['decision']}，拒绝重放/覆盖"},
+                         now)
+            return DecisionResult(
+                False, "GATE1_DECISION_REPLAY",
+                "已有 Gate1 决定，拒绝重放/覆盖", task["state"])
+        try:
+            conn.execute(
+                "INSERT INTO gate_decisions(task_id, gate, decision,"
+                " approver_id, bound_digest, expires_at_ms, nonce, source,"
+                " human_text, decided_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (task_id, 1, decision, approver, bound, expires, nonce, source,
+                 human_text, now))
+        except sqlite3.IntegrityError:
+            return DecisionResult(False, "GATE1_DECISION_REPLAY",
+                                  "并发重放：已有 Gate1 决定", task["state"])
         store._event(conn, task_id, "gate1_decision_recorded",  # noqa: SLF001
                      {"decision": decision, "approver_id": approver,
                       "source": source, "bound_digest": bound}, now)
@@ -239,6 +264,10 @@ def can_start(store: TaskStore, task_id: str, *, config: ProductConfig,
         return False, f"decision={d['decision']}"
     if d["approver_id"] != config.human_approver_id:
         return False, "approver_mismatch"
+    allowed_sources = tuple(getattr(config, "allowed_gate1_sources",
+                                    HUMAN_SOURCES))
+    if d["source"] not in allowed_sources:
+        return False, "source_not_allowed"
     if d["expires_at_ms"] <= now:
         return False, "approval_expired"
     if not task.get("gate1_digest") or d["bound_digest"] != task["gate1_digest"]:
