@@ -184,6 +184,17 @@ def parse_request(text: str, config: ProductConfig) -> RequestDecision:
     elif has_qmark or "如何" in raw or "为什么" in raw:
         track = 2
     else:
+        # 无触发词时：若原话明确点题 track_1 题库中的工具链名，按 track_1 解析
+        # （仍要求携带可验证功能目标；仅工具链名仍一次问清，不猜）。
+        try:
+            b1 = parse_bank(config.bank_path(1), 1)
+        except ProductError:
+            b1 = None
+        if b1 is not None:
+            low_raw = raw.lower()
+            hit = [q for q in b1.questions if q.title.lower() in low_raw]
+            if hit:
+                return _parse_track1(raw, b1)
         return RequestDecision(
             status="needs_clarification", raw_text=raw,
             clarifications=["请说明轨道：track_1（工具链闭环仿真任务，需工具链名+功能目标）"

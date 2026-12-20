@@ -277,3 +277,15 @@ def test_budget_stop_and_design_schema_errors(tmp_path):
     assert e2.value.code in ("DESIGN_MISSING_PLAN", "DESIGN_SCHEMA",
                              "DESIGN_INCOMPLETE", "DESIGN_MISSING_VERIFIER",
                              "DESIGN_MISSING_CONTROLS")
+
+
+def test_untriggered_track1_toolchain_quote_parses_with_goal(tmp_path):
+    """无触发词但点题 track_1 工具链且带功能目标：按 track_1 接受（不代猜）。"""
+    from orchestrator.product.question_bank import parse_request
+    cfg = _cfg(tmp_path)
+    cfg.validate()
+    d = parse_request(
+        "请用 mujoco 做一个有力限和执行延迟的倒立摆闭环稳定 demo", cfg)
+    assert d.status == "ok" and d.track == 1 and d.toolchain == "mujoco"
+    d2 = parse_request("请用 mujoco", cfg)
+    assert d2.status == "needs_clarification"
