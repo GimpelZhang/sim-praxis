@@ -163,6 +163,14 @@ def test_run_live_session_passes_platform_volumes_and_env(
     res = LX.run_live_session(spec)
     assert len(captured) == 1
     assert wd_calls and wd_calls[0]["timeout_s"] == 10.0
+    exec_cmd = " ".join(wd_calls[0]["cmd"])
+    assert "--max-turns 120" in exec_cmd
+    assert "--settings" in exec_cmd
+    lim = json.loads((tmp_path / "ev" / "sessions" /
+                      "s1_session_limits.json").read_text(encoding="utf-8"))
+    assert lim["max_turns"] == 120 and lim["wrapup_reserve_turns"] == 6
+    assert lim["wrapup_threshold"] == 114
+    assert "2026-12-20" in lim["turn_cap_authorization"]
     argv = captured[0]
     s = "\n".join(argv)
     home = tmp_path / "ev" / "platform_homes" / "s1" / "home"
@@ -175,3 +183,55 @@ def test_run_live_session_passes_platform_volumes_and_env(
     rt = (tmp_path / "ev" / "sessions" /
           "s1_platform_runtime.json").read_text(encoding="utf-8")
     assert "fixture_platform" in rt and "libPhysXGpu_64.so" in rt
+
+
+def test_wrapup_hook_injects_packaging_instruction_near_cap(tmp_path):
+    import os
+    import subprocess
+    from orchestrator.product import live_session as LX
+    assert LX.LiveSessionSpec(session_id="x", task_id="t", phase="p",
+                              workspace=tmp_path, prompt="p",
+                              input_files={}, evidence_root=tmp_path).max_turns == 120
+    settings, script = LX.build_wrapup_hook_settings(
+        max_turns=120, reserve_turns=6)
+    assert "result_summary.json" in script
+    cmd = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+    home = tmp_path / "home"
+    home.mkdir()
+    tr = tmp_path / "transcript.jsonl"
+
+    def write_turns(n):
+        with tr.open("w", encoding="utf-8") as fh:
+            for i in range(n):
+                fh.write(json.dumps({"type": "assistant",
+                                     "message": {"id": f"msg_{i}"}}) + "\n")
+                # duplicate assistant block for same turn must count once
+                fh.write(json.dumps({"type": "assistant",
+                                     "message": {"id": f"msg_{i}"}}) + "\n")
+
+    env = {**os.environ, "HOME": str(home)}
+    payload = json.dumps({"session_id": "sess1", "transcript_path": str(tr),
+                          "hook_event_name": "PostToolUse",
+                          "tool_name": "Bash"})
+    write_turns(113)
+    r0 = subprocess.run(cmd, shell=True, input=payload, text=True,
+                        capture_output=True, env=env)
+    assert r0.returncode == 0 and r0.stdout.strip() == ""
+    write_turns(114)
+    r1 = subprocess.run(cmd, shell=True, input=payload, text=True,
+                        capture_output=True, env=env)
+    assert r1.returncode == 0
+    out = json.loads(r1.stdout)
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert "114/120" in ctx and "剩余 6 轮" in ctx
+    assert "result_summary.json" in ctx and "收尾打包" in ctx
+    assert (home / ".simpraxis_wrapup_journal.jsonl").is_file()
+    # 同轮重复调用不重复注入；到达硬帽后不再注入
+    r2 = subprocess.run(cmd, shell=True, input=payload, text=True,
+                        capture_output=True, env=env)
+    assert r2.returncode == 0 and r2.stdout.strip() == ""
+    write_turns(120)
+    r3 = subprocess.run(cmd, shell=True, input=payload, text=True,
+                        capture_output=True, env=env)
+    assert r3.returncode == 0 and r3.stdout.strip() == ""

@@ -26,7 +26,7 @@ from orchestrator.product.report_render import render_all
 
 PRODUCT_DIR = Path(__file__).resolve().parents[2] / "orchestrator" / "product"
 _ALLOWED_IMPORT_ROOTS = {
-    "__future__", "argparse", "dataclasses", "hashlib", "html", "json",
+    "__future__", "argparse", "base64", "dataclasses", "hashlib", "html", "json",
     "pathlib", "re", "sys", "typing", "time", "sqlite3", "uuid", "os",
     "fcntl", "shutil", "hmac", "tempfile", "subprocess", "math",
     "collections", "urllib", "datetime", "yaml", "mujoco", "numpy",

@@ -743,12 +743,13 @@ class TaskStore:
                 raise ProductError("RESULT_MISSING", task_id)
             raw = rp.read_bytes()
             sha = hashlib.sha256(raw).hexdigest()
-            arch = self.task_path(task_id, "result",
-                                  "revisions/r1_result.json")
-            arch.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if arch.exists():
-                raise ProductError("REVISION_ALREADY_OPEN",
-                                   f"原结果已归档：{arch}")
+            arch_dir = self.task_path(task_id, "result", "revisions")
+            arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # 多轮修订：依次取首个未占用的 rN_result.json，不覆盖既有归档
+            n = 1
+            while (arch_dir / f"r{n}_result.json").exists():
+                n += 1
+            arch = arch_dir / f"r{n}_result.json"
             arch.write_bytes(raw)
             try:
                 arch.chmod(0o600)

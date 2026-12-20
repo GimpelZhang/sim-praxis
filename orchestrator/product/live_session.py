@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -35,6 +36,14 @@ SIDECAR_IMAGE = "sim-praxis/track-base:1"
 INTERNAL_NET = "simpraxis-s2e1-int"
 INTERNAL_SUBNET = "172.31.244.0/24"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+#: 用户 2026-12-20 授权（design 转达）：轮次上限 80→120，仅解绑过早的轮次截断；
+#: 会话超时/活动时间预算不变。末 6 轮由宿主 hook 注入收尾打包指令。
+DEFAULT_MAX_TURNS = 120
+DEFAULT_WRAPUP_RESERVE_TURNS = 6
+MAX_TURNS_AUTHORIZATION = (
+    "用户 2026-12-20 批准（design 转达）：轮次上限 80→120；"
+    "会话超时/活动时间预算不变；末 6 轮预留强制收尾打包")
 
 
 def now_iso() -> str:
@@ -132,7 +141,8 @@ class LiveSessionSpec:
     input_files: dict[str, str]
     evidence_root: Path
     timeout_s: int = 1800
-    max_turns: int = 80
+    max_turns: int = DEFAULT_MAX_TURNS
+    wrapup_reserve_turns: int = DEFAULT_WRAPUP_RESERVE_TURNS
     allowed_tools: str = "Bash,Read,Write,Edit"
     image: str = DEFAULT_IMAGE
     platform_profile: "str | None" = None
@@ -160,6 +170,103 @@ class LiveSessionResult:
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
+
+
+def build_wrapup_hook_settings(*, max_turns: int,
+                               reserve_turns: int = DEFAULT_WRAPUP_RESERVE_TURNS
+                               ) -> tuple[dict[str, Any], str]:
+    """宿主 PostToolUse hook：会话接近轮次上限时注入收尾打包指令。
+
+    通过 --settings 注入，不依赖容器内文件；hook 从 stdin 读 transcript_path，
+    统计 assistant 唯一 message id 数（=轮次数），在达到
+    ``max_turns - reserve_turns`` 且尚未注入过时，输出 hookSpecificOutput
+    additionalContext，要求用末段轮次完成契约交付物/result_summary 打包。
+    """
+    mt = int(max_turns)
+    rs = int(reserve_turns)
+    if mt <= 0 or rs < 0 or rs >= mt:
+        raise ProductError("BAD_SESSION_LIMITS",
+                           f"max_turns={mt} reserve_turns={rs} 非法")
+    script = f"""import json, os, pathlib, sys
+MAX_TURNS = {mt}
+RESERVE = {rs}
+THRESHOLD = MAX_TURNS - RESERVE
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        return
+    tp = str(payload.get("transcript_path") or "")
+    if not tp or not os.path.isfile(tp):
+        return
+    seen = set()
+    turns = 0
+    try:
+        with open(tp, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if rec.get("type") != "assistant":
+                    continue
+                msg = rec.get("message") or {{}}
+                mid = msg.get("id") or rec.get("uuid") or (str(turns) + ":" + str(len(seen)))
+                if mid not in seen:
+                    seen.add(mid)
+                    turns += 1
+    except Exception:
+        return
+    if turns < THRESHOLD or turns >= MAX_TURNS:
+        return
+    sid = str(payload.get("session_id") or "unknown")
+    home = pathlib.Path(os.environ.get("HOME") or "/tmp")
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return
+    statep = home / ".simpraxis_wrapup_state.json"
+    try:
+        state = json.loads(statep.read_text(encoding="utf-8")) if statep.is_file() else {{}}
+    except Exception:
+        state = {{}}
+    prev = (state.get(sid) or {{}}).get("injected_turn", -1)
+    if isinstance(prev, int) and prev >= turns:
+        return
+    remaining = MAX_TURNS - turns
+    msg = (
+        "【宿主收尾指令】已用到第 " + str(turns) + "/" + str(MAX_TURNS) +
+        " 轮，接近轮次上限；剩余 " + str(remaining) + " 轮（末 " + str(RESERVE) +
+        " 轮）专用于收尾打包：立即停止新的探索/调试/大规模实验，将现有真实产出"
+        "整理为契约要求的最终交付物（如 result_summary.json、候选清单、报告、"
+        "媒体/视频与复跑入口），核对文件存在/可复跑并如实写明限制，禁止伪造结果。")
+    state[sid] = {{"injected_turn": turns, "max_turns": MAX_TURNS,
+                     "reserve": RESERVE, "remaining": remaining}}
+    try:
+        statep.write_text(json.dumps(state, ensure_ascii=False, sort_keys=True),
+                          encoding="utf-8")
+        with (home / ".simpraxis_wrapup_journal.jsonl").open("a", encoding="utf-8") as jf:
+            jf.write(json.dumps({{"session_id": sid, "turn": turns,
+                                   "max_turns": MAX_TURNS, "reserve": RESERVE,
+                                   "remaining": remaining}}, ensure_ascii=False,
+                                  sort_keys=True) + "\\n")
+    except Exception:
+        pass
+    print(json.dumps({{"hookSpecificOutput": {{
+        "hookEventName": "PostToolUse", "additionalContext": msg}}}},
+        ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()
+"""
+    encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    cmd = ("python3 -c \"import base64;exec(base64.b64decode("
+           f"'{encoded}'))\"")
+    settings = {"hooks": {"PostToolUse": [{
+        "matcher": ".*", "hooks": [{
+            "type": "command", "command": cmd, "timeout": 15}]}]}}
+    return settings, script
 
 
 def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
@@ -236,9 +343,31 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
             "PYTHONUNBUFFERED": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_AUTOUPDATER": "1"}
+        hook_settings, hook_script = build_wrapup_hook_settings(
+            max_turns=spec.max_turns,
+            reserve_turns=spec.wrapup_reserve_turns)
+        limits_doc = {
+            "schema": "simpraxis.product.session_limits.v1",
+            "session_id": spec.session_id,
+            "max_turns": int(spec.max_turns),
+            "wrapup_reserve_turns": int(spec.wrapup_reserve_turns),
+            "wrapup_threshold": int(spec.max_turns) - int(
+                spec.wrapup_reserve_turns),
+            "turn_cap_authorization": MAX_TURNS_AUTHORIZATION,
+            "wrapup_hook": {"event": "PostToolUse",
+                            "script_sha256": sha256_bytes(
+                                hook_script.encode("utf-8"))},
+            "time_budget_note": "超时/活动时间预算不变（仅轮次上限调整）"}
+        lim_p = sess_ev / f"{spec.session_id}_session_limits.json"
+        lim_p.write_text(json.dumps(limits_doc, ensure_ascii=False,
+                                    indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+        lim_p.chmod(0o600)
         claude_cmd = [
             "/opt/claude", "-p", spec.prompt, "--model", model,
             "--output-format", "text", "--max-turns", str(spec.max_turns),
+            "--settings", json.dumps(hook_settings, ensure_ascii=False,
+                                     separators=(",", ":")),
             "--allowedTools", spec.allowed_tools,
             "--permission-mode", "acceptEdits"]
         create_argv = SL.container_create_argv(

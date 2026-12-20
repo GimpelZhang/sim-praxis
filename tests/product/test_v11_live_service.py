@@ -583,3 +583,31 @@ def test_prompts_are_platform_neutral_and_injected_from_profile(tmp_path):
     svc2, _, _, _ = _service(tmp_path / "b2")
     txt = svc2._environment_facts_text()
     assert "MuJoCo" not in txt and "mujoco" not in txt
+
+
+def test_multiple_revisions_archive_without_overwrite(tmp_path):
+    svc, cfg, store, task = _service(tmp_path)
+    tid = task["task_id"]
+    store.confirm_task(tid)
+    store.queue_task(tid)
+    l1 = store.acquire_execution_slot(tid, "w", 60)
+    store.fenced_publish(tid, "w", int(l1["lease_generation"]),
+                         {"n": 1}, "resource_exhausted")
+    assert store.read_result(tid)["n"] == 1
+    r1 = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
+                               reason="rev-2")
+    a1 = store.task_dir(tid) / "result" / "revisions" / "r1_result.json"
+    assert a1.is_file() and json.loads(a1.read_text())["n"] == 1
+    assert r1["prior_result_sha256"] == __import__("hashlib").sha256(
+        a1.read_bytes()).hexdigest()
+    l2 = store.acquire_execution_slot(tid, "w", 60)
+    assert l2 is not None
+    store.fenced_publish(tid, "w", int(l2["lease_generation"]),
+                         {"n": 2}, "negative")
+    r2 = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
+                               reason="rev-3")
+    a2 = store.task_dir(tid) / "result" / "revisions" / "r2_result.json"
+    assert a2.is_file() and json.loads(a2.read_text())["n"] == 2
+    assert json.loads(a1.read_text())["n"] == 1  # 旧归档不覆盖
+    assert r2["prior_result_status"] == "negative"
+    assert store.get_task(tid)["state"] == "queued"
