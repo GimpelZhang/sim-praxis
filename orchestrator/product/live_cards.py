@@ -1,0 +1,389 @@
+"""B 批通用飞书卡片/回调接线（Gate1、结果卡、逐项签收）。
+
+复用引擎既有 ``LiveProductGateway``/``CallbackStore``（真人点击，No Fake
+Approval）；卡片只含任务结果/候选，不含 /mnt 本地路径伪装链接/推送按钮。
+超时不重发轰炸：已登记卡直接沿用等待；回调未到返回等待状态，可恢复。
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Mapping
+
+from orchestrator.product.errors import ProductError
+from orchestrator.product.feishu_live import (
+    PRODUCT_MARKER, CallbackStore, gateway_from_product_env)
+
+DEFAULT_WAIT_S = 3600
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _md(text: str) -> dict[str, Any]:
+    return {"tag": "div", "text": {"tag": "lark_md", "content": text}}
+
+
+def _card(title: str, elements: list[dict[str, Any]],
+          template: str = "blue") -> dict[str, Any]:
+    return {"schema": "2.0",
+            "config": {"update_multi": True, "wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": title},
+                       "template": template},
+            "body": {"elements": elements}}
+
+
+def _form(name: str, feedback_name: str, buttons: list[dict[str, Any]],
+          feedback_placeholder: str = "意见（选填）",
+          feedback_required: bool = False) -> dict[str, Any]:
+    return {
+        "tag": "form", "name": name, "elements": [
+            {"tag": "input", "name": feedback_name,
+             "input_type": "multiline_text",
+             "placeholder": {"tag": "plain_text",
+                             "content": feedback_placeholder},
+             "max_length": 1000, "required": feedback_required},
+            *buttons]}
+
+
+def _btn(name: str, text: str, action: str, value: Mapping[str, Any],
+         kind: str = "primary", danger: bool = False) -> dict[str, Any]:
+    return {"tag": "button", "name": name,
+            "text": {"tag": "plain_text", "content": text},
+            "type": "danger" if danger else kind,
+            "action_type": "form_submit",
+            "value": {**dict(value), "action": action}}
+
+
+def _open_store(evidence_dir: Path) -> CallbackStore:
+    fs = evidence_dir / "feishu_state"
+    fs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return CallbackStore(fs / "callback_state.sqlite",
+                         log_path=fs / "callbacks.jsonl")
+
+
+def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
+                     checklist: list[str], contract: Mapping[str, Any],
+                     cfg: Any, expires_at_ms: int,
+                     callback_prefix: str) -> dict[str, Any]:
+    ver = int(task["version"])
+    base = {"product": PRODUCT_MARKER, "card_kind": "gate1",
+            "task_id": task["task_id"], "card_version": ver,
+            "bound_digest": bound_digest, "expires_at_ms": int(expires_at_ms)}
+    budget = task.get("budget") or {}
+    env = contract.get("environment") or {}
+    md = (
+        f"**用户原话**：{task['statement']}\n\n"
+        f"**任务号**：`{task['task_id']}`　**轨道**：track_{task.get('track')}\n\n"
+        f"**验收目标/清单（冻结绑定）**：\n" +
+        "\n".join(f"- {x}" for x in checklist) +
+        f"\n\n**验收等级**：{contract.get('acceptance_level', 'L3')} 候选"
+        "（批准后由独立设计会话形成可执行验收方案并宿主正负控冻结；不看结果定线）\n\n"
+        f"**环境/版本**：{json.dumps(env, ensure_ascii=False, sort_keys=True)}\n\n"
+        f"**预算硬帽**：{budget.get('max_sessions', cfg.max_sessions)} fresh 会话"
+        f"（含 L3 设计会话）/ {budget.get('max_repair_rounds', cfg.max_repair_rounds)} 修复轮"
+        f" / {budget.get('max_active_seconds', cfg.max_active_seconds)} 秒活动时间"
+        f" / 增量磁盘 {budget.get('max_disk_delta_bytes', cfg.max_disk_delta_bytes)} B"
+        f" / 最低可用空间 {budget.get('min_free_bytes', cfg.min_free_bytes)} B\n\n"
+        f"**预计外联**：{list(task.get('external_contact_scope') or [])}\n\n"
+        f"**媒体范围**：{list(task.get('media_scope') or [])}\n\n"
+        f"**结果接收/批准人**：`{cfg.human_approver_id}`\n\n"
+        f"**有效期至**：{expires_at_ms}（毫秒时间戳）\n\n"
+        "**No Fake Approval**：批准前真实执行数=0；本卡只批准开始执行；"
+        "结果签收、入库、公开另行请示。")
+    buttons = [
+        _btn("gate1_approve", "批准（Gate1 开始执行）", "approve",
+             {**base, "callback_id": f"{callback_prefix}-approve"}),
+        _btn("gate1_reject", "打回并填写理由", "reject",
+             {**base, "callback_id": f"{callback_prefix}-reject"},
+             danger=True),
+    ]
+    return _card(contract.get("title") or "SimPraxis Gate1 批准",
+                 [_md(md), _form("gate1_form", "feedback", buttons,
+                                 "真人意见（批准可选，打回必填）")])
+
+
+def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
+                        checklist: list[str], contract: Mapping[str, Any],
+                        evidence_dir: Path, timeout_s: int = DEFAULT_WAIT_S,
+                        bound_digest: str | None = None) -> dict[str, Any]:
+    """发 Gate1 真实飞书卡并等用户本人点击；已发则沿用不重发。"""
+    from orchestrator.product.feishu_live import gateway_from_product_env
+    task = store.get_task(task_id)
+    if task["state"] == "awaiting_confirmation":
+        task = store.confirm_task(task_id)
+    if task["state"] == "awaiting_authorization":
+        from orchestrator.product.gate1 import create_gate1_request
+        req = create_gate1_request(
+            store, task_id, checklist=list(checklist),
+            environment=dict(contract.get("environment") or {}),
+            external_contact_scope=list(contract.get(
+                "external_contact_scope") or
+                task.get("external_contact_scope") or []),
+            media_scope=list(contract.get("media_scope") or
+                             task.get("media_scope") or ["report"]))
+        bound_digest = req.bound_digest
+        task = store.get_task(task_id)
+    if bound_digest is None:
+        bound_digest = str(task.get("gate1_digest") or "")
+        if not bound_digest:
+            raise ProductError("GATE1_NOT_READY", "无绑定摘要")
+    cstore = _open_store(evidence_dir)
+    expires = _now_ms() + 24 * 3600 * 1000
+    card = build_gate1_card(
+        task=task, bound_digest=bound_digest, checklist=list(checklist),
+        contract=contract, cfg=cfg, expires_at_ms=expires,
+        callback_prefix=f"gate1-{task_id}-v{task['version']}")
+    gw = gateway_from_product_env(
+        callback_store=cstore, evidence_dir=evidence_dir / "feishu_state",
+        run_dir=evidence_dir / "feishu_state",
+        version_resolver=lambda _v, t=task: int(t["version"]),
+        start_ws=True)
+    sent = None
+    try:
+        time.sleep(2.0)
+        prev_card = cstore.card(task_id, "gate1")
+        if prev_card is None:
+            sent = gw.send_product_card(
+                card, card_key=f"gate1:{task_id}:v{task['version']}",
+                card_kind="gate1", task_id=task_id,
+                card_version=int(task["version"]), expires_at_ms=expires,
+                expected={"task_id": task_id, "bound_digest": bound_digest})
+            (evidence_dir / "gate1_card_sent.json").write_text(
+                json.dumps({"task_id": task_id, "bound_digest": bound_digest,
+                            "expires_at_ms": expires, "sent": sent},
+                           ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8")
+        deadline = time.time() + max(0.0, float(timeout_s))
+        cb = None
+        while time.time() < deadline:
+            rows = [r for r in cstore.callbacks(task_id)
+                    if r["card_kind"] == "gate1"]
+            if rows:
+                cb = rows[-1]
+                break
+            time.sleep(1.0)
+        if cb is None:
+            return {"status": "waiting_gate1_callback", "task_id": task_id,
+                    "bound_digest": bound_digest,
+                    "card_state": cstore.card(task_id, "gate1") is not None}
+        c = cstore.card(task_id, "gate1") or {}
+        exp = int(c.get("expires_at_ms") or expires)
+        payload = {
+            "task_id": task_id, "bound_digest": bound_digest,
+            "expires_at_ms": exp,
+            "action": "approve" if cb["action"] == "approve" else "reject",
+            "approver_id": cb["operator_open_id"],
+            "source": "human_card", "human_text": cb["human_notes"],
+            "nonce": cb["callback_id"]}
+        from orchestrator.product.gate1 import apply_decision
+        res = apply_decision(store, task_id, payload, config=cfg)
+        return {"status": ("gate1_" + ("approved" if res.ok and
+                                       res.code == "APPROVED" else
+                                       "rejected" if res.ok else "denied")),
+                "task_id": task_id, "bound_digest": bound_digest,
+                "callback": {"callback_id": cb["callback_id"],
+                             "action": cb["action"],
+                             "operator_open_id": cb["operator_open_id"],
+                             "received_at_ms": cb["received_at_ms"]},
+                "decision": res.to_dict()}
+    finally:
+        try:
+            gw.stop_ws()
+        except Exception:  # noqa: BLE001
+            pass
+        gw.close()
+        cstore.close()
+
+
+def send_result_card(*, gw: Any, cstore: CallbackStore,
+                     task: Mapping[str, Any], result_doc: Mapping[str, Any],
+                     image_paths: list[tuple[str, Path]],
+                     video_path: Path | None = None,
+                     cover_path: Path | None = None,
+                     evidence_dir: Path, timeout_wait_s: float = 2.0
+                     ) -> dict[str, Any]:
+    ver = int(task["version"])
+    expires = _now_ms() + 24 * 3600 * 1000
+    img_keys = []
+    for caption, p in image_paths:
+        try:
+            key = gw.upload_image_file(p)
+            img_keys.append((caption, key))
+        except Exception as exc:  # noqa: BLE001
+            img_keys.append((caption, None))
+    answer = str(result_doc.get("answer", ""))
+    kv = result_doc.get("key_values") or {}
+    limits = result_doc.get("limits") or []
+    checks = result_doc.get("checks") or []
+    cand_lines = []
+    for c in result_doc.get("candidates") or []:
+        cand_lines.append(f"- `{c.get('id')}` {c.get('title')}："
+                          f"{c.get('problem', '')}")
+    md = (
+        f"**直接答案/结论**：{answer}\n\n"
+        f"**任务**：{task['statement']}（`{task['task_id']}`）\n\n"
+        f"**关键数值**：{json.dumps(kv, ensure_ascii=False, sort_keys=True)}\n\n"
+        f"**验收检查**：{len([x for x in checks if x.get('ok')])}/{len(checks)} 通过\n\n"
+        f"**限制/未知**：{'; '.join(str(x) for x in limits) or '无'}\n\n"
+        f"**复跑入口**：{result_doc.get('rerun_entry', '')}\n\n"
+        "**候选资产**：\n" + ("\n".join(cand_lines) or "- 无"))
+    elements: list[dict[str, Any]] = [_md(md)]
+    for cap, key in img_keys:
+        if key:
+            elements.append({"tag": "img", "img_key": key,
+                             "alt": {"tag": "plain_text", "content": cap}})
+        else:
+            elements.append(_md(f"[图未上传成功：{cap}]"))
+    if video_path is not None:
+        elements.append(_md("视频见下方原生视频消息。"))
+    base = {"product": PRODUCT_MARKER, "card_kind": "result_ack",
+            "task_id": task["task_id"], "card_version": ver,
+            "expires_at_ms": expires}
+    buttons = [
+        _btn("result_ack", "已知悉（可选）", "acknowledge",
+             {**base, "callback_id": f"result-{task['task_id']}-ack"}),
+    ]
+    if result_doc.get("status") not in ("accepted", "success"):
+        buttons.append(_btn("result_redo", "请求重做（附意见）", "request_redo",
+                            {**base, "callback_id":
+                             f"result-{task['task_id']}-redo"}, kind="default"))
+    card = _card(f"【SimPraxis】结果报告：{task['task_id']}",
+                 elements + [_form("result_form", "feedback", buttons,
+                                   "意见（可选）")], template="green")
+    sent = gw.send_product_card(
+        card, card_key=f"result:{task['task_id']}:v{ver}",
+        card_kind="result_ack", task_id=task["task_id"], card_version=ver,
+        expires_at_ms=expires, expected={})
+    video_res = None
+    if video_path is not None and Path(video_path).is_file():
+        try:
+            video_res = gw.send_video_native(
+                video_path, cover_png=cover_path)
+        except Exception as exc:  # noqa: BLE001
+            video_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    out = {"card_sent": sent, "images_uploaded": len(
+               [k for _, k in img_keys if k]),
+           "video_send": video_res, "expires_at_ms": expires}
+    (evidence_dir / "result_card_sent.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
+    return out
+
+
+def build_signoff_card(*, task: Mapping[str, Any], candidate: Mapping[str, Any],
+                       card_task_id: str, expires_at_ms: int) -> tuple[
+                           dict[str, Any], dict[str, Any]]:
+    cid = str(candidate["id"])
+    dig = str(candidate["candidate_version_digest"])
+    base = {"product": PRODUCT_MARKER, "card_kind": "t6_item",
+            "task_id": card_task_id, "card_version": 1,
+            "bound_digest": dig, "expires_at_ms": int(expires_at_ms),
+            "purpose": "t6_item", "candidate_id": cid,
+            "candidate_version_digest": dig}
+    md = (
+        f"**逐项签收｜候选 `{cid}`：{candidate.get('title', '')}**\n\n"
+        f"**任务**：`{task['task_id']}`（{task['statement']}）\n\n"
+        f"**问题**：{candidate.get('problem', '')}\n\n"
+        f"**做法**：{candidate.get('approach', '')}\n\n"
+        f"**适用条件**：{candidate.get('applicable_conditions', '')}\n\n"
+        f"**失败尝试**：{candidate.get('failed_attempts', '')}\n\n"
+        f"**局限**：{candidate.get('limitations', '')}\n\n"
+        f"**拟入库范围**：仅本条所选版本写入私有 KB；不授权 Git/外发/公开/"
+        f"后续新版本。\n\n版本摘要：`{dig}`\n\n"
+        "请逐项选择：同意入库私有 KB / 暂不入库；不点即不入库、零写库。")
+    buttons = [
+        _btn(f"approve_{cid[:12]}", "同意入库私有 KB（仅此版本）",
+             "approve_kb_item", {**base,
+                                 "callback_id": f"signoff-{cid}-approve"}),
+        _btn(f"decline_{cid[:12]}", "暂不入库", "decline_kb_item",
+             {**base, "callback_id": f"signoff-{cid}-decline"},
+             kind="default"),
+    ]
+    card = _card(f"【SimPraxis】A1 逐项签收：{cid}",
+                 [_md(md), _form(f"signoff_form_{cid[:12]}", "feedback",
+                                 buttons)], template="purple")
+    expected = {"candidate_id": cid, "candidate_version_digest": dig}
+    return card, expected
+
+
+def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
+                                candidates: list[Mapping[str, Any]],
+                                evidence_dir: Path,
+                                timeout_s: int = DEFAULT_WAIT_S
+                                ) -> dict[str, Any]:
+    """逐项发签收卡并等回调；已登记卡复用不重发。回调超时返回等待。"""
+    from orchestrator.product.feishu_live import gateway_from_product_env
+    cstore = _open_store(evidence_dir)
+    gw = gateway_from_product_env(
+        callback_store=cstore, evidence_dir=evidence_dir / "feishu_state",
+        run_dir=evidence_dir / "feishu_state",
+        version_resolver=lambda _v: int(task["version"]), start_ws=True)
+    mapping_path = evidence_dir / "signoff_cards.json"
+    mapping: dict[str, Any] = {}
+    if mapping_path.is_file():
+        mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
+    try:
+        time.sleep(2.0)
+        expires = _now_ms() + 24 * 3600 * 1000
+        for cand in candidates:
+            cid = str(cand["id"])
+            dig = str(cand["candidate_version_digest"])
+            if not (isinstance(mapping.get(cid), dict)
+                    and mapping[cid].get("candidate_version_digest") == dig):
+                ctask = f"signoff-{task['task_id']}-{cid}"[:64]
+                card, expected = build_signoff_card(
+                    task=task, candidate=cand, card_task_id=ctask,
+                    expires_at_ms=expires)
+                sent = gw.send_product_card(
+                    card, card_key=f"signoff:{task['task_id']}:{cid}:{dig[:12]}",
+                    card_kind="t6_item", task_id=ctask, card_version=1,
+                    expires_at_ms=expires, expected=expected)
+                mapping[cid] = {"card_task_id": ctask,
+                                "candidate_version_digest": dig,
+                                "sent": sent, "expires_at_ms": expires}
+                mapping_path.write_text(json.dumps(
+                    mapping, ensure_ascii=False, indent=2, sort_keys=True) +
+                    "\n", encoding="utf-8")
+        deadline = time.time() + max(0.0, float(timeout_s))
+        done: dict[str, Any] = {}
+        while True:
+            rows = cstore.callbacks()
+            by_task = {r["task_id"]: r for r in rows
+                       if r["card_kind"] == "t6_item"}
+            for cand in candidates:
+                cid = str(cand["id"])
+                ctask = mapping.get(cid, {}).get("card_task_id")
+                if ctask in by_task:
+                    done[cid] = by_task[ctask]
+            if len(done) >= len(candidates) or time.time() >= deadline:
+                break
+            time.sleep(1.0)
+        if len(done) < len(candidates):
+            return {"status": "waiting_signoff_callback",
+                    "decided": sorted(done), "pending": sorted(
+                        str(c["id"]) for c in candidates
+                        if str(c["id"]) not in done),
+                    "cards": mapping}
+        out = {}
+        for cand in candidates:
+            cid = str(cand["id"])
+            r = done[cid]
+            out[cid] = {
+                "callback_id": r["callback_id"], "action": r["action"],
+                "approved": r["action"] == "approve_kb_item",
+                "kb_state": r["kb_state"],
+                "operator_open_id": r["operator_open_id"],
+                "human_notes": r["human_notes"],
+                "received_at_ms": r["received_at_ms"],
+                "candidate_version_digest": cand["candidate_version_digest"]}
+        return {"status": "signoff_callbacks", "decisions": out}
+    finally:
+        try:
+            gw.stop_ws()
+        except Exception:  # noqa: BLE001
+            pass
+        gw.close()
+        cstore.close()

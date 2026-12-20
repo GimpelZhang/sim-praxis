@@ -1090,18 +1090,38 @@ def canon_items_sha(manifest: Mapping[str, Any]) -> str:
 class ProductionWriterAdapter:
     """生产授权适配器：在共用核心外另核私库根/签收回执/摘要/用途/可见范围/版本。"""
 
+    #: 唯一允许的活私有数据根（B 批显式授权；非默认不放开）
+    LIVE_PRIVATE_PRODUCT_ROOT = "/mnt/artifacts/embodied-kb/data/product"
+
     def __init__(self, root: "str | Path", *, private_kb_root: "str | Path",
                  kb_source: "str | Path | None" = None,
                  allowed_scopes: "tuple[str, ...]" = ("private_kb",),
                  allowed_purposes: "tuple[str, ...]" = ("private_kb_signoff",),
                  allowed_visibility: "tuple[str, ...]" = ("private",),
-                 clock: Callable[[], float] | None = None):
+                 clock: Callable[[], float] | None = None,
+                 allow_live_private_root: bool = False):
         if private_kb_root is None or str(private_kb_root) == "":
             raise ProductError("PRIVATE_KB_ROOT_REQUIRED",
                                "生产写入器必须显式指定私库根")
         self.private_root = Path(private_kb_root).resolve(strict=False)
-        assert_not_forbidden_root(self.private_root)
         rp = Path(root).resolve(strict=False)
+        if allow_live_private_root:
+            live = Path(self.LIVE_PRIVATE_PRODUCT_ROOT).resolve(strict=False)
+            try:
+                live.relative_to(self.private_root)
+                rp.relative_to(live)
+            except ValueError:
+                raise ProductError(
+                    "LIVE_PRIVATE_ROOT_SCOPE",
+                    f"allow_live_private_root 仅授权 {live} 子树（私库根 "
+                    f"{self.private_root}，目标 {rp}）") from None
+            self.core = SnapshotCore(root, kb_source=kb_source, clock=clock,
+                                     live_ok=True)
+            self.allowed_scopes = tuple(allowed_scopes)
+            self.allowed_purposes = tuple(allowed_purposes)
+            self.allowed_visibility = tuple(allowed_visibility)
+            return
+        assert_not_forbidden_root(self.private_root)
         try:
             rp.relative_to(self.private_root)
         except ValueError:

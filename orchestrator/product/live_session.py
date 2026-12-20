@@ -1,0 +1,481 @@
+"""B 批通用真实运行接线（SimPraxis 1.1）：隔离容器会话 + 看门狗 + 只读沙箱验证器。
+
+- 真实会话复用 V1 已验方案 A：宿主侧鉴权 sidecar 代理 + 内部 Docker 网络；
+  容器级 env 零凭据，claude 只拿代理 URL + 占位 token；真凭据仅在宿主侧。
+- 长会话由既有 ``orchestrator.common.watched``（run-watched + watch-loop +
+  toucher）托管，死亡/静默双签名落证据；``run_watched_command`` 需显式
+  watchdog/ledger/pause 路径，无旧 phase 缺省。
+- 设计会话产出的 verifier 视为不受信代码：只在一次性无网络容器里执行，
+  ``--read-only``、只读挂载验证器与清理后的求解工作区副本、输出从 stdout
+  解析；隐藏输入只进验证器容器，不进求解会话。
+- 通用接线不包含任何题目专属内容（任务契约/验收方案/隐测属任务包）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlparse
+
+from orchestrator.product import session_launch as SL
+from orchestrator.product.errors import ProductError
+from orchestrator.product.watchdog_adapter import run_watched_command
+
+DEFAULT_IMAGE = "simpraxis/track-base:t12-mujoco315"
+SIDECAR_IMAGE = "sim-praxis/track-base:1"
+INTERNAL_NET = "simpraxis-product-int"
+INTERNAL_SUBNET = "172.31.245.0/24"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_internal_network() -> str:
+    probe = subprocess.run(["docker", "network", "inspect", INTERNAL_NET],
+                           capture_output=True, text=True)
+    if probe.returncode == 0:
+        return INTERNAL_NET
+    made = subprocess.run(["docker", "network", "create", INTERNAL_NET,
+                           "--internal", "--subnet", INTERNAL_SUBNET],
+                          capture_output=True, text=True)
+    if made.returncode != 0:
+        raise ProductError("INTERNAL_NETWORK_FAILED",
+                           (made.stderr or "")[-300:])
+    return INTERNAL_NET
+
+
+def loopback_proxy() -> str:
+    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        val = os.environ.get(key) or ""
+        if val.startswith("http://127.0.0.1:") or \
+                val.startswith("http://localhost:"):
+            return val.split("//", 1)[1].rstrip("/")
+    return ""
+
+
+def _creds() -> tuple[str, str]:
+    auth = os.environ.get("ANTHROPIC_AUTH_TOKEN") or ""
+    key = os.environ.get("ANTHROPIC_API_KEY") or ""
+    if auth:
+        return auth, "bearer"
+    if key:
+        return key, "x-api-key"
+    return "", "bearer"
+
+
+def _write_inputs(workspace: Path, input_files: Mapping[str, str]) -> None:
+    workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(workspace, 0o700)
+    inp = workspace / "input"
+    inp.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for rel, text in input_files.items():
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            raise ProductError("BAD_INPUT_PATH", rel)
+        p = inp / rel
+        p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        p.write_text(str(text), encoding="utf-8")
+        p.chmod(0o444)
+    for d in sorted((p for p in [inp, *inp.rglob("*")] if p.is_dir()),
+                    key=lambda p: len(p.parts), reverse=True):
+        try:
+            d.chmod(0o555)
+        except OSError:
+            pass
+
+
+def _proxy_stats(log_dir: Path) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for f in sorted(log_dir.glob("*_auth_proxy.jsonl")):
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+    allow = [r for r in rows if r.get("decision") == "allow"]
+    deny = [r for r in rows if r.get("decision") == "deny"]
+    return {"lines": len(rows), "allow": len(allow), "deny": len(deny),
+            "deny_reasons": [r.get("reason") for r in deny[:10]],
+            "statuses": [r.get("status") for r in allow[:20]]}
+
+
+@dataclass
+class LiveSessionSpec:
+    session_id: str
+    task_id: str
+    phase: str
+    workspace: Path
+    prompt: str
+    input_files: dict[str, str]
+    evidence_root: Path
+    timeout_s: int = 1800
+    max_turns: int = 80
+    allowed_tools: str = "Bash,Read,Write,Edit"
+    image: str = DEFAULT_IMAGE
+    model: str | None = None
+    gpus: bool = True
+    silence_s: int = 600
+
+
+@dataclass
+class LiveSessionResult:
+    session_id: str
+    task_id: str
+    phase: str
+    ok: bool
+    rc: int | None
+    timed_out: bool
+    elapsed_s: float
+    stdout_path: str
+    stderr_path: str
+    transcript: str
+    watchdog: dict[str, Any] = field(default_factory=dict)
+    proxy_stats: dict[str, Any] = field(default_factory=dict)
+    cleanup: dict[str, Any] = field(default_factory=dict)
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
+    """在隔离容器内运行一个真实 Claude Code 会话（看门狗托管；清理兜底）。"""
+    model = spec.model or os.environ.get("ANTHROPIC_MODEL", "")
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "")
+    host = urlparse(base_url).hostname or ""
+    token, auth_scheme = _creds()
+    if not model or not host or not token:
+        raise ProductError("LIVE_ENV_MISSING",
+                           "缺 ANTHROPIC_MODEL/BASE_URL/凭据（值不回显）")
+    if spec.session_id not in ("",) and any(
+            c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+            for c in spec.session_id):
+        raise ProductError("BAD_SESSION_ID", spec.session_id)
+    ev = Path(spec.evidence_root)
+    ev.mkdir(parents=True, exist_ok=True, mode=0o700)
+    sess_ev = ev / "sessions"
+    sess_ev.mkdir(parents=True, exist_ok=True, mode=0o700)
+    wd_root = ev / "watchdog" / spec.session_id
+    wd_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ledger = wd_root / "ledger.jsonl"
+    pause = wd_root / "pause_state.json"
+    for p in (ledger, pause):
+        if not p.exists():
+            p.write_text("", encoding="utf-8")
+            p.chmod(0o600)
+    _write_inputs(Path(spec.workspace),
+                  {**dict(spec.input_files), "TASK.md": spec.prompt})
+    (session_view := Path(spec.workspace).parent / "input_view_placeholder")
+    del session_view
+    net = ensure_internal_network()
+    proxy_handle = None
+    container = None
+    proxy_ok = False
+    rc: int | None = None
+    timed_out = False
+    wd: dict[str, Any] = {}
+    t0 = time.time()
+    error = ""
+    run_dir = None
+    container_name = f"simpraxis-b-{spec.task_id.replace('pt-', '')[-8:]}-{spec.session_id[:20]}"
+    container_name = "".join(c if c.isalnum() or c in "-_" else "-"
+                             for c in container_name)[:60]
+    try:
+        log_dir = sess_ev / "proxy_logs"
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        proxy_log = log_dir / f"{spec.session_id}.jsonl"
+        sidecar_name = "simpraxis-b-auth-" + uuid.uuid4().hex[:8]
+        proxy_handle = SL.start_auth_sidecar_proxy(
+            network=net, log_path=proxy_log,
+            upstream_base_url=base_url, allow_hosts=[host],
+            real_token=token, auth_scheme=auth_scheme,
+            relay_script=REPO_ROOT / "scripts" / "track" / "net_relay.py",
+            host_proxy_hostport=loopback_proxy(),
+            proxy_script=Path(SL.__file__).resolve(),
+            sidecar_name=sidecar_name, sidecar_image=SIDECAR_IMAGE)
+        proxy_url = proxy_handle["proxy_url"]
+        extra_env = {
+            "MUJOCO_GL": "egl", "PYOPENGL_PLATFORM": "egl",
+            "NVIDIA_DRIVER_CAPABILITIES": "graphics,utility,compute,display",
+            "PYTHONUNBUFFERED": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "DISABLE_AUTOUPDATER": "1"}
+        claude_cmd = [
+            "/opt/claude", "-p", spec.prompt, "--model", model,
+            "--output-format", "text", "--max-turns", str(spec.max_turns),
+            "--allowedTools", spec.allowed_tools,
+            "--permission-mode", "acceptEdits"]
+        create_argv = SL.container_create_argv(
+            name=container_name, image=spec.image, workspace=spec.workspace,
+            network=net, gpus=spec.gpus,
+            claude_bin=SL.default_claude_bin(), extra_env=extra_env)
+        exec_argv = SL.claude_exec_argv(
+            container=container_name, claude_argv=claude_cmd,
+            proxy_url=proxy_url, model=model, workdir="/work")
+        actor_argv = SL.actor_shell_argv(
+            container=container_name, shell_argv=["sh", "-lc", "env"])
+        assertion = SL.assert_launch_spec_clean(
+            create_argv=create_argv, claude_exec=exec_argv,
+            actor_shell=actor_argv, real_secret=token)
+        assertion.update({
+            "schema": "simpraxis.product.live_argv_assertion.v1",
+            "session_id": spec.session_id,
+            "real_token_in_any_argv": False,
+            "claude_token_is_placeholder": True,
+            "container_env_has_credential": False})
+        (sess_ev / f"{spec.session_id}_argv_assertion.json").write_text(
+            json.dumps(assertion, ensure_ascii=False, indent=2,
+                       sort_keys=True) + "\n", encoding="utf-8")
+        container = SL.ProductContainer(
+            name=container_name, image=spec.image, workspace=spec.workspace,
+            network=net, gpus=spec.gpus,
+            claude_bin=SL.default_claude_bin(), extra_env=extra_env)
+        container.up()
+        r_env = subprocess.run(
+            ["docker", "exec", container_name, "sh", "-lc", "env"],
+            capture_output=True, text=True, timeout=30)
+        anth = [x.split("=", 1)[0] for x in r_env.stdout.splitlines()
+                if x.startswith("ANTHROPIC_")]
+        actor_clean = not anth and token not in r_env.stdout
+        if not actor_clean:
+            raise ProductError("ACTOR_ENV_CREDENTIAL_LEAK",
+                               "独立 actor shell 看到 ANTHROPIC_* 或真凭据")
+        proxy_ok = True
+        max_ticks = max(20, int(spec.timeout_s / 15) + 10)
+        try:
+            wd = run_watched_command(
+                name=f"{spec.session_id}", cmd=exec_argv,
+                watchdog_root=wd_root, ledger_path=ledger,
+                pause_state_path=pause, cwd=str(REPO_ROOT),
+                silence_s=int(spec.silence_s), poll_s=15.0,
+                max_ticks=max_ticks, timeout_s=float(spec.timeout_s) + 60.0)
+        except ProductError as exc:
+            if exc.code == "WATCHDOG_TIMEOUT":
+                timed_out = True
+                error = "timeout"
+            else:
+                raise
+        if wd:
+            run_dir = Path(str(wd.get("run_dir", "")))
+        rc_val = wd.get("exit_code")
+        if rc_val is None and run_dir and (run_dir / "exit_code").is_file():
+            try:
+                rc_val = int((run_dir / "exit_code").read_text().strip())
+            except ValueError:
+                rc_val = None
+        rc = rc_val if isinstance(rc_val, int) else None
+    except Exception as exc:  # noqa: BLE001
+        error = error or f"{type(exc).__name__}: {exc}"
+    finally:
+        cleanup: dict[str, Any] = {}
+        if container is not None:
+            try:
+                container.down()
+                cleanup["container_down"] = True
+            except Exception as exc:  # noqa: BLE001
+                cleanup["container_down"] = False
+                cleanup["container_error"] = f"{type(exc).__name__}: {exc}"
+        if proxy_handle is not None:
+            try:
+                SL.stop_auth_sidecar_proxy(proxy_handle)
+                cleanup["proxy_stopped"] = True
+            except Exception as exc:  # noqa: BLE001
+                cleanup["proxy_stopped"] = False
+                cleanup["proxy_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            rem = subprocess.run(
+                ["docker", "ps", "-a", "--format", "{{.Names}}"],
+                capture_output=True, text=True, timeout=20)
+            cleanup["container_absent_after"] = container_name not in \
+                rem.stdout.splitlines()
+        except Exception:  # noqa: BLE001
+            cleanup["container_absent_after"] = None
+    elapsed = round(time.time() - t0, 2)
+    transcript = ""
+    out_p = sess_ev / f"{spec.session_id}.stdout.txt"
+    err_p = sess_ev / f"{spec.session_id}.stderr.txt"
+    if run_dir and run_dir.is_dir():
+        raw_out = (run_dir / "stdout").read_bytes() if (run_dir / "stdout").is_file() else b""
+        raw_err = (run_dir / "stderr").read_bytes() if (run_dir / "stderr").is_file() else b""
+        out_p.write_bytes(raw_out)
+        err_p.write_bytes(raw_err)
+        transcript = raw_out.decode("utf-8", errors="replace")
+        try:
+            out_p.chmod(0o600)
+            err_p.chmod(0o600)
+        except OSError:
+            pass
+        shutil.copytree(run_dir, sess_ev / f"{spec.session_id}_watchdog_run",
+                        dirs_exist_ok=True)
+    else:
+        out_p.write_text("", encoding="utf-8")
+        err_p.write_text("", encoding="utf-8")
+    ok = (not timed_out and error == "" and rc == 0 and proxy_ok
+          and bool(transcript.strip()))
+    res = LiveSessionResult(
+        session_id=spec.session_id, task_id=spec.task_id, phase=spec.phase,
+        ok=ok, rc=rc, timed_out=timed_out, elapsed_s=elapsed,
+        stdout_path=str(out_p), stderr_path=str(err_p),
+        transcript=transcript, watchdog={
+            "run_watched_rc": wd.get("run_watched_rc"),
+            "watch_loop_rc": wd.get("watch_loop_rc"),
+            "exit_code": wd.get("exit_code"),
+            "run_dir": wd.get("run_dir"),
+            "silence_signature": wd.get("watch_loop_rc") == 4,
+            "death_signature": wd.get("watch_loop_rc") == 3,
+        },
+        proxy_stats=_proxy_stats(sess_ev / "proxy_logs") if (sess_ev / "proxy_logs").is_dir() else {},
+        cleanup=cleanup, error=error)
+    (sess_ev / f"{spec.session_id}_result.json").write_text(
+        json.dumps(res.to_dict(), ensure_ascii=False, indent=2,
+                   sort_keys=True) + "\n", encoding="utf-8")
+    return res
+
+
+def sanitize_copy_workspace(src: "str | Path", dst: "str | Path",
+                            *, max_total_bytes: int = 2 * 1024 ** 3
+                            ) -> dict[str, Any]:
+    """把求解/控制工作区复制为无符号链接、无越界的纯常规文件副本。"""
+    s = Path(src)
+    d = Path(dst)
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True, mode=0o700)
+    files: list[dict[str, Any]] = []
+    total = 0
+    base = s.resolve()
+    if not s.is_dir():
+        return {"files": [], "bytes": 0, "rejected": ["not_a_directory"]}
+    rejected: list[str] = []
+    for p in sorted(s.rglob("*")):
+        rel = str(p.relative_to(s))
+        try:
+            if p.is_symlink():
+                rejected.append(f"symlink:{rel}")
+                continue
+            if not p.is_file():
+                continue
+            rp = p.resolve()
+            rp.relative_to(base)
+        except (OSError, ValueError):
+            rejected.append(f"escape:{rel}")
+            continue
+        size = p.stat().st_size
+        total += size
+        if total > max_total_bytes:
+            rejected.append("size_cap_exceeded")
+            break
+        out = d / rel
+        out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copyfile(p, out)
+        out.chmod(0o600)
+        files.append({"relpath": rel, "bytes": size,
+                      "sha256": sha256_file(out)})
+    if rejected:
+        raise ProductError("WORKSPACE_UNSAFE",
+                           "; ".join(rejected[:5]))
+    return {"files": files, "bytes": total, "rejected": []}
+
+
+def _parse_verifier_output(stdout: str) -> "dict[str, Any] | None":
+    for line in reversed([x.strip() for x in stdout.splitlines() if x.strip()]):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+            else:
+                continue
+        if isinstance(obj, dict) and "accepted" in obj:
+            return obj
+    return None
+
+
+def run_verifier_container(*, verifier_dir: "str | Path",
+                           workspace_dir: "str | Path",
+                           hidden_inputs: Mapping[str, Any] | None = None,
+                           image: str = DEFAULT_IMAGE,
+                           timeout_s: int = 900, gpus: bool = True
+                           ) -> dict[str, Any]:
+    """在一次性只读无网络容器中执行设计会话产出的 verifier。"""
+    vd = Path(verifier_dir)
+    if not (vd / "verify.py").is_file():
+        return {"accepted": False, "verifier_error": "verify.py missing",
+                "rc": None, "stdout": "", "stderr": ""}
+    # 隐藏输入只写入验证器挂载目录（宿主保管区）；求解会话永不可见
+    if hidden_inputs is not None:
+        hp = vd / "hidden_inputs.json"
+        hp.write_text(json.dumps(dict(hidden_inputs), ensure_ascii=False,
+                                 indent=2, sort_keys=True) + "\n",
+                      encoding="utf-8")
+        hp.chmod(0o600)
+    tmp_src = Path(workspace_dir)
+    cleaned = Path(tempfile.mkdtemp(prefix="simpraxis_verify_ws_"))
+    try:
+        try:
+            sanitize_copy_workspace(tmp_src, cleaned / "ws")
+        except ProductError as exc:
+            return {"accepted": False, "verifier_error": exc.code,
+                    "detail": exc.detail, "rc": None, "stdout": "",
+                    "stderr": ""}
+        argv = ["docker", "run", "--rm", "--network", "none",
+                "--user", "1000:1000", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--read-only",
+                "--tmpfs", "/tmp:rw,size=536870912"]
+        if gpus:
+            argv += ["--gpus", "all", "-e", "MUJOCO_GL=egl",
+                     "-e", "PYOPENGL_PLATFORM=egl"]
+        for k in ("NVIDIA_DRIVER_CAPABILITIES",):
+            if gpus:
+                argv += ["-e",
+                         f"{k}=graphics,utility,compute,display"]
+        argv += ["--volume", f"{vd.resolve()}:/verify:ro",
+                 "--volume", f"{(cleaned / 'ws').resolve()}:/workspace:ro",
+                 "--entrypoint", "python", image,
+                 "/verify/verify.py", "--workspace", "/workspace",
+                 "--hidden", "/verify/hidden_inputs.json"]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True,
+                                  timeout=timeout_s)
+            rc = proc.returncode
+            out, err = proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired:
+            return {"accepted": False, "verifier_error": "verifier_timeout",
+                    "rc": None, "stdout": "", "stderr": ""}
+        parsed = _parse_verifier_output(out or "")
+        if parsed is None:
+            return {"accepted": False,
+                    "verifier_error": "verifier_output_invalid_json",
+                    "rc": rc, "stdout": (out or "")[-2000:],
+                    "stderr": (err or "")[-2000:]}
+        parsed = dict(parsed)
+        parsed["rc"] = rc
+        parsed["stderr_tail"] = (err or "")[-1000:]
+        return parsed
+    finally:
+        shutil.rmtree(cleaned, ignore_errors=True)

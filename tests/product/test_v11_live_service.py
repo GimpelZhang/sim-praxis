@@ -1,0 +1,279 @@
+"""1.1 B 批通用接线离线单测（不触网/不起容器/不发飞书/不写活库）。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from orchestrator.product.config import ProductConfig
+from orchestrator.product.errors import ProductError
+from orchestrator.product.live_cards import build_gate1_card, build_signoff_card
+from orchestrator.product import live_service as LS
+from orchestrator.product import live_session as LX
+from orchestrator.product.task_store import TaskStore
+from orchestrator.product.writer_core import (
+    ProductionWriterAdapter, candidate_summary_digest)
+
+
+def _cfg(tmp_path: Path) -> ProductConfig:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    b1 = tmp_path / "b1.txt"
+    b1.write_text("Track 1: tools\n1. mujoco\nmu\n", encoding="utf-8")
+    b2 = tmp_path / "b2.txt"
+    b2.write_text("Track 2: q\n1. q\n", encoding="utf-8")
+    return ProductConfig(root=tmp_path / "prod", track1_bank=b1,
+                         track2_bank=b2, run_mode="production",
+                         human_approver_id="ou_owner")
+
+
+def _service(tmp_path, **contract):
+    cfg = _cfg(tmp_path)
+    base = {"title": "Gate1：合成任务", "checklist": ["目标可测"],
+            "environment": {"mode": "production",
+                            "image": LX.DEFAULT_IMAGE},
+            "external_contact_scope": ["provider only"],
+            "media_scope": ["report", "video"],
+            "design_constraints": "仅依据用户目标；不看结果定界。",
+            "acceptance_level": "L3", "signoff_required": True,
+            "require_candidates": True}
+    base.update(contract)
+    svc = LS.LiveProductionService(
+        cfg, evidence_root=tmp_path / "ev", contract=base,
+        feishu_dir=tmp_path / "ev" / "feishu_state")
+    store = TaskStore(cfg.root)
+    task, _ = store.create_task(
+        submission_key="k1", statement="用 mujoco 做合成任务",
+        track=1, question_no=1, toolchain="mujoco", title="合成",
+        budget=cfg.budget_dict, question_snapshot=None,
+        environment={"mode": "production", "run_mode": "production"},
+        external_contact_scope=["provider only"], media_scope=["report"])
+    return svc, cfg, store, task
+
+
+def test_gate1_result_signoff_card_bindings(tmp_path):
+    svc, cfg, store, task = _service(tmp_path)
+    card = build_gate1_card(
+        task=task, bound_digest="b" * 64, checklist=["目标可测"],
+        contract=svc.contract, cfg=cfg, expires_at_ms=123456,
+        callback_prefix="gate1-x")
+    text = json.dumps(card, ensure_ascii=False)
+    assert card["schema"] == "2.0"
+    assert "simpraxis.product.b3" in text and "bound_digest" in text
+    assert '"action": "approve"' in text or '"action":"approve"' in text
+    assert "reject" in text and "123456" in text
+    assert "最终解释权" not in text
+    cand = {"id": "A1-C1", "title": "合成控制工具包",
+            "problem": "合成问题", "approach": "合成做法",
+            "applicable_conditions": "合成条件", "failed_attempts": "无",
+            "limitations": "合成局限", "candidate_version_digest": "d" * 64}
+    c2, exp = build_signoff_card(task=task, candidate=cand,
+                                 card_task_id="signoff-x-A1-C1",
+                                 expires_at_ms=999)
+    t2 = json.dumps(c2, ensure_ascii=False)
+    assert exp == {"candidate_id": "A1-C1",
+                   "candidate_version_digest": "d" * 64}
+    assert "approve_kb_item" in t2 and "decline_kb_item" in t2
+    assert "暂不入库" in t2 and "不授权 Git/外发/公开" in t2
+
+
+def test_sanitize_workspace_rejects_symlink_and_verifier_isolation(
+        tmp_path, monkeypatch):
+    src = tmp_path / "ws"
+    src.mkdir()
+    (src / "ok.txt").write_text("hello", encoding="utf-8")
+    bad = tmp_path / "ws_bad"
+    bad.mkdir()
+    (bad / "link").symlink_to("/etc/hostname")
+    with pytest.raises(ProductError) as ei:
+        LX.sanitize_copy_workspace(bad, tmp_path / "dst_bad")
+    assert ei.value.code == "WORKSPACE_UNSAFE"
+    out = LX.sanitize_copy_workspace(src, tmp_path / "dst_ok")
+    assert out["files"][0]["relpath"] == "ok.txt"
+
+    vd = tmp_path / "verifier"
+    vd.mkdir()
+    (vd / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    (vd / "hidden_inputs.json").write_text("{}\n", encoding="utf-8")
+    captured = {}
+
+    class _R:
+        returncode = 0
+        stdout = 'log line\n{"accepted": true, "verdict": "success", "checks": []}\n'
+        stderr = ""
+
+    def fake_run(argv, **kw):
+        captured["argv"] = argv
+        return _R()
+
+    monkeypatch.setattr(LX.subprocess, "run", fake_run)
+    rep = LX.run_verifier_container(
+        verifier_dir=vd, workspace_dir=src, hidden_inputs=None)
+    assert rep["accepted"] is True and rep["rc"] == 0
+    argv = captured["argv"]
+    s = " ".join(argv)
+    assert "--network none" in s and "--read-only" in s
+    assert "--cap-drop ALL" in s and "no-new-privileges" in s
+    assert f"{vd.resolve()}:/verify:ro" in s
+    assert ":/workspace:ro" in s
+    assert "/workspace" in argv and "/verify/verify.py" in argv
+    # 非法输出不得当作成功
+    class _Bad(_R):
+        stdout = "not json\n"
+    monkeypatch.setattr(LX.subprocess, "run", lambda *a, **k: _Bad())
+    rep2 = LX.run_verifier_container(
+        verifier_dir=vd, workspace_dir=src, hidden_inputs=None)
+    assert rep2["accepted"] is False
+    assert rep2["verifier_error"] == "verifier_output_invalid_json"
+
+
+def _design_out(tmp_path: Path) -> Path:
+    d = tmp_path / "design_out"
+    d.mkdir()
+    for name in ("positive", "fake_success", "boundary_error"):
+        (d / "controls" / name).mkdir(parents=True)
+    plan = {
+        "schema": "simpraxis.product.l3_acceptance_design.v1",
+        "task_id": "pt-000000000001",
+        "summary": "合成验收设计",
+        "public_contract": {"requirements": ["r1"],
+                            "solver_outputs": {"files": ["out.json"]}},
+        "criteria": [{"id": "c1", "requirement": "r1",
+                      "observable": "o", "unit": "u", "source":
+                      "user_requirement", "boundary": "b",
+                      "method": "m"}],
+        "hidden_inputs": {"secret_probe": "HIDDEN_VALUE_XYZ_42"},
+        "verifier_entry": "verify.py"}
+    (d / "acceptance_design.json").write_text(
+        json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    (d / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    controls = [
+        {"kind": "positive", "workspace": "controls/positive",
+         "expected_accepted": True},
+        {"kind": "fake_success", "workspace": "controls/fake_success",
+         "expected_accepted": False},
+        {"kind": "boundary_error", "workspace": "controls/boundary_error",
+         "expected_accepted": False}]
+    (d / "controls" / "controls.json").write_text(
+        json.dumps(controls), encoding="utf-8")
+    return d
+
+
+def test_freeze_design_controls_gate_and_hidden_separation(tmp_path,
+                                                            monkeypatch):
+    svc, cfg, store, task = _service(tmp_path)
+    dout = _design_out(tmp_path)
+    plan, _ = svc._design_schema_checks(task["task_id"], dout)
+    seen = []
+
+    def fake_verifier(**kw):
+        ws = str(kw["workspace_dir"])
+        seen.append(Path(ws).name)
+        ok = Path(ws).name == "positive"
+        return {"accepted": ok, "verdict": "success" if ok else "fail",
+                "checks": []}
+
+    monkeypatch.setattr(LS, "run_verifier_container", fake_verifier)
+    fr = svc._freeze_design(task["task_id"], {}, dout, plan)
+    assert fr["controls_passed"] is True
+    assert "positive" in seen and "fake_success" in seen and \
+        "boundary_error" in seen
+    pub = svc.store.task_path(task["task_id"], "state",
+                              "l3_frozen/public_contract.json").read_text(
+                                  encoding="utf-8")
+    assert "HIDDEN_VALUE_XYZ_42" not in pub
+    hid = svc.store.task_path(task["task_id"], "state",
+                              "l3_frozen/verifier/hidden_inputs.json").read_text(
+                                  encoding="utf-8")
+    assert "HIDDEN_VALUE_XYZ_42" in hid
+    # 正控不过 → 冻结不通过（不得启动求解）
+    svc2, cfg2, store2, task2 = _service(tmp_path / "b2")
+    dout2 = _design_out(tmp_path / "b2")
+    plan2, _ = svc2._design_schema_checks(task2["task_id"], dout2)
+    monkeypatch.setattr(LS, "run_verifier_container",
+                        lambda **kw: {"accepted": False, "verdict": "fail"})
+    fr2 = svc2._freeze_design(task2["task_id"], {}, dout2, plan2)
+    assert fr2["controls_passed"] is False
+
+
+def test_result_summary_media_candidate_and_live_adapter_tmp(tmp_path,
+                                                             monkeypatch):
+    svc, cfg, store, task = _service(tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "tool.py").write_text("print('tool')\n", encoding="utf-8")
+    (ws / "README.md").write_text("# readme\n", encoding="utf-8")
+    (ws / "frame.png").write_bytes(b"\x89PNG\r\n\x1a\nframe")
+    summary = {
+        "schema": "simpraxis.product.b_result_summary.v1",
+        "task_id": task["task_id"], "headline": "合成",
+        "answer": "合成答案（范围限定）",
+        "key_values": {"err": "0.01 m"}, "checks": [{"name": "c", "ok": True}],
+        "limits": ["合成局限"], "unknowns": [], "rerun_entry": "python out",
+        "media": [{"kind": "image", "path": "frame.png",
+                   "caption": "合成图", "what_it_shows": "合成"}],
+        "candidates": [{"id": "A1-C1", "title": "合成工具包",
+                        "problem": "合成问题", "approach": "合成做法",
+                        "applicable_conditions": "合成条件",
+                        "failed_attempts": "无", "limitations": "合成局限",
+                        "content": "# 合成候选正文\n\n可检索。\n",
+                        "entry": "tool.py", "files": ["tool.py"]}]}
+    (ws / "result_summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+    rs = svc._validate_result_summary(task["task_id"], ws, svc.contract)
+    assert rs["media"][0]["kind"] == "image" and \
+        rs["media"][0]["sha256"]
+    cand = rs["candidates"][0]
+    assert cand["kind"] == "solution_package" and cand["entry"] == "tool.py"
+    assert len(cand["candidate_version_digest"]) == 64
+    # 新增显式授权活根适配器（tmp 模拟 live 子树；默认仍拒真路径）
+    live_root = tmp_path / "live_data" / "product"
+    live_root.mkdir(parents=True)
+    monkeypatch.setattr(ProductionWriterAdapter, "LIVE_PRIVATE_PRODUCT_ROOT",
+                        str(tmp_path / "live_data"))
+    ad = ProductionWriterAdapter(str(live_root),
+                                 private_kb_root=str(tmp_path / "live_data"),
+                                 kb_source=None,
+                                 allow_live_private_root=True)
+    dig = cand["candidate_version_digest"]
+    ap = {"schema": "simpraxis.product.kb_approval.v1",
+          "kb_state": "已签收，待入库", "candidate_digest": dig,
+          "target_scope": "private_kb", "approver_id": "ou_owner",
+          "decision_id": "cb-1",
+          "signoff_receipt": {
+              "schema": "simpraxis.product.signoff_receipt.v1",
+              "decision_id": "cb-1", "approver_id": "ou_owner",
+              "candidate_digest": dig,
+              "candidate_summary_digest": candidate_summary_digest(cand),
+              "purpose": "private_kb_signoff",
+              "visibility_scope": "private"}}
+    r = ad.deliver(cand, ap)
+    assert r["version"] == "v0001" and r["duplicate"] is False
+    man = json.loads((live_root / "versions" / "v0001" /
+                      "signed_manifest.json").read_text(encoding="utf-8"))
+    assert man["items"][0]["kind"] == "solution_package"
+    assert any(f["relpath"].endswith("tool.py")
+               for f in man["items"][0]["files"])
+    # 未授权标志仍拒绝真实活根
+    with pytest.raises(ProductError):
+        ProductionWriterAdapter(
+            "/mnt/artifacts/embodied-kb/data/product",
+            private_kb_root="/mnt/artifacts/embodied-kb/data")
+
+
+def test_budget_stop_and_design_schema_errors(tmp_path):
+    svc, cfg, store, task = _service(tmp_path)
+    st = {"sessions": [], "repairs_used": 0, "active_seconds": 1e9,
+          "start_task_bytes": 1}
+    with pytest.raises(ProductError) as ei:
+        svc._check_budget(task["task_id"], st)
+    assert ei.value.code == "BUDGET_STOP"
+    d = tmp_path / "bad_design"
+    d.mkdir()
+    (d / "acceptance_design.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ProductError) as e2:
+        svc._design_schema_checks(task["task_id"], d)
+    assert e2.value.code in ("DESIGN_MISSING_PLAN", "DESIGN_SCHEMA",
+                             "DESIGN_INCOMPLETE", "DESIGN_MISSING_VERIFIER",
+                             "DESIGN_MISSING_CONTROLS")

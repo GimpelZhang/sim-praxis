@@ -1,0 +1,1195 @@
+"""B 批通用真实生产服务接线（SimPraxis 1.1）：Gate1 → L3 设计 → 冻结 →
+求解/修复 → 宿主独立验证 → 结果/签收卡 → 真实 KB 写入/使用证据。
+
+通用能力入引擎仓；题目专属契约/验收方案/隐测只存在于任务包与宿主保管区。
+开发者接力禁令：服务只从任务原话 + Gate1 绑定契约/公开验收契约自动生成输入，
+不读取/注入任何人工提示文件或指定脚本路径；失败只给公开反馈与预算修复。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Mapping
+
+from orchestrator.product.errors import ProductError
+from orchestrator.product.config import ProductConfig
+from orchestrator.product.gate1 import get_decision
+from orchestrator.product.live_cards import (
+    _open_store, send_gate1_and_wait, send_result_card,
+    send_signoff_cards_and_wait)
+from orchestrator.product.live_session import (
+    DEFAULT_IMAGE, LiveSessionSpec, now_iso, run_live_session,
+    run_verifier_container, sanitize_copy_workspace, sha256_bytes,
+    sha256_file)
+from orchestrator.product.modes import (
+    assert_production_config, assert_production_task, claim_root_mode,
+    read_root_mode, real_execution_capability)
+from orchestrator.product.session_meter import SessionMeter
+from orchestrator.product.task_store import TaskStore
+from orchestrator.product.writer_core import (
+    ProductionWriterAdapter, backup_before_first_write,
+    candidate_summary_digest, read_only_inventory)
+from orchestrator.product.usage import UsageLedger
+
+DATA_ROOT = "/mnt/artifacts/embodied-kb/data"
+DATA_PRODUCT_ROOT = "/mnt/artifacts/embodied-kb/data/product"
+KB_ROOT = "/home/vipuser/embodied-ai-sim-knowledge-base"
+
+DESIGN_PROMPT = """你是独立验收方案设计会话（L3），任务：为下面这份【用户原始目标 +
+Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与隐藏输入规格。
+你不得看到任何求解结果；不得读取 /work/input 之外的宿主路径；不得使用网络。
+
+【环境事实】本容器 /work 可写；Python 3.10 + mujoco 3.15.0 + numpy 1.26.4 + ffmpeg 可用；
+无 cv2/imageio；有 GPU（MUJOCO_GL=egl 可离屏渲染）。文件输入在 /work/input/ 只读。
+
+【必须产出】全部写入 /work/design_out/：
+1) `acceptance_design.json`，schema=`simpraxis.product.l3_acceptance_design.v1`，字段：
+   - task_id: 字符串；summary: 简短验收方法摘要；
+   - public_contract: 对象（**求解者唯一可见的验收契约**，绝不含 hidden_inputs 或隐测值）：
+     至少含 `requirements`（逐条可测要求列表）、`solver_outputs`（求解者在 /work 必须产出的
+     文件/目录与命令接口的机器可读规格）、`public_initial_conditions`
+     （公开初态/扰动/工况，若原目标要求公开初态）、`public_criteria`
+     （每项：id/requirement/observable/unit/boundary/source/method）；
+   - criteria: 列表，每项 id/requirement/observable/unit/source/boundary/method/
+     failure_manifestation/rerun_method（source ∈ user_requirement|verified_rule|
+     physics_derivation|pending_hypothesis）；
+   - hidden_inputs: 对象/列表（**宿主保管**：隐藏初态/扰动/复核输入；求解者不可见）；
+   - verifier_entry: "verify.py"；controls_manifest: "controls/controls.json"。
+2) `verify.py`：独立验证器，宿主将在无网络只读容器内执行：
+   `python verify.py --workspace <solver_work_dir> --hidden <hidden_inputs.json>`
+   必须自己读取/重算原始状态/交付物（不信任自报），最终向 stdout 最后一行打印 JSON：
+   `{"accepted": bool, "verdict": "success"|"negative"|"fail",
+     "checks":[{"id","ok","public_message"}], "metrics":{...}, "public_feedback":[...]}`
+   只读 /workspace，不写 /workspace，不联网，不依赖宿主绝对路径；
+   至少拒收：仅自报成功、仅静态视频、旧轨迹重放、错误单位、只代公式、缺原始证据；
+   正向达标条件与公开契约一致。
+3) `controls/controls.json`：JSON 列表，至少 3 项：
+   `{"kind":"positive","workspace":"controls/positive","expected_accepted":true}`
+   `{"kind":"fake_success","workspace":"controls/fake_success","expected_accepted":false}`
+   `{"kind":"boundary_error","workspace":"controls/boundary_error","expected_accepted":false}`
+   并在每个 workspace 目录放置对应的合成样例工件，使 verify.py 能实际运行；
+   宿主将逐项运行 verify.py 检查正控能过、假成功/边界错误被拒。
+4) `hidden_inputs.json`：隐藏输入对象（宿主另存，绝不进求解者工作区）。
+5) 请在写完后自己用 Python 运行 verify.py 对照每个 control workspace（不联网），
+   确认正控通过且假成功/边界错误被拒，再结束会话。不得在最终回复粘贴隐藏输入。
+【用户原话与 Gate1 约束】见 /work/input/USER_GOAL.md 与 /work/input/GATE1_CONTRACT.md。
+"""
+
+SOLVE_PROMPT = """你是求解会话。请仅依据【用户原始目标 + Gate1 绑定约束 + 公开验收契约】
+在隔离工作区 /work 内完成真实仿真/代码工作并产出交付物。禁止访问 /work 以外宿主路径，
+禁止联网（只有模型代理）。不得伪造结果、不得只写自报/静态视频/只代公式；证据必须真实可复核。
+
+【输入】/work/input/ 只读：USER_GOAL.md、GATE1_CONTRACT.md、PUBLIC_CONTRACT.json、
+RESULT_SCHEMA.md、可用 KB 摘要与已签收资产（如有，位于 input/kb_assets/，仅可用于本任务），
+如为修复轮另有 input/PREVIOUS_FEEDBACK.md（只含公开失败反馈）。
+【必须产出】在 /work/ 按 PUBLIC_CONTRACT 的要求产出真实工件与复跑入口，并写
+/work/result_summary.json（schema=`simpraxis.product.b_result_summary.v1`）：
+{
+ "task_id": str, "headline": str, "answer": "直接答案/结论（含范围与限制）",
+ "key_values": {名称: 值/单位}, "checks": [{"name","ok","detail"}],
+ "limits": [...], "unknowns": [...], "rerun_entry": "一条可从交付物复跑的命令",
+ "media": [{"kind":"image"|"video","path":"相对/work路径","caption":"...","what_it_shows":"..."}],
+ "candidates": [{"id":"安全ID","title","problem","approach","applicable_conditions",
+   "failed_attempts","limitations","content":"完整可检索知识正文（Markdown）",
+   "entry":"相对/work入口文件（可选）","files":["相对/work可复用脚本/数据文件路径"]}],
+ "kb_usage": [{"source_id":"...","used":true/false,"how":"实际调用/仅参考/未用"}]
+}
+要求：媒体文件必须真实生成（如工程单的视频/帧）；候选仅列本任务真实产出、可复用者，
+不得包含隐藏测试或未验证声明；如某项未达标，在 limits/unknowns 如实写明。
+"""
+
+
+def _canon(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+def _sha_text(t: str) -> str:
+    return hashlib.sha256(t.encode("utf-8")).hexdigest()
+
+
+def _write_json(p: Path, obj: Any) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    p.write_text(json.dumps(obj, ensure_ascii=False, indent=2,
+                            sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        p.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _git_head(repo: Path) -> str:
+    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                       capture_output=True, text=True, timeout=20)
+    return r.stdout.strip() if r.returncode == 0 else "UNKNOWN"
+
+
+def _sanitize_public_report(rep: Mapping[str, Any]) -> dict[str, Any]:
+    checks = []
+    for c in rep.get("checks") or []:
+        if isinstance(c, Mapping):
+            checks.append({"id": str(c.get("id", "")), "ok": bool(c.get("ok")),
+                           "public_message": str(c.get("public_message", ""))[:400]})
+    out = {"accepted": bool(rep.get("accepted")),
+           "verdict": str(rep.get("verdict", "")), "checks": checks,
+           "public_feedback": list(rep.get("public_feedback") or [])[:20],
+           "metrics": rep.get("metrics") or {}}
+    return out
+
+
+class LiveProductionService:
+    def __init__(self, cfg: ProductConfig, *, evidence_root: Path,
+                 contract: Mapping[str, Any],
+                 feishu_dir: Path | None = None):
+        assert_production_config(cfg)
+        self.cfg = cfg
+        self.repo = Path(__file__).resolve().parents[2]
+        self.evidence_root = Path(evidence_root)
+        self.evidence_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.contract = dict(contract)
+        self.feishu_dir = Path(feishu_dir) if feishu_dir else \
+            self.evidence_root / "feishu_state"
+        self.feishu_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.store = TaskStore(cfg.root)
+        self.engine_version = _git_head(self.repo)
+
+    # -- state/budget -------------------------------------------------------
+    def _state_path(self, tid: str) -> Path:
+        return self.store.task_path(tid, "state", "live_service_state.json")
+
+    def _load_state(self, tid: str) -> dict[str, Any]:
+        p = self._state_path(tid)
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+        st = {"schema": "simpraxis.product.live_service_state.v1",
+              "task_id": tid, "engine_version": self.engine_version,
+              "sessions": [], "solve_attempts": 0, "repairs_used": 0,
+              "active_seconds": 0.0, "start_task_bytes": 0,
+              "created_utc": now_iso()}
+        _write_json(p, st)
+        return st
+
+    def _save_state(self, tid: str, st: Mapping[str, Any]) -> None:
+        _write_json(self._state_path(tid), st)
+
+    def _task_bytes(self, tid: str) -> int:
+        total = 0
+        root = self.store.task_dir(tid)
+        for p in root.rglob("*"):
+            try:
+                if p.is_file() and not p.is_symlink():
+                    total += p.stat().st_size
+            except OSError:
+                pass
+        return total
+
+    def _check_budget(self, tid: str, st: dict[str, Any],
+                      *, extra_active_s: float = 0.0) -> None:
+        now_free = shutil.disk_usage(self.cfg.root).free
+        if now_free < self.cfg.min_free_bytes:
+            raise ProductError("BUDGET_STOP", f"DISK_LOW free={now_free}")
+        if st["start_task_bytes"] == 0:
+            st["start_task_bytes"] = self._task_bytes(tid)
+        delta = max(0, self._task_bytes(tid) - st["start_task_bytes"])
+        if delta >= self.cfg.max_disk_delta_bytes:
+            raise ProductError("BUDGET_STOP", f"DISK_DELTA_CAP {delta}")
+        if st["active_seconds"] + extra_active_s >= self.cfg.max_active_seconds:
+            raise ProductError("BUDGET_STOP", "ACTIVE_TIME_CAP")
+        if len(st["sessions"]) >= self.cfg.max_sessions:
+            raise ProductError("BUDGET_STOP", "SESSION_CAP")
+        if st["repairs_used"] >= self.cfg.max_repair_rounds:
+            raise ProductError("BUDGET_STOP", "REPAIR_ROUND_CAP")
+
+    def _run_session(self, tid: str, st: dict[str, Any], *, phase: str,
+                     session_id: str, workspace: Path, prompt: str,
+                     input_files: Mapping[str, str],
+                     timeout_s: int, task: Mapping[str, Any]
+                     ) -> dict[str, Any]:
+        self._check_budget(tid, st)
+        model = os.environ.get("ANTHROPIC_MODEL", "") or "UNKNOWN"
+        meter = SessionMeter(self.store.task_path(tid, "state",
+                                                  "sessions.jsonl"),
+                             hard_cap_sessions=self.cfg.max_sessions)
+        try:
+            meter.start_session(session_id=session_id, model=model,
+                                touchpoint=f"b:{phase}")
+        except ProductError as exc:
+            raise ProductError("BUDGET_STOP", exc.code) from None
+        res = run_live_session(LiveSessionSpec(
+            session_id=session_id, task_id=tid, phase=phase,
+            workspace=workspace, prompt=prompt,
+            input_files=dict(input_files),
+            evidence_root=self.store.task_path(tid, "evidence",
+                                               "live_sessions"),
+            timeout_s=timeout_s, image=str(
+                self.contract.get("environment", {}).get("image", DEFAULT_IMAGE))))
+        meter.finish_session(session_id=session_id, usage=None,
+                             exit_status="OK" if res.ok else "ERROR")
+        st["sessions"].append({
+            "session_id": session_id, "phase": phase, "ok": res.ok,
+            "rc": res.rc, "timed_out": res.timed_out,
+            "elapsed_s": res.elapsed_s, "model": model,
+            "usage_status": "UNKNOWN", "transcript_sha256":
+                _sha_text(res.transcript),
+            "stdout_path": res.stdout_path,
+            "watchdog": res.watchdog, "proxy_stats": res.proxy_stats,
+            "cleanup": res.cleanup, "error": res.error})
+        st["active_seconds"] = round(float(st["active_seconds"]) + res.elapsed_s, 2)
+        self._save_state(tid, st)
+        return res.to_dict()
+
+    # -- L3 design ----------------------------------------------------------
+    def _design_schema_checks(self, tid: str, dout: Path,
+                              ) -> tuple[dict[str, Any], dict[str, Any]]:
+        plan_p = dout / "acceptance_design.json"
+        if not plan_p.is_file():
+            raise ProductError("DESIGN_MISSING_PLAN", "缺 acceptance_design.json")
+        plan = json.loads(plan_p.read_text(encoding="utf-8"))
+        if plan.get("schema") != "simpraxis.product.l3_acceptance_design.v1":
+            raise ProductError("DESIGN_SCHEMA", "acceptance_design schema 不符")
+        for k in ("public_contract", "criteria", "hidden_inputs"):
+            if not plan.get(k):
+                raise ProductError("DESIGN_INCOMPLETE", f"缺 {k}")
+        if not isinstance(plan.get("public_contract"), Mapping):
+            raise ProductError("DESIGN_SCHEMA", "public_contract 非对象")
+        if str(plan.get("verifier_entry", "verify.py")) != "verify.py":
+            raise ProductError("DESIGN_VERIFIER_ENTRY", "verifier_entry 须 verify.py")
+        if not (dout / "verify.py").is_file():
+            raise ProductError("DESIGN_MISSING_VERIFIER", "缺 verify.py")
+        hidden = plan.get("hidden_inputs")
+        controls_p = dout / "controls" / "controls.json"
+        if not controls_p.is_file():
+            raise ProductError("DESIGN_MISSING_CONTROLS", "缺 controls/controls.json")
+        controls = json.loads(controls_p.read_text(encoding="utf-8"))
+        if not isinstance(controls, list) or len(controls) < 3:
+            raise ProductError("DESIGN_CONTROLS_INVALID", "controls 需≥3 项")
+        kinds = {str(c.get("kind")) for c in controls if isinstance(c, Mapping)}
+        if "positive" not in kinds or "fake_success" not in kinds or \
+                "boundary_error" not in kinds:
+            raise ProductError("DESIGN_CONTROLS_INVALID",
+                               f"controls 类别不足：{sorted(kinds)}")
+        if not any(c.get("kind") == "positive"
+                   and c.get("expected_accepted") is True for c in controls):
+            raise ProductError("DESIGN_CONTROLS_INVALID", "缺 expected=true 正控")
+        if not any(c.get("kind") in ("fake_success", "boundary_error")
+                   and c.get("expected_accepted") is False for c in controls):
+            raise ProductError("DESIGN_CONTROLS_INVALID", "缺 expected=false 负控")
+        return plan, {"controls": controls}
+
+    def _freeze_design(self, tid: str, st: dict[str, Any], dout: Path,
+                       plan: dict[str, Any]) -> dict[str, Any]:
+        frozen = self.store.task_path(tid, "state", "l3_frozen")
+        if frozen.exists():
+            shutil.rmtree(frozen)
+        frozen.mkdir(parents=True, mode=0o700)
+        sanitize_copy_workspace(dout, frozen / "design_out")
+        vdir = frozen / "verifier"
+        vdir.mkdir(parents=True, mode=0o700)
+        shutil.copyfile(dout / "verify.py", vdir / "verify.py")
+        (vdir / "verify.py").chmod(0o600)
+        hidden = plan["hidden_inputs"]
+        _write_json(vdir / "hidden_inputs.json", hidden)
+        _write_json(frozen / "public_contract.json", {
+            "schema": "simpraxis.product.public_contract.v1",
+            "task_id": tid,
+            "public_contract": plan["public_contract"],
+            "criteria": plan.get("criteria") or []})
+        controls = json.loads((frozen / "design_out" / "controls" /
+                               "controls.json").read_text(encoding="utf-8"))
+        results = []
+        ok = True
+        for c in controls:
+            ws_rel = str(c.get("workspace", ""))
+            ws = frozen / "design_out" / ws_rel
+            rep = run_verifier_container(
+                verifier_dir=vdir, workspace_dir=ws, hidden_inputs=None,
+                image=str(self.contract.get("environment", {}).get(
+                    "image", DEFAULT_IMAGE)))
+            accepted = bool(rep.get("accepted"))
+            exp = bool(c.get("expected_accepted"))
+            good = accepted == exp and "verifier_error" not in rep
+            results.append({"kind": c.get("kind"), "workspace": ws_rel,
+                            "expected_accepted": exp, "accepted": accepted,
+                            "verifier_error": rep.get("verifier_error"),
+                            "checks": rep.get("checks"),
+                            "rc": rep.get("rc"), "passed": good})
+            ok = ok and good
+        # 宿主追加负控：空工作区 / 仅自报文本 必须不被接受
+        extras = []
+        extra_root = frozen / "host_negative_controls"
+        extra_root.mkdir(mode=0o700)
+        for name, files in (("empty", {}),
+                            ("self_report_only",
+                             {"REPORT.md": "SUCCESS total_passed=100% 全部达标\n"})):
+            w = extra_root / name
+            w.mkdir(mode=0o700)
+            for rel, txt in files.items():
+                p = w / rel
+                p.write_text(txt, encoding="utf-8")
+                p.chmod(0o600)
+            rep = run_verifier_container(
+                verifier_dir=vdir, workspace_dir=w, hidden_inputs=None,
+                image=str(self.contract.get("environment", {}).get(
+                    "image", DEFAULT_IMAGE)))
+            accepted = bool(rep.get("accepted"))
+            extras.append({"name": name, "accepted": accepted,
+                           "verifier_error": rep.get("verifier_error"),
+                           "passed": accepted is False})
+            ok = ok and (accepted is False)
+        freeze = {
+            "schema": "simpraxis.product.l3_freeze.v1",
+            "task_id": tid, "frozen_utc": now_iso(),
+            "verifier_sha256": sha256_file(vdir / "verify.py"),
+            "hidden_inputs_sha256": _sha_text(_canon(hidden)),
+            "public_contract_sha256": _sha_text(_canon({
+                "public_contract": plan["public_contract"],
+                "criteria": plan.get("criteria")})),
+            "design_summary": str(plan.get("summary", "")),
+            "controls": results, "host_negative_controls": extras,
+            "controls_passed": bool(ok)}
+        sha = _sha_text(_canon(freeze))
+        freeze["freeze_digest"] = sha
+        _write_json(frozen / "freeze.json", freeze)
+        return freeze
+
+    # -- KB retrieval / staging ---------------------------------------------
+    def _retrieve_kb(self, tid: str, task: Mapping[str, Any]
+                     ) -> dict[str, Any]:
+        log = self.store.task_path(tid, "evidence", "retrieval.jsonl")
+        query = str(task["statement"])
+        hits: list[dict[str, Any]] = []
+        status = {}
+        try:
+            from orchestrator.product.retrieval import RetrievalIndex
+            idx = RetrievalIndex(KB_ROOT, semantic_index_dir=False)
+            res = idx.search(query, top_k=5, phase="startup", log_path=log)
+            status = {"public": {"status": res["status"], "mode": res["mode"],
+                                 "hits": len(res["hits"])}}
+            for h in res["hits"][:3]:
+                hits.append({"source": "public", "source_id": h["source_id"],
+                             "title": h["title"], "version": h["version"],
+                             "sha256": h["sha256"], "locator": h["locator"],
+                             "snippet": h.get("snippet", "")[:500]})
+        except Exception as exc:  # noqa: BLE001
+            status["public"] = {"error": f"{type(exc).__name__}: {exc}"}
+        try:
+            # 只读检索已签收私库（不建锁/不 recover/不写活库）：直接读 current
+            from orchestrator.product.retrieval import RetrievalIndex
+            rootp = Path(DATA_PRODUCT_ROOT)
+            cur = json.loads((rootp / "current.json").read_text(
+                encoding="utf-8"))
+            vdir = rootp / cur["version_dir"]
+            revoked = self._revoked_keys(rootp)
+            idx2 = RetrievalIndex(KB_ROOT, signed_root=vdir,
+                                  semantic_index_dir=False)
+            res = idx2.search(query, top_k=8, phase="startup")
+            kept = []
+            for h in res["hits"]:
+                sid = str(h.get("source_id", ""))
+                if sid.startswith("signed:"):
+                    cid = sid[len("signed:"):]
+                    item = next((it for it in cur.get("items") or []
+                                 if str(it.get("id")) == cid), None)
+                    if item is None or cid in revoked or str(
+                            item.get("candidate_digest", "")) in revoked:
+                        continue
+                kept.append(h)
+            status["signed"] = {"status": "ok" if kept else "zero_hits",
+                                "mode": res["mode"],
+                                "hits": len(kept),
+                                "revoked_filtered": len(res["hits"]) - len(kept),
+                                "fallback_reason": res.get("fallback_reason")}
+            for h in kept[:3]:
+                sid = str(h["source_id"])
+                if not sid.startswith("signed:"):
+                    continue
+                hits.append({"source": "signed",
+                             "source_id": sid,
+                             "item_id": sid[len("signed:"):],
+                             "title": h["title"], "version": h["version"],
+                             "sha256": h["sha256"], "locator": h["locator"],
+                             "snippet": h.get("snippet", "")[:500]})
+        except Exception as exc:  # noqa: BLE001
+            status["signed"] = {"error": f"{type(exc).__name__}: {exc}"}
+        _write_json(self.store.task_path(tid, "evidence",
+                                         "kb_retrieval_summary.json"),
+                    {"query": query, "status": status, "hits": hits})
+        return {"query": query, "status": status, "hits": hits,
+                "log": str(log)}
+
+    @staticmethod
+    def _revoked_keys(rootp: Path) -> set[str]:
+        rp = rootp / "revocations.json"
+        out: set[str] = set()
+        if rp.is_file():
+            for r in json.loads(rp.read_text(encoding="utf-8")):
+                for k in ("candidate_id", "candidate_digest"):
+                    if r.get(k):
+                        out.add(str(r[k]))
+        return out
+
+    def _stage_kb_assets(self, tid: str, hits: list[dict[str, Any]],
+                         input_dir: Path) -> list[dict[str, Any]]:
+        """只读把主题命中已签收资产逐件校验复制到投递目录（不写活库）。"""
+        staged = []
+        signed_hits = [h for h in hits if h.get("source") == "signed"][:3]
+        if not signed_hits:
+            return staged
+        rootp = Path(DATA_PRODUCT_ROOT)
+        cur = json.loads((rootp / "current.json").read_text(encoding="utf-8"))
+        vdir = rootp / cur["version_dir"]
+        revoked = self._revoked_keys(rootp)
+        assets = input_dir / "kb_assets"
+        for h in signed_hits:
+            iid = str(h["item_id"])
+            dest = assets / iid
+            try:
+                item = next((it for it in cur.get("items") or []
+                             if str(it.get("id")) == iid), None)
+                if item is None:
+                    raise ProductError("ASSET_NOT_FOUND", iid)
+                if iid in revoked or str(item.get("candidate_digest", "")) in revoked:
+                    raise ProductError("REVOKED_NO_DELIVERY", iid)
+                if str(h.get("version", "")) not in (
+                        str(item.get("version", "")),
+                        str(cur.get("version_name", ""))):
+                    raise ProductError("VERSION_MISMATCH", iid)
+                rels = [(str(item["relpath"]), str(item["sha256"]))]
+                rels += [(str(f["relpath"]), str(f["sha256"]))
+                         for f in (item.get("files") or [])]
+                dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+                imported = []
+                for rel, want in rels:
+                    src = vdir / rel
+                    raw = src.read_bytes()
+                    if sha256_bytes(raw) != want:
+                        raise ProductError("DELIVERY_HASH_MISMATCH", rel)
+                    out_rel = rel
+                    if item.get("kind") == "solution_package" and \
+                            rel.startswith(f"packages/{iid}/"):
+                        out_rel = rel[len(f"packages/{iid}/"):]
+                    dst = dest / out_rel
+                    dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    dst.write_bytes(raw)
+                    dst.chmod(0o600)
+                    imported.append(out_rel)
+                staged.append({"source_id": h["source_id"], "item_id": iid,
+                               "version": h["version"],
+                               "candidate_digest": item.get(
+                                   "candidate_digest"),
+                               "files": sorted(imported),
+                               "entry": str(item.get("entry", "")),
+                               "destination": f"kb_assets/{iid}"})
+            except Exception as exc:  # noqa: BLE001
+                staged.append({"source_id": h["source_id"], "item_id": iid,
+                               "error": f"{type(exc).__name__}: {exc}"})
+        return staged
+
+    # -- result summary / candidates ----------------------------------------
+    def _validate_result_summary(self, tid: str, ws: Path,
+                                 contract: Mapping[str, Any]
+                                 ) -> dict[str, Any]:
+        p = ws / "result_summary.json"
+        if not p.is_file():
+            raise ProductError("RESULT_SUMMARY_MISSING", "缺 result_summary.json")
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("schema") != \
+                "simpraxis.product.b_result_summary.v1":
+            raise ProductError("RESULT_SUMMARY_SCHEMA", "schema 不符")
+        if not str(doc.get("answer", "")).strip():
+            raise ProductError("RESULT_SUMMARY_NO_ANSWER", "缺直接答案")
+        media: list[dict[str, Any]] = []
+        ev_media = self.store.task_path(tid, "evidence", "media")
+        ev_media.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for i, m in enumerate(doc.get("media") or []):
+            if not isinstance(m, Mapping):
+                continue
+            rel = str(m.get("path", ""))
+            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                raise ProductError("MEDIA_PATH_INVALID", rel)
+            src = ws / rel
+            if not src.is_file() or src.is_symlink():
+                raise ProductError("MEDIA_MISSING", rel)
+            kind = str(m.get("kind", "image"))
+            dst = ev_media / f"{i:02d}_{Path(rel).name}"
+            shutil.copyfile(src, dst)
+            dst.chmod(0o600)
+            media.append({"kind": kind, "path": str(dst), "source_rel": rel,
+                          "bytes": dst.stat().st_size,
+                          "sha256": sha256_file(dst),
+                          "caption": str(m.get("caption", "")),
+                          "what_it_shows": str(m.get("what_it_shows", ""))})
+        cands: list[dict[str, Any]] = []
+        need = bool(contract.get("require_candidates", True))
+        raw_cands = list(doc.get("candidates") or [])
+        if need and not raw_cands:
+            raise ProductError("RESULT_NO_CANDIDATES", "缺候选资产列表")
+        for raw in raw_cands:
+            if not isinstance(raw, Mapping):
+                continue
+            cid = str(raw.get("id", ""))
+            if not re.match(r"^[A-Za-z0-9_.-]{1,48}$", cid):
+                raise ProductError("CANDIDATE_ID_INVALID", cid)
+            files_out = []
+            total = 0
+            for rel in raw.get("files") or []:
+                rel = str(rel)
+                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                    raise ProductError("CANDIDATE_FILE_INVALID", rel)
+                fp = ws / rel
+                if not fp.is_file() or fp.is_symlink():
+                    raise ProductError("CANDIDATE_FILE_MISSING", rel)
+                raw_bytes = fp.read_bytes()
+                if len(raw_bytes) > 524288:
+                    raise ProductError("CANDIDATE_FILE_TOO_LARGE", rel)
+                total += len(raw_bytes)
+                if total > 2 * 1024 * 1024:
+                    raise ProductError("CANDIDATE_PACKAGE_TOO_LARGE", cid)
+                try:
+                    text = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ProductError("CANDIDATE_FILE_NOT_TEXT", rel) \
+                        from None
+                files_out.append({"relpath": rel, "text": text,
+                                  "sha256": _sha_text(text)})
+            content = str(raw.get("content", "")).strip()
+            if not content:
+                raise ProductError("CANDIDATE_CONTENT_EMPTY", cid)
+            entry = str(raw.get("entry", ""))
+            kind = "doc"
+            if files_out:
+                if not entry:
+                    entry = files_out[0]["relpath"]
+                if entry not in {f["relpath"] for f in files_out}:
+                    raise ProductError("CANDIDATE_ENTRY_MISSING", entry)
+                kind = "solution_package"
+            cand = {
+                "id": cid, "kind": kind,
+                "title": str(raw.get("title", "")),
+                "problem": str(raw.get("problem", "")),
+                "approach": str(raw.get("approach", "")),
+                "applicable_conditions": str(
+                    raw.get("applicable_conditions", "")),
+                "failed_attempts": str(raw.get("failed_attempts", "")),
+                "limitations": str(raw.get("limitations", "")),
+                "content": content, "entry": entry, "files": files_out,
+                "candidate_version_digest": ""}
+            body = {
+                "id": cand["id"], "title": cand["title"],
+                "problem": cand["problem"], "approach": cand["approach"],
+                "applicable_conditions": cand["applicable_conditions"],
+                "failed_attempts": cand["failed_attempts"],
+                "limitations": cand["limitations"], "content": content,
+                "entry": entry,
+                "files": [{"relpath": f["relpath"], "sha256": f["sha256"],
+                           "text_sha256": _sha_text(f["text"])}
+                          for f in files_out]}
+            cand["candidate_version_digest"] = _sha_text(_canon(body))
+            cands.append(cand)
+        return {"summary": doc, "media": media, "candidates": cands,
+                "summary_path": str(p), "summary_sha256": sha256_file(p)}
+
+    def _copy_prev_workspace(self, prev: Path, new: Path) -> None:
+        new.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not prev.is_dir():
+            return
+        for p in sorted(prev.rglob("*")):
+            rel = p.relative_to(prev)
+            if rel.parts and rel.parts[0] == "input":
+                continue
+            if p.is_symlink() or not p.is_file():
+                continue
+            dst = new / rel
+            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copyfile(p, dst)
+            dst.chmod(0o600)
+
+    # -- public helpers -----------------------------------------------------
+    @staticmethod
+    def _render_gate1_contract(contract: Mapping[str, Any]) -> str:
+        return ("# Gate1 绑定约束（用户原目标细化；已随 Gate1 冻结）\n\n" +
+                "\n".join(f"- {x}" for x in contract.get("checklist") or []) +
+                "\n\n## 补充约束（设计会话必须遵守；不得先看求解结果）\n\n" +
+                str(contract.get("design_constraints", "")) + "\n")
+
+    def _publish(self, tid: str, owner: str, gen: int,
+                 doc: Mapping[str, Any], status: str,
+                 detail: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        out = self.store.fenced_publish(tid, owner, gen, dict(doc), status,
+                                        detail=detail)
+        return {"published": True, "state": out["state"],
+                "result_status": status}
+
+    def _publish_error(self, tid: str, owner: str, gen: int, st: dict[str, Any],
+                       code: str, detail: str) -> dict[str, Any]:
+        doc = {
+            "schema": "simpraxis.product.live_result.v1",
+            "task_id": tid, "engine_version": self.engine_version,
+            "status": "blocked", "error_code": code, "detail": detail,
+            "sessions": st.get("sessions", []),
+            "active_seconds": st.get("active_seconds", 0),
+            "finalized_utc": now_iso()}
+        try:
+            self._publish(tid, owner, gen, doc, "external_blocked",
+                          detail={"code": code})
+        except ProductError as exc:
+            self._save_state(tid, st)
+            return {"status": "blocked", "code": code, "detail": detail,
+                    "publish_error": exc.code}
+        self._save_state(tid, st)
+        return {"status": "blocked", "code": code, "detail": detail}
+
+    # -- main orchestration -------------------------------------------------
+    def run(self, task_id: str, *, gate1_timeout_s: int = 3600,
+            signoff_timeout_s: int = 3600, design_timeout_s: int = 2400,
+            solve_timeout_s: int = 2700) -> dict[str, Any]:
+        assert_production_config(self.cfg)
+        task = self.store.get_task(task_id)
+        assert_production_task(task)
+        if read_root_mode(self.cfg.root) is None:
+            claim_root_mode(self.cfg.root, "production")
+        # ---- Gate1 (user decision point) ----
+        if task["state"] == "awaiting_confirmation":
+            task = self.store.confirm_task(task_id)
+        if task["state"] == "awaiting_authorization":
+            gate_res = send_gate1_and_wait(
+                cfg=self.cfg, store=self.store, task_id=task_id,
+                checklist=list(self.contract.get("checklist") or []),
+                contract=self.contract, evidence_dir=self.evidence_root,
+                timeout_s=gate1_timeout_s)
+            if gate_res["status"] == "waiting_gate1_callback":
+                return {"status": "waiting_gate1_callback",
+                        "task_id": task_id, "gate1": gate_res}
+            if gate_res["status"] != "gate1_approved":
+                return {"status": gate_res["status"], "task_id": task_id,
+                        "gate1": gate_res}
+            task = self.store.get_task(task_id)
+        elif task["state"] == "cancelled":
+            return {"status": "cancelled", "task_id": task_id}
+        elif task["state"] in ("queued", "running", "verifying", "delivered"):
+            dec = get_decision(self.store, task_id)
+            if dec is None or dec["decision"] != "approve":
+                return {"status": "gate1_not_approved", "task_id": task_id}
+        else:
+            return {"status": f"unexpected_state:{task['state']}"}
+        if task["state"] == "delivered":
+            return {"status": "already_delivered", "task_id": task_id,
+                    "result": self.store.read_result(task_id)}
+        owner = f"b-service-{task_id}"
+        st = self._load_state(task_id)
+        gen = None
+        try:
+            leased = self.store.acquire_execution_slot(task_id, owner, 7200)
+            if leased is None:
+                cur = self.store.get_task(task_id)
+                if cur.get("lease_owner") == owner and cur["state"] in (
+                        "running", "verifying"):
+                    leased = self.store.acquire_execution_slot(
+                        task_id, owner, 7200, takeover=True)
+                else:
+                    raise ProductError("SLOT_BUSY", "全局活动槽被占或任务不可启动")
+            gen = int(leased["lease_generation"])
+            # ---- L3 design (independent, before any solve result) ----
+            frozen = self.store.task_path(task_id, "state", "l3_frozen",
+                                          "freeze.json")
+            freeze = json.loads(frozen.read_text(encoding="utf-8")) \
+                if frozen.is_file() else None
+            if freeze is None:
+                self._check_budget(task_id, st)
+                ws = self.store.task_path(task_id, "work", "design")
+                prompt = DESIGN_PROMPT + (
+                    "\n\n任务 ID：" + task_id +
+                    "\n用户原话见 /work/input/USER_GOAL.md；约束见 "
+                    "/work/input/GATE1_CONTRACT.md。\n")
+                inputs = {
+                    "USER_GOAL.md": str(task["statement"]),
+                    "GATE1_CONTRACT.md":
+                        self._render_gate1_contract(self.contract)}
+                sres = self._run_session(
+                    task_id, st, phase="design", session_id=f"design-1",
+                    workspace=ws, prompt=prompt, input_files=inputs,
+                    timeout_s=design_timeout_s, task=task)
+                if not sres["ok"]:
+                    return self._publish_error(
+                        task_id, owner, gen, st, "DESIGN_SESSION_FAILED",
+                        sres.get("error", "") or f"rc={sres.get('rc')}")
+                dout = ws / "design_out"
+                try:
+                    plan, _meta = self._design_schema_checks(task_id, dout)
+                    freeze = self._freeze_design(task_id, st, dout, plan)
+                except ProductError as exc:
+                    st["design_failed"] = {"code": exc.code,
+                                           "detail": exc.detail}
+                    self._save_state(task_id, st)
+                    return self._publish_error(
+                        task_id, owner, gen, st,
+                        "DESIGN_INVALID", f"{exc.code}: {exc.detail}")
+                if not freeze.get("controls_passed"):
+                    st["design_failed"] = {"code": "L3_CONTROL_FAILED",
+                                           "freeze": freeze}
+                    self._save_state(task_id, st)
+                    return self._publish_error(
+                        task_id, owner, gen, st, "L3_CONTROL_FAILED",
+                        "宿主正负控未通过；不启动正式求解")
+                self.store.fenced_write_checkpoint(
+                    task_id, owner, gen, "l3_design_frozen", freeze)
+                st["design_frozen_digest"] = freeze["freeze_digest"]
+                self._save_state(task_id, st)
+            else:
+                st["design_frozen_digest"] = freeze["freeze_digest"]
+            # ---- KB retrieval before solve ----
+            frozen_dir = self.store.task_path(task_id, "state", "l3_frozen")
+            public_contract = json.loads(
+                (frozen_dir / "public_contract.json").read_text(
+                    encoding="utf-8"))
+            kb = self._retrieve_kb(task_id, task)
+            kb_stage_dir = self.store.task_path(task_id, "work",
+                                                "kb_stage_tmp")
+            if kb_stage_dir.exists():
+                shutil.rmtree(kb_stage_dir)
+            kb_stage_dir.mkdir(parents=True, mode=0o700)
+            kb_staged = self._stage_kb_assets(task_id, kb["hits"],
+                                              kb_stage_dir)
+            # ---- Solve/repair loop ----
+            accepted = st.get("accepted_result")
+            if isinstance(accepted, dict) and "result" not in accepted:
+                try:
+                    accepted = dict(accepted)
+                    accepted["result"] = self._validate_result_summary(
+                        task_id, Path(accepted["workspace"]), self.contract)
+                    accepted["verify"] = accepted.get("verify_report") or {}
+                except Exception:  # noqa: BLE001
+                    accepted = None
+            feedback_doc: dict[str, Any] | None = None
+            public_feedback: list[str] = []
+            while not accepted:
+                self._check_budget(task_id, st)
+                attempt_no = int(st.get("solve_attempts", 0)) + 1
+                if attempt_no > self.cfg.max_sessions:
+                    raise ProductError("BUDGET_STOP", "SESSION_CAP")
+                ws = self.store.task_path(task_id, "work",
+                                          f"solve-{attempt_no}")
+                if attempt_no > 1:
+                    prev = self.store.task_path(task_id, "work",
+                                                f"solve-{attempt_no - 1}")
+                    self._copy_prev_workspace(prev, ws)
+                    st["repairs_used"] = int(st.get("repairs_used", 0)) + 1
+                else:
+                    ws.mkdir(parents=True, exist_ok=True, mode=0o700)
+                inputs: dict[str, str] = {
+                    "USER_GOAL.md": str(task["statement"]),
+                    "GATE1_CONTRACT.md":
+                        self._render_gate1_contract(self.contract),
+                    "PUBLIC_CONTRACT.json": json.dumps(
+                        public_contract, ensure_ascii=False, indent=2,
+                        sort_keys=True),
+                    "RESULT_SCHEMA.md": RESULT_SCHEMA_TEXT,
+                    "KB_SUMMARY.json": json.dumps(
+                        {"hits": kb["hits"], "staged": kb_staged},
+                        ensure_ascii=False, indent=2, sort_keys=True)}
+                if public_feedback:
+                    inputs["PREVIOUS_FEEDBACK.md"] = (
+                        "# 公开失败反馈（上轮验收；不含隐测）\n\n" +
+                        "\n".join(f"- {x}" for x in public_feedback[:20]))
+                # 把 KB 命中的已签收资产以只读输入文件形式投递给本轮（input/kb_assets/）
+                for asset in kb_staged:
+                    if asset.get("error"):
+                        continue
+                    src_dir = kb_stage_dir / "kb_assets" / asset["item_id"]
+                    if not src_dir.is_dir():
+                        continue
+                    for fp in sorted(src_dir.rglob("*")):
+                        if not fp.is_file() or fp.is_symlink():
+                            continue
+                        rel = str(fp.relative_to(src_dir))
+                        try:
+                            inputs[f"kb_assets/{asset['item_id']}/{rel}"] = \
+                                fp.read_text(encoding="utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                prompt = SOLVE_PROMPT + (
+                    "\n\n任务 ID：" + task_id +
+                    f"\n本轮为第 {attempt_no} 轮（公开契约见 /work/input/"
+                    "PUBLIC_CONTRACT.json）。\n")
+                sres = self._run_session(
+                    task_id, st, phase=f"solve-{attempt_no}",
+                    session_id=f"solve-{attempt_no}", workspace=ws,
+                    prompt=prompt, input_files=inputs,
+                    timeout_s=solve_timeout_s, task=task)
+                st["solve_attempts"] = attempt_no
+                self._save_state(task_id, st)
+                if not sres["ok"]:
+                    public_feedback = ["上一轮会话未正常完成（rc=%s, timeout=%s）"
+                                       % (sres.get("rc"), sres.get("timed_out"))]
+                    if int(st.get("repairs_used", 0)) >= self.cfg.max_repair_rounds:
+                        break
+                    continue
+                # 宿主独立验证（隔离容器执行冻结 verifier）
+                vrep = run_verifier_container(
+                    verifier_dir=frozen_dir / "verifier",
+                    workspace_dir=ws, hidden_inputs=None,
+                    image=str(self.contract.get("environment", {}).get(
+                        "image", DEFAULT_IMAGE)))
+                _write_json(self.store.task_path(
+                    task_id, "evidence", f"verify_solve-{attempt_no}.json"),
+                    vrep)
+                st.setdefault("verify_reports", []).append(
+                    {"attempt": attempt_no, "accepted": bool(vrep.get(
+                        "accepted")), "verdict": vrep.get("verdict"),
+                        "report_path": str(self.store.task_path(
+                            task_id, "evidence",
+                            f"verify_solve-{attempt_no}.json")),
+                        "report_sha256": sha256_file(self.store.task_path(
+                            task_id, "evidence",
+                            f"verify_solve-{attempt_no}.json"))})
+                self._save_state(task_id, st)
+                if bool(vrep.get("accepted")):
+                    try:
+                        rs = self._validate_result_summary(
+                            task_id, ws, self.contract)
+                        accepted = {"workspace": str(ws),
+                                    "verify": vrep,
+                                    "result": rs,
+                                    "attempt": attempt_no}
+                        st["accepted_result"] = {
+                            "workspace": str(ws), "attempt": attempt_no,
+                            "verify_report": vrep,
+                            "summary_path": rs["summary_path"]}
+                        self._save_state(task_id, st)
+                        break
+                    except ProductError as exc:
+                        public_feedback = [
+                            f"结果包校验失败：{exc.code}: {exc.detail}"]
+                        vrep = {"accepted": False, "verdict": "fail",
+                                "checks": [], "public_feedback":
+                                    public_feedback}
+                else:
+                    usable = _sanitize_public_report(vrep)
+                    public_feedback = [f"{c.get('id')}: {c.get('public_message')}"
+                                       for c in usable["checks"]
+                                       if not c.get("ok")][:10] or \
+                        [str(x) for x in usable["public_feedback"][:10]] or \
+                        [f"verdict={usable['verdict']}"]
+                feedback_doc = _sanitize_public_report(vrep)
+                if int(st.get("repairs_used", 0)) >= self.cfg.max_repair_rounds:
+                    break
+            # ---- If not accepted: publish honest failure + result card ----
+            if not accepted:
+                doc = {
+                    "schema": "simpraxis.product.live_result.v1",
+                    "task_id": task_id, "engine_version": self.engine_version,
+                    "status": "not_accepted",
+                    "answer": "任务未通过冻结验收方案（如实负结果/未达）",
+                    "verdict": feedback_doc or {},
+                    "checks": (feedback_doc or {}).get("checks", []),
+                    "limits": ["未达冻结验收；未进入签收入库；A2 不开"],
+                    "unknowns": [], "sessions": st["sessions"],
+                    "active_seconds": st["active_seconds"],
+                    "design_freeze_digest": st.get("design_frozen_digest"),
+                    "finalized_utc": now_iso()}
+                self._deliver_result_card(task_id, task, doc, [], None,
+                                          None, self.evidence_root)
+                out = self._publish(task_id, owner, gen, doc, "negative",
+                                    detail={"code": "L3_NOT_ACCEPTED"})
+                return {"status": "not_accepted", "task_id": task_id,
+                        **out}
+            # ---- Build accepted result doc ----
+            ws = Path(accepted["workspace"])
+            rs = accepted["result"]
+            summary = rs["summary"]
+            vrep = accepted["verify"]
+            doc = {
+                "schema": "simpraxis.product.live_result.v1",
+                "task_id": task_id, "engine_version": self.engine_version,
+                "status": "accepted", "verdict": vrep,
+                "answer": summary.get("answer", ""),
+                "headline": summary.get("headline", ""),
+                "key_values": summary.get("key_values") or {},
+                "checks": summary.get("checks") or [],
+                "limits": summary.get("limits") or [],
+                "unknowns": summary.get("unknowns") or [],
+                "rerun_entry": summary.get("rerun_entry", ""),
+                "media": rs["media"],
+                "candidates": rs["candidates"],
+                "kb_usage": summary.get("kb_usage") or [],
+                "retrieval": {"status": kb["status"],
+                              "staged": kb_staged,
+                              "log": kb["log"]},
+                "design_freeze_digest": st.get("design_frozen_digest"),
+                "sessions": st["sessions"],
+                "active_seconds": st["active_seconds"],
+                "budget": {"sessions_used": len(st["sessions"]),
+                           "max_sessions": self.cfg.max_sessions,
+                           "repairs_used": st["repairs_used"],
+                           "max_repair_rounds": self.cfg.max_repair_rounds,
+                           "active_seconds": st["active_seconds"],
+                           "max_active_seconds": self.cfg.max_active_seconds},
+                "result_workspace": str(ws),
+                "finalized_utc": now_iso()}
+            # result card first (送达与签收分离)
+            img_media = [m for m in rs["media"] if m["kind"] == "image"]
+            vid_media = [m for m in rs["media"] if m["kind"] == "video"]
+            card_res = st.get("result_card_sent")
+            if card_res is None:
+                card_res = self._deliver_result_card(
+                    task_id, task, doc,
+                    [(m.get("caption", Path(m["path"]).name), Path(m["path"]))
+                     for m in img_media],
+                    Path(vid_media[0]["path"]) if vid_media else None,
+                    None, self.evidence_root)
+                st["result_card_sent"] = card_res
+                self._save_state(task_id, st)
+            doc["result_card"] = card_res
+            signoff_required = bool(self.contract.get("signoff_required"))
+            if not signoff_required:
+                # A2/研究单：结果卡发送后即结案；无签收入库
+                doc["signoff"] = {"required": False,
+                                  "note": "本单不要求逐项签收入库"}
+                self.store.fenced_write_checkpoint(
+                    task_id, owner, gen, "result_accepted",
+                    {"freeze_digest": doc["design_freeze_digest"],
+                     "result_card_sent": True})
+                out = self._publish(task_id, owner, gen, doc, "success",
+                                    detail={"freeze_digest":
+                                            doc["design_freeze_digest"]})
+                self._save_state(task_id, st)
+                return {"status": "accepted", "task_id": task_id, **out}
+            # ---- A1 signoff (user decision point) ----
+            sg = send_signoff_cards_and_wait(
+                task=task, candidates=rs["candidates"],
+                evidence_dir=self.evidence_root,
+                timeout_s=signoff_timeout_s)
+            if sg["status"] == "waiting_signoff_callback":
+                self._save_state(task_id, st)
+                return {"status": "waiting_signoff_callback",
+                        "task_id": task_id, "signoff": sg, "result_doc": doc}
+            decisions = sg["decisions"]
+            approved = [c for c in rs["candidates"]
+                        if decisions.get(c["id"], {}).get("approved")]
+            write_res: dict[str, Any] = {"approved": [c["id"] for c in approved],
+                                         "declined": [c["id"]
+                                                      for c in rs["candidates"]
+                                                      if not decisions.get(
+                                                          c["id"], {}).get(
+                                                              "approved")]}
+            if approved:
+                try:
+                    write_res.update(self._write_candidates_to_kb(
+                        task_id, task, approved, decisions))
+                except ProductError as exc:
+                    write_res["error"] = {"code": exc.code,
+                                          "detail": exc.detail}
+            doc["signoff"] = {"required": True, "decisions": decisions,
+                              "kb_write": write_res}
+            status = "success" if not write_res.get("error") else "partial"
+            self.store.fenced_write_checkpoint(
+                task_id, owner, gen, "signoff_recorded",
+                {"decisions": {k: {kk: v[kk] for kk in
+                                   ("callback_id", "approved",
+                                    "kb_state", "operator_open_id")}
+                               for k, v in decisions.items()},
+                 "kb_write": {k: v for k, v in write_res.items()
+                              if k in ("approved", "declined", "receipts",
+                                       "error")}})
+            out = self._publish(task_id, owner, gen, doc, status,
+                                detail={"signoff": True,
+                                        "kb_written": len(
+                                            write_res.get("receipts", []))})
+            self._save_state(task_id, st)
+            return {"status": "accepted_signoff_done", "task_id": task_id,
+                    "signoff": decisions, "kb_write": write_res, **out}
+        except ProductError as exc:
+            if gen is not None and exc.code == "BUDGET_STOP":
+                doc = {"schema": "simpraxis.product.live_result.v1",
+                       "task_id": task_id, "engine_version": self.engine_version,
+                       "status": "resource_exhausted",
+                       "detail": exc.detail, "sessions": st.get("sessions", []),
+                       "active_seconds": st.get("active_seconds", 0)}
+                try:
+                    return self._publish(task_id, owner, gen, doc,
+                                         "resource_exhausted",
+                                         detail={"code": "BUDGET_STOP",
+                                                 "detail": exc.detail})
+                except ProductError:
+                    pass
+            if gen is not None:
+                return self._publish_error(task_id, owner, gen, st,
+                                           exc.code, exc.detail)
+            raise
+
+    # -- result card helper --------------------------------------------------
+    def _deliver_result_card(self, tid: str, task: Mapping[str, Any],
+                             doc: Mapping[str, Any],
+                             image_paths: list[tuple[str, Path]],
+                             video_path: Path | None,
+                             cover_path: Path | None,
+                             evidence_dir: Path) -> dict[str, Any]:
+        from orchestrator.product.feishu_live import gateway_from_product_env
+        cstore = _open_store(evidence_dir)
+        gw = gateway_from_product_env(
+            callback_store=cstore, evidence_dir=evidence_dir / "feishu_state",
+            run_dir=evidence_dir / "feishu_state",
+            version_resolver=lambda _v: int(task["version"]), start_ws=True)
+        try:
+            time.sleep(2.0)
+            return send_result_card(
+                gw=gw, cstore=cstore, task=task, result_doc=doc,
+                image_paths=image_paths, video_path=video_path,
+                cover_path=cover_path, evidence_dir=evidence_dir)
+        finally:
+            try:
+                gw.stop_ws()
+            except Exception:  # noqa: BLE001
+                pass
+            gw.close()
+            cstore.close()
+
+    # -- real KB write -------------------------------------------------------
+    def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],
+                                approved: list[dict[str, Any]],
+                                decisions: Mapping[str, Any]
+                                ) -> dict[str, Any]:
+        ev = self.store.task_path(tid, "evidence", "kb_write")
+        ev.mkdir(parents=True, exist_ok=True, mode=0o700)
+        inv_before = read_only_inventory(DATA_PRODUCT_ROOT, allow_live=True)
+        _write_json(ev / "inventory_before.json", inv_before)
+        if not inv_before.get("consistent"):
+            raise ProductError("LIVE_INVENTORY_INCONSISTENT",
+                               f"首次真写前盘点不一致，停在写入前："
+                               f"{inv_before.get('problems', [])[:5]}")
+        backup_dest = ev / "first_write_backup"
+        if backup_dest.exists():
+            raise ProductError("BACKUP_EXISTS", str(backup_dest))
+        backup = backup_before_first_write(
+            DATA_PRODUCT_ROOT, backup_dest, allow_live=True)
+        _write_json(ev / "backup_receipt.json", backup)
+        current = json.loads(Path(DATA_PRODUCT_ROOT, "current.json").read_text(
+            encoding="utf-8"))
+        adapter = ProductionWriterAdapter(
+            DATA_PRODUCT_ROOT, private_kb_root=DATA_ROOT,
+            kb_source=KB_ROOT, allow_live_private_root=True)
+        receipts = []
+        for c in approved:
+            dec = decisions[str(c["id"])]
+            approval = {
+                "schema": "simpraxis.product.kb_approval.v1",
+                "kb_state": "已签收，待入库",
+                "candidate_digest": c["candidate_version_digest"],
+                "target_scope": "private_kb",
+                "approver_id": dec["operator_open_id"],
+                "decision_id": dec["callback_id"],
+                "signoff_receipt": {
+                    "schema": "simpraxis.product.signoff_receipt.v1",
+                    "decision_id": dec["callback_id"],
+                    "approver_id": dec["operator_open_id"],
+                    "candidate_digest": c["candidate_version_digest"],
+                    "candidate_summary_digest": candidate_summary_digest(c),
+                    "purpose": "private_kb_signoff",
+                    "visibility_scope": "private",
+                    "expected_current_version":
+                        str(current.get("version_name", ""))}}
+            rec = adapter.deliver(c, approval)
+            receipts.append(rec)
+        _write_json(ev / "receipts.json", receipts)
+        inv_after = read_only_inventory(DATA_PRODUCT_ROOT, allow_live=True)
+        _write_json(ev / "inventory_after.json", inv_after)
+        try:
+            current_after = json.loads(Path(
+                DATA_PRODUCT_ROOT, "current.json").read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise ProductError("LIVE_WRITE_VERIFY_FAILED",
+                               f"current 读取失败：{exc}") from None
+        revoked: set[str] = set()
+        rp = Path(DATA_PRODUCT_ROOT, "revocations.json")
+        if rp.is_file():
+            for r in json.loads(rp.read_text(encoding="utf-8")):
+                if r.get("candidate_id"):
+                    revoked.add(str(r["candidate_id"]))
+                if r.get("candidate_digest"):
+                    revoked.add(str(r["candidate_digest"]))
+        old_items = {it["id"]: it for it in (current.get("items") or [])
+                     if str(it.get("id")) not in revoked and str(
+                         it.get("candidate_digest", "")) not in revoked}
+        new_by_id = {it["id"]: it for it in
+                     (current_after.get("items") or [])}
+        old_unchanged = all(
+            cid in new_by_id and new_by_id[cid].get("sha256") == it.get("sha256")
+            for cid, it in old_items.items())
+        prior_versions = {v["name"]: v for v in inv_before.get("versions", [])}
+        post_versions = {v["name"]: v for v in inv_after.get("versions", [])}
+        old_versions_unchanged = all(
+            name in post_versions and post_versions[name].get("complete")
+            for name in prior_versions)
+        new_receipts = [r["receipt_id"] for r in receipts]
+        if not inv_after.get("consistent") or not old_unchanged or \
+                not old_versions_unchanged:
+            raise ProductError(
+                "LIVE_WRITE_VERIFY_FAILED",
+                f"写入后盘点/旧版核验失败 old_items={old_unchanged} "
+                f"old_versions={old_versions_unchanged}")
+        return {"inventory_before_consistent": True,
+                "backup": {"dest": str(backup_dest),
+                           "files": backup.get("files"),
+                           "verified_restorable": backup.get(
+                               "verified_restorable")},
+                "receipts": receipts, "new_receipt_ids": new_receipts,
+                "current_version_before": current.get("version_name"),
+                "current_version_after":
+                    (inv_after.get("current_version")),
+                "prior_items_unchanged": old_unchanged,
+                "prior_items_count": len(old_items),
+                "prior_versions_unchanged": old_versions_unchanged,
+                "inventory_after_consistent": True}
+
+
+RESULT_SCHEMA_TEXT = """# result_summary.json 契约（宿主通用输出格式）
+schema=`simpraxis.product.b_result_summary.v1`；字段与示例见 TASK.md 或提示；
+必须真实反映本任务实际产出；媒体文件与候选文件必须是 /work 内真实常规文件；
+候选 `content` 为可检索的完整知识正文（问题、做法、适用条件、失败尝试、局限、证据）；
+若引用 KB 资产请写 kb_usage（source_id/how）如实说明实际取用或未用。
+"""
+
+
+def _load_contract(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    ap = argparse.ArgumentParser(prog="orchestrator.product.live_service")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--task-id", required=True)
+    ap.add_argument("--contract", required=True)
+    ap.add_argument("--evidence-root", required=True)
+    ap.add_argument("--feishu-dir", default=None)
+    ap.add_argument("--gate1-timeout", type=int, default=3600)
+    ap.add_argument("--signoff-timeout", type=int, default=3600)
+    ap.add_argument("--design-timeout", type=int, default=2400)
+    ap.add_argument("--solve-timeout", type=int, default=2700)
+    ns = ap.parse_args(argv)
+    cfg = ProductConfig.from_file(ns.config)
+    contract = _load_contract(Path(ns.contract))
+    svc = LiveProductionService(
+        cfg, evidence_root=Path(ns.evidence_root), contract=contract,
+        feishu_dir=Path(ns.feishu_dir) if ns.feishu_dir else None)
+    try:
+        out = svc.run(ns.task_id, gate1_timeout_s=ns.gate1_timeout,
+                      signoff_timeout_s=ns.signoff_timeout,
+                      design_timeout_s=ns.design_timeout,
+                      solve_timeout_s=ns.solve_timeout)
+    except ProductError as exc:
+        out = {"status": "error", "code": exc.code, "detail": exc.detail}
+    print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
