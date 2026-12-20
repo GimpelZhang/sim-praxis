@@ -193,7 +193,8 @@ class LiveProductionService:
         return total
 
     def _check_budget(self, tid: str, st: dict[str, Any],
-                      *, extra_active_s: float = 0.0) -> None:
+                      *, extra_active_s: float = 0.0,
+                      check_repair: bool = True) -> None:
         now_free = shutil.disk_usage(self.cfg.root).free
         if now_free < self.cfg.min_free_bytes:
             raise ProductError("BUDGET_STOP", f"DISK_LOW free={now_free}")
@@ -206,7 +207,7 @@ class LiveProductionService:
             raise ProductError("BUDGET_STOP", "ACTIVE_TIME_CAP")
         if len(st["sessions"]) >= self.cfg.max_sessions:
             raise ProductError("BUDGET_STOP", "SESSION_CAP")
-        if st["repairs_used"] >= self.cfg.max_repair_rounds:
+        if check_repair and st["repairs_used"] >= self.cfg.max_repair_rounds:
             raise ProductError("BUDGET_STOP", "REPAIR_ROUND_CAP")
 
     def _run_session(self, tid: str, st: dict[str, Any], *, phase: str,
@@ -214,7 +215,12 @@ class LiveProductionService:
                      input_files: Mapping[str, str],
                      timeout_s: int, task: Mapping[str, Any]
                      ) -> dict[str, Any]:
-        self._check_budget(tid, st)
+        self._check_budget(tid, st, check_repair=False)
+        remaining = int(self.cfg.max_active_seconds - float(
+            st["active_seconds"])) - 60
+        if remaining <= 30:
+            raise ProductError("BUDGET_STOP", "ACTIVE_TIME_CAP")
+        timeout_s = min(int(timeout_s), remaining)
         model = os.environ.get("ANTHROPIC_MODEL", "") or "UNKNOWN"
         meter = SessionMeter(self.store.task_path(tid, "state",
                                                   "sessions.jsonl"),
@@ -540,37 +546,47 @@ class LiveProductionService:
             if not re.match(r"^[A-Za-z0-9_.-]{1,48}$", cid):
                 raise ProductError("CANDIDATE_ID_INVALID", cid)
             files_out = []
+            evidence_refs: list[dict[str, Any]] = []
+            skipped_binary: set[str] = set()
             total = 0
-            for rel in raw.get("files") or []:
-                rel = str(rel)
+            declared_files = [str(x) for x in (raw.get("files") or [])]
+            for rel in declared_files:
                 if not rel or rel.startswith("/") or ".." in Path(rel).parts:
                     raise ProductError("CANDIDATE_FILE_INVALID", rel)
                 fp = ws / rel
                 if not fp.is_file() or fp.is_symlink():
                     raise ProductError("CANDIDATE_FILE_MISSING", rel)
                 raw_bytes = fp.read_bytes()
-                if len(raw_bytes) > 524288:
-                    raise ProductError("CANDIDATE_FILE_TOO_LARGE", rel)
+                sha = sha256_bytes(raw_bytes)
+                text = None
+                if len(raw_bytes) <= 524288:
+                    try:
+                        text = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError:
+                        text = None
+                if text is None or total + len(raw_bytes) > 2 * 1024 * 1024:
+                    # KB 候选 files 限文本/可执行资产；二进制/超大件作为证据引用登记
+                    skipped_binary.add(rel)
+                    evidence_refs.append({"relpath": rel,
+                                          "bytes": len(raw_bytes),
+                                          "sha256": sha,
+                                          "note": "媒体/二进制证据引用，不入文本包"})
+                    continue
                 total += len(raw_bytes)
-                if total > 2 * 1024 * 1024:
-                    raise ProductError("CANDIDATE_PACKAGE_TOO_LARGE", cid)
-                try:
-                    text = raw_bytes.decode("utf-8")
-                except UnicodeDecodeError:
-                    raise ProductError("CANDIDATE_FILE_NOT_TEXT", rel) \
-                        from None
                 files_out.append({"relpath": rel, "text": text,
                                   "sha256": _sha_text(text)})
             content = str(raw.get("content", "")).strip()
             if not content:
                 raise ProductError("CANDIDATE_CONTENT_EMPTY", cid)
             entry = str(raw.get("entry", ""))
+            if entry and entry not in declared_files:
+                raise ProductError("CANDIDATE_ENTRY_MISSING", entry)
+            if entry and entry in skipped_binary:
+                entry = files_out[0]["relpath"] if files_out else ""
             kind = "doc"
             if files_out:
                 if not entry:
                     entry = files_out[0]["relpath"]
-                if entry not in {f["relpath"] for f in files_out}:
-                    raise ProductError("CANDIDATE_ENTRY_MISSING", entry)
                 kind = "solution_package"
             cand = {
                 "id": cid, "kind": kind,
@@ -582,6 +598,7 @@ class LiveProductionService:
                 "failed_attempts": str(raw.get("failed_attempts", "")),
                 "limitations": str(raw.get("limitations", "")),
                 "content": content, "entry": entry, "files": files_out,
+                "evidence_refs": evidence_refs,
                 "candidate_version_digest": ""}
             body = {
                 "id": cand["id"], "title": cand["title"],
@@ -778,11 +795,20 @@ class LiveProductionService:
                     raise ProductError("BUDGET_STOP", "SESSION_CAP")
                 ws = self.store.task_path(task_id, "work",
                                           f"solve-{attempt_no}")
-                if attempt_no > 1:
+                fresh_revision = bool(st.get("revision_fresh_pending"))
+                if attempt_no > 1 and not fresh_revision:
+                    if int(st.get("repairs_used", 0)) >= \
+                            self.cfg.max_repair_rounds:
+                        raise ProductError("BUDGET_STOP", "REPAIR_ROUND_CAP")
                     prev = self.store.task_path(task_id, "work",
                                                 f"solve-{attempt_no - 1}")
                     self._copy_prev_workspace(prev, ws)
                     st["repairs_used"] = int(st.get("repairs_used", 0)) + 1
+                elif fresh_revision:
+                    # revision 首个求解轮：全新空工作区、全新会话，不复制 prior 轮
+                    ws.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    st["revision_fresh_pending"] = False
+                    st["revision_fresh_session"] = f"solve-{attempt_no}"
                 else:
                     ws.mkdir(parents=True, exist_ok=True, mode=0o700)
                 inputs: dict[str, str] = {
@@ -1163,6 +1189,38 @@ def _load_contract(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def open_task_revision(cfg: ProductConfig, task_id: str, *,
+                       evidence_root: Path, reason: str) -> dict[str, Any]:
+    """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。"""
+    assert_production_config(cfg)
+    store = TaskStore(cfg.root)
+    res = store.open_revision(task_id, reason=reason)
+    sp = store.task_path(task_id, "state", "live_service_state.json")
+    st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    st["revision"] = int(st.get("revision", 1)) + 1
+    st["revision_fresh_pending"] = True
+    st["revision_reason"] = reason
+    st["revision_prior_result_status"] = res["prior_result_status"]
+    st["revision_prior_result_sha256"] = res["prior_result_sha256"]
+    st["revision_engine_version"] = _git_head(Path(__file__).resolve().parents[2])
+    _write_json(sp, st)
+    _write_json(Path(evidence_root) / "revisions" / (
+        f"revision-{st['revision']}_opened.json"), {
+            "task_id": task_id, "revision": st["revision"],
+            "reason": reason,
+            "prior_result_status": res["prior_result_status"],
+            "prior_result_sha256": res["prior_result_sha256"],
+            "archived_result": res["archived_result"],
+            "engine_version": st["revision_engine_version"],
+            "budget_cumulative": {"sessions_used": len(st.get(
+                "sessions", [])), "repairs_used": st.get("repairs_used", 0),
+                "active_seconds": st.get("active_seconds", 0)},
+            "frozen_design_reused": store.task_path(
+                task_id, "state", "l3_frozen/freeze.json").is_file(),
+            "opened_utc": now_iso()})
+    return {**res, "state_update": st}
+
+
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(prog="orchestrator.product.live_service")
     ap.add_argument("--config", required=True)
@@ -1174,9 +1232,17 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("--signoff-timeout", type=int, default=3600)
     ap.add_argument("--design-timeout", type=int, default=2400)
     ap.add_argument("--solve-timeout", type=int, default=2700)
+    ap.add_argument("--open-revision", action="store_true")
+    ap.add_argument("--reason", default="")
     ns = ap.parse_args(argv)
     cfg = ProductConfig.from_file(ns.config)
     contract = _load_contract(Path(ns.contract))
+    if ns.open_revision:
+        out = open_task_revision(cfg, ns.task_id,
+                                 evidence_root=Path(ns.evidence_root),
+                                 reason=ns.reason or "revision-2")
+        print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+        return 0
     svc = LiveProductionService(
         cfg, evidence_root=Path(ns.evidence_root), contract=contract,
         feishu_dir=Path(ns.feishu_dir) if ns.feishu_dir else None)

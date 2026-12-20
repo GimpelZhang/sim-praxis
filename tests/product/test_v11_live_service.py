@@ -289,3 +289,64 @@ def test_untriggered_track1_toolchain_quote_parses_with_goal(tmp_path):
     assert d.status == "ok" and d.track == 1 and d.toolchain == "mujoco"
     d2 = parse_request("请用 mujoco", cfg)
     assert d2.status == "needs_clarification"
+
+
+def test_open_revision_preserves_byte_identical_prior_result(tmp_path):
+    svc, cfg, store, task = _service(tmp_path)
+    tid = task["task_id"]
+    store.confirm_task(tid)
+    store.queue_task(tid)
+    leased = store.acquire_execution_slot(tid, "w", 60)
+    assert leased is not None
+    old_doc = {"schema": "x", "status": "resource_exhausted"}
+    store.fenced_publish(tid, "w", int(leased["lease_generation"]),
+                         old_doc, "resource_exhausted")
+    old_sha = __import__("hashlib").sha256(
+        (store.task_dir(tid) / "result" / "result.json").read_bytes()
+    ).hexdigest()
+    out = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
+                                reason="接线缺陷 revision-2")
+    assert out["prior_result_status"] == "resource_exhausted"
+    assert out["prior_result_sha256"] == old_sha
+    arch = store.task_dir(tid) / "result" / "revisions" / "r1_result.json"
+    assert arch.is_file()
+    assert __import__("hashlib").sha256(arch.read_bytes()).hexdigest() == old_sha
+    assert store.get_task(tid)["state"] == "queued"
+    st = json.loads((tmp_path / "ev" / "revisions" /
+                     "revision-2_opened.json").read_text(encoding="utf-8"))
+    assert st["frozen_design_reused"] is False
+    assert st["budget_cumulative"]["sessions_used"] == 0
+
+
+def test_candidate_binary_files_are_evidence_refs_not_reject(tmp_path):
+    svc, cfg, store, task = _service(tmp_path)
+    ws = tmp_path / "ws_bin"
+    ws.mkdir()
+    (ws / "tool.py").write_text("print('ok')\n", encoding="utf-8")
+    (ws / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe")
+    (ws / "result_summary.json").write_text(json.dumps({
+        "schema": "simpraxis.product.b_result_summary.v1",
+        "task_id": task["task_id"], "headline": "x", "answer": "a",
+        "candidates": [{"id": "C1", "title": "t", "problem": "p",
+                        "approach": "a", "applicable_conditions": "c",
+                        "failed_attempts": "f", "limitations": "l",
+                        "content": "# c\n", "entry": "tool.py",
+                        "files": ["tool.py", "pic.png"]}],
+        "media": []}, ensure_ascii=False), encoding="utf-8")
+    rs = svc._validate_result_summary(task["task_id"], ws, svc.contract)
+    c = rs["candidates"][0]
+    assert c["kind"] == "solution_package" and c["entry"] == "tool.py"
+    assert [f["relpath"] for f in c["files"]] == ["tool.py"]
+    assert any(e["relpath"] == "pic.png" for e in c["evidence_refs"])
+    assert len(c["candidate_version_digest"]) == 64
+
+
+def test_budget_repair_cap_checked_by_caller_not_inner_session(tmp_path):
+    svc, cfg, store, task = _service(tmp_path)
+    st = {"sessions": [], "repairs_used": 2, "active_seconds": 1.0,
+          "start_task_bytes": 1}
+    with pytest.raises(ProductError) as ei:
+        svc._check_budget(task["task_id"], st)
+    assert "REPAIR_ROUND_CAP" in ei.value.detail
+    # 第 2 修复轮已经调用方授权：内层会话检查不得再以 repairs_used>=max 拒绝
+    svc._check_budget(task["task_id"], st, check_repair=False)
