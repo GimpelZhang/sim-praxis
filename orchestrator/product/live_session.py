@@ -286,7 +286,7 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
                 watchdog_root=wd_root, ledger_path=ledger,
                 pause_state_path=pause, cwd=str(REPO_ROOT),
                 silence_s=int(spec.silence_s), poll_s=15.0,
-                max_ticks=max_ticks, timeout_s=float(spec.timeout_s) + 60.0)
+                max_ticks=max_ticks, timeout_s=float(spec.timeout_s))
         except ProductError as exc:
             if exc.code == "WATCHDOG_TIMEOUT":
                 timed_out = True

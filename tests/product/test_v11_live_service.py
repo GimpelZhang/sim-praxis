@@ -458,3 +458,73 @@ def test_kb_summary_doc_for_design_is_metadata_only():
     assert "internal_content" not in doc["staged_assets"][0]
     assert "KB_SUMMARY.json" in LS.DESIGN_PROMPT or "KB 资产摘要" in \
         LS.DESIGN_PROMPT
+
+
+def test_budget_closeout_bypasses_expired_lease_and_is_recoverable(tmp_path):
+    svc, cfg, store, task = _service(tmp_path)
+    tid = task["task_id"]
+    store.confirm_task(tid)
+    store.queue_task(tid)
+    leased = store.acquire_execution_slot(tid, "w", 1, now_ms=1)
+    assert leased is not None
+    # 租约早已过期/槽已失效，仍走宿主确定性结案（不经 fenced publish）
+    doc = {"schema": "simpraxis.product.live_result.v1",
+           "task_id": tid, "status": "resource_exhausted",
+           "detail": "budget exhausted"}
+    st = {"sessions": [], "active_seconds": 7200.0, "repairs_used": 2}
+    out = svc._deterministic_closeout(
+        tid, st, doc, "resource_exhausted",
+        detail={"code": "BUDGET_STOP", "detail": "ACTIVE_TIME_CAP"})
+    assert out["published"] is True and out["deterministic"] is True
+    assert out["state"] == "blocked" and out["result_status"] == "resource_exhausted"
+    t = store.get_task(tid)
+    assert t["state"] == "blocked" and t["result_status"] == "resource_exhausted"
+    assert store.read_result(tid)["status"] == "resource_exhausted"
+    slot = store.global_slot()
+    assert slot["task_id"] is None and slot["owner"] is None
+    ev = store.events(tid)[-1]
+    assert ev["kind"] == "task_closeout_blocked"
+    assert ev["detail"]["deterministic"] is True and ev["detail"]["fenced"] is False
+    # 不覆盖已有 result；写第二遍拒绝
+    with pytest.raises(ProductError) as ei:
+        svc._deterministic_closeout(tid, st, doc)
+    assert ei.value.code == "ALREADY_BLOCKED"
+    # blocked 终态可经显式 revision 恢复（原 result 逐字节归档）
+    old_sha = __import__("hashlib").sha256(
+        (store.task_dir(tid) / "result" / "result.json").read_bytes()).hexdigest()
+    rev = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
+                                reason="test recovery")
+    assert rev["prior_result_status"] == "resource_exhausted"
+    assert rev["prior_result_sha256"] == old_sha
+    assert store.get_task(tid)["state"] == "queued"
+
+
+def test_session_timeout_single_margin_and_active_cap(tmp_path, monkeypatch):
+    svc, cfg, store, task = _service(tmp_path)
+    tid = task["task_id"]
+    svc.cfg.max_active_seconds = 200
+    assert svc._lease_ttl_s() == 3600  # max(3600, 200+1800)
+    assert svc._session_timeout_s(20.0, 2700) == 120
+    with pytest.raises(ProductError) as ei:
+        svc._session_timeout_s(150.0, 2700)
+    assert "ACTIVE_TIME_CAP" in ei.value.detail
+    st = {"sessions": [], "active_seconds": 20.0, "repairs_used": 0,
+          "start_task_bytes": 1}
+    ws = tmp_path / "ws_sess"
+    ws.mkdir()
+    seen = {}
+
+    def fake_live(spec):
+        seen["timeout_s"] = spec.timeout_s
+        return LX.LiveSessionResult(
+            session_id=spec.session_id, task_id=spec.task_id,
+            phase=spec.phase, ok=True, rc=0, timed_out=False,
+            elapsed_s=float(spec.timeout_s) + 5.0,
+            stdout_path="", stderr_path="", transcript="")
+    monkeypatch.setattr(LS, "run_live_session", fake_live)
+    res = svc._run_session(
+        tid, st, phase="solve-x", session_id="solve-x", workspace=ws,
+        prompt="p", input_files={}, timeout_s=2700, task=task)
+    assert seen["timeout_s"] == 120
+    assert res["ok"] is True
+    assert st["active_seconds"] <= 200.0

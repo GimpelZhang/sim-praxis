@@ -135,8 +135,11 @@ def test_run_live_session_passes_platform_volumes_and_env(
                         lambda **kw: {"proxy_url": "http://127.0.0.1:1",
                                       "name": kw.get("sidecar_name")})
     monkeypatch.setattr(SL, "stop_auth_sidecar_proxy", lambda h: None)
-    monkeypatch.setattr(LX, "run_watched_command",
-                        lambda **kw: {"exit_code": 0})
+    wd_calls = []
+    def fake_watched(**kw):
+        wd_calls.append(kw)
+        return {"exit_code": 0}
+    monkeypatch.setattr(LX, "run_watched_command", fake_watched)
     captured = []
 
     def fake_up(self):
@@ -159,6 +162,7 @@ def test_run_live_session_passes_platform_volumes_and_env(
         image="fixture/image:1", platform_profile=str(pp))
     res = LX.run_live_session(spec)
     assert len(captured) == 1
+    assert wd_calls and wd_calls[0]["timeout_s"] == 10.0
     argv = captured[0]
     s = "\n".join(argv)
     home = tmp_path / "ev" / "platform_homes" / "s1" / "home"

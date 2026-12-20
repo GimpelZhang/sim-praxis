@@ -24,7 +24,7 @@ from typing import Any, Mapping
 from orchestrator.product.errors import ProductError
 
 STATES = ("awaiting_confirmation", "awaiting_authorization", "queued",
-          "running", "verifying", "delivered", "cancelled")
+          "running", "verifying", "delivered", "cancelled", "blocked")
 RESULT_STATUSES = ("success", "partial", "negative", "external_blocked",
                    "resource_exhausted", "user_cancelled")
 STATE_LABELS = {
@@ -35,15 +35,17 @@ STATE_LABELS = {
     "verifying": "独立验证",
     "delivered": "已交付",
     "cancelled": "已取消",
+    "blocked": "阻塞",
 }
 _ALLOWED = {
     "awaiting_confirmation": {"awaiting_authorization", "cancelled"},
     "awaiting_authorization": {"queued", "cancelled"},
-    "queued": {"running", "cancelled"},
-    "running": {"verifying", "delivered", "queued", "cancelled"},
-    "verifying": {"delivered", "queued", "cancelled"},
+    "queued": {"running", "cancelled", "blocked"},
+    "running": {"verifying", "delivered", "queued", "cancelled", "blocked"},
+    "verifying": {"delivered", "queued", "cancelled", "blocked"},
     "delivered": set(),
     "cancelled": set(),
+    "blocked": set(),
 }
 _TASK_ID_RE = re.compile(r"^pt-[0-9a-f]{12}$")
 _AREAS = ("work", "state", "evidence", "result", "review")
@@ -733,9 +735,9 @@ class TaskStore:
                                (task_id,)).fetchone()
             if row is None:
                 raise ProductError("TASK_NOT_FOUND", task_id)
-            if row["state"] != "delivered":
+            if row["state"] not in ("delivered", "blocked"):
                 raise ProductError("BAD_STATE",
-                                   f"仅 delivered 可重开修订，当前 {row['state']}")
+                                   f"仅 delivered/blocked 可重开修订，当前 {row['state']}")
             rp = self.task_path(task_id, "result", "result.json")
             if not rp.is_file():
                 raise ProductError("RESULT_MISSING", task_id)
@@ -755,12 +757,13 @@ class TaskStore:
             if hashlib.sha256(arch.read_bytes()).hexdigest() != sha:
                 raise ProductError("ARCHIVE_VERIFY_FAILED", task_id)
             prior_status = row["result_status"]
+            prior_state = row["state"]
             conn.execute(
                 "UPDATE tasks SET state='queued', result_status=NULL,"
                 " paused=0, lease_owner=NULL, lease_expires_ms=NULL,"
                 " updated_at_ms=? WHERE task_id=?", (now, task_id))
             self._event(conn, task_id, "task_revision_opened",
-                        {"from": "delivered", "to": "queued",
+                        {"from": prior_state, "to": "queued",
                          "reason": str(reason),
                          "prior_result_status": prior_status,
                          "prior_result_sha256": sha,
@@ -1044,6 +1047,59 @@ class TaskStore:
                                       doc: str) -> None:
         self.write_task_file(task_id, "state", f"checkpoints/{step}.json",
                              doc + "\n")
+
+    def deterministic_closeout(self, task_id: str,
+                               result_doc: Mapping[str, Any], *,
+                               result_status: str = "resource_exhausted",
+                               detail: Mapping[str, Any] | None = None,
+                               allowed_from: "tuple[str, ...]" = (
+                                   "queued", "running", "verifying"),
+                               now_ms: int | None = None) -> dict[str, Any]:
+        """宿主侧确定性结案（不依赖租约/不经 fenced publish）。
+
+        仅用于预算耗尽等已达帽任务的本地结案：状态落 ``blocked`` 终态、
+        ``result_status`` 记如实结果（如 resource_exhausted），释放本任务槽位，
+        保留全部既有证据/事件；已有 result.json 一律拒绝覆盖。
+        """
+        if result_status not in RESULT_STATUSES:
+            raise ProductError("BAD_RESULT_STATUS",
+                               f"结果状态非法：{result_status!r}")
+        now = now_ms if now_ms is not None else _now_ms()
+        doc_text = json.dumps(dict(result_doc), ensure_ascii=False,
+                              indent=2, sort_keys=True) + "\n"
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            if row is None:
+                raise ProductError("TASK_NOT_FOUND", task_id)
+            if row["state"] == "delivered":
+                raise ProductError("ALREADY_DELIVERED", task_id)
+            if row["state"] == "blocked":
+                raise ProductError("ALREADY_BLOCKED", task_id)
+            if row["state"] not in allowed_from:
+                raise ProductError("BAD_TRANSITION",
+                                   f"{task_id}: {row['state']} -> blocked 不允许")
+            rp = self.task_dir(task_id) / "result" / "result.json"
+            if rp.exists():
+                raise ProductError("RESULT_EXISTS",
+                                   f"{task_id}: 已有 result.json，禁止覆盖")
+            self.write_task_file(task_id, "result", "result.json", doc_text)
+            conn.execute(
+                "UPDATE tasks SET state='blocked', result_status=?,"
+                " lease_owner=NULL, lease_expires_ms=NULL, updated_at_ms=?"
+                " WHERE task_id=?", (result_status, now, task_id))
+            conn.execute(
+                "UPDATE global_slot SET task_id=NULL, owner=NULL,"
+                " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
+                " WHERE slot_id=1 AND task_id=?", (task_id,))
+            self._event(conn, task_id, "task_closeout_blocked",
+                        {"from": row["state"], "to": "blocked",
+                         "result_status": result_status,
+                         "deterministic": True, "fenced": False,
+                         **(dict(detail or {}))}, now)
+            out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+        return self._row_to_dict(out)
 
     def fenced_publish(self, task_id: str, owner: str, generation: int,
                        result_doc: Mapping[str, Any], result_status: str, *,

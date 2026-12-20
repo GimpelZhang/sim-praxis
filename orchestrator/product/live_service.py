@@ -218,17 +218,32 @@ class LiveProductionService:
         p = env.get("platform_profile")
         return str(p) if p else None
 
+    def _lease_ttl_s(self) -> int:
+        """执行租约 TTL 与 active 预算解耦：预算帽 + 1800s 收尾余量。"""
+        return max(3600, int(self.cfg.max_active_seconds) + 1800)
+
+    def _budget_exhausted(self, st: Mapping[str, Any]) -> bool:
+        return (float(st.get("active_seconds", 0)) >= float(
+                    self.cfg.max_active_seconds) or
+                len(st.get("sessions") or []) >= int(self.cfg.max_sessions))
+
+    def _session_timeout_s(self, active_seconds: float,
+                           requested_timeout_s: int) -> int:
+        """在 active 帽内给出本轮会话墙钟上限（含启动/清理余量，单一 +60 只在服务层）。"""
+        remaining = int(self.cfg.max_active_seconds - float(active_seconds))
+        usable = min(int(requested_timeout_s), max(0, remaining - 60))
+        if usable <= 30:
+            raise ProductError("BUDGET_STOP", "ACTIVE_TIME_CAP")
+        return usable
+
     def _run_session(self, tid: str, st: dict[str, Any], *, phase: str,
                      session_id: str, workspace: Path, prompt: str,
                      input_files: Mapping[str, str],
                      timeout_s: int, task: Mapping[str, Any]
                      ) -> dict[str, Any]:
         self._check_budget(tid, st, check_repair=False)
-        remaining = int(self.cfg.max_active_seconds - float(
-            st["active_seconds"])) - 60
-        if remaining <= 30:
-            raise ProductError("BUDGET_STOP", "ACTIVE_TIME_CAP")
-        timeout_s = min(int(timeout_s), remaining)
+        timeout_s = self._session_timeout_s(
+            float(st.get("active_seconds", 0)), int(timeout_s))
         model = os.environ.get("ANTHROPIC_MODEL", "") or "UNKNOWN"
         meter = SessionMeter(self.store.task_path(tid, "state",
                                                   "sessions.jsonl"),
@@ -667,6 +682,18 @@ class LiveProductionService:
                 "\n\n## 补充约束（设计会话必须遵守；不得先看求解结果）\n\n" +
                 str(contract.get("design_constraints", "")) + "\n")
 
+    def _deterministic_closeout(self, tid: str, st: dict[str, Any],
+                                doc: Mapping[str, Any],
+                                status: str = "resource_exhausted",
+                                detail: Mapping[str, Any] | None = None
+                                ) -> dict[str, Any]:
+        """达帽任务本地确定性结案：不经 fenced publish/不依赖租约。"""
+        out = self.store.deterministic_closeout(
+            tid, dict(doc), result_status=status, detail=detail)
+        self._save_state(tid, st)
+        return {"published": True, "deterministic": True,
+                "state": out["state"], "result_status": status}
+
     def _publish(self, tid: str, owner: str, gen: int,
                  doc: Mapping[str, Any], status: str,
                  detail: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -734,13 +761,15 @@ class LiveProductionService:
         st = self._load_state(task_id)
         gen = None
         try:
-            leased = self.store.acquire_execution_slot(task_id, owner, 7200)
+            lease_ttl_s = self._lease_ttl_s()
+            leased = self.store.acquire_execution_slot(
+                task_id, owner, lease_ttl_s)
             if leased is None:
                 cur = self.store.get_task(task_id)
                 if cur.get("lease_owner") == owner and cur["state"] in (
                         "running", "verifying"):
                     leased = self.store.acquire_execution_slot(
-                        task_id, owner, 7200, takeover=True)
+                        task_id, owner, lease_ttl_s, takeover=True)
                 else:
                     raise ProductError("SLOT_BUSY", "全局活动槽被占或任务不可启动")
             gen = int(leased["lease_generation"])
@@ -958,20 +987,34 @@ class LiveProductionService:
                     break
             # ---- If not accepted: publish honest failure + result card ----
             if not accepted:
+                exhausted = self._budget_exhausted(st)
                 doc = {
                     "schema": "simpraxis.product.live_result.v1",
                     "task_id": task_id, "engine_version": self.engine_version,
-                    "status": "not_accepted",
-                    "answer": "任务未通过冻结验收方案（如实负结果/未达）",
+                    "status": ("resource_exhausted" if exhausted
+                               else "not_accepted"),
+                    "answer": ("预算耗尽未通过冻结验收（如实结果/未达）"
+                               if exhausted else
+                               "任务未通过冻结验收方案（如实负结果/未达）"),
                     "verdict": feedback_doc or {},
                     "checks": (feedback_doc or {}).get("checks", []),
                     "limits": ["未达冻结验收；未进入签收入库；A2 不开"],
                     "unknowns": [], "sessions": st["sessions"],
                     "active_seconds": st["active_seconds"],
+                    "repairs_used": st.get("repairs_used", 0),
+                    "solve_attempts": st.get("solve_attempts", 0),
                     "design_freeze_digest": st.get("design_frozen_digest"),
                     "finalized_utc": now_iso()}
                 self._deliver_result_card(task_id, task, doc, [], None,
                                           None, self.evidence_root)
+                if exhausted:
+                    return self._deterministic_closeout(
+                        task_id, st, doc, "resource_exhausted",
+                        detail={"code": "BUDGET_STOP",
+                                "detail": "budget exhausted at solve closeout"})
+                if gen is not None:
+                    self.store.renew_execution(
+                        task_id, owner, gen, self._lease_ttl_s())
                 out = self._publish(task_id, owner, gen, doc, "negative",
                                     detail={"code": "L3_NOT_ACCEPTED"})
                 return {"status": "not_accepted", "task_id": task_id,
@@ -1082,19 +1125,25 @@ class LiveProductionService:
             return {"status": "accepted_signoff_done", "task_id": task_id,
                     "signoff": decisions, "kb_write": write_res, **out}
         except ProductError as exc:
-            if gen is not None and exc.code == "BUDGET_STOP":
+            if exc.code == "BUDGET_STOP" or (
+                    exc.code == "FENCED_OUT" and self._budget_exhausted(st)):
                 doc = {"schema": "simpraxis.product.live_result.v1",
                        "task_id": task_id, "engine_version": self.engine_version,
                        "status": "resource_exhausted",
                        "detail": exc.detail, "sessions": st.get("sessions", []),
-                       "active_seconds": st.get("active_seconds", 0)}
+                       "active_seconds": st.get("active_seconds", 0),
+                       "repairs_used": st.get("repairs_used", 0),
+                       "solve_attempts": st.get("solve_attempts", 0),
+                       "finalized_utc": now_iso()}
                 try:
-                    return self._publish(task_id, owner, gen, doc,
-                                         "resource_exhausted",
-                                         detail={"code": "BUDGET_STOP",
-                                                 "detail": exc.detail})
-                except ProductError:
-                    pass
+                    return self._deterministic_closeout(
+                        task_id, st, doc, "resource_exhausted",
+                        detail={"code": exc.code, "detail": exc.detail})
+                except ProductError as close_exc:
+                    if close_exc.code in ("ALREADY_BLOCKED", "RESULT_EXISTS"):
+                        pass
+                    else:
+                        raise
             if gen is not None:
                 return self._publish_error(task_id, owner, gen, st,
                                            exc.code, exc.detail)
