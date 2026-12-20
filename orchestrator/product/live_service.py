@@ -211,6 +211,13 @@ class LiveProductionService:
         if check_repair and st["repairs_used"] >= self.cfg.max_repair_rounds:
             raise ProductError("BUDGET_STOP", "REPAIR_ROUND_CAP")
 
+    def _platform_profile_path(self) -> str | None:
+        env = self.contract.get("environment") or {}
+        if not isinstance(env, Mapping):
+            return None
+        p = env.get("platform_profile")
+        return str(p) if p else None
+
     def _run_session(self, tid: str, st: dict[str, Any], *, phase: str,
                      session_id: str, workspace: Path, prompt: str,
                      input_files: Mapping[str, str],
@@ -238,7 +245,8 @@ class LiveProductionService:
             evidence_root=self.store.task_path(tid, "evidence",
                                                "live_sessions"),
             timeout_s=timeout_s, image=str(
-                self.contract.get("environment", {}).get("image", DEFAULT_IMAGE))))
+                self.contract.get("environment", {}).get("image", DEFAULT_IMAGE)),
+            platform_profile=self._platform_profile_path()))
         meter.finish_session(session_id=session_id, usage=None,
                              exit_status="OK" if res.ok else "ERROR")
         st["sessions"].append({
@@ -320,7 +328,8 @@ class LiveProductionService:
             rep = run_verifier_container(
                 verifier_dir=vdir, workspace_dir=ws, hidden_inputs=None,
                 image=str(self.contract.get("environment", {}).get(
-                    "image", DEFAULT_IMAGE)))
+                    "image", DEFAULT_IMAGE)),
+                platform_profile=self._platform_profile_path())
             accepted = bool(rep.get("accepted"))
             exp = bool(c.get("expected_accepted"))
             good = accepted == exp and "verifier_error" not in rep
@@ -346,7 +355,8 @@ class LiveProductionService:
             rep = run_verifier_container(
                 verifier_dir=vdir, workspace_dir=w, hidden_inputs=None,
                 image=str(self.contract.get("environment", {}).get(
-                    "image", DEFAULT_IMAGE)))
+                    "image", DEFAULT_IMAGE)),
+                platform_profile=self._platform_profile_path())
             accepted = bool(rep.get("accepted"))
             extras.append({"name": name, "accepted": accepted,
                            "verifier_error": rep.get("verifier_error"),
@@ -901,7 +911,8 @@ class LiveProductionService:
                     verifier_dir=frozen_dir / "verifier",
                     workspace_dir=ws, hidden_inputs=None,
                     image=str(self.contract.get("environment", {}).get(
-                        "image", DEFAULT_IMAGE)))
+                        "image", DEFAULT_IMAGE)),
+                    platform_profile=self._platform_profile_path())
                 _write_json(self.store.task_path(
                     task_id, "evidence", f"verify_solve-{attempt_no}.json"),
                     vrep)

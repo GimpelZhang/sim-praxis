@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 
 from orchestrator.product import session_launch as SL
 from orchestrator.product.errors import ProductError
+from orchestrator.product.platform_profile import prepare_platform_runtime
 from orchestrator.product.watchdog_adapter import run_watched_command
 
 DEFAULT_IMAGE = "simpraxis/track-base:t12-mujoco315"
@@ -134,6 +135,7 @@ class LiveSessionSpec:
     max_turns: int = 80
     allowed_tools: str = "Bash,Read,Write,Edit"
     image: str = DEFAULT_IMAGE
+    platform_profile: "str | None" = None
     model: str | None = None
     gpus: bool = True
     silence_s: int = 600
@@ -185,6 +187,18 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
         if not p.exists():
             p.write_text("", encoding="utf-8")
             p.chmod(0o600)
+    # 平台配置驱动的只读资产/缓存挂载 + 每会话独立可写 HOME/XDG；
+    # 缺缓存/校验失败在启动任何容器前 fail-closed 阻塞。
+    platform = prepare_platform_runtime(
+        spec.platform_profile,
+        writable_root=ev / "platform_homes" / spec.session_id,
+        expected_image=spec.image)
+    if spec.platform_profile:
+        pr_p = sess_ev / f"{spec.session_id}_platform_runtime.json"
+        pr_p.write_text(json.dumps(platform.to_dict(), ensure_ascii=False,
+                                   indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+        pr_p.chmod(0o600)
     _write_inputs(Path(spec.workspace),
                   {**dict(spec.input_files), "TASK.md": spec.prompt})
     (session_view := Path(spec.workspace).parent / "input_view_placeholder")
@@ -216,7 +230,7 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
             proxy_script=Path(SL.__file__).resolve(),
             sidecar_name=sidecar_name, sidecar_image=SIDECAR_IMAGE)
         proxy_url = proxy_handle["proxy_url"]
-        extra_env = {
+        extra_env = {**platform.env,
             "MUJOCO_GL": "egl", "PYOPENGL_PLATFORM": "egl",
             "NVIDIA_DRIVER_CAPABILITIES": "graphics,utility,compute,display",
             "PYTHONUNBUFFERED": "1",
@@ -230,7 +244,8 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
         create_argv = SL.container_create_argv(
             name=container_name, image=spec.image, workspace=spec.workspace,
             network=net, gpus=spec.gpus,
-            claude_bin=SL.default_claude_bin(), extra_env=extra_env)
+            claude_bin=SL.default_claude_bin(), extra_env=extra_env,
+            volumes=platform.volumes)
         exec_argv = SL.claude_exec_argv(
             container=container_name, claude_argv=claude_cmd,
             proxy_url=proxy_url, model=model, workdir="/work")
@@ -251,7 +266,8 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
         container = SL.ProductContainer(
             name=container_name, image=spec.image, workspace=spec.workspace,
             network=net, gpus=spec.gpus,
-            claude_bin=SL.default_claude_bin(), extra_env=extra_env)
+            claude_bin=SL.default_claude_bin(), extra_env=extra_env,
+            volumes=platform.volumes)
         container.up()
         r_env = subprocess.run(
             ["docker", "exec", container_name, "sh", "-lc", "env"],
@@ -420,6 +436,7 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                            workspace_dir: "str | Path",
                            hidden_inputs: Mapping[str, Any] | None = None,
                            image: str = DEFAULT_IMAGE,
+                           platform_profile: "str | Path | None" = None,
                            timeout_s: int = 900, gpus: bool = True
                            ) -> dict[str, Any]:
     """在一次性只读无网络容器中执行设计会话产出的 verifier。"""
@@ -443,6 +460,10 @@ def run_verifier_container(*, verifier_dir: "str | Path",
             return {"accepted": False, "verifier_error": exc.code,
                     "detail": exc.detail, "rc": None, "stdout": "",
                     "stderr": ""}
+        platform = prepare_platform_runtime(
+            platform_profile,
+            writable_root=cleaned / "platform_runtime",
+            expected_image=image)
         argv = ["docker", "run", "--rm", "--network", "none",
                 "--user", "1000:1000", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--read-only",
@@ -454,6 +475,10 @@ def run_verifier_container(*, verifier_dir: "str | Path",
             if gpus:
                 argv += ["-e",
                          f"{k}=graphics,utility,compute,display"]
+        for k, v in platform.env.items():
+            argv += ["-e", f"{k}={v}"]
+        for vol in platform.volumes:
+            argv += ["--volume", vol]
         argv += ["--volume", f"{vd.resolve()}:/verify:ro",
                  "--volume", f"{(cleaned / 'ws').resolve()}:/workspace:ro",
                  "--entrypoint", "python", image,
