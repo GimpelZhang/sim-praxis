@@ -427,27 +427,27 @@ class LiveProductionService:
             revoked = self._revoked_keys(rootp)
             idx2 = RetrievalIndex(KB_ROOT, signed_root=vdir,
                                   semantic_index_dir=False)
-            res = idx2.search(query, top_k=8, phase="startup")
+            # signed 索引同时含公开源；取足量候选再按 signed: 过滤，避免
+            # 公开条目挤占 top3 导致已签收资产（跨单复用）不可见
+            res = idx2.search(query, top_k=100, phase="startup")
+            signed_raw = [h for h in res["hits"]
+                          if str(h.get("source_id", "")).startswith("signed:")]
             kept = []
-            for h in res["hits"]:
-                sid = str(h.get("source_id", ""))
-                if sid.startswith("signed:"):
-                    cid = sid[len("signed:"):]
-                    item = next((it for it in cur.get("items") or []
-                                 if str(it.get("id")) == cid), None)
-                    if item is None or cid in revoked or str(
-                            item.get("candidate_digest", "")) in revoked:
-                        continue
+            for h in signed_raw:
+                cid = str(h["source_id"])[len("signed:"):]
+                item = next((it for it in cur.get("items") or []
+                             if str(it.get("id")) == cid), None)
+                if item is None or cid in revoked or str(
+                        item.get("candidate_digest", "")) in revoked:
+                    continue
                 kept.append(h)
             status["signed"] = {"status": "ok" if kept else "zero_hits",
                                 "mode": res["mode"],
                                 "hits": len(kept),
-                                "revoked_filtered": len(res["hits"]) - len(kept),
+                                "revoked_filtered": len(signed_raw) - len(kept),
                                 "fallback_reason": res.get("fallback_reason")}
             for h in kept[:3]:
                 sid = str(h["source_id"])
-                if not sid.startswith("signed:"):
-                    continue
                 hits.append({"source": "signed",
                              "source_id": sid,
                              "item_id": sid[len("signed:"):],

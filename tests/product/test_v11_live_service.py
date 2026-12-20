@@ -620,3 +620,47 @@ def test_result_schema_text_v2_states_schema_id_and_path_bases():
     assert "media_manifest.json" in t
     assert "media/<case_id>/" in t
     assert "对称接受" in t and "越界" in t
+
+
+def test_retrieve_kb_keeps_signed_hits_after_public_ranking(tmp_path,
+                                                           monkeypatch):
+    cur = tmp_path / "live" / "product"
+    (cur / "versions" / "v0001").mkdir(parents=True)
+    (cur / "current.json").write_text(json.dumps({
+        "version_dir": "versions/v0001", "version_name": "v0001",
+        "items": [{"id": "s1", "candidate_digest": "d" * 64,
+                   "version": "v0001"}]}), encoding="utf-8")
+    monkeypatch.setattr(LS, "DATA_PRODUCT_ROOT", str(cur))
+    monkeypatch.setattr(LS, "DATA_ROOT", str(tmp_path / "live"))
+    svc, cfg, store, task = _service(tmp_path)
+    calls = {"signed_top_k": None}
+
+    class FakeIdx:
+        def __init__(self, kb_root, *, signed_root=None,
+                     semantic_index_dir=False):
+            self.signed = signed_root is not None
+        def search(self, query, *, top_k=10, phase="startup", log_path=None):
+            if not self.signed:
+                return {"status": "ok", "mode": "lexical_fallback",
+                        "hits": [{"source_id": "knowledge:x.md",
+                                  "kind": "knowledge", "relpath": "k.md",
+                                  "title": "k", "version": "v",
+                                  "sha256": "0" * 64, "locator": "k:1",
+                                  "snippet": "s"}]}
+            calls["signed_top_k"] = top_k
+            pub = [{"source_id": f"knowledge:k{i}.md", "kind": "knowledge",
+                    "relpath": f"k{i}.md", "title": f"k{i}", "version": "v",
+                    "sha256": "0" * 64, "locator": f"k{i}:1",
+                    "snippet": "s"} for i in range(30)]
+            sig = [{"source_id": "signed:s1", "kind": "signed_asset",
+                    "relpath": "signed/s1.md", "title": "B1 asset",
+                    "version": "v0001", "sha256": "1" * 64,
+                    "locator": "signed/s1.md:1", "snippet": "s",
+                    "score": 1.0}]
+            return {"status": "ok", "mode": "lexical_fallback",
+                    "hits": (pub + sig)[:top_k]}
+    from orchestrator.product import retrieval as RT
+    monkeypatch.setattr(RT, "RetrievalIndex", FakeIdx)
+    kb = svc._retrieve_kb(task["task_id"], task)
+    assert calls["signed_top_k"] >= 31
+    assert any(h.get("source_id") == "signed:s1" for h in kb["hits"])
