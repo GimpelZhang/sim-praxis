@@ -863,3 +863,149 @@ def test_host_run_expected_dir_fallback_to_hidden_case(tmp_path, monkeypatch):
                                     image="fixture/image:1")
     assert rep["accepted"] is True
     assert rep["host_run"]["expected_rel"] == "runs/hidden_fb_01"
+
+
+class _HostFakeRun:
+    """多例 host-run/verify 假子进程：按 /host_run 挂载读取当前例状态并按命令写 expected 目录。"""
+
+    def __init__(self, created_cases, *, record_states=False):
+        self.created = set(created_cases)
+        self.mounted = {}
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append(argv)
+
+        class R:
+            def __init__(self, out):
+                self.returncode = 0
+                self.stdout = out
+                self.stderr = ""
+        if "--entrypoint" in argv and "/bin/sh" in argv:
+            hs = None
+            ws = None
+            for i, a in enumerate(argv):
+                if a == "--volume" and i + 1 < len(argv):
+                    spec = argv[i + 1]
+                    if spec.endswith(":/host_run:ro"):
+                        hs = Path(spec.split(":")[0])
+                    elif spec.endswith(":/workspace:rw"):
+                        ws = Path(spec.split(":")[0])
+            assert hs is not None and ws is not None
+            st = json.loads((hs / "hidden_state.json").read_text())
+            cid = st["case_id"]
+            self.mounted[cid] = st
+            if cid in self.created:
+                out = ws / "runs" / cid
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "traj.jsonl").write_text("{}\n", encoding="utf-8")
+            return R("host ok\n")
+        return R('{"accepted": true, "verdict": "success", "checks": []}\n')
+
+
+def _multi_doc(tmp_path, meta_format):
+    vd = tmp_path / "verifier"
+    vd.mkdir(parents=True, exist_ok=True)
+    (vd / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    cases = {"h_a": {"case_id": "h_a", "seed": 11},
+             "h_b": {"case_id": "h_b", "seed": 22}}
+    proto = {"command": "python /workspace/t.py --state /host_run/hidden_state.json "
+                         "--case <hidden_case.case_id> --out /workspace/runs/<hidden_case.case_id>",
+             "expected_hidden_run_dir_rel": "runs/<hidden_case.case_id>"}
+    hidden = {"hidden_initial_state": {"cases": cases, "state": cases["h_a"]},
+              "hidden_case": {"case_id": "h_a", "run_dir_rel": "runs/h_a"}}
+    if meta_format in ("runs", "hidden_cases"):
+        meta = [{"case_id": "h_a", "run_dir_rel": "runs/h_a"},
+                {"case_id": "h_b", "run_dir_rel": "runs/h_b"}]
+        if meta_format == "runs":
+            proto["runs"] = meta
+        else:
+            hidden["hidden_cases"] = meta
+    hidden["host_run_protocol"] = proto
+    (vd / "hidden_inputs.json").write_text(json.dumps(hidden), encoding="utf-8")
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    return vd, ws
+
+
+@pytest.mark.parametrize("meta_format", ["runs", "hidden_cases", "cases_only"])
+def test_host_run_multi_case_matrix_and_templates(tmp_path, monkeypatch,
+                                                  meta_format):
+    vd, ws = _multi_doc(tmp_path, meta_format)
+    fake = _HostFakeRun(["h_a", "h_b"])
+    monkeypatch.setattr(LX.subprocess, "run", fake)
+    hdir = tmp_path / "hidden_ev"
+    rep = LX.run_verifier_container(verifier_dir=vd, workspace_dir=ws,
+                                    image="fixture/image:1",
+                                    host_run_evidence_dir=hdir)
+    assert rep["accepted"] is True, rep
+    assert len(fake.calls) == 3
+    hr = rep["host_run"]
+    assert len(hr["runs"]) == 2 and hr["rc"] == 0
+    assert hr["expected_rels"] == ["runs/h_a", "runs/h_b"]
+    assert [r["case_id"] for r in hr["runs"]] == ["h_a", "h_b"]
+    assert fake.mounted["h_a"]["seed"] == 11 and fake.mounted["h_b"]["seed"] == 22
+    for cid in ("h_a", "h_b"):
+        assert (hdir / cid / "traj.jsonl").is_file()
+    joined = " ".join(" ".join(c) for c in fake.calls[:2])
+    assert "--case h_a" in joined and "--case h_b" in joined
+
+
+def test_host_run_multi_case_second_output_missing_rejected(tmp_path,
+                                                             monkeypatch):
+    vd, ws = _multi_doc(tmp_path, "runs")
+    fake = _HostFakeRun(["h_a"])
+    monkeypatch.setattr(LX.subprocess, "run", fake)
+    rep = LX.run_verifier_container(verifier_dir=vd, workspace_dir=ws,
+                                    image="fixture/image:1")
+    assert rep["accepted"] is False
+    assert rep["verifier_error"] == "host_run_output_missing"
+    assert rep["case_id"] == "h_b"
+    assert len(fake.calls) == 2  # 两个 host run；未跑 verify
+
+
+def test_host_run_multi_case_missing_case_state_rejected(tmp_path,
+                                                         monkeypatch):
+    vd, ws = _multi_doc(tmp_path, "runs")
+    hp = vd / "hidden_inputs.json"
+    doc = json.loads(hp.read_text())
+    doc["host_run_protocol"]["runs"].append(
+        {"case_id": "h_missing", "run_dir_rel": "runs/h_missing"})
+    hp.write_text(json.dumps(doc), encoding="utf-8")
+    fake = _HostFakeRun(["h_a", "h_b"])
+    monkeypatch.setattr(LX.subprocess, "run", fake)
+    rep = LX.run_verifier_container(verifier_dir=vd, workspace_dir=ws,
+                                    image="fixture/image:1")
+    assert rep["accepted"] is False
+    assert rep["verifier_error"] == "host_run_hidden_state_missing"
+    assert len(fake.calls) == 0
+
+
+def test_host_run_multi_case_unresolved_variants_rejected(tmp_path,
+                                                           monkeypatch):
+    # command 未解析占位符 → 拒（不执行任何容器）
+    vd, ws = _multi_doc(tmp_path / "cmd", "runs")
+    hp = vd / "hidden_inputs.json"
+    doc = json.loads(hp.read_text())
+    doc["host_run_protocol"]["command"] = "echo <unknown_placeholder>"
+    hp.write_text(json.dumps(doc), encoding="utf-8")
+    fake = _HostFakeRun([])
+    monkeypatch.setattr(LX.subprocess, "run", fake)
+    rep = LX.run_verifier_container(verifier_dir=vd, workspace_dir=ws,
+                                    image="fixture/image:1")
+    assert rep["accepted"] is False
+    assert rep["verifier_error"] == "host_run_unresolved_placeholder"
+    assert len(fake.calls) == 0
+    # expected_rel 未解析占位符 → 拒（不执行）
+    vd2, ws2 = _multi_doc(tmp_path / "exp", "runs")
+    hp2 = vd2 / "hidden_inputs.json"
+    doc2 = json.loads(hp2.read_text())
+    doc2["host_run_protocol"]["expected_hidden_run_dir_rel"] = "runs/<bad_tok>"
+    hp2.write_text(json.dumps(doc2), encoding="utf-8")
+    fake2 = _HostFakeRun([])
+    monkeypatch.setattr(LX.subprocess, "run", fake2)
+    rep2 = LX.run_verifier_container(verifier_dir=vd2, workspace_dir=ws2,
+                                     image="fixture/image:1")
+    assert rep2["accepted"] is False
+    assert rep2["verifier_error"] == "host_run_expected_dir_unresolved"
+    assert len(fake2.calls) == 0

@@ -610,6 +610,80 @@ def _subst_host_command(cmd: "str | list[str]",
     return re.sub(r"<([^<>]+)>", repl, cmd)
 
 
+def _has_unresolved(text: Any) -> bool:
+    return bool(re.search(r"<[A-Za-z0-9_.-]+>", str(text or "")))
+
+
+def _host_run_cases(hidden_doc: Mapping[str, Any]
+                    ) -> "tuple[list[dict[str, Any]] | None, str]":
+    """解析单/多隐藏用例：返回 (cases, error_code)。
+
+    每项 {"case_id", "state", "meta", "ctx"}；多例来自
+    ``hidden_initial_state.cases`` 映射（配合 ``host_run_protocol.runs`` /
+    ``hidden_cases`` 决定顺序与元数据），单例沿用 ``hidden_initial_state.state``。
+    """
+    hi = hidden_doc.get("hidden_initial_state")
+    if not isinstance(hi, Mapping):
+        return None, "host_run_hidden_state_missing"
+    proto = hidden_doc.get("host_run_protocol")
+    proto = proto if isinstance(proto, Mapping) else {}
+    base_hc = dict(hidden_doc.get("hidden_case")) if isinstance(
+        hidden_doc.get("hidden_case"), Mapping) else {}
+    hc_list = hidden_doc.get("hidden_cases")
+    hc_list = hc_list if isinstance(hc_list, list) else []
+    runs = proto.get("runs")
+    runs = runs if isinstance(runs, list) else []
+    cases_map = hi.get("cases")
+    if isinstance(cases_map, Mapping) and cases_map:
+        meta_by: dict[str, dict[str, Any]] = {}
+        for c in hc_list:
+            if isinstance(c, Mapping) and c.get("case_id"):
+                meta_by.setdefault(str(c["case_id"]), {}).update(dict(c))
+        for r in runs:
+            if isinstance(r, Mapping) and r.get("case_id"):
+                meta_by.setdefault(str(r["case_id"]), {}).update(dict(r))
+        order: list[str] = []
+        for src in (runs, hc_list):
+            for r in src:
+                if isinstance(r, Mapping) and r.get("case_id") and \
+                        str(r["case_id"]) not in order:
+                    order.append(str(r["case_id"]))
+        for cid in sorted(str(k) for k in cases_map):
+            if cid not in order:
+                order.append(cid)
+        out: list[dict[str, Any]] = []
+        for cid in order:
+            st = cases_map.get(cid)
+            if not isinstance(st, Mapping):
+                return None, "host_run_hidden_state_missing"
+            meta = dict(base_hc)
+            meta.update(meta_by.get(cid, {}))
+            meta["case_id"] = cid
+            if not meta.get("run_dir_rel"):
+                meta["run_dir_rel"] = f"runs/{cid}"
+            ctx = dict(hidden_doc)
+            ctx["hidden_case"] = meta
+            ctx["hidden_initial_state"] = {
+                "cases": cases_map, "state": st}
+            out.append({"case_id": cid, "state": st, "meta": meta,
+                        "ctx": ctx})
+        return out, ""
+    st0 = hi.get("state")
+    if not isinstance(st0, Mapping):
+        return None, "host_run_hidden_state_missing"
+    meta0 = dict(base_hc)
+    if runs and isinstance(runs[0], Mapping):
+        meta0.update({k: v for k, v in runs[0].items() if k != "case_id"})
+        meta0.setdefault("case_id", runs[0].get("case_id") or "hidden")
+    if not meta0.get("case_id"):
+        meta0["case_id"] = "hidden"
+    ctx0 = dict(hidden_doc)
+    ctx0["hidden_case"] = meta0
+    ctx0["hidden_initial_state"] = {"state": st0}
+    return ([{"case_id": str(meta0["case_id"]), "state": st0,
+              "meta": meta0, "ctx": ctx0}], "")
+
+
 def run_verifier_container(*, verifier_dir: "str | Path",
                            workspace_dir: "str | Path",
                            hidden_inputs: Mapping[str, Any] | None = None,
@@ -659,128 +733,165 @@ def run_verifier_container(*, verifier_dir: "str | Path",
             proto = hidden_doc.get("host_run_protocol")
             raw_cmd = _host_protocol_command(hidden_doc)
             if raw_cmd is not None:
-                sub = _subst_host_command(raw_cmd, hidden_doc)
-                unresolved = (re.search(r"<[A-Za-z0-9_.-]+>", sub)
-                              if isinstance(sub, str) else any(
-                                  re.search(r"<[A-Za-z0-9_.-]+>", x)
-                                  for x in sub))
-                if unresolved:
-                    return {"accepted": False,
-                            "verifier_error": "host_run_unresolved_placeholder",
-                            "command": sub, "host_run": {"command": sub}}
-                # 准备隐藏输入文件（只读挂入 /host_run；不回写求解原工作区）
-                hs_dir = cleaned / "host_run_inputs"
-                hs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                hi = hidden_doc.get("hidden_initial_state")
-                if not isinstance(hi, Mapping) or "state" not in hi:
-                    return {"accepted": False,
-                            "verifier_error": "host_run_hidden_state_missing"}
-                (hs_dir / "hidden_state.json").write_text(
-                    json.dumps(hi["state"], ensure_ascii=False, indent=2,
-                               sort_keys=True) + "\n", encoding="utf-8")
-                (hs_dir / "hidden_state.json").chmod(0o600)
-                hc = hidden_doc.get("hidden_case")
-                if isinstance(hc, Mapping):
-                    (hs_dir / "hidden_case.json").write_text(
-                        json.dumps(dict(hc), ensure_ascii=False, indent=2,
-                                   sort_keys=True) + "\n", encoding="utf-8")
-                    (hs_dir / "hidden_case.json").chmod(0o600)
-                raw_expected = ""
-                if isinstance(proto, Mapping):
-                    raw_expected = str(proto.get(
-                        "expected_hidden_run_dir_rel") or "")
-                expected_rel = (_subst_host_command(raw_expected, hidden_doc)
-                                if raw_expected else "")
-                if expected_rel and re.search(r"<[A-Za-z0-9_.-]+>",
-                                              expected_rel):
-                    return {"accepted": False,
-                            "verifier_error":
-                                "host_run_expected_dir_unresolved",
-                            "expected_rel": expected_rel,
-                            "host_run": {"expected_rel": expected_rel}}
-                if not expected_rel and isinstance(hc, Mapping):
-                    expected_rel = str(hc.get("run_dir_rel") or "")
-                    if expected_rel and re.search(
-                            r"<[A-Za-z0-9_.-]+>", expected_rel):
+                cases, cerr = _host_run_cases(hidden_doc)
+                if cases is None:
+                    return {"accepted": False, "verifier_error": cerr}
+                ws_copy = cleaned / "ws"
+                hs_root = cleaned / "host_run_inputs"
+                hs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                run_records: list[dict[str, Any]] = []
+                multi = len(cases) > 1
+                for idx, case in enumerate(cases):
+                    cid = str(case["case_id"])
+                    ctx = case["ctx"]
+                    sub = _subst_host_command(raw_cmd, ctx)
+                    if (isinstance(sub, str) and _has_unresolved(sub)) or (
+                            isinstance(sub, list) and any(
+                                _has_unresolved(x) for x in sub)):
+                        return {"accepted": False,
+                                "verifier_error":
+                                    "host_run_unresolved_placeholder",
+                                "case_id": cid, "command": sub,
+                                "host_run": {"command": sub,
+                                             "case_id": cid}}
+                    raw_expected = ""
+                    if isinstance(proto, Mapping):
+                        raw_expected = str(proto.get(
+                            "expected_hidden_run_dir_rel") or "")
+                    if raw_expected:
+                        expected_rel = _subst_host_command(
+                            raw_expected, ctx)
+                    else:
+                        expected_rel = str(
+                            case["meta"].get("run_dir_rel") or "")
+                        if expected_rel:
+                            expected_rel = _subst_host_command(
+                                expected_rel, ctx)
+                    if expected_rel and _has_unresolved(expected_rel):
                         return {"accepted": False,
                                 "verifier_error":
                                     "host_run_expected_dir_unresolved",
+                                "case_id": cid,
                                 "expected_rel": expected_rel,
-                                "host_run": {"expected_rel": expected_rel}}
-                if not expected_rel:
-                    return {"accepted": False,
-                            "verifier_error": "host_run_expected_dir_missing"}
-                if Path(expected_rel).is_absolute() or \
-                        ".." in Path(expected_rel).parts:
-                    return {"accepted": False,
-                            "verifier_error": "host_run_expected_dir_invalid",
-                            "expected_rel": expected_rel}
-                ws_copy = cleaned / "ws"
-                exp_abs = (ws_copy / expected_rel).resolve()
-                try:
-                    exp_abs.relative_to(ws_copy.resolve())
-                except ValueError:
-                    return {"accepted": False,
-                            "verifier_error": "host_run_expected_dir_invalid",
-                            "expected_rel": expected_rel}
-                if exp_abs.exists():
-                    return {"accepted": False,
-                            "verifier_error": "host_run_path_exists",
-                            "expected_rel": expected_rel}
-                h_argv = ["docker", "run", "--rm", "--network", "none",
-                          "--user", "1000:1000", "--cap-drop", "ALL",
-                          "--security-opt", "no-new-privileges",
-                          "--read-only",
-                          "--tmpfs", "/tmp:rw,size=536870912"]
-                if gpus:
-                    h_argv += ["--gpus", "all", "-e", "MUJOCO_GL=egl",
-                               "-e", "PYOPENGL_PLATFORM=egl",
-                               "-e", "NVIDIA_DRIVER_CAPABILITIES="
-                                      "graphics,utility,compute,display"]
-                h_env = {**platform.env,
-                         "PYTHONDONTWRITEBYTECODE": "1"}
-                for k, v in h_env.items():
-                    h_argv += ["-e", f"{k}={v}"]
-                for vol in platform.volumes:
-                    h_argv += ["--volume", vol]
-                h_argv += ["--volume",
-                           f"{ws_copy.resolve()}:/workspace:rw",
-                           "--volume", f"{hs_dir.resolve()}:/host_run:ro",
-                           "-w", "/workspace",
-                           "--entrypoint", "/bin/sh", image, "-c",
-                           sub if isinstance(sub, str) else " ".join(sub)]
-                ht0 = time.time()
-                try:
-                    hproc = subprocess.run(h_argv, capture_output=True,
-                                           text=True, timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    return {"accepted": False,
-                            "verifier_error": "host_run_timeout",
-                            "host_run": {"command": sub,
-                                         "timeout_s": timeout_s}}
-                hres = {"command": sub, "rc": hproc.returncode,
-                        "elapsed_s": round(time.time() - ht0, 2),
-                        "expected_rel": expected_rel,
-                        "stdout_tail": (hproc.stdout or "")[-2000:],
-                        "stderr_tail": (hproc.stderr or "")[-2000:]}
-                if hproc.returncode != 0:
-                    return {"accepted": False,
-                            "verifier_error": "host_run_failed",
-                            "host_run": hres}
-                if not exp_abs.is_dir():
-                    return {"accepted": False,
-                            "verifier_error": "host_run_output_missing",
-                            "host_run": hres}
-                if host_run_evidence_dir is not None:
+                                "host_run": {"expected_rel": expected_rel,
+                                             "case_id": cid}}
+                    if not expected_rel:
+                        return {"accepted": False,
+                                "verifier_error":
+                                    "host_run_expected_dir_missing",
+                                "case_id": cid}
+                    if Path(expected_rel).is_absolute() or \
+                            ".." in Path(expected_rel).parts:
+                        return {"accepted": False,
+                                "verifier_error":
+                                    "host_run_expected_dir_invalid",
+                                "case_id": cid,
+                                "expected_rel": expected_rel}
+                    exp_abs = (ws_copy / expected_rel).resolve()
                     try:
-                        hed = Path(host_run_evidence_dir)
-                        hed.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        shutil.copytree(exp_abs, hed, dirs_exist_ok=True)
-                        hres["evidence_dir"] = str(hed)
-                    except Exception as exc:  # noqa: BLE001
-                        hres["evidence_copy_error"] = (
-                            f"{type(exc).__name__}: {exc}")
-                host_run_info = hres
+                        exp_abs.relative_to(ws_copy.resolve())
+                    except ValueError:
+                        return {"accepted": False,
+                                "verifier_error":
+                                    "host_run_expected_dir_invalid",
+                                "case_id": cid,
+                                "expected_rel": expected_rel}
+                    if exp_abs.exists():
+                        return {"accepted": False,
+                                "verifier_error": "host_run_path_exists",
+                                "case_id": cid,
+                                "expected_rel": expected_rel}
+                    hs_dir = (hs_root if not multi else
+                              hs_root / f"case_{idx:02d}_{cid}")
+                    hs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    (hs_dir / "hidden_state.json").write_text(
+                        json.dumps(case["state"], ensure_ascii=False,
+                                   indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+                    (hs_dir / "hidden_state.json").chmod(0o600)
+                    (hs_dir / "hidden_case.json").write_text(
+                        json.dumps(case["meta"], ensure_ascii=False,
+                                   indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+                    (hs_dir / "hidden_case.json").chmod(0o600)
+                    h_argv = ["docker", "run", "--rm", "--network", "none",
+                              "--user", "1000:1000", "--cap-drop", "ALL",
+                              "--security-opt", "no-new-privileges",
+                              "--read-only",
+                              "--tmpfs", "/tmp:rw,size=536870912"]
+                    if gpus:
+                        h_argv += ["--gpus", "all", "-e", "MUJOCO_GL=egl",
+                                   "-e", "PYOPENGL_PLATFORM=egl",
+                                   "-e", "NVIDIA_DRIVER_CAPABILITIES="
+                                          "graphics,utility,compute,display"]
+                    h_env = {**platform.env,
+                             "PYTHONDONTWRITEBYTECODE": "1"}
+                    for k, v in h_env.items():
+                        h_argv += ["-e", f"{k}={v}"]
+                    for vol in platform.volumes:
+                        h_argv += ["--volume", vol]
+                    h_argv += ["--volume",
+                               f"{ws_copy.resolve()}:/workspace:rw",
+                               "--volume",
+                               f"{hs_dir.resolve()}:/host_run:ro",
+                               "-w", "/workspace",
+                               "--entrypoint", "/bin/sh", image, "-c",
+                               sub if isinstance(sub, str)
+                               else " ".join(sub)]
+                    ht0 = time.time()
+                    try:
+                        hproc = subprocess.run(h_argv, capture_output=True,
+                                               text=True, timeout=timeout_s)
+                    except subprocess.TimeoutExpired:
+                        return {"accepted": False,
+                                "verifier_error": "host_run_timeout",
+                                "case_id": cid,
+                                "host_run": {"command": sub,
+                                             "case_id": cid,
+                                             "timeout_s": timeout_s,
+                                             "runs": run_records}}
+                    hres = {"case_id": cid, "command": sub,
+                            "rc": hproc.returncode,
+                            "elapsed_s": round(time.time() - ht0, 2),
+                            "expected_rel": expected_rel,
+                            "stdout_tail": (hproc.stdout or "")[-2000:],
+                            "stderr_tail": (hproc.stderr or "")[-2000:]}
+                    if hproc.returncode != 0:
+                        return {"accepted": False,
+                                "verifier_error": "host_run_failed",
+                                "case_id": cid,
+                                "host_run": ({**hres, "runs": run_records}
+                                             if multi else hres)}
+                    if not exp_abs.is_dir():
+                        return {"accepted": False,
+                                "verifier_error":
+                                    "host_run_output_missing",
+                                "case_id": cid,
+                                "host_run": ({**hres, "runs": run_records}
+                                             if multi else hres)}
+                    if host_run_evidence_dir is not None:
+                        try:
+                            hed = Path(host_run_evidence_dir)
+                            hed.mkdir(parents=True, exist_ok=True,
+                                      mode=0o700)
+                            dest = hed / cid if multi else hed
+                            shutil.copytree(exp_abs, dest,
+                                            dirs_exist_ok=True)
+                            hres["evidence_dir"] = str(dest)
+                        except Exception as exc:  # noqa: BLE001
+                            hres["evidence_copy_error"] = (
+                                f"{type(exc).__name__}: {exc}")
+                    run_records.append(hres)
+                if multi:
+                    host_run_info = {
+                        "runs": run_records,
+                        "rc": 0,
+                        "expected_rels": [r["expected_rel"]
+                                          for r in run_records],
+                        "elapsed_s": round(sum(r["elapsed_s"]
+                                               for r in run_records), 2)}
+                else:
+                    host_run_info = run_records[0]
         argv = ["docker", "run", "--rm", "--network", "none",
                 "--user", "1000:1000", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--read-only",
