@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -561,12 +562,62 @@ def _parse_verifier_output(stdout: str) -> "dict[str, Any] | None":
     return None
 
 
+def _host_protocol_command(hidden_doc: Mapping[str, Any]
+                           ) -> "str | list[str] | None":
+    """从 hidden_inputs.host_run_protocol 解析宿主运行的命令（通用）。
+
+    优先显式 ``command``（str 或 argv list）；否则从 ``steps`` 中取
+    以 ``run:`` 开头的行（兼容 C1 design 的 prose steps 协议）。
+    """
+    proto = hidden_doc.get("host_run_protocol")
+    if not isinstance(proto, Mapping):
+        return None
+    cmd = proto.get("command")
+    if isinstance(cmd, str) and cmd.strip():
+        return cmd.strip()
+    if isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd):
+        return list(cmd)
+    for line in proto.get("steps") or []:
+        m = re.match(r"^\s*run:\s*(.+?)\s*$", str(line))
+        if m:
+            return m.group(1)
+    return None
+
+
+def _subst_host_command(cmd: "str | list[str]",
+                        hidden_doc: Mapping[str, Any]) -> "str | list[str]":
+    hc = hidden_doc.get("hidden_case") if isinstance(
+        hidden_doc.get("hidden_case"), Mapping) else {}
+    hi = hidden_doc.get("hidden_initial_state") if isinstance(
+        hidden_doc.get("hidden_initial_state"), Mapping) else {}
+
+    def repl(match: "re.Match[str]") -> str:
+        key = match.group(1).strip()
+        if key == "workspace":
+            return "/workspace"
+        if key in ("hidden_state.json", "hidden_state"):
+            return "/host_run/hidden_state.json"
+        if key == "hidden_case.json":
+            return "/host_run/hidden_case.json"
+        if key.startswith("hidden_case."):
+            return str(hc.get(key[len("hidden_case."):], ""))
+        if key.startswith("hidden_initial_state."):
+            return str(hi.get(key[len("hidden_initial_state."):], ""))
+        return match.group(0)
+
+    if isinstance(cmd, list):
+        return [re.sub(r"<([^<>]+)>", repl, x) for x in cmd]
+    return re.sub(r"<([^<>]+)>", repl, cmd)
+
+
 def run_verifier_container(*, verifier_dir: "str | Path",
                            workspace_dir: "str | Path",
                            hidden_inputs: Mapping[str, Any] | None = None,
                            image: str = DEFAULT_IMAGE,
                            platform_profile: "str | Path | None" = None,
-                           timeout_s: int = 900, gpus: bool = True
+                           timeout_s: int = 900, gpus: bool = True,
+                           run_host_protocol: bool = True,
+                           host_run_evidence_dir: "str | Path | None" = None
                            ) -> dict[str, Any]:
     """在一次性只读无网络容器中执行设计会话产出的 verifier。"""
     vd = Path(verifier_dir)
@@ -593,6 +644,127 @@ def run_verifier_container(*, verifier_dir: "str | Path",
             platform_profile,
             writable_root=cleaned / "platform_runtime",
             expected_image=image)
+        # ---- L3 host-run protocol（在隔离容器内用隐藏初态跑求解方工具）----
+        hidden_doc: dict[str, Any] | None = None
+        hp = vd / "hidden_inputs.json"
+        if hidden_inputs is not None:
+            hidden_doc = dict(hidden_inputs)
+        elif hp.is_file():
+            try:
+                hidden_doc = json.loads(hp.read_text(encoding="utf-8"))
+            except Exception:
+                hidden_doc = None
+        host_run_info: dict[str, Any] | None = None
+        if run_host_protocol and isinstance(hidden_doc, Mapping):
+            proto = hidden_doc.get("host_run_protocol")
+            raw_cmd = _host_protocol_command(hidden_doc)
+            if raw_cmd is not None:
+                sub = _subst_host_command(raw_cmd, hidden_doc)
+                unresolved = (re.search(r"<[A-Za-z0-9_.-]+>", sub)
+                              if isinstance(sub, str) else any(
+                                  re.search(r"<[A-Za-z0-9_.-]+>", x)
+                                  for x in sub))
+                if unresolved:
+                    return {"accepted": False,
+                            "verifier_error": "host_run_unresolved_placeholder",
+                            "command": sub, "host_run": {"command": sub}}
+                # 准备隐藏输入文件（只读挂入 /host_run；不回写求解原工作区）
+                hs_dir = cleaned / "host_run_inputs"
+                hs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                hi = hidden_doc.get("hidden_initial_state")
+                if not isinstance(hi, Mapping) or "state" not in hi:
+                    return {"accepted": False,
+                            "verifier_error": "host_run_hidden_state_missing"}
+                (hs_dir / "hidden_state.json").write_text(
+                    json.dumps(hi["state"], ensure_ascii=False, indent=2,
+                               sort_keys=True) + "\n", encoding="utf-8")
+                (hs_dir / "hidden_state.json").chmod(0o600)
+                hc = hidden_doc.get("hidden_case")
+                if isinstance(hc, Mapping):
+                    (hs_dir / "hidden_case.json").write_text(
+                        json.dumps(dict(hc), ensure_ascii=False, indent=2,
+                                   sort_keys=True) + "\n", encoding="utf-8")
+                    (hs_dir / "hidden_case.json").chmod(0o600)
+                expected_rel = ""
+                if isinstance(proto, Mapping):
+                    expected_rel = str(proto.get(
+                        "expected_hidden_run_dir_rel") or "")
+                if not expected_rel and isinstance(hc, Mapping):
+                    expected_rel = str(hc.get("run_dir_rel") or "")
+                if not expected_rel:
+                    return {"accepted": False,
+                            "verifier_error": "host_run_expected_dir_missing"}
+                if Path(expected_rel).is_absolute() or \
+                        ".." in Path(expected_rel).parts:
+                    return {"accepted": False,
+                            "verifier_error": "host_run_expected_dir_invalid",
+                            "expected_rel": expected_rel}
+                ws_copy = cleaned / "ws"
+                exp_abs = (ws_copy / expected_rel).resolve()
+                try:
+                    exp_abs.relative_to(ws_copy.resolve())
+                except ValueError:
+                    return {"accepted": False,
+                            "verifier_error": "host_run_expected_dir_invalid",
+                            "expected_rel": expected_rel}
+                if exp_abs.exists():
+                    return {"accepted": False,
+                            "verifier_error": "host_run_path_exists",
+                            "expected_rel": expected_rel}
+                h_argv = ["docker", "run", "--rm", "--network", "none",
+                          "--user", "1000:1000", "--cap-drop", "ALL",
+                          "--security-opt", "no-new-privileges",
+                          "--read-only",
+                          "--tmpfs", "/tmp:rw,size=536870912"]
+                if gpus:
+                    h_argv += ["--gpus", "all", "-e", "MUJOCO_GL=egl",
+                               "-e", "PYOPENGL_PLATFORM=egl",
+                               "-e", "NVIDIA_DRIVER_CAPABILITIES="
+                                      "graphics,utility,compute,display"]
+                h_env = {**platform.env,
+                         "PYTHONDONTWRITEBYTECODE": "1"}
+                for k, v in h_env.items():
+                    h_argv += ["-e", f"{k}={v}"]
+                for vol in platform.volumes:
+                    h_argv += ["--volume", vol]
+                h_argv += ["--volume",
+                           f"{ws_copy.resolve()}:/workspace:rw",
+                           "--volume", f"{hs_dir.resolve()}:/host_run:ro",
+                           "-w", "/workspace",
+                           "--entrypoint", "/bin/sh", image, "-c",
+                           sub if isinstance(sub, str) else " ".join(sub)]
+                ht0 = time.time()
+                try:
+                    hproc = subprocess.run(h_argv, capture_output=True,
+                                           text=True, timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    return {"accepted": False,
+                            "verifier_error": "host_run_timeout",
+                            "host_run": {"command": sub,
+                                         "timeout_s": timeout_s}}
+                hres = {"command": sub, "rc": hproc.returncode,
+                        "elapsed_s": round(time.time() - ht0, 2),
+                        "expected_rel": expected_rel,
+                        "stdout_tail": (hproc.stdout or "")[-2000:],
+                        "stderr_tail": (hproc.stderr or "")[-2000:]}
+                if hproc.returncode != 0:
+                    return {"accepted": False,
+                            "verifier_error": "host_run_failed",
+                            "host_run": hres}
+                if not exp_abs.is_dir():
+                    return {"accepted": False,
+                            "verifier_error": "host_run_output_missing",
+                            "host_run": hres}
+                if host_run_evidence_dir is not None:
+                    try:
+                        hed = Path(host_run_evidence_dir)
+                        hed.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        shutil.copytree(exp_abs, hed, dirs_exist_ok=True)
+                        hres["evidence_dir"] = str(hed)
+                    except Exception as exc:  # noqa: BLE001
+                        hres["evidence_copy_error"] = (
+                            f"{type(exc).__name__}: {exc}")
+                host_run_info = hres
         argv = ["docker", "run", "--rm", "--network", "none",
                 "--user", "1000:1000", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--read-only",
@@ -630,6 +802,8 @@ def run_verifier_container(*, verifier_dir: "str | Path",
         parsed = dict(parsed)
         parsed["rc"] = rc
         parsed["stderr_tail"] = (err or "")[-1000:]
+        if host_run_info is not None:
+            parsed["host_run"] = host_run_info
         return parsed
     finally:
         shutil.rmtree(cleaned, ignore_errors=True)

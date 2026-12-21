@@ -81,6 +81,7 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 5) 请在写完后自己用 Python 运行 verify.py 对照每个 control workspace（不联网），
    确认正控通过且假成功/边界错误被拒，再结束会话。不得在最终回复粘贴隐藏输入。
 【路径规范】public_contract 中凡涉及清单/媒体/帧等文件路径字段，必须明确其相对基准目录（例如相对工作区或相对 media/<case_id>/）；verify.py 读取这些路径时须校验位于允许根内并拒绝缺失/越界/sha 不符。
+【宿主留出运行协议】若验收要求宿主在 verify 前用隐藏初态执行求解方工具：hidden_inputs 须含 host_run_protocol（机器可读命令可放 command 字符串/argv 列表，或 steps 内一行 `run: ...`；占位符 `<workspace>`、`<hidden_state.json>`、`<hidden_case.case_id>` 等）、hidden_case（至少 case_id/run_dir_rel）与 hidden_initial_state.state（隐藏初态 JSON 对象）；宿主在隔离容器以 /workspace 可写副本执行命令（隐藏初态只读挂载于 /host_run/hidden_state.json），待 host_run_protocol.expected_hidden_run_dir_rel 生成后再只读运行 verify.py。
 【KB 资产摘要】/work/input/KB_SUMMARY.json 为经 KB 授权路径检索得到的公开/已签收资产摘要（清单与元数据，不含其它任务工作区/结果）；如与目标相关可纳入方案设计。
 【用户原话与 Gate1 约束】见 /work/input/USER_GOAL.md 与 /work/input/GATE1_CONTRACT.md。
 """
@@ -346,7 +347,8 @@ class LiveProductionService:
                 verifier_dir=vdir, workspace_dir=ws, hidden_inputs=None,
                 image=str(self.contract.get("environment", {}).get(
                     "image", DEFAULT_IMAGE)),
-                platform_profile=self._platform_profile_path())
+                platform_profile=self._platform_profile_path(),
+                run_host_protocol=False)
             accepted = bool(rep.get("accepted"))
             exp = bool(c.get("expected_accepted"))
             good = accepted == exp and "verifier_error" not in rep
@@ -373,7 +375,8 @@ class LiveProductionService:
                 verifier_dir=vdir, workspace_dir=w, hidden_inputs=None,
                 image=str(self.contract.get("environment", {}).get(
                     "image", DEFAULT_IMAGE)),
-                platform_profile=self._platform_profile_path())
+                platform_profile=self._platform_profile_path(),
+                run_host_protocol=False)
             accepted = bool(rep.get("accepted"))
             extras.append({"name": name, "accepted": accepted,
                            "verifier_error": rep.get("verifier_error"),
@@ -1009,7 +1012,10 @@ class LiveProductionService:
                     workspace_dir=ws, hidden_inputs=None,
                     image=str(self.contract.get("environment", {}).get(
                         "image", DEFAULT_IMAGE)),
-                    platform_profile=self._platform_profile_path())
+                    platform_profile=self._platform_profile_path(),
+                    host_run_evidence_dir=self.store.task_path(
+                        task_id, "evidence",
+                        f"host_run_solve-{attempt_no}"))
                 _write_json(self.store.task_path(
                     task_id, "evidence", f"verify_solve-{attempt_no}.json"),
                     vrep)

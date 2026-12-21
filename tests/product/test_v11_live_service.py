@@ -664,3 +664,113 @@ def test_retrieve_kb_keeps_signed_hits_after_public_ranking(tmp_path,
     kb = svc._retrieve_kb(task["task_id"], task)
     assert calls["signed_top_k"] >= 31
     assert any(h.get("source_id") == "signed:s1" for h in kb["hits"])
+
+
+def test_host_run_protocol_executes_tool_and_injects_hidden_run(tmp_path,
+                                                               monkeypatch):
+    vd = tmp_path / "verifier"
+    vd.mkdir()
+    (vd / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    hidden = {
+        "hidden_case": {"case_id": "hidden_x_01", "seed": 777},
+        "hidden_initial_state": {"state": {"door_qpos": 1.18, "seed": 777}},
+        "host_run_protocol": {
+            "expected_hidden_run_dir_rel": "runs/hidden_x_01",
+            "steps": [
+                "materialize hidden_initial_state.state as JSON file",
+                "run: python /workspace/tools/collect.py --initial-state "
+                "<hidden_state.json> --case-id <hidden_case.case_id> "
+                "--out-root /workspace/runs",
+                "verify: python verify.py"]}}
+    (vd / "hidden_inputs.json").write_text(json.dumps(hidden),
+                                           encoding="utf-8")
+    ws = tmp_path / "ws"
+    (ws / "tools").mkdir(parents=True)
+    (ws / "tools" / "collect.py").write_text("# stub\n", encoding="utf-8")
+    calls = []
+
+    class R:
+        def __init__(self, out):
+            self.returncode = 0
+            self.stdout = out
+            self.stderr = ""
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        if "--entrypoint" in argv and "/bin/sh" in argv:
+            # host-run container: find workspace bind and create hidden run dir
+            ws_host = None
+            for i, a in enumerate(argv):
+                if a == "--volume" and i + 1 < len(argv) and \
+                        argv[i + 1].endswith(":/workspace:rw"):
+                    ws_host = Path(argv[i + 1].split(":")[0])
+            assert ws_host is not None
+            out = ws_host / "runs" / "hidden_x_01"
+            out.mkdir(parents=True)
+            (out / "traj.jsonl").write_text('{"t":0}\n', encoding="utf-8")
+            return R("host run ok\n")
+        return R('{"accepted": true, "verdict": "success",'
+                 ' "checks": [], "metrics": {}}\n')
+
+    monkeypatch.setattr(LX.subprocess, "run", fake_run)
+    hdir = tmp_path / "hidden_evidence"
+    rep = LX.run_verifier_container(
+        verifier_dir=vd, workspace_dir=ws, image="fixture/image:1",
+        host_run_evidence_dir=hdir)
+    assert rep["accepted"] is True
+    assert len(calls) == 2
+    h_argv = calls[0]
+    s = " ".join(h_argv)
+    assert "--network none" in s and "--read-only" in s
+    assert "--cap-drop ALL" in s and "--user 1000:1000" in s
+    assert "/workspace:rw" in s and "/host_run:ro" in s
+    # placeholders substituted from hidden_case / hidden_state path
+    assert "--initial-state /host_run/hidden_state.json" in s
+    assert "--case-id hidden_x_01" in s
+    assert "--out-root /workspace/runs" in s
+    # hidden state only written inside temp mount, never into source workspace
+    assert not (ws / "runs").exists()
+    assert (hdir / "traj.jsonl").is_file()
+    assert rep["host_run"]["rc"] == 0 and \
+        rep["host_run"]["expected_rel"] == "runs/hidden_x_01"
+    # second container is verifier with workspace ro
+    assert ":/workspace:ro" in " ".join(calls[1])
+    # missing output dir -> fail-closed, no verifier call
+    calls.clear()
+
+    def fake_fail(argv, **kw):
+        calls.append(argv)
+        return R("ok\n")
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    monkeypatch.setattr(LX.subprocess, "run", fake_fail)
+    rep2 = LX.run_verifier_container(
+        verifier_dir=vd, workspace_dir=ws2, image="fixture/image:1")
+    assert rep2["accepted"] is False
+    assert rep2["verifier_error"] == "host_run_output_missing"
+    assert len(calls) == 1
+
+
+def test_host_run_protocol_disabled_for_control_checks(tmp_path, monkeypatch):
+    vd = tmp_path / "verifier"
+    vd.mkdir()
+    (vd / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    (vd / "hidden_inputs.json").write_text(json.dumps({
+        "hidden_initial_state": {"state": {"x": 1}},
+        "host_run_protocol": {"steps": ["run: false"]}}), encoding="utf-8")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    calls = []
+
+    class R:
+        returncode = 0
+        stdout = '{"accepted": true, "verdict": "success", "checks": []}\n'
+        stderr = ""
+
+    monkeypatch.setattr(LX.subprocess, "run",
+                        lambda argv, **kw: (calls.append(argv), R())[1])
+    rep = LX.run_verifier_container(
+        verifier_dir=vd, workspace_dir=ws, image="fixture/image:1",
+        run_host_protocol=False)
+    assert rep["accepted"] is True and len(calls) == 1
+    assert "host_run" not in rep
