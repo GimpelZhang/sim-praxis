@@ -300,6 +300,13 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
     return out
 
 
+def _clip(text: Any, limit: int) -> str:
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    return s[:max(0, limit - 1)] + "…"
+
+
 def build_signoff_card(*, task: Mapping[str, Any], candidate: Mapping[str, Any],
                        card_task_id: str, expires_at_ms: int) -> tuple[
                            dict[str, Any], dict[str, Any]]:
@@ -313,14 +320,18 @@ def build_signoff_card(*, task: Mapping[str, Any], candidate: Mapping[str, Any],
     md = (
         f"**逐项签收｜候选 `{cid}`：{candidate.get('title', '')}**\n\n"
         f"**任务**：`{task['task_id']}`（{task['statement']}）\n\n"
-        f"**问题**：{candidate.get('problem', '')}\n\n"
-        f"**做法**：{candidate.get('approach', '')}\n\n"
-        f"**适用条件**：{candidate.get('applicable_conditions', '')}\n\n"
-        f"**失败尝试**：{candidate.get('failed_attempts', '')}\n\n"
-        f"**局限**：{candidate.get('limitations', '')}\n\n"
+        f"**问题**：{_clip(candidate.get('problem', ''), 700)}\n\n"
+        f"**做法/结论**：{_clip(candidate.get('approach', ''), 700)}\n\n"
+        f"**适用条件**：{_clip(candidate.get('applicable_conditions', ''), 900)}\n\n"
+        f"**失败尝试/负结果**：{_clip(candidate.get('failed_attempts', ''), 900)}\n\n"
+        f"**局限**：{_clip(candidate.get('limitations', ''), 1400)}\n\n"
         f"**拟入库范围**：仅本条所选版本写入私有 KB；不授权 Git/外发/公开/"
         f"后续新版本。\n\n版本摘要：`{dig}`\n\n"
         "请逐项选择：同意入库私有 KB / 暂不入库；不点即不入库、零写库。")
+    if candidate.get("evidence_summary"):
+        md += f"\n\n**证据**：{_clip(candidate['evidence_summary'], 500)}"
+    if candidate.get("provenance"):
+        md += f"\n\n**来源**：{_clip(candidate['provenance'], 400)}"
     buttons = [
         _btn(f"approve_{cid[:12]}", "同意入库私有 KB（仅此版本）",
              "approve_kb_item", {**base,
@@ -329,7 +340,7 @@ def build_signoff_card(*, task: Mapping[str, Any], candidate: Mapping[str, Any],
              {**base, "callback_id": f"signoff-{cid}-decline"},
              kind="default"),
     ]
-    card = _card(f"【SimPraxis】A1 逐项签收：{cid}",
+    card = _card(f"【SimPraxis】逐项签收：{cid}",
                  [_md(md), _form(f"signoff_form_{cid[:12]}", "feedback",
                                  buttons)], template="purple")
     expected = {"candidate_id": cid, "candidate_version_digest": dig}

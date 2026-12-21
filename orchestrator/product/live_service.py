@@ -796,6 +796,10 @@ class LiveProductionService:
             signoff_timeout_s: int = 3600, design_timeout_s: int = 2400,
             solve_timeout_s: int = 2700) -> dict[str, Any]:
         assert_production_config(self.cfg)
+        env_cfg = self.contract.get("environment") or {}
+        if isinstance(env_cfg, Mapping) and env_cfg.get("platform"):
+            from orchestrator.product.install_layers import require_platform
+            require_platform(str(env_cfg["platform"]))
         task = self.store.get_task(task_id)
         assert_production_task(task)
         if read_root_mode(self.cfg.root) is None:
@@ -1146,6 +1150,15 @@ class LiveProductionService:
                 # A2/研究单：结果卡发送后即结案；无签收入库
                 doc["signoff"] = {"required": False,
                                   "note": "本单不要求逐项签收入库"}
+                # 契约 v2：研究单默认生成候选（确定性提取，不改写原 result）
+                from orchestrator.product.research_extract import \
+                    attach_research_candidates_in_memory
+                v2doc = attach_research_candidates_in_memory(
+                    self.contract, task, doc,
+                    result_path=rs["summary_path"],
+                    evidence_dir=self.evidence_root)
+                if v2doc is not None:
+                    doc = v2doc
                 self.store.fenced_write_checkpoint(
                     task_id, owner, gen, "result_accepted",
                     {"freeze_digest": doc["design_freeze_digest"],

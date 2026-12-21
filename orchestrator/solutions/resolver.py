@@ -16,9 +16,18 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
 from orchestrator.common.fsutil import atomic_write_bytes, ensure_private_dir
+
+
+def _yaml():
+    """延迟导入 PyYAML（T7 轻量分层：缺依赖时给准确提示）。"""
+    try:
+        import yaml
+    except Exception as exc:  # noqa: BLE001
+        raise SolutionError(
+            "knowledge 层缺少依赖 PyYAML==6.0.3（解析方案 manifest 需要）："
+            f"{type(exc).__name__}: {exc}") from None
+    return yaml
 
 SCHEMA_ID = "simpraxis.solution_manifest.v1"
 DEFAULT_KB_ROOT = "/home/vipuser/embodied-ai-sim-knowledge-base"
@@ -239,6 +248,7 @@ def load_manifest(solution_dir: "str | Path") -> SolutionManifest:
         raise SolutionError(f"方案目录不存在：{sdir}")
     if not manifest_path.is_file():
         raise SolutionError(f"方案缺少 manifest.yaml：{manifest_path}")
+    yaml = _yaml()
     try:
         raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:

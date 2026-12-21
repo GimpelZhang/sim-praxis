@@ -1,0 +1,38 @@
+# SimPraxis 1.1 T7 轻量安装分层 — knowledge（检索+生产索引+向量模型）
+# 对应 numpy/PyYAML/fastembed 及其锁定闭包（版本全部取自 requirements.lock，不松钉版）。
+# 语义索引为可重建派生；缓存缺失时显式降级 lexical_fallback，不联网下载。
+
+PyYAML==6.0.3
+anyio==4.15.1
+certifi==2026.7.22
+charset-normalizer==3.5.2
+click==8.5.0
+coloredlogs==15.0.1
+exceptiongroup==1.3.1
+fastembed==0.9.0
+filelock==4.1.0
+flatbuffers==25.12.19
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.7.0
+httpcore==1.0.9
+httpx==0.28.1
+huggingface_hub==1.33.0
+humanfriendly==10.0
+idna==3.20
+loguru==0.7.3
+mmh3==5.3.1
+mpmath==1.3.0
+numpy==1.26.4
+onnxruntime==1.23.2
+packaging==25.0
+pillow==12.3.0
+protobuf==7.36.2
+py_rust_stemmers==0.1.8
+requests==2.32.3
+sympy==1.14.0
+tokenizers==0.23.3
+tomli==2.5.0
+tqdm==4.70.1
+typing_extensions==4.16.0
+urllib3==2.8.0

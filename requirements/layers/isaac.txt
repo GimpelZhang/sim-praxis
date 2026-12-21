@@ -1,0 +1,14 @@
+# SimPraxis 1.1 T7 轻量安装分层 — isaac（RoboCasa / Isaac 系平台层；独立 venv + 平台清单）
+# 平台依赖由独立受控 venv（platform_caches/robocasa_vla/venv）与可读资产/权重提供，
+# 不装入 core；选择该平台才检查。钉版取自 D 批平台就绪与 KB 记录（不改指定 venv）；
+# GR00T-N1.5 checkpoint-60000 两分片 sha256 由 weights manifest 强制校验。
+
+robocasa==1.0.0
+robosuite==1.5.2
+mujoco==3.3.1
+numpy==2.2.5
+torch==2.5.1+cu124
+torchvision==0.20.1+cu124
+flash-attn==2.7.1.post4
+transformers==4.51.3
+tokenizers==0.21.0

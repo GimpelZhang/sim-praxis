@@ -44,6 +44,7 @@ class ProductConfig:
     authorized_link_hosts: list[str] = field(default_factory=list)
     human_approver_id: str = "human:owner"
     run_mode: str = "preview"           # production | demo | preview（缺省=旧配置只读/预览）
+    provisioning: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -72,6 +73,7 @@ class ProductConfig:
             authorized_link_hosts=list(d.get("authorized_link_hosts") or []),
             human_approver_id=str(d.get("human_approver_id", "human:owner")),
             run_mode=str(d.get("run_mode", "preview") or "preview"),
+            provisioning=dict(d.get("provisioning") or {}),
             extra=dict(d.get("extra") or {}),
         )
 
@@ -123,6 +125,9 @@ class ProductConfig:
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
                 raise ProductError("CONFIG_BUDGET_INVALID",
                                    f"{name} 必须为正整数，收到 {val!r}")
+        from orchestrator.product.provisioning import \
+            validate_provisioning_config
+        validate_provisioning_config(root, self.provisioning)
 
     def bank_path(self, track: int) -> Path:
         if track not in (1, 2):

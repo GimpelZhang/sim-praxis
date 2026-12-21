@@ -311,3 +311,103 @@ def test_private_manifest_license_only_and_authorized_restore(tmp_path):
     assert rec["distribution"] == "authorized_private"
     assert (tmp_path / "rp" / "private" / "product" / "versions" / "v0002"
             / "signed" / "X-1.md").read_text(encoding="utf-8") == body
+
+
+def test_permission_error_rejected_with_clear_code(tmp_path):
+    _mf, mp, payload, env = _build_public(tmp_path)
+    victim = payload / "public" / "knowledge" / "a.md"
+    victim.chmod(0o000)
+    try:
+        with pytest.raises(ProductError) as ei:
+            M.restore_package(mp, payload_roots={"public": payload / "public"},
+                              dest_root=tmp_path / "r", env_info=env)
+        assert ei.value.code == "ASSET_UNREADABLE"
+    finally:
+        victim.chmod(0o600)
+
+
+def _write_private_fixture(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    from orchestrator.product.writer_core import (
+        ProductionWriterAdapter, candidate_summary_digest)
+    adapter = ProductionWriterAdapter(root, private_kb_root=root.parent)
+
+    def _approval(cand, did):
+        return {
+            "schema": "simpraxis.product.kb_approval.v1",
+            "kb_state": "已签收，待入库",
+            "candidate_digest": cand["candidate_version_digest"],
+            "target_scope": "private_kb", "approver_id": "fixture:r",
+            "decision_id": did,
+            "signoff_receipt": {
+                "schema": "simpraxis.product.signoff_receipt.v1",
+                "decision_id": did, "approver_id": "fixture:r",
+                "candidate_digest": cand["candidate_version_digest"],
+                "candidate_summary_digest": candidate_summary_digest(cand),
+                "purpose": "private_kb_signoff",
+                "visibility_scope": "private"}}
+
+    def _cand(cid, files=None, content="# doc\nbody\n"):
+        files = files or []
+        body = {"id": cid, "title": cid, "problem": "p", "approach": "a",
+                "applicable_conditions": "c", "failed_attempts": "f",
+                "limitations": "l", "content": content, "entry": "",
+                "files": [{"relpath": f["relpath"], "sha256": f["sha256"],
+                           "text_sha256": hashlib.sha256(f["text"].encode()).hexdigest()}
+                          for f in files]}
+        dig = hashlib.sha256(M._canon(body).encode()).hexdigest()
+        return {"id": cid, "kind": "solution_package" if files else "doc",
+                "title": cid, "problem": "p", "approach": "a",
+                "applicable_conditions": "c", "failed_attempts": "f",
+                "limitations": "l", "content": content,
+                "entry": files[0]["relpath"] if files else "",
+                "files": files, "candidate_version_digest": dig}
+
+    f1 = {"relpath": "run.py", "text": "print('iso')\n"}
+    f2 = {"relpath": "lib/helper.py", "text": "X = 1\n"}
+    for f in (f1, f2):
+        f["sha256"] = hashlib.sha256(f["text"].encode()).hexdigest()
+    pkg = _cand("iso-pkg", [f1, f2])
+    adapter.deliver(pkg, _approval(pkg, "d1"))
+    note = _cand("iso-note", content="# note\n")
+    adapter.deliver(note, _approval(note, "d2"))
+    adapter.revoke(candidate_id="iso-note", reason="fixture revoke")
+    # 注意：此处不再交付新项，current 仍列 iso-note，但撤销清单必须使其不入包
+    return adapter
+
+
+def test_private_manifest_includes_package_files_and_excludes_revoked(tmp_path):
+    root = tmp_path / "privproot"
+    _write_private_fixture(root)
+    pm = M.build_private_manifest(product_root=root)
+    ids = {it["id"] for it in pm["items"]}
+    assert "private:iso-pkg" in ids
+    assert "private_file:iso-pkg:packages/iso-pkg/run.py" in ids
+    assert "private_file:iso-pkg:packages/iso-pkg/lib/helper.py" in ids
+    assert "private:iso-note" not in ids
+    assert pm["summary"]["revoked_excluded"] == 1
+    assert pm["summary"]["private_package_files"] == 2
+    assert "approval:revocations.json" in ids
+    # 恢复：包文件逐件恢复 0600，撤销项不复活，撤销文件随包可读
+    payload = tmp_path / "payload_private"
+    shutil.copytree(root, payload / "product")
+    mp, _ = M.write_manifest_with_digest(pm, tmp_path / "m" /
+                                         "private_manifest.json")
+    rec = M.restore_package(mp, payload_roots={"private": payload},
+                            dest_root=tmp_path / "restored",
+                            authorized_private=True, env_info=_env_info())
+    assert rec["items_restored"] == rec["items_checked"]
+    vdir = tmp_path / "restored" / "private" / "product" / "versions"
+    vname = (root / "current.json").read_text(encoding="utf-8")
+    import json as _json
+    vname = _json.loads(vname)["version_name"]
+    run_py = vdir / vname / "packages" / "iso-pkg" / "run.py"
+    assert run_py.is_file() and run_py.stat().st_mode & 0o777 == 0o600
+    assert run_py.read_text(encoding="utf-8") == "print('iso')\n"
+    restored_priv = tmp_path / "restored" / "private" / "product"
+    assert (restored_priv / "revocations.json").is_file()
+    # 缺包文件 → 清单构建即拒
+    (root / "versions" / vname / "packages" / "iso-pkg" / "run.py").unlink()
+    with pytest.raises(ProductError) as ei:
+        M.build_private_manifest(product_root=root)
+    assert ei.value.code == "ASSET_MISSING"

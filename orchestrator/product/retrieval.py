@@ -173,7 +173,13 @@ def enumerate_sources(kb_root: "str | Path", *,
     # 3) skills/manifest.yaml
     smf = kb / "skills" / "manifest.yaml"
     if smf.is_file() and not smf.is_symlink():
-        import yaml
+        try:
+            import yaml
+        except Exception as exc:  # noqa: BLE001
+            raise ProductError(
+                "DEPENDENCY_MISSING",
+                "knowledge 层缺少依赖 PyYAML==6.0.3（解析 skills/manifest.yaml 需要）："
+                f"{type(exc).__name__}: {exc}") from None
         try:
             doc = yaml.safe_load(smf.read_text(encoding="utf-8")) or {}
         except Exception:  # noqa: BLE001

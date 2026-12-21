@@ -1,0 +1,12 @@
+# SimPraxis 1.1 T7 轻量安装分层 — core（命令行+任务系统+Claude Code 对接+配置+基础验证）
+# 运行时仅需 Python 3.10 标准库（cli/config/task_store/question_bank/worker/host_verify 等）；
+# 下列为产品测试与基础验证所需（钉版与 requirements.lock 一致；不改指定 venv）。
+
+Pygments==2.21.0
+exceptiongroup==1.3.1
+iniconfig==2.3.1
+packaging==25.0
+pluggy==1.6.0
+pytest==9.1.1
+tomli==2.5.0
+typing_extensions==4.16.0

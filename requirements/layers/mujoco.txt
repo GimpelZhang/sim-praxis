@@ -1,0 +1,10 @@
+# SimPraxis 1.1 T7 轻量安装分层 — mujoco（宿主 MuJoCo 独立验收 / T5 型工具）
+# mujoco==3.15.0 为硬规则 8 钉版；传递闭包版本与 A 批 install_baseline.json（/mnt/venvs/simpraxis）一致。
+
+PyOpenGL==3.1.7
+absl-py==2.5.1
+etils==1.13.0
+glfw==2.10.2
+mujoco==3.15.0
+numpy==1.26.4
+websockets==15.0.1

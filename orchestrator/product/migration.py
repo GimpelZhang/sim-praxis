@@ -22,9 +22,19 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
-import yaml
-
 from orchestrator.product.errors import ProductError
+
+
+def _yaml():
+    """延迟导入 PyYAML（T7 轻量分层：核心层导入/恢复路径不强制安装 PyYAML）。"""
+    try:
+        import yaml
+    except Exception as exc:  # noqa: BLE001
+        raise ProductError(
+            "DEPENDENCY_MISSING",
+            "knowledge 层缺少依赖 PyYAML==6.0.3（构建/恢复迁移清单需要）："
+            f"{type(exc).__name__}: {exc}") from None
+    return yaml
 
 MANIFEST_SCHEMA = "simpraxis.product.migration_manifest.v1"
 RESTORE_SCHEMA = "simpraxis.product.migration_restore.v1"
@@ -140,7 +150,7 @@ def _solution_manifest_info(sdir: Path) -> dict[str, Any]:
     mf = sdir / "manifest.yaml"
     raw = mf.read_bytes()
     try:
-        meta = yaml.safe_load(raw.decode("utf-8")) or {}
+        meta = _yaml().safe_load(raw.decode("utf-8")) or {}
     except Exception as exc:  # noqa: BLE001
         raise ProductError("SOLUTION_MANIFEST_INVALID",
                            f"{mf.name} 解析失败：{exc}") from None
@@ -228,7 +238,7 @@ def build_public_manifest(*, kb_root: "str | Path", repo_root: "str | Path",
     if not skills_mf.is_file():
         raise ProductError("SKILLS_MANIFEST_MISSING", str(skills_mf))
     skills_raw = skills_mf.read_bytes()
-    skills_meta = yaml.safe_load(skills_raw.decode("utf-8")) or {}
+    skills_meta = _yaml().safe_load(skills_raw.decode("utf-8")) or {}
     items.append({
         "id": "skills:manifest", "kind": "skills_manifest",
         "logical_ref": "kb:skills/manifest.yaml", "source_root": "public",
@@ -356,13 +366,36 @@ def build_private_manifest(*, product_root: "str | Path",
     for r in receipts:
         if r.get("candidate_id"):
             by_cid[str(r["candidate_id"])] = r
+    # 撤销优先：清单构建即排除已撤销项（按 candidate_id 或 candidate_digest），
+    # 防止恢复时复活已撤销知识；revocations.json 本身作为批准记录随包恢复。
+    revoked_ids: set[str] = set()
+    revoked_digests: set[str] = set()
+    rev_path = root / "revocations.json"
+    if rev_path.is_file():
+        for r in json.loads(rev_path.read_text(encoding="utf-8")) or []:
+            if r.get("candidate_id"):
+                revoked_ids.add(str(r["candidate_id"]))
+            if r.get("candidate_digest"):
+                revoked_digests.add(str(r["candidate_digest"]))
     items: list[dict[str, Any]] = []
     approval_refs: list[dict[str, Any]] = []
+    revoked_excluded = 0
     for it in cur.get("items") or []:
         cid = str(it.get("id") or "")
         rel = str(it.get("relpath") or "")
         if not cid or not rel:
             raise ProductError("PRODUCT_ITEM_INVALID", "current item 缺 id/relpath")
+        if cid in revoked_ids or str(it.get("candidate_digest", "")) in \
+                revoked_digests:
+            revoked_excluded += 1
+            approval_refs.append({
+                "candidate_id": cid, "version": version_name,
+                "status": "revoked_excluded",
+                "approval_digest": it.get("approval_digest"),
+                "candidate_digest": it.get("candidate_digest"),
+                "receipt_id": None, "created_at_iso": None,
+            })
+            continue
         payload_rel = f"product/versions/{version_name}/{rel}"
         src = root / "versions" / version_name / rel
         if not src.is_file():
@@ -398,13 +431,52 @@ def build_private_manifest(*, product_root: "str | Path",
             },
             "depends_on": [],
         })
+        # 解法包多文件：逐件入清单（私有、不可分发、哈希强制），使新根恢复后
+        # 可完整取用并独立回放（AC22 新签收多文件包）。
+        for f in (it.get("files") or []):
+            frel = str(f.get("relpath") or "")
+            if not frel:
+                raise ProductError("PRODUCT_ITEM_INVALID",
+                                   f"解法包文件缺 relpath：{cid}")
+            _assert_rel_targets({"items": [{"logical_ref": frel,
+                                            "payload_relpath": frel}]})
+            fsrc = root / "versions" / version_name / frel
+            if not fsrc.is_file():
+                raise ProductError("ASSET_MISSING",
+                                   f"私有解法包文件缺失：{cid}/{frel}")
+            factual = _sha_file(fsrc)
+            if factual != str(f.get("sha256")):
+                raise ProductError("ASSET_HASH_MISMATCH",
+                                   f"私有解法包文件哈希不符：{cid}/{frel}")
+            items.append({
+                "id": f"private_file:{cid}:{frel}",
+                "kind": "private_package_file",
+                "logical_ref":
+                    f"private:product/versions/{version_name}/{frel}",
+                "source_root": "private",
+                "payload_relpath": f"product/versions/{version_name}/{frel}",
+                "sha256": factual, "size_bytes": fsrc.stat().st_size,
+                "version": str(it.get("version", "")),
+                "kb_version": version_name,
+                "candidate_id": cid,
+                "applicable": f"已签收解法包文件（{cid}）",
+                "license": "private-signed", "visibility": "private",
+                "nondistributable": True,
+                "acquisition": {
+                    "mode": "license_only", "bundled": False,
+                    "guidance": "仅限已签收许可对象按逻辑引用从授权数据层获取；"
+                                "不得公开、再分发或入公开清单。",
+                },
+                "depends_on": [f"private:{cid}"],
+            })
     # 批准记录文件引用（私有）
     for rel_meta, kind in (
             (f"versions/{version_name}/signed_manifest.json",
              "approval_manifest"),
             (f"versions/{version_name}/index.json", "approval_index"),
             ("current.json", "approval_current"),
-            ("receipts.jsonl", "approval_receipts")):
+            ("receipts.jsonl", "approval_receipts"),
+            ("revocations.json", "approval_revocations")):
         p = root / rel_meta
         if not p.is_file():
             continue
@@ -457,6 +529,9 @@ def build_private_manifest(*, product_root: "str | Path",
         },
         "summary": {"private_assets": sum(
             1 for it in items if it["kind"] == "private_asset"),
+            "private_package_files": sum(
+                1 for it in items if it["kind"] == "private_package_file"),
+            "revoked_excluded": revoked_excluded,
             "items_total": len(items)},
         "restrictions": {
             "redistribution": "prohibited",
@@ -714,7 +789,16 @@ def validate_for_restore(manifest: Mapping[str, Any], *,
             if not p.is_file():
                 raise ProductError("ASSET_MISSING",
                                    f"资产缺失：{sr}/{rel}")
-            actual = _sha_file(p)
+            if not os.access(p, os.R_OK):
+                raise ProductError("ASSET_UNREADABLE",
+                                   f"资产不可读（权限错误）：{sr}/{rel}")
+            try:
+                actual = _sha_file(p)
+            except OSError as exc:
+                raise ProductError(
+                    "ASSET_UNREADABLE",
+                    f"资产不可读（权限/IO 错误）：{sr}/{rel}"
+                    f"（{type(exc).__name__}: {exc}）") from None
             if actual != str(it.get("sha256")):
                 raise ProductError("ASSET_HASH_MISMATCH",
                                    f"资产哈希不符：{sr}/{rel}")
@@ -765,7 +849,13 @@ def restore_package(manifest_path: "str | Path", *,
             src = _resolve_payload(root, str(rel),
                                    forbidden=forbidden_prefixes)
             # 源再核一次摘要，防校验与复制间被换
-            data = src.read_bytes()
+            try:
+                data = src.read_bytes()
+            except OSError as exc:
+                raise ProductError(
+                    "ASSET_UNREADABLE",
+                    f"资产不可读（权限/IO 错误）：{sr}/{rel}"
+                    f"（{type(exc).__name__}: {exc}）") from None
             if _sha_bytes(data) != str(it.get("sha256")):
                 raise ProductError("ASSET_HASH_MISMATCH",
                                    f"复制时哈希不符：{sr}/{rel}")

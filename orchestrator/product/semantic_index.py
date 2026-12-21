@@ -26,9 +26,19 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
-import numpy as np
-
 from orchestrator.product.errors import ProductError
+
+
+def _numpy():
+    """延迟导入 numpy（T7 轻量分层：core 层 CLI/接单/状态/报告启动不依赖数值栈）。"""
+    try:
+        import numpy as np
+    except Exception as exc:  # noqa: BLE001
+        raise ProductError(
+            "DEPENDENCY_MISSING",
+            "knowledge 层缺少依赖 numpy==1.26.4（语义索引/向量计算需要）："
+            f"{type(exc).__name__}: {exc}") from None
+    return np
 
 INDEX_SCHEMA = "simpraxis.product.semantic_index.v1"
 MODEL_NAME = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
@@ -128,8 +138,8 @@ def default_embedder(cache_dir: "str | Path | None" = None, *,
                 from fastembed import TextEmbedding
             except Exception as exc:  # noqa: BLE001
                 raise SemanticUnavailable(
-                    f"fastembed unavailable: {type(exc).__name__}: {exc}") \
-                    from None
+                    "knowledge 层缺少依赖 fastembed==0.9.0："
+                    f"{type(exc).__name__}: {exc}") from None
             old_off = os.environ.get("HF_HUB_OFFLINE")
             old_tr = os.environ.get("TRANSFORMERS_OFFLINE")
             os.environ["HF_HUB_OFFLINE"] = "1"
@@ -151,6 +161,7 @@ def default_embedder(cache_dir: "str | Path | None" = None, *,
                 else:
                     os.environ["TRANSFORMERS_OFFLINE"] = old_tr
             _MODEL_CACHE[key] = model
+        np = _numpy()
         try:
             return [np.asarray(v, dtype=np.float32)
                     for v in model.embed(list(texts))]
@@ -165,6 +176,7 @@ def default_embedder(cache_dir: "str | Path | None" = None, *,
 
 def _normalize_matrix(raw: Iterable[Any], *, expected_rows: int,
                       dim: int = MODEL_DIM) -> np.ndarray:
+    np = _numpy()
     rows = [np.asarray(v, dtype=np.float32).reshape(-1) for v in raw]
     if len(rows) != expected_rows:
         raise ProductError("SEMANTIC_EMBED_COUNT",
@@ -182,6 +194,7 @@ def _normalize_matrix(raw: Iterable[Any], *, expected_rows: int,
 
 
 def _normalize_query(vec: Any) -> np.ndarray:
+    np = _numpy()
     v = np.asarray(vec, dtype=np.float32).reshape(-1)
     if v.shape != (MODEL_DIM,):
         raise ProductError("SEMANTIC_DIM_MISMATCH",
@@ -244,6 +257,7 @@ def build_index(*, kb_root: "str | Path", signed_root: "str | Path | None" = Non
                 cache_dir: "str | Path | None" = None,
                 verify_cache_sha: bool = False) -> dict[str, Any]:
     """构建/重建产品语义索引（确定性可重建；不写旧库；缓存缺失即拒）。"""
+    np = _numpy()
     from orchestrator.product.retrieval import enumerate_sources
     sources = enumerate_sources(kb_root, signed_root=signed_root)
     if not sources:
@@ -315,6 +329,10 @@ def load_index(index_dir: "str | Path" = DEFAULT_INDEX_DIR
                ) -> tuple[dict[str, Any], np.ndarray, list[dict[str, Any]]]:
     """只读加载并校验索引；缺失/损坏/陈旧由调用方转显式降级。"""
     from orchestrator.product.retrieval import SemanticUnavailable
+    try:
+        np = _numpy()
+    except ProductError as exc:
+        raise SemanticUnavailable(exc.detail) from None
     out = Path(index_dir)
     meta_p = out / "index_meta.json"
     if not meta_p.is_file():

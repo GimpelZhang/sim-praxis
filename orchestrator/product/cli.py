@@ -98,6 +98,10 @@ def main(argv: "list[str] | None" = None) -> int:
     w.add_argument("--kb-root", default=None)
     wp = sub.add_parser("worker-prod")
     wp.add_argument("--once", action="store_true")
+    dp = sub.add_parser("deps")
+    dp.add_argument("--layer", default=None)
+    dp.add_argument("--platform", default=None)
+    dp.add_argument("--python-executable", default=None)
     d = sub.add_parser("toy-e2e")
     d.add_argument("--sandbox", required=True)
     d.add_argument("--kb-root", default=None)
@@ -161,6 +165,26 @@ def main(argv: "list[str] | None" = None) -> int:
             _print({"status": "blocked" if not ok_cap else "ready_check",
                     "run_mode": mode, "code": why if not ok_cap else "ok",
                     "started": 0, "fallback": "none"})
+            return 0
+        if ns.cmd == "deps":
+            from orchestrator.product import install_layers as IL
+            if ns.platform:
+                res = IL.require_platform(
+                    ns.platform, python_executable=ns.python_executable)
+                _print(res)
+                return 0
+            if ns.layer:
+                res = IL.require_layer(
+                    ns.layer, python_executable=ns.python_executable)
+                _print(res)
+                return 0
+            rows = [IL.layer_status(lay,
+                                    python_executable=ns.python_executable)
+                    for lay in IL.LAYERS]
+            _print({"schema": "simpraxis.product.install_layers_report.v1",
+                    "python_executable": ns.python_executable or sys.executable,
+                    "layers": rows,
+                    "lock_partition": IL.lock_partition_report()})
             return 0
         if ns.cmd == "toy-e2e":
             mode = normalize_run_mode(cfg.run_mode)

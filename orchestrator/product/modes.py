@@ -151,4 +151,11 @@ def real_execution_capability(cfg: Any) -> "tuple[bool, str]":
     image = str(executor.get("image", "")).strip()
     if not image:
         return False, "NO_REAL_EXECUTION_CAPABILITY: 缺 executor.image"
+    platform = str(extra.get("platform", "") or "").strip()
+    if platform:
+        from orchestrator.product.install_layers import require_platform
+        try:
+            require_platform(platform)
+        except ProductError as exc:
+            return False, f"{exc.code}: {exc.detail}"
     return True, "ok"
