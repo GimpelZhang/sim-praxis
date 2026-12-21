@@ -235,3 +235,49 @@ def test_wrapup_hook_injects_packaging_instruction_near_cap(tmp_path):
     r3 = subprocess.run(cmd, shell=True, input=payload, text=True,
                         capture_output=True, env=env)
     assert r3.returncode == 0 and r3.stdout.strip() == ""
+
+
+def test_platform_symlink_mirror_gives_writable_dirs_with_ro_files(tmp_path):
+    from orchestrator.product.platform_profile import (
+        PROFILE_SCHEMA, prepare_platform_runtime)
+    src = tmp_path / "assets_ro"
+    (src / "objects" / "A").mkdir(parents=True)
+    (src / "objects" / "A" / "model.xml").write_text("<m/>", encoding="utf-8")
+    (src / "top.txt").write_text("x", encoding="utf-8")
+    prof = {
+        "schema": PROFILE_SCHEMA, "profile_id": "mirror_fixture",
+        "image": "fixture/image:1",
+        "readonly_mounts": [
+            {"source": str(src), "target": "/opt/ro/assets"},
+            {"source": str(src), "target": "/mnt/assets_pkg"}],
+        "symlink_mirrors": [{
+            "key": "assets", "source_host": str(src),
+            "container_source": "/opt/ro/assets",
+            "target": "/mnt/assets_pkg/objects"}],
+        "writable_mounts": [{"key": "home", "target": "/home/runner"}],
+        "env": {"HOME": "/home/runner"}}
+    pp = tmp_path / "profile.json"
+    pp.write_text(json.dumps(prof), encoding="utf-8")
+    rt = prepare_platform_runtime(pp, writable_root=tmp_path / "wr",
+                                  expected_image="fixture/image:1")
+    assert len(rt.mirrors) == 1 and rt.mirrors[0]["files"] == 2
+    mdir = Path(rt.mirrors[0]["host_dir"])
+    link = mdir / "objects" / "A" / "model.xml"
+    assert link.is_symlink()
+    assert link.readlink() == Path("/opt/ro/assets/objects/A/model.xml")
+    assert (mdir / "objects").is_dir() and not (mdir / "objects").is_symlink()
+    # 可写目录可新建临时文件（RoboCasa MJCF 重定向），源只读树不变
+    newf = mdir / "objects" / "A" / "tmp_1.xml"
+    newf.write_text("<tmp/>", encoding="utf-8")
+    assert newf.is_file() and not (src / "objects" / "A" / "tmp_1.xml").exists()
+    # 父级只读挂载必须先于嵌套镜像挂载
+    vols = rt.volumes
+    assert vols.index(f"{src.resolve()}:/mnt/assets_pkg:ro") < \
+        vols.index(f"{mdir.resolve()}:/mnt/assets_pkg/objects:rw")
+    # container_source 不在只有只读挂载之下 → 拒绝
+    prof["symlink_mirrors"][0]["container_source"] = "/not/mounted/ro"
+    pp.write_text(json.dumps(prof), encoding="utf-8")
+    with pytest.raises(ProductError) as ei:
+        prepare_platform_runtime(pp, writable_root=tmp_path / "wr2",
+                                 expected_image="fixture/image:1")
+    assert ei.value.code == "PLATFORM_PROFILE_INVALID"

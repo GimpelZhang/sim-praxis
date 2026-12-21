@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,13 +125,15 @@ def load_platform_profile(path: "str | Path") -> dict[str, Any]:
                                f"平台清单缺 {key}")
     ro = prof.get("readonly_mounts") or []
     rw = prof.get("writable_mounts") or []
+    mirrors = prof.get("symlink_mirrors") or []
     env = prof.get("env") or {}
     if not isinstance(ro, list) or not isinstance(rw, list) or \
-            not isinstance(env, dict):
+            not isinstance(mirrors, list) or not isinstance(env, dict):
         raise ProductError("PLATFORM_PROFILE_INVALID",
-                           "readonly_mounts/writable_mounts/env 类型不符")
+                           "readonly_mounts/writable_mounts/symlink_mirrors/env 类型不符")
     targets: set[str] = set()
     verified_ro: list[dict] = []
+    ro_targets: list[str] = []
     for m in ro:
         if not isinstance(m, dict):
             raise ProductError("PLATFORM_PROFILE_INVALID",
@@ -154,10 +157,42 @@ def load_platform_profile(path: "str | Path") -> dict[str, Any]:
                 raise ProductError("PLATFORM_PROFILE_INVALID",
                                    "manifest 必须是绝对路径")
             all_verified = _load_and_verify_manifest(src, mf)
+        ro_targets.append(tgt)
         verified_ro.append({"source": str(src.resolve()), "target": tgt,
                             "manifest": str(Path(str(m["manifest"])).resolve())
                             if m.get("manifest") else None,
                             "files": all_verified})
+    verified_mirrors: list[dict] = []
+    mirror_keys: set[str] = set()
+    for m in mirrors:
+        if not isinstance(m, dict):
+            raise ProductError("PLATFORM_PROFILE_INVALID",
+                               "symlink_mirrors 项非对象")
+        key = str(m.get("key", ""))
+        if not _KEY_RE.match(key) or key in mirror_keys:
+            raise ProductError("PLATFORM_PROFILE_INVALID",
+                               f"symlink_mirrors.key 非法/重复：{key!r}")
+        src = Path(str(m.get("source_host", "")))
+        if not src.is_absolute() or src.is_symlink() or not src.is_dir():
+            raise ProductError("PLATFORM_CACHE_MISSING",
+                               f"symlink_mirrors.source_host 缺失：{src}")
+        csrc = _abs_target(m.get("container_source"),
+                           "symlink_mirrors.container_source")
+        tgt = _abs_target(m.get("target"), "symlink_mirrors.target")
+        if tgt in targets:
+            raise ProductError("PLATFORM_PROFILE_INVALID",
+                               f"挂载目标重复：{tgt}")
+        if not any(csrc == rt or csrc.startswith(rt.rstrip("/") + "/")
+                   for rt in ro_targets):
+            raise ProductError("PLATFORM_PROFILE_INVALID",
+                               "symlink_mirrors.container_source 必须位于某 "
+                               "readonly_mounts 目标之下")
+        mirror_keys.add(key)
+        targets.add(tgt)
+        verified_mirrors.append({"key": key,
+                                 "source_host": str(src.resolve()),
+                                 "container_source": csrc,
+                                 "target": tgt})
     verified_rw: list[dict] = []
     keys: set[str] = set()
     for m in rw:
@@ -194,6 +229,7 @@ def load_platform_profile(path: "str | Path") -> dict[str, Any]:
             "image": str(prof["image"]),
             "environment_description": env_desc,
             "readonly_mounts": verified_ro,
+            "symlink_mirrors": verified_mirrors,
             "writable_mounts": verified_rw,
             "env": env_out,
             "source": str(p.resolve())}
@@ -207,13 +243,15 @@ class PlatformRuntime:
     env: dict[str, str] = field(default_factory=dict)
     writable_dirs: list[str] = field(default_factory=list)
     readonly_verified: list[dict] = field(default_factory=list)
+    mirrors: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {"schema": "simpraxis.product.platform_runtime.v1",
                 "profile_id": self.profile_id, "image": self.image,
                 "volumes": list(self.volumes), "env": dict(self.env),
                 "writable_dirs": list(self.writable_dirs),
-                "readonly_verified": list(self.readonly_verified)}
+                "readonly_verified": list(self.readonly_verified),
+                "mirrors": list(self.mirrors)}
 
 
 def prepare_platform_runtime(
@@ -252,10 +290,51 @@ def prepare_platform_runtime(
             wdirs.append(str(d))
     for m in prof["readonly_mounts"]:
         vols.append(f"{m['source']}:{m['target']}:ro")
+    mirrors = prof.get("symlink_mirrors") or []
+    mirror_records: list[dict] = []
+    if mirrors:
+        if not writable_root:
+            raise ProductError("PLATFORM_PROFILE_INVALID",
+                               "有 symlink_mirrors 但未提供可写根")
+        wr = Path(writable_root)
+        for m in mirrors:
+            mdir = wr / f"mirror_{m['key']}"
+            if mdir.is_symlink():
+                raise ProductError("PLATFORM_PROFILE_INVALID",
+                                   f"镜像目录不得为符号链接：{mdir}")
+            if mdir.exists():
+                raise ProductError("PLATFORM_PROFILE_INVALID",
+                                   f"镜像目录已存在（应为每会话新建）：{mdir}")
+            mdir.mkdir(parents=True, mode=0o700)
+            src = Path(m["source_host"])
+            csrc = m["container_source"]
+            nfiles = 0
+            ndirs = 0
+            for dirpath, dirnames, filenames in os.walk(src):
+                rel_dir = Path(dirpath).relative_to(src)
+                dst_dir = mdir / rel_dir
+                dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                ndirs += 1
+                for fn in filenames:
+                    sp = Path(dirpath) / fn
+                    if sp.is_symlink() or not sp.is_file():
+                        continue
+                    lp = dst_dir / fn
+                    lp.symlink_to(f"{csrc}/{rel_dir.as_posix()}/{fn}"
+                                  if str(rel_dir) != "." else f"{csrc}/{fn}")
+                    nfiles += 1
+            vols.append(f"{mdir.resolve()}:{m['target']}:rw")
+            mirror_records.append({"key": m["key"],
+                                   "source_host": m["source_host"],
+                                   "container_source": csrc,
+                                   "target": m["target"],
+                                   "host_dir": str(mdir.resolve()),
+                                   "files": nfiles, "dirs": ndirs})
     return PlatformRuntime(
         profile_id=prof["profile_id"], image=prof["image"],
         volumes=vols, env=dict(prof["env"]), writable_dirs=wdirs,
         readonly_verified=[{"source": m["source"], "target": m["target"],
                             "manifest": m["manifest"],
                             "files": m["files"]}
-                           for m in prof["readonly_mounts"]])
+                           for m in prof["readonly_mounts"]],
+        mirrors=mirror_records)
