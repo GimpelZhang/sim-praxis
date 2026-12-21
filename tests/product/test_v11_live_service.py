@@ -780,3 +780,86 @@ def test_prompt_states_gain_grade_enum():
     p = LS.DESIGN_PROMPT
     assert "adopted_not_reproduced" in p and "reproduced" in p
     assert "gain_grade" in p and "none|matched" in p
+
+
+def _host_proto_fixture(tmp_path, proto, hidden_case, create_rel):
+    vd = tmp_path / "verifier"
+    vd.mkdir(parents=True, exist_ok=True)
+    (vd / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    hidden = {"hidden_case": hidden_case,
+              "hidden_initial_state": {"state": {"x": 1}},
+              "host_run_protocol": proto}
+    (vd / "hidden_inputs.json").write_text(json.dumps(hidden), encoding="utf-8")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    calls = []
+
+    class R:
+        def __init__(self, out):
+            self.returncode = 0
+            self.stdout = out
+            self.stderr = ""
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        if "--entrypoint" in argv and "/bin/sh" in argv:
+            ws_host = None
+            for i, a in enumerate(argv):
+                if a == "--volume" and i + 1 < len(argv) and argv[i + 1].endswith(":/workspace:rw"):
+                    ws_host = Path(argv[i + 1].split(":")[0])
+            if ws_host is not None and create_rel:
+                out = ws_host / create_rel
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "traj.jsonl").write_text("{}\n", encoding="utf-8")
+            return R("host ok\n")
+        return R('{"accepted": true, "verdict": "success", "checks": []}\n')
+
+    return vd, ws, calls, fake_run
+
+
+def test_host_run_expected_dir_template_substitution(tmp_path, monkeypatch):
+    proto = {"expected_hidden_run_dir_rel": "runs/<hidden_case.case_id>",
+             "steps": ["run: python /workspace/t.py --case <hidden_case.case_id>"]}
+    vd, ws, calls, fake = _host_proto_fixture(
+        tmp_path, proto, {"case_id": "hidden_ok_01"}, "runs/hidden_ok_01")
+    monkeypatch.setattr(LX.subprocess, "run", fake)
+    rep = LX.run_verifier_container(verifier_dir=vd, workspace_dir=ws,
+                                    image="fixture/image:1")
+    assert rep["accepted"] is True and rep.get("verifier_error") is None
+    assert rep["host_run"]["expected_rel"] == "runs/hidden_ok_01"
+    assert len(calls) == 2
+
+
+def test_host_run_expected_dir_unresolved_and_traversal_rejected(
+        tmp_path, monkeypatch):
+    proto = {"expected_hidden_run_dir_rel": "runs/<unknown_missing>",
+             "steps": ["run: true"]}
+    vd, ws, calls, fake = _host_proto_fixture(tmp_path, proto, {"case_id": "h"}, None)
+    monkeypatch.setattr(LX.subprocess, "run", fake)
+    rep = LX.run_verifier_container(verifier_dir=vd, workspace_dir=ws,
+                                    image="fixture/image:1")
+    assert rep["accepted"] is False
+    assert rep["verifier_error"] == "host_run_expected_dir_unresolved"
+    assert len(calls) == 0
+    for bad in ("../escape", "/abs/path"):
+        proto2 = {"expected_hidden_run_dir_rel": bad, "steps": ["run: true"]}
+        vd2, ws2, calls2, fake2 = _host_proto_fixture(
+            tmp_path / bad.replace("/", "_"), proto2, {"case_id": "h"}, None)
+        monkeypatch.setattr(LX.subprocess, "run", fake2)
+        r2 = LX.run_verifier_container(verifier_dir=vd2, workspace_dir=ws2,
+                                       image="fixture/image:1")
+        assert r2["accepted"] is False
+        assert r2["verifier_error"] == "host_run_expected_dir_invalid"
+        assert len(calls2) == 0
+
+
+def test_host_run_expected_dir_fallback_to_hidden_case(tmp_path, monkeypatch):
+    proto = {"steps": ["run: true"]}
+    vd, ws, calls, fake = _host_proto_fixture(
+        tmp_path, proto, {"case_id": "hidden_fb_01",
+                          "run_dir_rel": "runs/hidden_fb_01"}, "runs/hidden_fb_01")
+    monkeypatch.setattr(LX.subprocess, "run", fake)
+    rep = LX.run_verifier_container(verifier_dir=vd, workspace_dir=ws,
+                                    image="fixture/image:1")
+    assert rep["accepted"] is True
+    assert rep["host_run"]["expected_rel"] == "runs/hidden_fb_01"

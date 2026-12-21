@@ -685,12 +685,28 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                         json.dumps(dict(hc), ensure_ascii=False, indent=2,
                                    sort_keys=True) + "\n", encoding="utf-8")
                     (hs_dir / "hidden_case.json").chmod(0o600)
-                expected_rel = ""
+                raw_expected = ""
                 if isinstance(proto, Mapping):
-                    expected_rel = str(proto.get(
+                    raw_expected = str(proto.get(
                         "expected_hidden_run_dir_rel") or "")
+                expected_rel = (_subst_host_command(raw_expected, hidden_doc)
+                                if raw_expected else "")
+                if expected_rel and re.search(r"<[A-Za-z0-9_.-]+>",
+                                              expected_rel):
+                    return {"accepted": False,
+                            "verifier_error":
+                                "host_run_expected_dir_unresolved",
+                            "expected_rel": expected_rel,
+                            "host_run": {"expected_rel": expected_rel}}
                 if not expected_rel and isinstance(hc, Mapping):
                     expected_rel = str(hc.get("run_dir_rel") or "")
+                    if expected_rel and re.search(
+                            r"<[A-Za-z0-9_.-]+>", expected_rel):
+                        return {"accepted": False,
+                                "verifier_error":
+                                    "host_run_expected_dir_unresolved",
+                                "expected_rel": expected_rel,
+                                "host_run": {"expected_rel": expected_rel}}
                 if not expected_rel:
                     return {"accepted": False,
                             "verifier_error": "host_run_expected_dir_missing"}
