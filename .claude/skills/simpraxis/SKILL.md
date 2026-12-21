@@ -13,11 +13,16 @@ triggers: ["使用纸浅", "用纸浅回答", "纸浅", "track_2", "题号"]
 
 - **参数单一真值**：CLI 的产品配置 JSON（见 `README.md` §2 的 `~/simpraxis-demo/config.json`；可用 `SIMPRAXIS_PRODUCT_CONFIG` 指向它）。
   产品根、题库路径、预算帽、接收人全在配置里；本 Skill 不定义/不保存任何额外参数或状态。
-- **唯一入口**（在仓库根 `~/sim-praxis` 执行；必要时先 `source scripts/00_env.sh`，不回显凭据）：
+- **唯一入口**（在交付树根执行；1.1 轻量安装的 core 层只需 Python 3.10 标准库，
+  可用 `SIMPRAXIS_PYTHON` 显式指定独立受控环境的解释器；必要时先 `source scripts/00_env.sh`，不回显凭据）：
   ```bash
   CFG="${SIMPRAXIS_PRODUCT_CONFIG:-$HOME/simpraxis-demo/config.json}"
-  /mnt/venvs/simpraxis/bin/python -m orchestrator.product.cli --config "$CFG" <命令>
+  PY="${SIMPRAXIS_PYTHON:-python3}"
+  "$PY" -m orchestrator.product.cli --config "$CFG" <命令>
   ```
+- 缺平台/缺依赖会明确报错并阻塞（`PLATFORM_DEPENDENCY_MISSING`）；用同一 CLI 的
+  `deps --platform <core|mujoco|maniskill|robocasa|feishu>` 查看缺件清单，**不要**把平台强装进 core，
+  也不要松任何 pinned 版本。轻量安装不绕过真人 Gate1/签收与验收条件。
 - 配置不存在：提示用户按 README §2 创建；不要自造第二套配置/状态，也不要直接操作 SQLite 数据库。
 
 ## 自然语言接单 → CLI `run`
@@ -25,7 +30,7 @@ triggers: ["使用纸浅", "用纸浅回答", "纸浅", "track_2", "题号"]
 把用户整句话**原样**作为 `run` 的单个参数（不改写、不补充参数、不拆成自创字段）：
 
 ```bash
-/mnt/venvs/simpraxis/bin/python -m orchestrator.product.cli --config "$CFG" run "<用户原话>"
+"$PY" -m orchestrator.product.cli --config "$CFG" run "<用户原话>"
 ```
 
 覆盖主计划 §2.1 的话术（全部走同一个 `run`，解析/预算/歧义/接收人均由 CLI 单一真值决定）：
@@ -44,9 +49,9 @@ triggers: ["使用纸浅", "用纸浅回答", "纸浅", "track_2", "题号"]
 ## 状态 / 确认 / 报告（同一 `task_id` + 同一配置）
 
 ```bash
-/mnt/venvs/simpraxis/bin/python -m orchestrator.product.cli --config "$CFG" status <task_id>
-/mnt/venvs/simpraxis/bin/python -m orchestrator.product.cli --config "$CFG" confirm <task_id>
-/mnt/venvs/simpraxis/bin/python -m orchestrator.product.cli --config "$CFG" report <task_id>
+"$PY" -m orchestrator.product.cli --config "$CFG" status <task_id>
+"$PY" -m orchestrator.product.cli --config "$CFG" confirm <task_id>
+"$PY" -m orchestrator.product.cli --config "$CFG" report <task_id>
 ```
 
 - 不新造任务号、不另维护任务状态文件；状态/报告以 CLI 输出为准。
@@ -54,7 +59,7 @@ triggers: ["使用纸浅", "用纸浅回答", "纸浅", "track_2", "题号"]
 ## 离线试用（0 付费 / 0 外发）
 
 ```bash
-/mnt/venvs/simpraxis/bin/python -m orchestrator.product.cli --config "$CFG" toy-e2e \
+"$PY" -m orchestrator.product.cli --config "$CFG" toy-e2e \
   --sandbox ~/simpraxis-demo/sandbox --kb-root ~/embodied-ai-sim-knowledge-base
 ```
 

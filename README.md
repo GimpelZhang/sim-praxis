@@ -110,6 +110,80 @@ $PY -m orchestrator.product.cli --config ~/simpraxis-demo/config.json toy-e2e \
 | A（Track 1，MuJoCo 直线滑台） | 状态反馈停靠到目标点，批量初态+视频+可复用轨迹工具 | 真实飞书卡，用户本人 approve | 容器 `simpraxis/track-base:t12-mujoco315`，fresh 会话 s1（1/6、0/2 修复、780.25s，rc=0） | `t5_verify/round1.json` `accepted=true`：8/8 隐藏初态 + 2/2 隐藏扰动，独立 `mj_step` 最大差 ≤1e-8，停稳/力界通过，8 组 batch、32 真实渲染帧、24.0s 视频 | 结果卡 `om_x100b7d50…` + 原生视频经用户本人签收；6 项私有签收候选写入私有数据层 v0001..v0006（每项独立回执） |
 | B（Track 2，制动延迟物理题） | 分析不同初速下制动信号延迟 0/20/40 ms 的附加滑移，给推导与实测边界 | 真实飞书卡，用户本人 approve | 新任务、新空工作区，fresh 会话 s1（1/6、0/2 修复、435.33s，rc=0）；经只读 KB 快照主题检索命中 T5-C1 | `t7_verify/round1.json` `accepted=true`：9/9 组停稳、施力延迟协议审计、隐藏离网场景与取消制动负控全过 | 结果卡经用户 `t7-result-ack` 真实签收；**20 ms 延迟直接回答：初速 0.2 / 0.5 / 1.0 m/s 分别多滑 4.000 / 10.000 / 20.000 mm**（实测关系；理论理想关系仅作独立核对） |
 
+## SimPraxis 1.1 轻量安装、迁移恢复与研究候选（E 批 T7）
+
+以下为 1.1 收尾增补；1.0 的离线演示与两条真实工单记录保持原样（历史读数不重写）。
+
+### 轻量安装分层（不把平台强装进 core）
+
+依赖按 `requirements.lock` 与实际导入图分为七层，钉版文件在 `requirements/layers/`：
+`core`（命令行/任务系统/配置/基础验证；**运行时仅标准库**，文件内为 pytest 基础验证闭包）、
+`knowledge`（检索/生产索引/向量模型：numpy/PyYAML/fastembed）、`feishu`（lark-oapi/requests）、
+`mujoco`（宿主 MuJoCo 验收）、`maniskill`、`isaac`（平台层：容器镜像/独立 venv，不装入 core）、
+`research-legacy`（历史 RSI/旧图，产品路径不需要）。
+
+```bash
+# 仅查看各层状态（不联网）与锁覆盖核对；不修改任何已装环境
+$PY -m orchestrator.product.cli --config ~/simpraxis-demo/config.json deps
+# 选择某平台时才检查其依赖；缺件给准确缺件清单并阻塞（exit 2）
+$PY -m orchestrator.product.cli --config ~/simpraxis-demo/config.json deps --platform core
+$PY -m orchestrator.product.cli --config ~/simpraxis-demo/config.json deps --platform maniskill
+```
+
+在独立受控环境中安装某宿主层：`python -m pip install -r requirements/layers/<layer>.txt`
+（版本全部钉死，不松版；不改指定 venv）。`semantic_index`/`migration`/`retrieval`/`solutions.resolver`
+的重量依赖已改为函数内延迟导入，缺件时给出层与钉版提示。平台支持的最后实测版本见
+[`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md)。
+
+### 全新根迁移恢复与离线回放（AC21/AC22）
+
+```bash
+# 新根恢复前五项校验（哈希/版本/维度/可见性/依赖）与物化；公开与私有清单不混装
+$PY -c "from orchestrator.product import migration as M; print(M.restore_package('<manifest.json>', payload_roots={'public': '<payload>'}, dest_root='<new_root>'))"
+```
+
+私有清单构建会逐件纳入已签收解法包多文件、排除已撤销项并随包恢复 `revocations.json`；
+缺件/摘要不符/许可未授权/路径依赖原开发目录/符号链接回读/权限错误分别以明确 `ProductError`
+拒绝。迁移恢复演练证据在 `/mnt/artifacts/simpraxis/product/e_evidence/ac21_22/`
+（**同机新根**，不称跨机器验证；删除/搬迁/改冻结路径仍须另批）。
+
+### 资源预置包络（ProductConfig.provisioning，常设授权）
+
+```json
+{
+  "root": "/home/vipuser/simpraxis-demo/product_root",
+  "provisioning": {
+    "allowed_sources": ["hf-mirror", "mirrors.aliyun.com"],
+    "max_batch_download_bytes": 10737418240,
+    "min_free_bytes": 21474836480,
+    "cleanup_roots": ["cache", "tmp"],
+    "download_root": "cache/downloads"
+  }
+}
+```
+
+- 允许来源默认仅 `hf-mirror`（`hf-mirror.com`）+ 配置显式白名单，其他来源拒绝；
+- 单批下载声明总量上限默认 10 GiB；磁盘底线硬下限 20 GiB（配置不得低于）；
+- 仅开放许可（Apache-2.0/MIT/BSD/CC-BY 等）可自动预置，受限/未知许可仍须用户逐次批准；
+- 清理只允许 `cleanup_roots` 之下的字面绝对路径（禁通配符/符号链接/根自身/他方目录），
+  任何删除前先 ls 枚举并写 `state/provisioning_audit.jsonl`；硬规则 6 删除守卫不放宽；
+- 平台就绪检查在包络内自动预置并报告回执，越界抛 `ProductError` 停下请示。
+  本批只交付代码与离线 fixture 测试，未执行真实下载。
+
+### 研究结论 → 知识候选（契约 v2 默认生成；确定性、0 模型会话）
+
+```bash
+$PY -m orchestrator.product.research_extract \
+  --result <result.json> --intake <intake.json> --evidence-dir <evidence_dir> \
+  --label a2 --out-dir <new_dir>
+```
+
+- 只读研究单 `result.json` 与 `intake.json`，不改写原 result；输出沿用现有候选 schema
+  并显式携带六字段（结论/适用条件/局限/证据/拟入库范围/来源）。
+- 新研究契约 v2（`contract_version: 2` 且 `signoff_required: false`）默认生成
+  `research_candidates`；历史研究单 `signoff_required=false` 为机制事实，不改写。
+- 签收仍逐项由真人飞书卡点击；签收项经生产七步链真实写入（逐项刷新 current）。
+
 ## 边界（重要，先读）
 
 - **本机单用户单活动实验单**：同一时刻至多一个执行者持有任务租约；正式单的容器、
@@ -133,7 +207,7 @@ $PY -m orchestrator.product.cli --config ~/simpraxis-demo/config.json toy-e2e \
 ## 开发与验证
 
 ```bash
-# 产品测试（2026-12-19 B4 终态：116 passed）
+# 产品测试（2026-12-21 E 批：tests/product 全过；1.0 B4 终态基线 116 passed）
 $PY -m pytest tests/product -q
 # 全套两排除（有既有基线红，逐项报出，不称全绿）
 $PY -m pytest tests -q -k "not test_04" -m "not paid and not kb_integration"
@@ -151,3 +225,5 @@ bash scripts/verification/gate_static.sh
 - 旧 Phase 0/1/2/2.5/2.6/2.8/RSI 战役记录仍可在上述文档与 `CLAUDE.md` 索引中追溯；
   历史代码本批**不删除、不搬迁、不改写固定引用**（清理依据清单见 B4 台账）。
 - 旧资产包 v1（`scripts/kb/bundle_kb_asset.py` 产物）仍可验证读取；它不是 1.0 迁移全量清单。
+- SimPraxis 1.1 各批台账：`~/文档/SimPraxis_1.1_Plan_Complete.md`、`SimPraxis_1.1_Batch{A,B,C,D,E}_*_{Summary,Complete}.md`；
+  平台支持最后实测版本见 `docs/SUPPORT_MATRIX.md`。
