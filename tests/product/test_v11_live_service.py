@@ -774,3 +774,9 @@ def test_host_run_protocol_disabled_for_control_checks(tmp_path, monkeypatch):
         run_host_protocol=False)
     assert rep["accepted"] is True and len(calls) == 1
     assert "host_run" not in rep
+
+
+def test_prompt_states_gain_grade_enum():
+    p = LS.DESIGN_PROMPT
+    assert "adopted_not_reproduced" in p and "reproduced" in p
+    assert "gain_grade" in p and "none|matched" in p
