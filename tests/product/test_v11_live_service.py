@@ -1009,3 +1009,125 @@ def test_host_run_multi_case_unresolved_variants_rejected(tmp_path,
     assert rep2["accepted"] is False
     assert rep2["verifier_error"] == "host_run_expected_dir_unresolved"
     assert len(fake2.calls) == 0
+
+
+def _design_dir(tmp_path, hidden, source_files=None):
+    dout = tmp_path / "design_out"
+    (dout / "controls" / "positive").mkdir(parents=True, exist_ok=True)
+    (dout / "controls" / "fake").mkdir(parents=True, exist_ok=True)
+    (dout / "controls" / "boundary").mkdir(parents=True, exist_ok=True)
+    (dout / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    controls = [
+        {"kind": "positive", "workspace": "controls/positive",
+         "expected_accepted": True},
+        {"kind": "fake_success", "workspace": "controls/fake",
+         "expected_accepted": False},
+        {"kind": "boundary_error", "workspace": "controls/boundary",
+         "expected_accepted": False},
+    ]
+    (dout / "controls" / "controls.json").write_text(
+        json.dumps(controls), encoding="utf-8")
+    for name, obj in (source_files or {}).items():
+        (dout / name).write_text(json.dumps(obj), encoding="utf-8")
+    plan = {"schema": "simpraxis.product.l3_acceptance_design.v1",
+            "task_id": "T1", "summary": "s",
+            "public_contract": {"requirements": ["r"]},
+            "criteria": [{"id": "c"}], "hidden_inputs": hidden,
+            "verifier_entry": "verify.py",
+            "controls_manifest": "controls/controls.json"}
+    (dout / "acceptance_design.json").write_text(
+        json.dumps(plan), encoding="utf-8")
+    return dout
+
+
+def test_design_hidden_inputs_inline_and_pointer_resolution(tmp_path):
+    actual = {"hidden_initial_state": {"cases": {"h1": {"x": 1}}},
+              "hidden_case": {"case_id": "h1"},
+              "host_run_protocol": {"command": "python tools/run.py"}}
+    dout = _design_dir(tmp_path / "inline", dict(actual))
+    plan, _meta = LS.LiveProductionService._design_schema_checks(
+        None, "T1", dout)
+    assert plan["hidden_inputs"] == actual
+    # pointer：只写 source_file 元数据，解析 design_out 下真实对象
+    stub = {"held_by_host": True, "source_file": "hidden_inputs.json",
+            "contains": ["hidden_initial_state.cases"],
+            "delivered_to_solver": False}
+    dout2 = _design_dir(tmp_path / "pointer", stub,
+                        source_files={"hidden_inputs.json": actual})
+    plan2, _ = LS.LiveProductionService._design_schema_checks(None, "T1", dout2)
+    assert plan2["hidden_inputs"] == actual
+
+
+def test_design_hidden_inputs_pointer_fail_closed(tmp_path):
+    stub = {"source_file": "hidden_inputs.json"}
+    for case, code in [
+        ("missing", "DESIGN_HIDDEN_INPUTS_MISSING"),
+        ("empty_json", "DESIGN_HIDDEN_INPUTS_INVALID"),
+        ("bad_json", "DESIGN_HIDDEN_INPUTS_INVALID"),
+        ("empty_obj", "DESIGN_HIDDEN_INPUTS_INVALID"),
+        ("traversal", "DESIGN_HIDDEN_INPUTS_INVALID"),
+        ("absolute", "DESIGN_HIDDEN_INPUTS_INVALID"),
+        ("symlink", "DESIGN_HIDDEN_INPUTS_INVALID"),
+    ]:
+        base = tmp_path / case
+        dout = _design_dir(base, dict(stub))
+        if case == "empty_json":
+            (dout / "hidden_inputs.json").write_text("", encoding="utf-8")
+        elif case == "bad_json":
+            (dout / "hidden_inputs.json").write_text("{bad", encoding="utf-8")
+        elif case == "empty_obj":
+            (dout / "hidden_inputs.json").write_text("{}", encoding="utf-8")
+        elif case == "traversal":
+            (base / "secret.json").write_text('{"x":1}', encoding="utf-8")
+            plan = json.loads((dout / "acceptance_design.json").read_text())
+            plan["hidden_inputs"] = {"source_file": "../secret.json"}
+            (dout / "acceptance_design.json").write_text(json.dumps(plan))
+        elif case == "absolute":
+            plan = json.loads((dout / "acceptance_design.json").read_text())
+            plan["hidden_inputs"] = {"source_file": str(base / "secret.json")}
+            (dout / "acceptance_design.json").write_text(json.dumps(plan))
+        elif case == "symlink":
+            (base / "real.json").write_text('{"x":1}', encoding="utf-8")
+            (dout / "hidden_inputs.json").symlink_to(base / "real.json")
+        with pytest.raises(ProductError) as ei:
+            LS.LiveProductionService._design_schema_checks(None, "T1", dout)
+        assert ei.value.code == code, (case, ei.value.code, ei.value.detail)
+    # 仅元数据 stub（无 source_file、无真实隐藏键）拒绝
+    dout = _design_dir(tmp_path / "stub", {"contains": [], "held_by_host": True})
+    with pytest.raises(ProductError) as ei:
+        LS.LiveProductionService._design_schema_checks(None, "T1", dout)
+    assert ei.value.code == "DESIGN_HIDDEN_INPUTS_INVALID"
+
+
+def test_freeze_design_pointer_writes_real_hidden_and_hash(tmp_path,
+                                                            monkeypatch):
+    svc, _cfg, _store, task = _service(tmp_path)
+    actual = {"hidden_initial_state": {"cases": {"h1": {"x": 2}}},
+              "hidden_case": {"case_id": "h1"},
+              "host_run_protocol": {"command": "python tools/run.py"}}
+    stub = {"held_by_host": True, "source_file": "hidden_inputs.json"}
+    dout = _design_dir(tmp_path / "ptr", stub,
+                       source_files={"hidden_inputs.json": actual})
+    plan, _ = svc._design_schema_checks(task["task_id"], dout)
+    assert plan["hidden_inputs"] == actual
+
+    calls = []
+
+    class _FakeR:
+        pass
+
+    def fake_vc(*, verifier_dir, workspace_dir, **kw):
+        calls.append(str(workspace_dir))
+        return {"accepted": "positive" in str(workspace_dir),
+                "verdict": "success" if "positive" in str(workspace_dir)
+                else "negative", "checks": []}
+
+    monkeypatch.setattr(LS, "run_verifier_container", fake_vc)
+    freeze = svc._freeze_design(task["task_id"], {}, dout, plan)
+    assert freeze["controls_passed"] is True
+    fdir = svc.store.task_path(task["task_id"], "state", "l3_frozen")
+    vdir = fdir / "verifier"
+    frozen_hidden = json.loads((vdir / "hidden_inputs.json").read_text())
+    assert frozen_hidden == actual
+    assert freeze["hidden_inputs_sha256"] == LS._sha_text(LS._canon(actual))
+    assert freeze["hidden_inputs_sha256"] != LS._sha_text(LS._canon(stub))

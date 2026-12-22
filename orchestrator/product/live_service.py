@@ -61,7 +61,7 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
    - criteria: 列表，每项 id/requirement/observable/unit/source/boundary/method/
      failure_manifestation/rerun_method（source ∈ user_requirement|verified_rule|
      physics_derivation|pending_hypothesis）；
-   - hidden_inputs: 对象/列表（**宿主保管**：隐藏初态/扰动/复核输入；求解者不可见）；
+   - hidden_inputs: 对象/列表（**宿主保管**：隐藏初态/扰动/复核输入；求解者不可见；**必须内嵌完整隐藏输入对象本身**——宿主以它冻结/校验；若另写了 design_out/hidden_inputs.json，可将完整对象直接内嵌，或在此写 `{"source_file":"hidden_inputs.json"}` 指针由宿主安全解析；仅元数据 stub 会被拒）；
    - verifier_entry: "verify.py"；controls_manifest: "controls/controls.json"。
 2) `verify.py`：独立验证器，宿主将在无网络只读容器内执行：
    `python verify.py --workspace <solver_work_dir> --hidden <hidden_inputs.json>`
@@ -77,7 +77,7 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
    `{"kind":"boundary_error","workspace":"controls/boundary_error","expected_accepted":false}`
    并在每个 workspace 目录放置对应的合成样例工件，使 verify.py 能实际运行；
    宿主将逐项运行 verify.py 检查正控能过、假成功/边界错误被拒。
-4) `hidden_inputs.json`：隐藏输入对象（宿主另存，绝不进求解者工作区）。
+4) `hidden_inputs.json`（可选分文件）：隐藏输入对象（绝不进求解者工作区）；与 `acceptance_design.hidden_inputs` 必须一致（宿主优先内嵌对象，指针 `source_file` 时安全读取 design_out 下该文件并冻结解析后的完整对象）。
 5) 请在写完后自己用 Python 运行 verify.py 对照每个 control workspace（不联网），
    确认正控通过且假成功/边界错误被拒，再结束会话。不得在最终回复粘贴隐藏输入。
 【路径规范】public_contract 中凡涉及清单/媒体/帧等文件路径字段，必须明确其相对基准目录（例如相对工作区或相对 media/<case_id>/）；verify.py 读取这些路径时须校验位于允许根内并拒绝缺失/越界/sha 不符。
@@ -149,6 +149,64 @@ def _sanitize_public_report(rep: Mapping[str, Any]) -> dict[str, Any]:
            "public_feedback": list(rep.get("public_feedback") or [])[:20],
            "metrics": rep.get("metrics") or {}}
     return out
+
+
+_HIDDEN_REAL_KEYS = ("hidden_initial_state", "host_run_protocol",
+                     "hidden_checks", "hidden_case", "hidden_cases",
+                     "public_expectations")
+
+
+def _resolve_design_hidden_inputs(dout: Path, hidden: Any) -> Any:
+    """解析设计产物的隐藏输入：内嵌完整对象为准，兼容 source_file 指针。
+
+    - 内嵌 Mapping/list 且非空：直接采用（canonical）。
+    - 元数据指针（含 ``source_file`` 且无真实隐藏键）：安全解析
+      ``design_out/<source_file>``（相对路径、禁绝对/.. /符号链接/越界、
+      必须位于 dout 内、常规文件、JSON 非空对象/列表）。
+    - 空对象、仅元数据 stub、缺失/非法文件、越界：一律 fail-closed。
+    """
+    if hidden is None or hidden == {} or hidden == []:
+        raise ProductError("DESIGN_HIDDEN_INPUTS_MISSING",
+                           "acceptance_design.hidden_inputs 缺失/为空")
+    if isinstance(hidden, Mapping) and "source_file" in hidden and \
+            not any(k in hidden for k in _HIDDEN_REAL_KEYS):
+        src = hidden.get("source_file")
+        if not isinstance(src, str) or not src or src.startswith("/") or \
+                "\\" in src or any(p in ("", ".", "..") for p in src.split("/")):
+            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
+                               f"hidden_inputs.source_file 非法：{src!r}")
+        dres = Path(dout).resolve()
+        fp = (dres / src).resolve(strict=False)
+        try:
+            fp.relative_to(dres)
+        except ValueError:
+            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
+                               f"hidden_inputs.source_file 越界：{src!r}") \
+                from None
+        if fp.is_symlink() or not fp.is_file():
+            raise ProductError("DESIGN_HIDDEN_INPUTS_MISSING",
+                               f"hidden_inputs.source_file 缺失/非常规文件：{src!r}")
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
+                               f"hidden_inputs.source_file JSON 不可解析：{exc}") \
+                from None
+        if not isinstance(obj, (Mapping, list)) or not obj:
+            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
+                               "source_file 指向的隐藏输入非空对象/列表不成立")
+        return obj
+    if isinstance(hidden, Mapping) and \
+            any(k in hidden for k in ("contains", "held_by_host",
+                                      "delivered_to_solver")) and \
+            not any(k in hidden for k in _HIDDEN_REAL_KEYS):
+        raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
+                           "hidden_inputs 仅含元数据 stub（缺真实隐藏对象；"
+                           "请内嵌完整对象或用 source_file 指向 design_out 内 JSON）")
+    if not isinstance(hidden, (Mapping, list)) or not hidden:
+        raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
+                           "hidden_inputs 必须是非空对象/列表")
+    return hidden
 
 
 class LiveProductionService:
@@ -299,7 +357,8 @@ class LiveProductionService:
             raise ProductError("DESIGN_VERIFIER_ENTRY", "verifier_entry 须 verify.py")
         if not (dout / "verify.py").is_file():
             raise ProductError("DESIGN_MISSING_VERIFIER", "缺 verify.py")
-        hidden = plan.get("hidden_inputs")
+        hidden = _resolve_design_hidden_inputs(dout, plan.get("hidden_inputs"))
+        plan["hidden_inputs"] = hidden
         controls_p = dout / "controls" / "controls.json"
         if not controls_p.is_file():
             raise ProductError("DESIGN_MISSING_CONTROLS", "缺 controls/controls.json")
@@ -330,7 +389,8 @@ class LiveProductionService:
         vdir.mkdir(parents=True, mode=0o700)
         shutil.copyfile(dout / "verify.py", vdir / "verify.py")
         (vdir / "verify.py").chmod(0o600)
-        hidden = plan["hidden_inputs"]
+        hidden = _resolve_design_hidden_inputs(dout, plan["hidden_inputs"])
+        plan["hidden_inputs"] = hidden
         _write_json(vdir / "hidden_inputs.json", hidden)
         _write_json(frozen / "public_contract.json", {
             "schema": "simpraxis.product.public_contract.v1",
