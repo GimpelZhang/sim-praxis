@@ -15,14 +15,18 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
+from orchestrator.product.acceptance import TwoLookupPolicy
 from orchestrator.product.errors import ProductError
 from orchestrator.product.config import ProductConfig
-from orchestrator.product.gate1 import get_decision
+from orchestrator.product.execution_health import (
+    assess_takeover_decision, classify_health, health_from_watchdog)
+from orchestrator.product.gate1 import decision_problem, get_decision
 from orchestrator.product.live_cards import (
     _open_store, send_gate1_and_wait, send_result_card,
     send_signoff_cards_and_wait)
@@ -212,9 +216,13 @@ def _resolve_design_hidden_inputs(dout: Path, hidden: Any) -> Any:
 class LiveProductionService:
     def __init__(self, cfg: ProductConfig, *, contract: Mapping[str, Any],
                  evidence_root: Path | None = None,
-                 feishu_dir: Path | None = None):
+                 feishu_dir: Path | None = None,
+                 owner: str | None = None,
+                 probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None):
         assert_production_config(cfg)
         self.cfg = cfg
+        self.owner = owner or f"prod-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.probe_fn = probe_fn
         self.repo = Path(__file__).resolve().parents[2]
         extra = dict(getattr(cfg, "extra", {}) or {})
         # 数据根由配置 extra 给出；缺省值等于现行常量（旧配置行为不变）
@@ -298,9 +306,28 @@ class LiveProductionService:
         p = env.get("platform_profile")
         return str(p) if p else None
 
-    def _lease_ttl_s(self) -> int:
-        """执行租约 TTL 与 active 预算解耦：预算帽 + 1800s 收尾余量。"""
-        return max(3600, int(self.cfg.max_active_seconds) + 1800)
+    def _lease_ttl_s(self):
+        """执行租约 TTL 由配置 extra.lease_ttl_s 给出（缺省 120s），不再超长兜底。"""
+        extra = dict(getattr(self.cfg, "extra", {}) or {})
+        val = extra.get("lease_ttl_s", 120)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+            return 120
+        return val
+
+    def _resolve_timeout(self, name: str, default: int,
+                         explicit: int | None = None) -> int:
+        if explicit is not None:
+            return int(explicit)
+        env = self.contract.get("environment") or {}
+        timeouts = env.get("timeouts") if isinstance(env, Mapping) else None
+        if isinstance(timeouts, Mapping) and timeouts.get(name) is not None:
+            try:
+                val = int(timeouts[name])
+            except (TypeError, ValueError):
+                val = 0
+            if val > 0:
+                return val
+        return int(default)
 
     def _budget_exhausted(self, st: Mapping[str, Any]) -> bool:
         return (float(st.get("active_seconds", 0)) >= float(
@@ -319,12 +346,29 @@ class LiveProductionService:
     def _run_session(self, tid: str, st: dict[str, Any], *, phase: str,
                      session_id: str, workspace: Path, prompt: str,
                      input_files: Mapping[str, str],
-                     timeout_s: int, task: Mapping[str, Any]
+                     timeout_s: int, task: Mapping[str, Any],
+                     owner: str | None = None,
+                     generation: int | None = None
                      ) -> dict[str, Any]:
         self._check_budget(tid, st, check_repair=False)
         timeout_s = self._session_timeout_s(
             float(st.get("active_seconds", 0)), int(timeout_s))
         model = os.environ.get("ANTHROPIC_MODEL", "") or "UNKNOWN"
+        session_digest = _sha_text(
+            prompt + json.dumps(dict(input_files), ensure_ascii=False,
+                                sort_keys=True))
+        eff_key = TaskStore.effect_key(
+            tid, int(task.get("version", 1)), f"session-{phase}",
+            session_digest)
+        eff = self.store.reserve_effect(
+            tid, eff_key, "session_budget",
+            payload={"session_id": session_id, "phase": phase})
+        if eff["action"] == "skip":
+            raise ProductError("EFFECT_ALREADY_CONFIRMED",
+                               "同输入会话额度已确认，拒绝重放")
+        if eff["action"] == "reconcile":
+            raise ProductError("EFFECT_RECONCILIATION_REQUIRED",
+                               f"会话副作用未决（{eff['state']}），停在待对账")
         meter = SessionMeter(self.store.task_path(tid, "state",
                                                   "sessions.jsonl"),
                              hard_cap_sessions=self.cfg.max_sessions)
@@ -333,17 +377,67 @@ class LiveProductionService:
                                 touchpoint=f"b:{phase}")
         except ProductError as exc:
             raise ProductError("BUDGET_STOP", exc.code) from None
-        res = run_live_session(LiveSessionSpec(
-            session_id=session_id, task_id=tid, phase=phase,
-            workspace=workspace, prompt=prompt,
-            input_files=dict(input_files),
-            evidence_root=self.store.task_path(tid, "evidence",
-                                               "live_sessions"),
-            timeout_s=timeout_s, image=str(
-                self.contract.get("environment", {}).get("image", DEFAULT_IMAGE)),
-            platform_profile=self._platform_profile_path()))
+        hb_stop = None
+        hb_thread = None
+        hb_lost = {"lost": False}
+        hb_interval = max(0.02, min(float(self._lease_ttl_s()) / 4.0, 30.0))
+        if owner is not None and generation is not None:
+            if not self.store.renew_execution(tid, owner, generation,
+                                              self._lease_ttl_s()):
+                raise ProductError("FENCED_OUT", "心跳续约失败（代次丢失）")
+            hb_stop = threading.Event()
+            ttl = self._lease_ttl_s()
+
+            def _hb() -> None:
+                while not hb_stop.wait(hb_interval):
+                    if not self.store.renew_execution(tid, owner, generation,
+                                                      ttl):
+                        hb_lost["lost"] = True
+                        return
+
+            hb_thread = threading.Thread(target=_hb, daemon=True,
+                                         name=f"hb-{tid}-{session_id}")
+            hb_thread.start()
+        crashed_exc = None
+        try:
+            res = run_live_session(LiveSessionSpec(
+                session_id=session_id, task_id=tid, phase=phase,
+                workspace=workspace, prompt=prompt,
+                input_files=dict(input_files),
+                evidence_root=self.store.task_path(tid, "evidence",
+                                                   "live_sessions"),
+                timeout_s=timeout_s, image=str(
+                    self.contract.get("environment", {}).get(
+                        "image", DEFAULT_IMAGE)),
+                platform_profile=self._platform_profile_path()))
+        except Exception as exc:  # noqa: BLE001
+            crashed_exc = exc
+            self.store.mark_effect_unknown(
+                tid, eff_key, detail={
+                    "session_id": session_id,
+                    "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            if hb_stop is not None:
+                hb_stop.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=max(1.0, hb_interval * 2))
+        if crashed_exc is not None:
+            meter.finish_session(session_id=session_id, usage=None,
+                                 exit_status="ERROR")
+            raise crashed_exc
+        self.store.confirm_effect(
+            tid, eff_key, detail={"session_id": session_id, "ok": res.ok,
+                                  "rc": res.rc})
         meter.finish_session(session_id=session_id, usage=None,
                              exit_status="OK" if res.ok else "ERROR")
+        wd = res.watchdog if isinstance(res.watchdog, Mapping) else {}
+        if wd.get("run_watched_rc") is not None:
+            health = health_from_watchdog(wd)
+        else:
+            health = classify_health(
+                process_alive=not bool(res.timed_out),
+                last_progress_ms=None, last_stdout_ms=None,
+                now_ms=int(time.time() * 1000), exit_code=res.rc)
         st["sessions"].append({
             "session_id": session_id, "phase": phase, "ok": res.ok,
             "rc": res.rc, "timed_out": res.timed_out,
@@ -352,9 +446,11 @@ class LiveProductionService:
                 _sha_text(res.transcript),
             "stdout_path": res.stdout_path,
             "watchdog": res.watchdog, "proxy_stats": res.proxy_stats,
-            "cleanup": res.cleanup, "error": res.error})
+            "cleanup": res.cleanup, "error": res.error, "health": health})
         st["active_seconds"] = round(float(st["active_seconds"]) + res.elapsed_s, 2)
         self._save_state(tid, st)
+        if hb_lost["lost"]:
+            raise ProductError("FENCED_OUT", "会话期心跳丢失")
         return res.to_dict()
 
     # -- L3 design ----------------------------------------------------------
@@ -478,16 +574,15 @@ class LiveProductionService:
         return freeze
 
     # -- KB retrieval / staging ---------------------------------------------
-    def _retrieve_kb(self, tid: str, task: Mapping[str, Any]
-                     ) -> dict[str, Any]:
+    def _kb_lookup(self, tid: str, task: Mapping[str, Any], *,
+                   query: str, phase: str) -> dict[str, Any]:
         log = self.store.task_path(tid, "evidence", "retrieval.jsonl")
-        query = str(task["statement"])
         hits: list[dict[str, Any]] = []
         status = {}
         try:
             from orchestrator.product.retrieval import RetrievalIndex
             idx = RetrievalIndex(self.kb_root, semantic_index_dir=False)
-            res = idx.search(query, top_k=5, phase="startup", log_path=log)
+            res = idx.search(query, top_k=5, phase=phase, log_path=log)
             status = {"public": {"status": res["status"], "mode": res["mode"],
                                  "hits": len(res["hits"])}}
             for h in res["hits"][:3]:
@@ -511,7 +606,7 @@ class LiveProductionService:
                                   semantic_index_dir=False)
             # signed 索引同时含公开源；取足量候选再按 signed: 过滤，避免
             # 公开条目挤占 top3 导致已签收资产（跨单复用）不可见
-            res = idx2.search(query, top_k=100, phase="startup")
+            res = idx2.search(query, top_k=100, phase=phase)
             signed_raw = [h for h in res["hits"]
                           if str(h.get("source_id", "")).startswith("signed:")]
             kept = []
@@ -540,9 +635,15 @@ class LiveProductionService:
             status["signed"] = {"error": f"{type(exc).__name__}: {exc}"}
         _write_json(self.store.task_path(tid, "evidence",
                                          "kb_retrieval_summary.json"),
-                    {"query": query, "status": status, "hits": hits})
-        return {"query": query, "status": status, "hits": hits,
-                "log": str(log)}
+                    {"query": query, "phase": phase, "status": status,
+                     "hits": hits})
+        return {"query": query, "phase": phase, "status": status,
+                "hits": hits, "log": str(log)}
+
+    def _retrieve_kb(self, tid: str, task: Mapping[str, Any]
+                     ) -> dict[str, Any]:
+        return self._kb_lookup(tid, task, query=str(task["statement"]),
+                               phase="startup")
 
     @staticmethod
     def _revoked_keys(rootp: Path) -> set[str]:
@@ -845,10 +946,53 @@ class LiveProductionService:
     def _publish(self, tid: str, owner: str, gen: int,
                  doc: Mapping[str, Any], status: str,
                  detail: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        out = self.store.fenced_publish(tid, owner, gen, dict(doc), status,
-                                        detail=detail)
+        # 先验栅栏：被 fencing 的旧代次不预留副作用
+        if not self.store.renew_execution(tid, owner, gen,
+                                          self._lease_ttl_s()):
+            raise ProductError("FENCED_OUT", "发布前心跳续约失败")
+        self.store.verify_fence(tid, owner, gen,
+                                states=("running", "verifying"))
+        pending = self.store.task_path(tid, "state", "pending_result.json")
+        _write_json(pending, {
+            "schema": "simpraxis.product.pending_result.v1",
+            "result_status": status, "detail": dict(detail or {}),
+            "doc": dict(doc)})
+        task = self.store.get_task(tid)
+        digest = _sha_text(_canon(doc))
+        ekey = TaskStore.effect_key(tid, int(task.get("version", 1)),
+                                    "publish", digest)
+        eff = self.store.reserve_effect(
+            tid, ekey, "publish",
+            payload={"result_status": status, "digest": digest})
+        if eff["action"] == "skip":
+            cur = self.store.get_task(tid)
+            return {"published": True, "state": cur["state"],
+                    "result_status": cur.get("result_status") or status,
+                    "already": True}
+        if eff["action"] == "reconcile":
+            existing = self.store.read_result(tid)
+            if existing is not None and _sha_text(_canon(existing)) == digest:
+                self.store.confirm_effect(
+                    tid, ekey, detail={"reconciled": "result_exists",
+                                       "digest": digest})
+                return {"published": True, "state": "delivered",
+                        "result_status": status, "already": True}
+            if existing is not None:
+                raise ProductError(
+                    "EFFECT_RECONCILIATION_REQUIRED",
+                    "发布副作用未决且既有结果摘要不符，停在待对账")
+        try:
+            out = self.store.fenced_publish(tid, owner, gen, dict(doc),
+                                            status, detail=detail)
+        except Exception:
+            self.store.mark_effect_unknown(
+                tid, ekey, detail={"stage": "fenced_publish"})
+            raise
+        self.store.confirm_effect(tid, ekey, detail={
+            "result_status": status, "digest": digest,
+            "generation": int(gen)})
         return {"published": True, "state": out["state"],
-                "result_status": status}
+                "result_status": status, "generation": int(gen)}
 
     def _publish_error(self, tid: str, owner: str, gen: int, st: dict[str, Any],
                        code: str, detail: str) -> dict[str, Any]:
@@ -869,11 +1013,263 @@ class LiveProductionService:
         self._save_state(tid, st)
         return {"status": "blocked", "code": code, "detail": detail}
 
+    # -- recovery / health / signoff helpers --------------------------------
+    def _record_event(self, task_id: str, kind: str,
+                      detail: Mapping[str, Any]) -> None:
+        try:
+            with self.store._tx() as conn:  # noqa: SLF001
+                self.store._event(conn, task_id, kind, dict(detail),  # noqa: SLF001
+                                  int(time.time() * 1000))
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _owner_process_alive(owner: Any) -> bool:
+        if not owner or not str(owner).startswith("prod-"):
+            return False
+        parts = str(owner).split("-")
+        if len(parts) < 3:
+            return False
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            return False
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _container_running(self, task_id: str) -> bool:
+        short = task_id.replace("pt-", "")[-8:]
+        prefix = f"simpraxis-b-{short}-"
+        try:
+            r = subprocess.run(
+                ["docker", "ps", "--format", "{{.Names}}"],
+                capture_output=True, text=True, timeout=5)
+        except Exception:  # noqa: BLE001
+            return False
+        if r.returncode != 0:
+            return False
+        return any(line.startswith(prefix) for line in r.stdout.splitlines())
+
+    def _probe_task(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        tid = str(task["task_id"])
+        pending = self.store.task_path(tid, "state", "pending_result.json")
+        result = self.store.task_path(tid, "result", "result.json")
+        alive = self._owner_process_alive(task.get("lease_owner"))
+        probe = {"process_alive": alive,
+                 "container_running": False if alive else
+                 self._container_running(tid),
+                 "result_ready": pending.is_file(),
+                 "result_published": result.is_file()}
+        if self.probe_fn is not None:
+            probe.update(dict(self.probe_fn(task) or {}))
+        return probe
+
+    def reconcile_task(self, task_id: str, *,
+                       now_ms: int | None = None) -> dict[str, Any]:
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        task = self.store.get_task(task_id)
+        if task["state"] not in ("running", "verifying"):
+            return {"task_id": task_id, "action": "none",
+                    "state": task["state"]}
+        holding = None
+        for h in self.store.expired_holdings(now_ms=now):
+            if h["task_id"] == task_id:
+                holding = h
+                break
+        if holding is None:
+            return {"task_id": task_id, "action": "lease_active",
+                    "state": task["state"]}
+        unresolved = [e for e in self.store.unresolved_effects(task_id)
+                      if e["state"] in ("reserved", "unknown")]
+        probe = self._probe_task(task)
+        decision = assess_takeover_decision(
+            holding=holding, probe=probe,
+            unresolved_effects=unresolved, now_ms=now)
+        action = decision["action"]
+        self._record_event(task_id, "takeover_decision",
+                           {"owner": self.owner, **decision})
+        if action == "wait_alive":
+            return {"task_id": task_id, "action": action,
+                    "decision": decision}
+        if action == "needs_reconciliation":
+            return {"task_id": task_id, "action": action,
+                    "decision": decision,
+                    "effects": decision.get("effects", [])}
+        leased = self.store.acquire_execution_slot(
+            task_id, self.owner, self._lease_ttl_s(), takeover=True,
+            now_ms=now)
+        if leased is None:
+            return {"task_id": task_id, "action": "takeover_failed"}
+        gen = int(leased["lease_generation"])
+        if action == "take_over_no_new_session":
+            pending = self.store.task_path(task_id, "state",
+                                           "pending_result.json")
+            if not pending.is_file():
+                self.store.release_execution(task_id, self.owner, gen,
+                                             requeue=True, now_ms=now)
+                return {"task_id": task_id,
+                        "action": "take_over_requeue",
+                        "generation": gen, "reason": "no_pending_result"}
+            try:
+                bundle = json.loads(pending.read_text(encoding="utf-8"))
+                if isinstance(bundle, Mapping) and bundle.get("schema") == \
+                        "simpraxis.product.pending_result.v1":
+                    doc = dict(bundle.get("doc") or {})
+                    status = str(bundle.get("result_status")
+                                 or "external_blocked")
+                    detail = dict(bundle.get("detail") or {})
+                else:
+                    doc = dict(bundle)
+                    status = ("success" if doc.get("verdict") == "success"
+                              else "negative" if doc.get("verdict") ==
+                              "negative" else "partial")
+                    detail = {}
+                out = self._publish(
+                    task_id, self.owner, gen, doc, status,
+                    detail={**detail, "recovered_publish": True,
+                            "generation": gen})
+                self._record_event(task_id,
+                                   "takeover_published_pending_result",
+                                   {"generation": gen, "owner": self.owner})
+                return {"task_id": task_id, "action": action,
+                        "generation": gen, "published": out}
+            except Exception as exc:  # noqa: BLE001
+                self._record_event(task_id, "takeover_publish_failed",
+                                   {"generation": gen,
+                                    "error": f"{type(exc).__name__}: {exc}"})
+                return {"task_id": task_id,
+                        "action": "takeover_publish_failed",
+                        "generation": gen, "error": str(exc)}
+        self.store.release_execution(task_id, self.owner, gen, requeue=True,
+                                     now_ms=now)
+        self._record_event(task_id, "takeover_requeued",
+                           {"generation": gen, "owner": self.owner,
+                            "reason": decision.get("reason", "")})
+        return {"task_id": task_id, "action": "take_over_requeue",
+                "generation": gen, "reason": decision.get("reason", "")}
+
+    def reconcile_stale(self, *, now_ms: int | None = None
+                        ) -> list[dict[str, Any]]:
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for h in self.store.expired_holdings(now_ms=now):
+            tid = str(h["task_id"])
+            if tid in seen:
+                continue
+            seen.add(tid)
+            out.append(self.reconcile_task(tid, now_ms=now))
+        return out
+
+    def _signoff_state_path(self, task_id: str) -> Path:
+        return self.store.task_path(task_id, "state", "signoff_state.json")
+
+    def _load_signoff_state(self, task_id: str) -> dict[str, Any]:
+        p = self._signoff_state_path(task_id)
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+        return {}
+
+    def _save_signoff_state(self, task_id: str, state: Mapping[str, Any]
+                            ) -> None:
+        _write_json(self._signoff_state_path(task_id), dict(state))
+
+    def poll_signoff(self, task_id: str, *,
+                     timeout_s: float = 0.0) -> dict[str, Any]:
+        """发布后独立签收步骤（非阻塞轮询；不改写已发布结果）。"""
+        task = self.store.get_task(task_id)
+        if task["state"] != "delivered":
+            return {"status": "not_delivered", "task_id": task_id,
+                    "state": task["state"]}
+        doc = self.store.read_result(task_id) or {}
+        signoff_meta = doc.get("signoff") if isinstance(doc, Mapping) else None
+        required = bool(self.contract.get("signoff_required"))
+        if isinstance(signoff_meta, Mapping) and "required" in signoff_meta:
+            required = bool(signoff_meta.get("required"))
+        if not required:
+            return {"status": "signoff_not_required", "task_id": task_id}
+        existing = self._load_signoff_state(task_id)
+        if existing.get("status") == "completed":
+            return {"status": "signoff_completed", "already": True,
+                    "task_id": task_id,
+                    "signoff": existing.get("decisions") or {},
+                    "kb_write": existing.get("kb_write") or {}}
+        candidates = list(doc.get("candidates") or [])
+        if not candidates:
+            return {"status": "signoff_pending", "task_id": task_id,
+                    "pending": [], "decisions": {}}
+        sg = send_signoff_cards_and_wait(
+            task=task, candidates=candidates, evidence_dir=self.evidence_root,
+            timeout_s=timeout_s, store=self.store)
+        if sg.get("status") == "effect_reconciliation_required":
+            return {"status": "effect_reconciliation_required",
+                    "task_id": task_id, "signoff": sg}
+        if sg.get("status") == "waiting_signoff_callback":
+            decisions = sg.get("decisions") or {}
+            state = {"schema": "simpraxis.product.signoff_state.v1",
+                     "task_id": task_id, "required": True,
+                     "status": "pending",
+                     "decisions": decisions,
+                     "approved": [c["id"] for c in candidates
+                                  if decisions.get(str(c["id"]), {}).get(
+                                      "approved")],
+                     "declined": [c["id"] for c in candidates
+                                  if str(c["id"]) in decisions and not
+                                  decisions.get(str(c["id"]), {}).get(
+                                      "approved")],
+                     "updated_utc": now_iso()}
+            self._save_signoff_state(task_id, state)
+            return {"status": "waiting_signoff_callback",
+                    "task_id": task_id, "signoff": sg}
+        decisions = sg.get("decisions") or {}
+        approved = [c for c in candidates
+                    if decisions.get(str(c["id"]), {}).get("approved")]
+        write_res: dict[str, Any] = {
+            "approved": [c["id"] for c in approved],
+            "declined": [c["id"] for c in candidates
+                         if not decisions.get(str(c["id"]), {}).get(
+                             "approved")]}
+        if approved:
+            try:
+                write_res.update(self._write_candidates_to_kb(
+                    task_id, task, approved, decisions))
+            except ProductError as exc:
+                write_res["error"] = {"code": exc.code,
+                                      "detail": exc.detail}
+        state = {
+            "schema": "simpraxis.product.signoff_state.v1",
+            "task_id": task_id, "required": True, "status": "completed",
+            "decisions": decisions,
+            "approved": write_res.get("approved", []),
+            "declined": write_res.get("declined", []),
+            "kb_write": write_res, "updated_utc": now_iso()}
+        self._save_signoff_state(task_id, state)
+        return {"status": "accepted_signoff_done", "task_id": task_id,
+                "signoff": decisions, "kb_write": write_res}
+
     # -- main orchestration -------------------------------------------------
-    def run(self, task_id: str, *, gate1_timeout_s: int = 3600,
-            signoff_timeout_s: int = 3600, design_timeout_s: int = 2400,
-            solve_timeout_s: int = 2700) -> dict[str, Any]:
+    def run(self, task_id: str, *, gate1_timeout_s: int | None = None,
+            signoff_timeout_s: int | None = None,
+            design_timeout_s: int | None = None,
+            solve_timeout_s: int | None = None) -> dict[str, Any]:
         assert_production_config(self.cfg)
+        gate1_timeout_s = self._resolve_timeout(
+            "gate1_timeout_s", 3600, gate1_timeout_s)
+        signoff_timeout_s = self._resolve_timeout(
+            "signoff_timeout_s", 3600, signoff_timeout_s)
+        design_timeout_s = self._resolve_timeout(
+            "design_timeout_s", 2400, design_timeout_s)
+        solve_timeout_s = self._resolve_timeout(
+            "solve_timeout_s", 2700, solve_timeout_s)
         env_cfg = self.contract.get("environment") or {}
         if isinstance(env_cfg, Mapping) and env_cfg.get("platform"):
             from orchestrator.product.install_layers import require_platform
@@ -882,6 +1278,9 @@ class LiveProductionService:
         assert_production_task(task)
         if read_root_mode(self.cfg.root) is None:
             claim_root_mode(self.cfg.root, "production")
+        if (task.get("environment") or {}).get("contract_sha256"):
+            from orchestrator.product import contract_form as CF
+            CF.verify_task_contract(self.store, self.cfg, task_id)
         # ---- Gate1 (user decision point) ----
         if task["state"] == "awaiting_confirmation":
             task = self.store.confirm_task(task_id)
@@ -901,29 +1300,40 @@ class LiveProductionService:
         elif task["state"] == "cancelled":
             return {"status": "cancelled", "task_id": task_id}
         elif task["state"] in ("queued", "running", "verifying", "delivered"):
-            dec = get_decision(self.store, task_id)
-            if dec is None or dec["decision"] != "approve":
-                return {"status": "gate1_not_approved", "task_id": task_id}
+            why = decision_problem(self.store, task_id, config=self.cfg)
+            if why != "ok":
+                return {"status": "gate1_not_approved",
+                        "task_id": task_id, "reason": why}
         else:
             return {"status": f"unexpected_state:{task['state']}"}
         if task["state"] == "delivered":
             return {"status": "already_delivered", "task_id": task_id,
                     "result": self.store.read_result(task_id)}
-        owner = f"b-service-{task_id}"
+        owner = self.owner
         st = self._load_state(task_id)
         gen = None
         try:
+            if task["state"] in ("running", "verifying"):
+                rec = self.reconcile_task(task_id)
+                if rec["action"] == "take_over_no_new_session":
+                    cur = self.store.get_task(task_id)
+                    return {"status": "already_delivered"
+                            if cur["state"] == "delivered"
+                            else rec["action"],
+                            "task_id": task_id, "reconcile": rec,
+                            "result": self.store.read_result(task_id)}
+                if rec["action"] in ("wait_alive", "needs_reconciliation",
+                                     "lease_active", "takeover_failed",
+                                     "takeover_publish_failed"):
+                    return {"status": rec["action"], "task_id": task_id,
+                            "reconcile": rec}
+                if rec["action"] == "take_over_requeue":
+                    task = self.store.get_task(task_id)
             lease_ttl_s = self._lease_ttl_s()
             leased = self.store.acquire_execution_slot(
                 task_id, owner, lease_ttl_s)
             if leased is None:
-                cur = self.store.get_task(task_id)
-                if cur.get("lease_owner") == owner and cur["state"] in (
-                        "running", "verifying"):
-                    leased = self.store.acquire_execution_slot(
-                        task_id, owner, lease_ttl_s, takeover=True)
-                else:
-                    raise ProductError("SLOT_BUSY", "全局活动槽被占或任务不可启动")
+                raise ProductError("SLOT_BUSY", "全局活动槽被占或任务不可启动")
             gen = int(leased["lease_generation"])
             # ---- L3 design (independent, before any solve result) ----
             frozen = self.store.task_path(task_id, "state",
@@ -933,10 +1343,22 @@ class LiveProductionService:
             kb: dict[str, Any] | None = None
             kb_stage_dir: Path | None = None
             kb_staged: list[dict[str, Any]] = []
+            policy = TwoLookupPolicy(
+                lambda q, ph: self._kb_lookup(task_id, task, query=q, phase=ph))
+
+            def _startup_lookup() -> dict[str, Any]:
+                start = policy.startup_lookup(
+                    str(task["statement"]),
+                    version=str(task.get("bank_version", "")))
+                st.setdefault("lookups", []).append(start["lookup"])
+                self._save_state(task_id, st)
+                return {k: start[k] for k in ("query", "phase", "status",
+                                              "hits", "log") if k in start}
+
             if freeze is None:
                 self._check_budget(task_id, st)
                 # 设计会话也可见经 KB 授权路径检索的资产摘要（不读 A 单工作区/结果）
-                kb = self._retrieve_kb(task_id, task)
+                kb = _startup_lookup()
                 kb_stage_dir = self.store.task_path(
                     task_id, "work", "kb_stage_tmp")
                 if kb_stage_dir.exists():
@@ -961,7 +1383,8 @@ class LiveProductionService:
                 sres = self._run_session(
                     task_id, st, phase="design", session_id=f"design-1",
                     workspace=ws, prompt=prompt, input_files=inputs,
-                    timeout_s=design_timeout_s, task=task)
+                    timeout_s=design_timeout_s, task=task,
+                    owner=owner, generation=gen)
                 if not sres["ok"]:
                     return self._publish_error(
                         task_id, owner, gen, st, "DESIGN_SESSION_FAILED",
@@ -996,7 +1419,7 @@ class LiveProductionService:
                 (frozen_dir / "public_contract.json").read_text(
                     encoding="utf-8"))
             if kb is None:
-                kb = self._retrieve_kb(task_id, task)
+                kb = _startup_lookup()
                 kb_stage_dir = self.store.task_path(task_id, "work",
                                                     "kb_stage_tmp")
                 if kb_stage_dir.exists():
@@ -1080,7 +1503,8 @@ class LiveProductionService:
                     task_id, st, phase=f"solve-{attempt_no}",
                     session_id=f"solve-{attempt_no}", workspace=ws,
                     prompt=prompt, input_files=inputs,
-                    timeout_s=solve_timeout_s, task=task)
+                    timeout_s=solve_timeout_s, task=task,
+                    owner=owner, generation=gen)
                 st["solve_attempts"] = attempt_no
                 self._save_state(task_id, st)
                 if not sres["ok"]:
@@ -1088,8 +1512,42 @@ class LiveProductionService:
                                        % (sres.get("rc"), sres.get("timed_out"))]
                     if int(st.get("repairs_used", 0)) >= self.cfg.max_repair_rounds:
                         break
+                    # 真实故障后再查一次 KB（按症状/版本；至多一次）
+                    if not any(r.get("phase") == "after_error"
+                               for r in st.get("lookups", [])):
+                        err_text = str(
+                            sres.get("error")
+                            or f"rc={sres.get('rc')} "
+                               f"timed_out={sres.get('timed_out')}")
+                        try:
+                            rel = policy.fault_relookup(
+                                err_text, fault_id=f"solve-{attempt_no}",
+                                version=str(task.get("bank_version", "")))
+                            st.setdefault("lookups", []).append(
+                                rel["lookup"])
+                            for h in rel.get("hits") or []:
+                                if h not in kb["hits"]:
+                                    kb["hits"].append(h)
+                            if rel.get("hits") and kb_stage_dir is not None:
+                                extra_staged = self._stage_kb_assets(
+                                    task_id, rel.get("hits") or [],
+                                    kb_stage_dir)
+                                known = {a.get("item_id")
+                                         for a in kb_staged}
+                                for a in extra_staged:
+                                    if a.get("item_id") not in known:
+                                        kb_staged.append(a)
+                            self._save_state(task_id, st)
+                        except ProductError as exc:
+                            st["fault_relookup_error"] = {
+                                "code": exc.code, "detail": exc.detail}
+                            self._save_state(task_id, st)
                     continue
                 # 宿主独立验证（隔离容器执行冻结 verifier）
+                if owner is not None and gen is not None:
+                    if not self.store.renew_execution(
+                            task_id, owner, gen, self._lease_ttl_s()):
+                        raise ProductError("FENCED_OUT", "验证前心跳续约失败")
                 vrep = run_verifier_container(
                     verifier_dir=frozen_dir / "verifier",
                     workspace_dir=ws, hidden_inputs=None,
@@ -1099,6 +1557,10 @@ class LiveProductionService:
                     host_run_evidence_dir=self.store.task_path(
                         task_id, "evidence",
                         f"host_run_solve-{attempt_no}"))
+                if owner is not None and gen is not None:
+                    if not self.store.renew_execution(
+                            task_id, owner, gen, self._lease_ttl_s()):
+                        raise ProductError("FENCED_OUT", "验证后心跳续约失败")
                 _write_json(self.store.task_path(
                     task_id, "evidence", f"verify_solve-{attempt_no}.json"),
                     vrep)
@@ -1155,7 +1617,7 @@ class LiveProductionService:
                                "任务未通过冻结验收方案（如实负结果/未达）"),
                     "verdict": feedback_doc or {},
                     "checks": (feedback_doc or {}).get("checks", []),
-                    "limits": ["未达冻结验收；未进入签收入库；A2 不开"],
+                    "limits": ["未达冻结验收；未进入签收入库；未自动写入私有库或外发"],
                     "unknowns": [], "sessions": st["sessions"],
                     "active_seconds": st["active_seconds"],
                     "repairs_used": st.get("repairs_used", 0),
@@ -1169,9 +1631,6 @@ class LiveProductionService:
                         task_id, st, doc, "resource_exhausted",
                         detail={"code": "BUDGET_STOP",
                                 "detail": "budget exhausted at solve closeout"})
-                if gen is not None:
-                    self.store.renew_execution(
-                        task_id, owner, gen, self._lease_ttl_s())
                 out = self._publish(task_id, owner, gen, doc, "negative",
                                     detail={"code": "L3_NOT_ACCEPTED"})
                 return {"status": "not_accepted", "task_id": task_id,
@@ -1246,50 +1705,26 @@ class LiveProductionService:
                                             doc["design_freeze_digest"]})
                 self._save_state(task_id, st)
                 return {"status": "accepted", "task_id": task_id, **out}
-            # ---- A1 signoff (user decision point) ----
-            sg = send_signoff_cards_and_wait(
-                task=task, candidates=rs["candidates"],
-                evidence_dir=self.evidence_root,
-                timeout_s=signoff_timeout_s)
-            if sg["status"] == "waiting_signoff_callback":
-                self._save_state(task_id, st)
-                return {"status": "waiting_signoff_callback",
-                        "task_id": task_id, "signoff": sg, "result_doc": doc}
-            decisions = sg["decisions"]
-            approved = [c for c in rs["candidates"]
-                        if decisions.get(c["id"], {}).get("approved")]
-            write_res: dict[str, Any] = {"approved": [c["id"] for c in approved],
-                                         "declined": [c["id"]
-                                                      for c in rs["candidates"]
-                                                      if not decisions.get(
-                                                          c["id"], {}).get(
-                                                              "approved")]}
-            if approved:
-                try:
-                    write_res.update(self._write_candidates_to_kb(
-                        task_id, task, approved, decisions))
-                except ProductError as exc:
-                    write_res["error"] = {"code": exc.code,
-                                          "detail": exc.detail}
-            doc["signoff"] = {"required": True, "decisions": decisions,
-                              "kb_write": write_res}
-            status = "success" if not write_res.get("error") else "partial"
-            self.store.fenced_write_checkpoint(
-                task_id, owner, gen, "signoff_recorded",
-                {"decisions": {k: {kk: v[kk] for kk in
-                                   ("callback_id", "approved",
-                                    "kb_state", "operator_open_id")}
-                               for k, v in decisions.items()},
-                 "kb_write": {k: v for k, v in write_res.items()
-                              if k in ("approved", "declined", "receipts",
-                                       "error")}})
-            out = self._publish(task_id, owner, gen, doc, status,
-                                detail={"signoff": True,
-                                        "kb_written": len(
-                                            write_res.get("receipts", []))})
+            # ---- 先发布（delivered，签收 pending）并释放槽；签收为发布后独立步骤 ----
+            doc["signoff"] = {
+                "required": True, "status": "pending",
+                "note": ("结果已发布；签收在发布后独立进行，未签收保持 pending，"
+                         "不代签；决定与写库回执单独记录，不改写已发布结果。")}
+            out = self._publish(
+                task_id, owner, gen, doc, "success",
+                detail={"freeze_digest": doc["design_freeze_digest"],
+                        "signoff": "pending"})
+            st["published_signoff"] = {
+                "status": "pending", "published_utc": now_iso(),
+                "result_status": "success"}
             self._save_state(task_id, st)
-            return {"status": "accepted_signoff_done", "task_id": task_id,
-                    "signoff": decisions, "kb_write": write_res, **out}
+            sg = self.poll_signoff(task_id, timeout_s=0.0)
+            status = ("accepted_signoff_done"
+                      if sg.get("status") == "accepted_signoff_done"
+                      else "accepted_signoff_pending")
+            return {"status": status, "task_id": task_id, **out,
+                    "signoff": sg.get("signoff") or sg,
+                    "signoff_timeout_s": signoff_timeout_s}
         except ProductError as exc:
             if exc.code == "BUDGET_STOP" or (
                     exc.code == "FENCED_OUT" and self._budget_exhausted(st)):
@@ -1322,12 +1757,35 @@ class LiveProductionService:
                              video_path: Path | None,
                              cover_path: Path | None,
                              evidence_dir: Path) -> dict[str, Any]:
+        digest = _sha_text(_canon({
+            "task_id": tid, "status": doc.get("status"),
+            "answer": doc.get("answer", ""),
+            "candidates": [c.get("id") for c in (doc.get("candidates") or [])],
+            "media": [m.get("sha256") for m in (doc.get("media") or [])]}))
+        ekey = TaskStore.effect_key(tid, int(task.get("version", 1)),
+                                    "result_card", digest)
+        eff = self.store.reserve_effect(tid, ekey, "result_card",
+                                        payload={"digest": digest})
+        if eff["action"] == "skip":
+            prior = self.store.effect(tid, ekey) or {}
+            return dict((prior.get("detail") or {}).get("result")
+                        or {"card_sent": True, "skipped": True})
+        if eff["action"] == "reconcile":
+            raise ProductError("EFFECT_RECONCILIATION_REQUIRED",
+                               "结果卡发送状态未决，先核对外发回执")
         from orchestrator.product.live_cards import open_card_channel
         gw, cstore = open_card_channel(evidence_dir)
-        return send_result_card(
-            gw=gw, cstore=cstore, task=task, result_doc=doc,
-            image_paths=image_paths, video_path=video_path,
-            cover_path=cover_path, evidence_dir=evidence_dir)
+        try:
+            res = send_result_card(
+                gw=gw, cstore=cstore, task=task, result_doc=doc,
+                image_paths=image_paths, video_path=video_path,
+                cover_path=cover_path, evidence_dir=evidence_dir)
+        except Exception as exc:  # noqa: BLE001
+            self.store.mark_effect_unknown(
+                tid, ekey, detail={"error": f"{type(exc).__name__}: {exc}"})
+            raise
+        self.store.confirm_effect(tid, ekey, detail={"result": res})
+        return res
 
     # -- real KB write -------------------------------------------------------
     def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],
@@ -1338,6 +1796,19 @@ class LiveProductionService:
         ev.mkdir(parents=True, exist_ok=True, mode=0o700)
         allow_live = self._live_product_root_allowed()
         prod_root = Path(self.data_product_root)
+        version = int(task.get("version", 1))
+        plan: list[tuple[dict[str, Any], str, str]] = []
+        for c in approved:
+            digest = str(c["candidate_version_digest"])
+            ekey = TaskStore.effect_key(tid, version, "kb_write", digest)
+            eff = self.store.reserve_effect(
+                tid, ekey, "kb_write",
+                payload={"candidate_id": c["id"], "digest": digest})
+            if eff["action"] == "reconcile":
+                raise ProductError(
+                    "EFFECT_RECONCILIATION_REQUIRED",
+                    f"候选 {c['id']} 写库副作用未决，先核对回执")
+            plan.append((c, ekey, eff["action"]))
         inv_before = read_only_inventory(self.data_product_root,
                                          allow_live=allow_live)
         _write_json(ev / "inventory_before.json", inv_before)
@@ -1345,21 +1816,35 @@ class LiveProductionService:
             raise ProductError("LIVE_INVENTORY_INCONSISTENT",
                                f"首次真写前盘点不一致，停在写入前："
                                f"{inv_before.get('problems', [])[:5]}")
-        backup_dest = ev / "first_write_backup"
-        if backup_dest.exists():
-            raise ProductError("BACKUP_EXISTS", str(backup_dest))
-        backup = backup_before_first_write(
-            self.data_product_root, backup_dest, allow_live=allow_live)
-        _write_json(ev / "backup_receipt.json", backup)
         current = json.loads((prod_root / "current.json").read_text(
             encoding="utf-8"))
         current_before = current
+        need_write = any(action == "proceed" for _, _, action in plan)
+        backup_dest = ev / "first_write_backup"
+        backup_info = None
+        if need_write:
+            if backup_dest.exists():
+                raise ProductError("BACKUP_EXISTS", str(backup_dest))
+            backup = backup_before_first_write(
+                self.data_product_root, backup_dest, allow_live=allow_live)
+            _write_json(ev / "backup_receipt.json", backup)
+            backup_info = {"dest": str(backup_dest),
+                           "files": backup.get("files"),
+                           "verified_restorable": backup.get(
+                               "verified_restorable")}
         adapter = ProductionWriterAdapter(
             self.data_product_root, private_kb_root=self.data_root,
             kb_source=self.kb_root,
             allow_live_private_root=allow_live)
         receipts = []
-        for c in approved:
+        new_receipts: list[str] = []
+        for c, ekey, action in plan:
+            if action == "skip":
+                prior = self.store.effect(tid, ekey) or {}
+                rec = (prior.get("detail") or {}).get("receipt")
+                if isinstance(rec, dict):
+                    receipts.append(rec)
+                continue
             dec = decisions[str(c["id"])]
             # 每候选写前重读 current（缺陷#3 修复：顺序多写不得复用旧版本绑定）
             current = json.loads((prod_root / "current.json")
@@ -1381,8 +1866,18 @@ class LiveProductionService:
                     "visibility_scope": "private",
                     "expected_current_version":
                         str(current.get("version_name", ""))}}
-            rec = adapter.deliver(c, approval)
+            try:
+                rec = adapter.deliver(c, approval)
+            except Exception:
+                self.store.mark_effect_unknown(
+                    tid, ekey, detail={"stage": "deliver",
+                                       "candidate_id": c["id"]})
+                raise
+            self.store.confirm_effect(tid, ekey, detail={
+                "candidate_id": c["id"], "receipt": rec})
             receipts.append(rec)
+            if isinstance(rec, dict) and rec.get("receipt_id"):
+                new_receipts.append(str(rec["receipt_id"]))
         _write_json(ev / "receipts.json", receipts)
         inv_after = read_only_inventory(self.data_product_root,
                                         allow_live=allow_live)
@@ -1414,7 +1909,6 @@ class LiveProductionService:
         old_versions_unchanged = all(
             name in post_versions and post_versions[name].get("complete")
             for name in prior_versions)
-        new_receipts = [r["receipt_id"] for r in receipts]
         if not inv_after.get("consistent") or not old_unchanged or \
                 not old_versions_unchanged:
             raise ProductError(
@@ -1422,10 +1916,7 @@ class LiveProductionService:
                 f"写入后盘点/旧版核验失败 old_items={old_unchanged} "
                 f"old_versions={old_versions_unchanged}")
         return {"inventory_before_consistent": True,
-                "backup": {"dest": str(backup_dest),
-                           "files": backup.get("files"),
-                           "verified_restorable": backup.get(
-                               "verified_restorable")},
+                "backup": backup_info,
                 "receipts": receipts, "new_receipt_ids": new_receipts,
                 "current_version_before": current_before.get("version_name"),
                 "current_version_after":
@@ -1434,7 +1925,6 @@ class LiveProductionService:
                 "prior_items_count": len(old_items),
                 "prior_versions_unchanged": old_versions_unchanged,
                 "inventory_after_consistent": True}
-
 
 RESULT_SCHEMA_TEXT = """# result_summary.json 契约（宿主通用输出格式 v2）
 - 顶层**必须**包含 `"schema": "simpraxis.product.b_result_summary.v1"`（缺失即宿主校验拒绝）；字段与示例见 TASK.md 或提示；必须真实反映本任务实际产出。

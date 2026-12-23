@@ -250,6 +250,32 @@ def get_decision(store: TaskStore, task_id: str) -> "dict[str, Any] | None":
     return dict(row) if row is not None else None
 
 
+def decision_problem(store: TaskStore, task_id: str, *,
+                     config: ProductConfig,
+                     now_ms: int | None = None) -> str:
+    """校验 Gate1 决定是否仍有效（不看任务状态）；返回 ok 或拒绝原因。"""
+    now = now_ms if now_ms is not None else _now_ms()
+    task = store.get_task(task_id)
+    d = get_decision(store, task_id)
+    if d is None:
+        return "no_gate1_decision"
+    if d["decision"] != "approve":
+        return f"decision={d['decision']}"
+    if d["approver_id"] != config.human_approver_id:
+        return "approver_mismatch"
+    allowed_sources = tuple(getattr(config, "allowed_gate1_sources",
+                                    HUMAN_SOURCES))
+    if d["source"] not in allowed_sources:
+        return "source_not_allowed"
+    if d["expires_at_ms"] <= now:
+        return "approval_expired"
+    if not task.get("gate1_digest") or d["bound_digest"] != task["gate1_digest"]:
+        return "binding_digest_mismatch"
+    if current_binding(store, task_id) != task["gate1_digest"]:
+        return "binding_digest_changed"
+    return "ok"
+
+
 def can_start(store: TaskStore, task_id: str, *, config: ProductConfig,
               now_ms: int | None = None) -> "tuple[bool, str]":
     """工作进程启动前唯一闸口：无有效真人批准 → 不得排队/执行。"""
@@ -257,24 +283,8 @@ def can_start(store: TaskStore, task_id: str, *, config: ProductConfig,
     task = store.get_task(task_id)
     if task["state"] != "queued":
         return False, f"state={task['state']}"
-    d = get_decision(store, task_id)
-    if d is None:
-        return False, "no_gate1_decision"
-    if d["decision"] != "approve":
-        return False, f"decision={d['decision']}"
-    if d["approver_id"] != config.human_approver_id:
-        return False, "approver_mismatch"
-    allowed_sources = tuple(getattr(config, "allowed_gate1_sources",
-                                    HUMAN_SOURCES))
-    if d["source"] not in allowed_sources:
-        return False, "source_not_allowed"
-    if d["expires_at_ms"] <= now:
-        return False, "approval_expired"
-    if not task.get("gate1_digest") or d["bound_digest"] != task["gate1_digest"]:
-        return False, "binding_digest_mismatch"
-    if current_binding(store, task_id) != task["gate1_digest"]:
-        return False, "binding_digest_changed"
-    return True, "ok"
+    why = decision_problem(store, task_id, config=config, now_ms=now)
+    return (why == "ok", why)
 
 
 def fixture_payload(*, task_id: str, bound_digest: str,

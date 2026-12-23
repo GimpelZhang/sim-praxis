@@ -504,7 +504,7 @@ def test_session_timeout_single_margin_and_active_cap(tmp_path, monkeypatch):
     svc, cfg, store, task = _service(tmp_path)
     tid = task["task_id"]
     svc.cfg.max_active_seconds = 200
-    assert svc._lease_ttl_s() == 3600  # max(3600, 200+1800)
+    assert svc._lease_ttl_s() == 120  # 缺省短租约 + 独立心跳（不再超长兜底）
     assert svc._session_timeout_s(20.0, 2700) == 120
     with pytest.raises(ProductError) as ei:
         svc._session_timeout_s(150.0, 2700)

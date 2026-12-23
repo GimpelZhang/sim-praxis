@@ -187,6 +187,15 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
         bound_digest = str(task.get("gate1_digest") or "")
         if not bound_digest:
             raise ProductError("GATE1_NOT_READY", "无绑定摘要")
+    ekey = store.effect_key(task_id, int(task["version"]),
+                            "gate1_card", bound_digest)
+    eff = store.reserve_effect(
+        task_id, ekey, "gate1_card",
+        payload={"bound_digest": bound_digest})
+    if eff["action"] == "reconcile":
+        return {"status": "gate1_effect_reconcile_required",
+                "task_id": task_id, "bound_digest": bound_digest,
+                "effect": eff}
     gw, cstore = open_card_channel(evidence_dir)
     expires = _now_ms() + 24 * 3600 * 1000
     card = build_gate1_card(
@@ -196,17 +205,32 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
     sent = None
     try:
         prev_card = cstore.card(task_id, "gate1")
-        if prev_card is None:
-            sent = gw.send_product_card(
-                card, card_key=f"gate1:{task_id}:v{task['version']}",
-                card_kind="gate1", task_id=task_id,
-                card_version=int(task["version"]), expires_at_ms=expires,
-                expected={"task_id": task_id, "bound_digest": bound_digest})
+        if prev_card is None and eff["action"] == "proceed":
+            try:
+                sent = gw.send_product_card(
+                    card, card_key=f"gate1:{task_id}:v{task['version']}",
+                    card_kind="gate1", task_id=task_id,
+                    card_version=int(task["version"]),
+                    expires_at_ms=expires,
+                    expected={"task_id": task_id,
+                              "bound_digest": bound_digest})
+            except Exception as exc:  # noqa: BLE001
+                store.mark_effect_unknown(
+                    task_id, ekey,
+                    detail={"error": f"{type(exc).__name__}: {exc}"})
+                raise
+            store.confirm_effect(task_id, ekey, detail={
+                "card_key": f"gate1:{task_id}:v{task['version']}",
+                "sent": sent})
             (evidence_dir / "gate1_card_sent.json").write_text(
                 json.dumps({"task_id": task_id, "bound_digest": bound_digest,
                             "expires_at_ms": expires, "sent": sent},
                            ensure_ascii=False, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8")
+        elif prev_card is not None and eff["action"] == "proceed":
+            store.confirm_effect(task_id, ekey, detail={
+                "card_key": f"gate1:{task_id}:v{task['version']}",
+                "preexisting_card": True})
         deadline = time.time() + max(0.0, float(timeout_s))
         cb = None
         while time.time() < deadline:
@@ -369,9 +393,10 @@ def build_signoff_card(*, task: Mapping[str, Any], candidate: Mapping[str, Any],
 def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                                 candidates: list[Mapping[str, Any]],
                                 evidence_dir: Path,
-                                timeout_s: int = DEFAULT_WAIT_S
+                                timeout_s: int = DEFAULT_WAIT_S,
+                                store: Any | None = None
                                 ) -> dict[str, Any]:
-    """逐项发签收卡并等回调；已登记卡复用不重发。回调超时返回等待。"""
+    """逐项发签收卡并等回调；已登记卡复用不重发（三态副作用台账幂等）。"""
     gw, cstore = open_card_channel(evidence_dir)
     mapping_path = evidence_dir / "signoff_cards.json"
     mapping: dict[str, Any] = {}
@@ -382,22 +407,54 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
         for cand in candidates:
             cid = str(cand["id"])
             dig = str(cand["candidate_version_digest"])
-            if not (isinstance(mapping.get(cid), dict)
-                    and mapping[cid].get("candidate_version_digest") == dig):
-                ctask = f"signoff-{task['task_id']}-{cid}"[:64]
-                card, expected = build_signoff_card(
-                    task=task, candidate=cand, card_task_id=ctask,
-                    expires_at_ms=expires)
-                sent = gw.send_product_card(
-                    card, card_key=f"signoff:{task['task_id']}:{cid}:{dig[:12]}",
-                    card_kind="t6_item", task_id=ctask, card_version=1,
-                    expires_at_ms=expires, expected=expected)
-                mapping[cid] = {"card_task_id": ctask,
-                                "candidate_version_digest": dig,
-                                "sent": sent, "expires_at_ms": expires}
-                mapping_path.write_text(json.dumps(
-                    mapping, ensure_ascii=False, indent=2, sort_keys=True) +
-                    "\n", encoding="utf-8")
+            if isinstance(mapping.get(cid), dict) and \
+                    mapping[cid].get("candidate_version_digest") == dig:
+                continue
+            ctask = f"signoff-{task['task_id']}-{cid}"[:64]
+            card, expected = build_signoff_card(
+                task=task, candidate=cand, card_task_id=ctask,
+                expires_at_ms=expires)
+            action = "proceed"
+            ekey = None
+            if store is not None:
+                ekey = store.effect_key(
+                    task["task_id"], int(task.get("version", 1)),
+                    "signoff_card", f"{cid}:{dig}")
+                eff = store.reserve_effect(
+                    task["task_id"], ekey, "signoff_card",
+                    payload={"candidate_id": cid, "digest": dig})
+                action = eff["action"]
+                if action == "reconcile":
+                    return {"status": "effect_reconciliation_required",
+                            "reconcile": [cid], "cards": mapping}
+            sent = None
+            if action == "proceed":
+                try:
+                    sent = gw.send_product_card(
+                        card, card_key=f"signoff:{task['task_id']}:{cid}:{dig[:12]}",
+                        card_kind="t6_item", task_id=ctask, card_version=1,
+                        expires_at_ms=expires, expected=expected)
+                except Exception as exc:  # noqa: BLE001
+                    if store is not None:
+                        store.mark_effect_unknown(
+                            task["task_id"], ekey,
+                            detail={"candidate_id": cid,
+                                    "error": f"{type(exc).__name__}: {exc}"})
+                    raise
+                if store is not None:
+                    store.confirm_effect(
+                        task["task_id"], ekey,
+                        detail={"candidate_id": cid, "card_task_id": ctask,
+                                "sent": sent})
+            mapping[cid] = {
+                "card_task_id": ctask,
+                "candidate_version_digest": dig,
+                "sent": sent if action == "proceed" else
+                {"skipped_by_effect": True},
+                "expires_at_ms": expires}
+            mapping_path.write_text(json.dumps(
+                mapping, ensure_ascii=False, indent=2, sort_keys=True) +
+                "\n", encoding="utf-8")
         deadline = time.time() + max(0.0, float(timeout_s))
         done: dict[str, Any] = {}
         while True:
@@ -412,17 +469,13 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
             if len(done) >= len(candidates) or time.time() >= deadline:
                 break
             time.sleep(1.0)
-        if len(done) < len(candidates):
-            return {"status": "waiting_signoff_callback",
-                    "decided": sorted(done), "pending": sorted(
-                        str(c["id"]) for c in candidates
-                        if str(c["id"]) not in done),
-                    "cards": mapping}
-        out = {}
+        partial = {}
         for cand in candidates:
             cid = str(cand["id"])
+            if cid not in done:
+                continue
             r = done[cid]
-            out[cid] = {
+            partial[cid] = {
                 "callback_id": r["callback_id"], "action": r["action"],
                 "approved": r["action"] == "approve_kb_item",
                 "kb_state": r["kb_state"],
@@ -430,6 +483,12 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                 "human_notes": r["human_notes"],
                 "received_at_ms": r["received_at_ms"],
                 "candidate_version_digest": cand["candidate_version_digest"]}
-        return {"status": "signoff_callbacks", "decisions": out}
+        if len(done) < len(candidates):
+            return {"status": "waiting_signoff_callback",
+                    "decided": sorted(done), "pending": sorted(
+                        str(c["id"]) for c in candidates
+                        if str(c["id"]) not in done),
+                    "decisions": partial, "cards": mapping}
+        return {"status": "signoff_callbacks", "decisions": partial}
     finally:
         pass
