@@ -160,6 +160,7 @@ echo $! > ~/simpraxis-demo/worker.pid
 ```
 
 - **修订子命令**：重开已交付任务走 `cli revision <task_id> [--reason ...]`；`live_service` 不再有独立 `__main__` 入口。
+- **Gate1 待对账**：若 Gate1 停在待对账（已存卡摘要与本次绑定不一致，`gate1_effect_reconcile_required`），不要复用旧卡点击或静默重发；取消该任务（`cli cancel <task_id> --reason ...`）后重新 `cli run` 提交新任务。
 - 研究单（track_2 契约 v2）默认不弹签收卡、发布后生成研究候选；track_1 结果发布后逐项签收。
 
 ## 两条工单真实演示记录（2026-12-19）

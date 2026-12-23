@@ -21,8 +21,6 @@ import pytest
 from orchestrator.common import runtime_paths as rp
 from orchestrator.common.runtime_paths import (
     SealedLedgerError, assert_not_sealed_ledger, open_ledger_append)
-from orchestrator.product.result_schema import dump_summary
-from orchestrator.product.report_render import render_all
 
 PRODUCT_DIR = Path(__file__).resolve().parents[2] / "orchestrator" / "product"
 _ALLOWED_IMPORT_ROOTS = {
@@ -134,8 +132,31 @@ def test_production_default_sealed_paths_rejected_readonly(monkeypatch):
             "/mnt/artifacts/simpraxis/phase25/quota/ledger.jsonl"))
 
 
-def test_product_paths_do_not_touch_old_default_dirs(sample, monkeypatch,
-                                                     tmp_path):
+def _live_doc_for_guards(root: Path, rel: str = "evidence/media/pic.png"):
+    med = root / rel
+    med.parent.mkdir(parents=True, exist_ok=True)
+    med.write_bytes(b"\x89PNG\r\n\x1a\nframe")
+    import hashlib
+    return {
+        "schema": "simpraxis.product.live_result.v1", "task_id": "t1",
+        "delivery_format_version": 2, "status": "accepted",
+        "answer": "合成答案", "headline": "合成",
+        "qualification": "未声明主张（本单不构成复现主张）",
+        "limits": [], "unknowns": [], "rerun_entry": "echo ok",
+        "media": [{"id": "ev-media", "kind": "image",
+                   "source_rel": "pic.png", "evidence_rel": rel,
+                   "path": str(med), "bytes": med.stat().st_size,
+                   "sha256": hashlib.sha256(med.read_bytes()).hexdigest(),
+                   "caption": "图", "what_it_shows": "帧"}],
+        "candidates": [],
+        "claims": [],
+        "aggregate_summary": {"schema": "simpraxis.product.aggregate.v1",
+                              "n_episodes_total": 1,
+                              "conditions": [],
+                              "denominators": {"overall_main": 1}}}
+
+
+def test_product_paths_do_not_touch_old_default_dirs(monkeypatch, tmp_path):
     old = tmp_path / "old_roots"
     for env_name in ("SIMPRAXIS_PHASE1_ROOT", "SIMPRAXIS_PHASE2_ROOT",
                      "SIMPRAXIS_PHASE25_ROOT", "SIMPRAXIS_PHASE26_ROOT",
@@ -144,7 +165,6 @@ def test_product_paths_do_not_touch_old_default_dirs(sample, monkeypatch,
         monkeypatch.setenv(env_name, str(old / env_name.lower()))
     monkeypatch.setenv("SIMPRAXIS_DATA_ROOT", str(old / "data"))
     monkeypatch.setenv("KB_ROOT", str(old / "kb"))
-    # 若产品代码构造 PendingStore（会写旧飞书库）即失败
     from orchestrator.feishu_gateway import store as fstore
 
     def _boom(*_a, **_kw):
@@ -153,27 +173,23 @@ def test_product_paths_do_not_touch_old_default_dirs(sample, monkeypatch,
     monkeypatch.setattr(fstore.PendingStore, "__init__", _boom)
     assert fstore.default_db_path() == (
         old / "simpraxis_phase1_root" / "state" / "pending_gates.db")
-
-    sp = tmp_path / "summary.json"
-    dump_summary(sample["summary"], sp)
+    from orchestrator.product import report_render as rr
+    root = tmp_path / "task_root"
     out = tmp_path / "fresh_out"
-    res = render_all(sp, out, root=sample["root"])
+    res = rr.write_report(_live_doc_for_guards(root), task_dir=root,
+                          out_path=out / "report.html")
     assert res["evidence_ok"] is True
-    # 旧根下零写入
     assert not old.exists() or list(old.rglob("*")) == [] or all(
         p.is_dir() for p in old.rglob("*"))
     assert not (old / "simpraxis_phase1_root" / "state"
                 / "pending_gates.db").exists()
     assert not (old / "simpraxis_phase26_root" / "watchdog").exists()
     assert not (old / "simpraxis_phase2_root" / "recall").exists()
-    # 产物只落 out 目录
     created = sorted(p.name for p in out.iterdir())
-    assert created == sorted([
-        "candidates.html", "card_preview.html", "card_preview.json",
-        "evidence_check.json", "report.html", "report_external.html"])
+    assert created == ["report.html", "report_external.html"]
 
 
-def test_render_zero_network_zero_feishu_send(sample, monkeypatch, tmp_path):
+def test_render_zero_network_zero_feishu_send(monkeypatch, tmp_path):
     calls: list[str] = []
 
     def _deny_socket(*a, **kw):
@@ -187,7 +203,6 @@ def test_render_zero_network_zero_feishu_send(sample, monkeypatch, tmp_path):
         monkeypatch.setattr(requests.Session, "request", _deny_socket)
     except Exception:
         requests = None
-
     from orchestrator.feishu_gateway import client as fclient
     for meth in ("_post_json", "_post_multipart", "send_media", "send_text",
                  "send_video_native", "upload_file", "upload_image"):
@@ -197,16 +212,16 @@ def test_render_zero_network_zero_feishu_send(sample, monkeypatch, tmp_path):
                 lambda *a, _m=meth, **kw: calls.append(f"feishu:{_m}"))
     monkeypatch.setattr(fclient.requests, "post",
                         lambda *a, **kw: calls.append("feishu:requests.post"))
-
-    sp = tmp_path / "summary.json"
-    dump_summary(sample["summary"], sp)
+    from orchestrator.product import report_render as rr
+    root = tmp_path / "task_root"
     out = tmp_path / "out"
-    res = render_all(sp, out, root=sample["root"])
+    res = rr.write_report(_live_doc_for_guards(root), task_dir=root,
+                          out_path=out / "report.html")
     assert res["evidence_ok"] is True
     assert calls == []
-    # 渲染模块不 import 飞书 client / 旧 ingest / 旧账本
-    import orchestrator.product.report_render as rr
-    for banned in ("FeishuGateway", "QuotaLedger", "VectorEngine"):
+    for banned in ("FeishuGateway", "QuotaLedger", "VectorEngine",
+                   "build_card_payload", "render_card_preview",
+                   "render_candidates"):
         assert not hasattr(rr, banned)
 
 
@@ -217,6 +232,8 @@ def test_product_import_does_not_pull_old_engines():
         "import sys; sys.path.insert(0, %r); "
         "import orchestrator.product.report_render, "
         "orchestrator.product.evidence_check, "
+        "orchestrator.product.delivery_format, "
+        "orchestrator.product.delivery_host, "
         "orchestrator.product.result_schema, "
         "orchestrator.product.sanitize, "
         "orchestrator.product.config, "
@@ -250,17 +267,16 @@ def test_product_import_does_not_pull_old_engines():
     assert r.returncode == 0, r.stderr
 
 
-def test_evidence_check_cannot_escape_root(sample, tmp_path):
-    from orchestrator.product.evidence_check import verify_summary
-    outside = tmp_path / "outside.json"
-    outside.write_text("x", encoding="utf-8")
-    sample["summary"].result.evidence[0].path = "../outside.json"
-    summary = sample["summary"]
-    # 记录“合法期望值便于确认拒绝原因来自路径越界而非哈希不符”
+def test_evidence_check_cannot_escape_root(tmp_path):
     import hashlib
-    summary.result.evidence[0].sha256 = hashlib.sha256(
-        outside.read_bytes()).hexdigest()
-    rep = verify_summary(summary, sample["root"])
+    from orchestrator.product import evidence_check as EC
+    root = tmp_path / "root"
+    (root / "evidence" / "media").mkdir(parents=True)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside")
+    doc = _live_doc_for_guards(root, rel="../outside.bin")
+    doc["media"][0]["sha256"] = hashlib.sha256(b"outside").hexdigest()
+    rep = EC.verify_live_result(doc, root)
     assert rep.ok is False
-    assert "ev-record" in rep.missing_ids
-    assert rep.by_id()["ev-record"].detail.startswith("路径越界")
+    assert "ev-media" in rep.missing_ids
+    assert rep.by_id()["ev-media"].detail.startswith("路径越界")

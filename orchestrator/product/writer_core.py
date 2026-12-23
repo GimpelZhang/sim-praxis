@@ -131,6 +131,7 @@ def _canon_candidate(candidate: Mapping[str, Any]) -> dict[str, Any]:
         "failed_attempts": candidate.get("failed_attempts"),
         "limitations": candidate.get("limitations"),
         "kind": candidate.get("kind", "doc"),
+        "qualification": str(candidate.get("qualification", "")),
         "content": candidate.get("content", ""),
         "entry": candidate.get("entry", ""),
         "files": [{"relpath": f.get("relpath"), "sha256": f.get("sha256"),
@@ -259,6 +260,7 @@ def _prepare_candidate_item(candidate: Mapping[str, Any], *,
         "title": str(candidate.get("title", cid)),
         "version": str(candidate.get("version", cdigest[:12])),
         "applicable": str(candidate.get("applicable_conditions", "")),
+        "qualification": str(candidate.get("qualification", "")),
         "candidate_digest": cdigest,
     }
 

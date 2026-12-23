@@ -117,6 +117,11 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
     timeouts = timeouts if isinstance(timeouts, Mapping) else {}
     pres = env.get("platform_resolution") if isinstance(env, Mapping) else None
     pres = pres if isinstance(pres, Mapping) else {}
+    goal_note = ""
+    if contract.get("proof_goal_min"):
+        goal_note = (f"**主张下限**：{contract.get('proof_goal_min')}"
+                     f"（关键词命中：{list(contract.get('proof_goal_hits') or [])}）"
+                     "\n\n")
     platform_note = ""
     if pres.get("source") == "default_research_platform":
         platform_note = (
@@ -135,7 +140,7 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         f"Gate1 {timeouts.get('gate1_timeout_s', 3600)}s / "
         f"签收 {timeouts.get('signoff_timeout_s', 3600)}s"
         "（单会话实际超时=min(策略值, 剩余活动额度-60s)）\n\n" +
-        platform_note +
+        platform_note + goal_note +
         f"**预算硬帽**：{budget.get('max_sessions', cfg.max_sessions)} fresh 会话"
         f"（含 L3 设计会话）/ {budget.get('max_repair_rounds', cfg.max_repair_rounds)} 修复轮"
         f" / {budget.get('max_active_seconds', cfg.max_active_seconds)} 秒活动时间"
@@ -316,8 +321,10 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
     for c in result_doc.get("candidates") or []:
         cand_lines.append(f"- `{c.get('id')}` {c.get('title')}："
                           f"{c.get('problem', '')}")
+    qual = str(result_doc.get("qualification", ""))
     md = (
         f"**直接答案/结论**：{answer}\n\n"
+        f"**结论限定**：{qual}\n\n"
         f"**任务**：{task['statement']}（`{task['task_id']}`）\n\n"
         f"**关键数值**：{json.dumps(kv, ensure_ascii=False, sort_keys=True)}\n\n"
         f"**验收检查**：{len([x for x in checks if x.get('ok')])}/{len(checks)} 通过\n\n"
@@ -384,8 +391,10 @@ def build_signoff_card(*, task: Mapping[str, Any], candidate: Mapping[str, Any],
             "bound_digest": dig, "expires_at_ms": int(expires_at_ms),
             "purpose": "t6_item", "candidate_id": cid,
             "candidate_version_digest": dig}
+    qual = str(candidate.get("qualification", ""))
     md = (
         f"**逐项签收｜候选 `{cid}`：{candidate.get('title', '')}**\n\n"
+        f"**结论限定**：{qual}\n\n"
         f"**任务**：`{task['task_id']}`（{task['statement']}）\n\n"
         f"**问题**：{_clip(candidate.get('problem', ''), 700)}\n\n"
         f"**做法/结论**：{_clip(candidate.get('approach', ''), 700)}\n\n"
@@ -435,10 +444,24 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
         for cand in candidates:
             cid = str(cand["id"])
             dig = str(cand["candidate_version_digest"])
-            if isinstance(mapping.get(cid), dict) and \
-                    mapping[cid].get("candidate_version_digest") == dig:
-                continue
             ctask = f"signoff-{task['task_id']}-{cid}"[:64]
+            mrec = mapping.get(cid) if isinstance(mapping.get(cid),
+                                                  dict) else {}
+            mdig = str(mrec.get("candidate_version_digest") or "")
+            stored = cstore.card(ctask, "t6_item")
+            sdig = str((stored.get("expected") or {}).get(
+                "candidate_version_digest") or "") if stored else ""
+            if (stored is not None and sdig != dig) or \
+                    (mdig and mdig != dig):
+                cd = sdig or mdig
+                return {"status": "signoff_card_reconcile_required",
+                        "task_id": task["task_id"], "candidate_id": cid,
+                        "candidate_digest": dig, "card_digest": cd,
+                        "reason": "signoff_card_digest_mismatch",
+                        "detail": "已存签收卡摘要与当前候选摘要不一致，"
+                                  "不采用旧卡点击、不重发新卡，停在待对账"}
+            if mdig == dig:
+                continue
             card, expected = build_signoff_card(
                 task=task, candidate=cand, card_task_id=ctask,
                 expires_at_ms=expires)
@@ -486,9 +509,20 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
         deadline = time.time() + max(0.0, float(timeout_s))
         done: dict[str, Any] = {}
         while True:
-            rows = cstore.callbacks()
-            by_task = {r["task_id"]: r for r in rows
-                       if r["card_kind"] == "t6_item"}
+            current = {}
+            for cand in candidates:
+                cid = str(cand["id"])
+                ctask = mapping.get(cid, {}).get("card_task_id")
+                card_now = cstore.card(ctask, "t6_item") if ctask else None
+                if card_now is not None:
+                    current[ctask] = card_now.get("card_key")
+            by_task = {}
+            for r in cstore.callbacks():
+                if r["card_kind"] != "t6_item":
+                    continue
+                if current.get(r["task_id"]):
+                    if r.get("card_key") == current[r["task_id"]]:
+                        by_task[r["task_id"]] = r
             for cand in candidates:
                 cid = str(cand["id"])
                 ctask = mapping.get(cid, {}).get("card_task_id")

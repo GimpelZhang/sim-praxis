@@ -1,10 +1,14 @@
 """C 批宿主侧：汇总（不复制进会话；限定语/检查分类在 C2/C3 接入）。"""
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from typing import Mapping
 
 from orchestrator.product.delivery_format import (
-    AGGREGATE_SCHEMA, DELIVERY_FORMAT_VERSION, condition_key,
+    AGGREGATE_SCHEMA, COMPARISON_VALUES, COMPONENT_ORIGINS,
+    DELIVERY_FORMAT_VERSION, PROOF_GOALS, condition_key,
     validate_workspace)
 
 
@@ -259,13 +263,218 @@ def build_interface_sample(workspace, public_contract=None):
     if plan.get("no_episodes"):
         (ws / "records" / "NO_EPISODES.md").write_text(
             str(plan.get("reason") or "no episodes"), encoding="utf-8")
+    bl = body.get("claim_baseline") if isinstance(
+        body.get("claim_baseline"), Mapping) else {}
+    comp = bl.get("comparison") if isinstance(bl.get("comparison"),
+                                              Mapping) else {}
+    comps = bl.get("components") or [{"name": "sample",
+                                      "origin": "missing"}]
+    claims = [{"id": "sample-c1", "statement": "placeholder",
+               "proof_goal": body.get("proof_goal_min") or "paper_claim",
+               "work": [], "source": "", "components": comps,
+               "comparison": {k: comp.get(k, "unknown") for k in
+                              ("data", "metric", "budget")},
+               "evidence": []}]
     cand = {"id": "sample-c1", "title": "placeholder", "problem": "p",
             "approach": "a", "applicable_conditions": "c",
             "failed_attempts": "f", "limitations": "l",
             "content": "placeholder"}
     summary = {"schema": RESULT_SUMMARY_SCHEMA_V2, "answer": "placeholder",
                "limits": [], "unknowns": [], "rerun_entry": "", "media": [],
-               "candidates": [cand], "kb_usage": [], "claims": []}
+               "candidates": [cand], "kb_usage": [], "claims": claims}
     (ws / "result_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False), encoding="utf-8")
     return {"workspace": str(ws), "n_episodes": len(recs)}
+
+
+
+_CAND_BODY_KEYS = ("id", "title", "problem", "approach",
+                   "applicable_conditions", "failed_attempts", "limitations",
+                   "content", "entry")
+
+
+def candidate_version_digest(cand):
+    body = {k: str(cand.get(k, "")) for k in _CAND_BODY_KEYS}
+    body["qualification"] = str(cand.get("qualification", ""))
+    body["files"] = [
+        {"relpath": f.get("relpath", ""), "sha256": f.get("sha256", ""),
+         "text_sha256": hashlib.sha256(
+             str(f.get("text", "")).encode("utf-8")).hexdigest()
+         if "text" in f else str(f.get("text_sha256", ""))}
+        for f in (cand.get("files") or []) if isinstance(f, Mapping)]
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def qualify_candidates(candidates, qualification):
+    out = []
+    for c in candidates:
+        if not isinstance(c, Mapping):
+            continue
+        c2 = dict(c)
+        c2["qualification"] = str(qualification)
+        c2["candidate_version_digest"] = candidate_version_digest(c2)
+        out.append(c2)
+    return out
+
+
+_CMP_RANK = {"same": 0, "different": 1, "unknown": 2}
+_ORG_RANK = {"upstream": 0, "modified": 1, "independent": 2,
+             "substitute": 3, "missing": 4}
+
+
+def _merge_comparison(decl, rep):
+    decl = decl if isinstance(decl, Mapping) else {}
+    rep = rep if isinstance(rep, Mapping) else {}
+    eff, upgraded = {}, False
+    for axis in ("data", "metric", "budget"):
+        dv = decl.get(axis) if decl.get(axis) in COMPARISON_VALUES else "unknown"
+        rv = rep.get(axis) if rep.get(axis) in COMPARISON_VALUES else "unknown"
+        upgraded = upgraded or _CMP_RANK[rv] < _CMP_RANK[dv]
+        eff[axis] = max((dv, rv), key=lambda x: _CMP_RANK[x])
+    return eff, upgraded
+
+
+def _merge_components(decl, rep):
+    decl = decl if isinstance(decl, list) else []
+    rep = rep if isinstance(rep, list) else []
+    dmap = {c.get("name"): c.get("origin") for c in decl
+            if isinstance(c, Mapping) and isinstance(c.get("name"), str)}
+    rmap = {c.get("name"): c.get("origin") for c in rep
+            if isinstance(c, Mapping) and isinstance(c.get("name"), str)}
+    out, upgraded = [], False
+    for nm in list(dmap) + [n for n in rmap if n not in dmap]:
+        if nm in dmap:
+            dv = dmap[nm] if dmap[nm] in _ORG_RANK else "missing"
+            rv = rmap.get(nm)
+            rv = rv if rv in _ORG_RANK else "missing"
+            upgraded = upgraded or _ORG_RANK[rv] < _ORG_RANK[dv]
+            eff = max((dv, rv), key=lambda x: _ORG_RANK[x])
+        else:
+            rv, eff = rmap.get(nm), "missing"
+            upgraded = upgraded or rv not in (None, "missing")
+        out.append({"name": nm, "origin": eff,
+                    "declared_origin": dmap.get(nm),
+                    "reported_origin": rmap.get(nm)})
+    return out, upgraded
+
+
+def merge_claim_baseline(baseline, claims):
+    """设计声明为基准，求解者只能降级，宿主逐维取较差。"""
+    warnings, effective = [], []
+    per = (baseline or {}).get("per_claim") if isinstance(baseline, Mapping) \
+        else {}
+    per = per if isinstance(per, Mapping) else {}
+    for c in claims:
+        if not isinstance(c, Mapping):
+            continue
+        cid = c.get("id")
+        base_one = per.get(cid) if isinstance(per.get(cid), Mapping) else {}
+        decl_cmp = dict((baseline or {}).get("comparison") or {}) \
+            if isinstance(baseline, Mapping) else {}
+        if isinstance(base_one.get("comparison"), Mapping):
+            decl_cmp.update(base_one["comparison"])
+        decl_comps = base_one.get("components") if "components" in base_one \
+            else ((baseline or {}).get("components") or []
+                  if isinstance(baseline, Mapping) else [])
+        eff_cmp, up_c = _merge_comparison(decl_cmp, c.get("comparison"))
+        eff_comps, up_o = _merge_components(decl_comps, c.get("components"))
+        if up_c or up_o:
+            warnings.append(f"claim {cid}: solver reported better than "
+                            "declared baseline; host kept worse value")
+        item = dict(c)
+        item["declared"] = {
+            "comparison": {k: (decl_cmp or {}).get(k, "unknown")
+                           for k in ("data", "metric", "budget")},
+            "components": [dict(x) for x in decl_comps
+                           if isinstance(x, Mapping)]}
+        item["reported"] = {"comparison": c.get("comparison"),
+                            "components": c.get("components")}
+        item["effective"] = {"comparison": eff_cmp, "components": eff_comps}
+        effective.append(item)
+    return {"effective_claims": effective, "warnings": warnings,
+            "baseline_declared": baseline is not None}
+
+
+def infer_proof_goal_min(statement):
+    s = (statement or "").lower()
+    paper = re.compile(
+        r"复现|重现|复刻|还原|论文|原文|原作|原表|原图|作者源码|复现包|同口径|"
+        r"同结果|照做|复做|reproduc|replicat|paper|original paper|"
+        r"author.{0,20}(?:code|source)")
+    research = re.compile(
+        r"研究|实验|规律|影响|关系|变化|成功率|失败原因|为什么|如何随|对比|比较|"
+        r"分析|评估|测什么|门槛|边界|study|research|experiment|analys|evaluat|"
+        r"measur|benchmark|sweep|ablation")
+    hits = paper.findall(s)
+    if hits:
+        return "paper_claim", hits
+    hits = research.findall(s)
+    if hits:
+        return "research", hits
+    if not s.strip():
+        return "paper_claim", ["empty_statement_strict"]
+    return "functional", []
+
+
+def qualify_claims(claims, *, proof_goal_min="functional", baseline=None,
+                   aggregate=None, host_verified_comparison=False,
+                   host_verified_claim_ids=()):
+    merged = merge_claim_baseline(baseline, claims)
+    warnings = list(merged["warnings"])
+    if not claims:
+        txt = ("未声明主张，复现未验证" if proof_goal_min == "paper_claim"
+               else "未声明主张（本单不构成复现主张）")
+        return {"text": txt, "tags": ["no_claims"],
+                "allowed_reproduction_claim": False, "claims": [],
+                "warnings": warnings}
+    ind = (aggregate or {}).get("independent_rerun") or {}
+    ind_ok = bool(ind.get("present") and ind.get("consistent") is True)
+    sentences, tags, allowed = [], [], False
+    for c in merged["effective_claims"]:
+        pg, cid = c.get("proof_goal"), c.get("id")
+        if pg == "research":
+            sentences.append("研究结论：本单为研究结论，不构成复现主张。")
+            tags.append("research")
+            continue
+        if pg == "functional":
+            sentences.append("功能演示结果：本单不构成复现主张。")
+            tags.append("functional")
+            continue
+        eff = c.get("effective") or {}
+        cmpv, comps = eff.get("comparison") or {}, eff.get("components") or []
+        if any(cmpv.get(a) != "same" for a in ("data", "metric", "budget")):
+            sentences.append(
+                "对照条件不一致（data=%s, metric=%s, budget=%s），不构成复现。"
+                % (cmpv.get("data"), cmpv.get("metric"), cmpv.get("budget")))
+            tags.append("paper_claim_not_same")
+        elif any(x.get("origin") in ("missing", "unknown") for x in comps):
+            bad = [x.get("name") for x in comps
+                   if x.get("origin") in ("missing", "unknown")]
+            sentences.append("未验证：组件来源缺失或未知（%s）。" %
+                             ", ".join(str(x) for x in bad))
+            tags.append("paper_claim_unverified")
+        elif any(x.get("origin") in ("independent", "substitute")
+                 for x in comps):
+            if ind_ok:
+                sentences.append("以独立实现复现了该项结果"
+                                 "（不等于恢复作者源码）。")
+                tags.append("paper_claim_reproduced_independent")
+                allowed = True
+            else:
+                sentences.append("以独立/替代实现实现，但独立复跑未验证或"
+                                 "不一致，不宣称复现。")
+                tags.append("paper_claim_independent_unverified")
+        else:
+            sentences.append("对照条件一致，可复现该项结果。")
+            tags.append("paper_claim_reproduced")
+            allowed = True
+        if not (host_verified_comparison or cid in host_verified_claim_ids):
+            sentences.append("注：对照条件与组件来源为设计会话声明，"
+                             "宿主未独立核实。")
+    seen = set()
+    uniq = [s for s in sentences if not (s in seen or seen.add(s))]
+    return {"text": " ".join(uniq), "tags": tags,
+            "allowed_reproduction_claim": allowed,
+            "claims": merged["effective_claims"], "warnings": warnings}

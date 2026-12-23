@@ -690,11 +690,12 @@ def _signoff_setup(tmp_path, monkeypatch):
 def _register_signoff_callbacks(gw, cstore, cfg, cand, action,
                                 callback_id):
     rec = next(c for c in gw.cards if c["card_kind"] == "t6_item")
+    dig = rec.get("expected", {}).get("candidate_version_digest",
+                                      cand["candidate_version_digest"])
     out = cstore.handle_callback(
         {"product": PRODUCT_MARKER, "card_kind": "t6_item",
          "task_id": rec["task_id"], "card_version": 1,
-         "candidate_id": cand["id"],
-         "candidate_version_digest": cand["candidate_version_digest"],
+         "candidate_id": cand["id"], "candidate_version_digest": dig,
          "action": action, "callback_id": callback_id,
          "expires_at_ms": 10**15},
         "", cfg.human_approver_id, rec["message_id"], "oc",
@@ -764,7 +765,8 @@ def test_b_signoff_publishes_first_then_polls_after_restart(
     # 直接重放写库也由副作用台账 skip（不新增版本）
     task = store.get_task(tid)
     decs = {k: v for k, v in state1["decisions"].items()}
-    again = svc4._write_candidates_to_kb(tid, task, [cand], decs)
+    pub_cand = store.read_result(tid)["candidates"][0]
+    again = svc4._write_candidates_to_kb(tid, task, [pub_cand], decs)
     assert again["new_receipt_ids"] == []
     assert again["receipts"][0]["version"] == "v0002"
     assert sorted(p.name for p in (

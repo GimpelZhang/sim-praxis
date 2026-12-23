@@ -88,9 +88,12 @@ def main(argv: "list[str] | None" = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", aliases=["submit"])
     r.add_argument("text")
-    for name in ("confirm", "status", "report", "resume"):
+    for name in ("confirm", "status", "resume"):
         sp = sub.add_parser(name)
         sp.add_argument("task_id")
+    rp = sub.add_parser("report")
+    rp.add_argument("task_id")
+    rp.add_argument("--json", action="store_true")
     c = sub.add_parser("cancel")
     c.add_argument("task_id")
     c.add_argument("--reason", default="")
@@ -133,8 +136,28 @@ def main(argv: "list[str] | None" = None) -> int:
                 _print({"task_id": ns.task_id,
                         "state": store.get_task(ns.task_id)["state"],
                         "result": None})
-            else:
+                return 0
+            if ns.json:
                 _print(res)
+                return 0
+            from orchestrator.product import report_render as RR
+            rpath = store.task_path(ns.task_id, "result", "report.html")
+            rerr = None
+            if not rpath.is_file():
+                try:
+                    RR.write_report(res, task_dir=store.task_dir(ns.task_id),
+                                    out_path=rpath)
+                except Exception as exc:  # noqa: BLE001
+                    rerr = f"{type(exc).__name__}: {exc}"
+            new_fmt = int(res.get("delivery_format_version") or 0)
+            qual = str(res.get("qualification") or "") if new_fmt \
+                else "旧版结果，未按新口径核验"
+            print(f"任务：{ns.task_id}")
+            print(f"结论：{res.get('answer') or res.get('status')}")
+            print(f"限定语：{qual}")
+            print(f"报告：{rpath if rpath.is_file() else '（未生成）'}")
+            if rerr:
+                print(f"报告生成失败：{rerr}")
             return 0
         if ns.cmd == "resume":
             store = _store(cfg)

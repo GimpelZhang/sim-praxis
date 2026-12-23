@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping
 
 from orchestrator.product import delivery_format as DF
 from orchestrator.product import delivery_host as DH
+from orchestrator.product import report_render as RR
 from orchestrator.product.acceptance import TwoLookupPolicy
 from orchestrator.product.errors import ProductError
 from orchestrator.product.config import ProductConfig
@@ -856,6 +857,21 @@ class LiveProductionService:
         return staged
 
     # -- result summary / candidates ----------------------------------------
+    def _write_report(self, tid: str, doc: Mapping[str, Any]) -> dict[str, Any]:
+        out = self.store.task_path(tid, "result", "report.html")
+        try:
+            info = RR.write_report(doc, task_dir=self.store.task_dir(tid),
+                                   out_path=out)
+            self._event(tid, "report_generated", {
+                "path": str(out), "result_digest": info.get("result_digest")})
+            return info
+        except Exception as exc:  # noqa: BLE001
+            err = {"path": str(out), "error": f"{type(exc).__name__}: {exc}"}
+            _write_json(self.store.task_path(tid, "evidence",
+                                             "report_error.json"), err)
+            self._event(tid, "report_failed", err)
+            return {"error": err}
+
     def _validate_result_summary(self, tid: str, ws: Path,
                                  contract: Mapping[str, Any]
                                  ) -> dict[str, Any]:
@@ -886,6 +902,8 @@ class LiveProductionService:
             dst.chmod(0o600)
             media.append({"kind": str(m.get("kind", "image")),
                           "path": str(dst), "source_rel": rel,
+                          "evidence_rel": str(dst.relative_to(
+                              self.store.task_dir(tid))),
                           "bytes": dst.stat().st_size,
                           "sha256": sha256_file(dst),
                           "caption": str(m.get("caption", "")),
@@ -1124,9 +1142,10 @@ class LiveProductionService:
             evidence_dir=self._task_evidence(task_id),
             timeout_s=timeout_s, store=self.store,
             channel_dir=self.channel_dir)
-        if sg.get("status") == "effect_reconciliation_required":
-            return {"status": "effect_reconciliation_required",
-                    "task_id": task_id, "signoff": sg}
+        if sg.get("status") in ("effect_reconciliation_required",
+                                "signoff_card_reconcile_required"):
+            return {"status": sg["status"], "task_id": task_id,
+                    "signoff": sg}
         if sg.get("status") == "waiting_signoff_callback":
             decisions = sg.get("decisions") or {}
             state = {"schema": "simpraxis.product.signoff_state.v1",
@@ -1383,6 +1402,9 @@ class LiveProductionService:
                         hidden_p.read_text(encoding="utf-8")))
                 except Exception:  # noqa: BLE001
                     hidden_tokens = set()
+            proof_goal_min = self.contract.get("proof_goal_min") or \
+                DH.infer_proof_goal_min(str(task.get("statement", "")))[0]
+            agg: dict[str, Any] = {}
             accepted = st.get("accepted_result")
             if isinstance(accepted, dict) and "result" not in accepted:
                 try:
@@ -1502,7 +1524,7 @@ class LiveProductionService:
                 # 宿主格式校验 + 派生汇总（发布前；格式不过不得 accepted）
                 agg = DH.build_aggregate(
                     ws, task_id=task_id, public_contract=public_contract,
-                    proof_goal_min=self.contract.get("proof_goal_min"),
+                    proof_goal_min=proof_goal_min,
                     require_candidates=bool(self.contract.get(
                         "require_candidates", True)))
                 inst = [x for x in agg["issues"]
@@ -1662,6 +1684,19 @@ class LiveProductionService:
             rs = accepted["result"]
             summary = rs["summary"]
             vrep = accepted["verify"]
+            body = public_contract.get("public_contract", public_contract) \
+                if isinstance(public_contract, Mapping) else {}
+            qres = DH.qualify_claims(
+                list(summary.get("claims") or []),
+                proof_goal_min=proof_goal_min,
+                baseline=body.get("claim_baseline") if isinstance(body, Mapping)
+                else None, aggregate=agg if isinstance(agg, Mapping) else {})
+            qual = qres["text"]
+            cands = DH.qualify_candidates(rs["candidates"], qual)
+            agg_sum = {k: agg.get(k) for k in (
+                "schema", "n_episodes_total", "conditions", "denominators",
+                "episode_plan_check", "independent_rerun")
+                if k in agg} if isinstance(agg, Mapping) else {}
             doc = {
                 "schema": "simpraxis.product.live_result.v1",
                 "task_id": task_id, "engine_version": self.engine_version,
@@ -1674,7 +1709,13 @@ class LiveProductionService:
                 "unknowns": summary.get("unknowns") or [],
                 "rerun_entry": summary.get("rerun_entry", ""),
                 "media": rs["media"],
-                "candidates": rs["candidates"],
+                "candidates": cands,
+                "qualification": qual,
+                "qualification_tags": qres["tags"],
+                "allowed_reproduction_claim":
+                    bool(qres["allowed_reproduction_claim"]),
+                "proof_goal_min": proof_goal_min,
+                "aggregate_summary": agg_sum,
                 "kb_usage": summary.get("kb_usage") or [],
                 "retrieval": {"status": kb["status"],
                               "staged": kb_staged,
@@ -1690,7 +1731,7 @@ class LiveProductionService:
                            "max_active_seconds": self.cfg.max_active_seconds},
                 "result_workspace": str(ws),
                 "delivery_format_version": DF.DELIVERY_FORMAT_VERSION,
-                "claims": summary.get("claims") or [],
+                "claims": qres["claims"],
                 "finalized_utc": now_iso()}
             signoff_required = bool(self.contract.get("signoff_required"))
             if not signoff_required:
@@ -1708,6 +1749,7 @@ class LiveProductionService:
                 out = self._publish(task_id, owner, gen, doc, "success",
                                     detail={"freeze_digest":
                                             doc["design_freeze_digest"]})
+                self._write_report(task_id, doc)
                 card_res = self.notify_result(task_id)
                 return {"status": "accepted", "task_id": task_id,
                         "result_card": card_res, **out}
@@ -1720,6 +1762,7 @@ class LiveProductionService:
                 task_id, owner, gen, doc, "success",
                 detail={"freeze_digest": doc["design_freeze_digest"],
                         "signoff": "pending"})
+            self._write_report(task_id, doc)
             st["published_signoff"] = {
                 "status": "pending", "published_utc": now_iso(),
                 "result_status": "success"}

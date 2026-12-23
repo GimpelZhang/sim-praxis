@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from orchestrator.product.delivery_format import DELIVERY_FORMAT_VERSION
+from orchestrator.product.delivery_host import infer_proof_goal_min
 from orchestrator.product.errors import ProductError
 
 CONTRACT_SCHEMA = "simpraxis.product.contract.v1"
@@ -122,6 +123,7 @@ def build_contract(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
                 scope.append(text)
     task_media = [str(x) for x in (task.get("media_scope") or [])]
     media = task_media or [str(x) for x in (defaults.get("media_scope") or ["report"])]
+    goal_min, goal_hits = infer_proof_goal_min(str(task.get("statement") or ""))
     contract: dict[str, Any] = {
         "schema": CONTRACT_SCHEMA, "task_id": str(task["task_id"]),
         "title": str(task.get("title") or "").strip() or "SimPraxis Gate1",
@@ -132,6 +134,7 @@ def build_contract(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
         "acceptance_level": str(defaults.get("acceptance_level") or "L3"),
         "contract_version": 2 if track == 2 else 1,
         "delivery_format_version": DELIVERY_FORMAT_VERSION,
+        "proof_goal_min": goal_min, "proof_goal_hits": list(goal_hits[:8]),
     }
     if track == 2:
         contract["research_label"] = str(defaults.get("research_label") or "")

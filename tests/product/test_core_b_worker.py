@@ -355,11 +355,12 @@ def test_b_worker_loop_drives_pending_signoff_across_restart(
     assert signoff_card_n == 1
     # 回调到达后“重启”：新 worker 实例的循环 tick 自动续办签收
     rec = next(c for c in gw.cards if c["card_kind"] == "t6_item")
+    pub_cand = store.read_result(tid)["candidates"][0]
     res_cb = cstore.handle_callback(
         {"product": PRODUCT_MARKER, "card_kind": "t6_item",
          "task_id": rec["task_id"], "card_version": 1,
-         "candidate_id": cand["id"],
-         "candidate_version_digest": cand["candidate_version_digest"],
+         "candidate_id": pub_cand["id"],
+         "candidate_version_digest": pub_cand["candidate_version_digest"],
          "action": "approve_kb_item", "callback_id": "cb-loop-sign",
          "expires_at_ms": 10**15},
         "", cfg.human_approver_id, rec["message_id"], "oc",

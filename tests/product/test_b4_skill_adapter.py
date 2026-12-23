@@ -116,7 +116,7 @@ def test_skill_to_cli_toy_chain_zero_paid_zero_external(tmp_path):
     assert out["zero_paid"] is True
     assert out["zero_external_calls"] is True
     tid = out["task_id"]
-    rep = _cli(["--config", str(cfgp), "report", tid])
+    rep = _cli(["--config", str(cfgp), "report", tid, "--json"])
     assert rep.get("schema") == "simpraxis.product.toy_result.v1"
     assert rep.get("result_status") == "success"
     assert (sb / "toy_e2e_report.json").is_file()

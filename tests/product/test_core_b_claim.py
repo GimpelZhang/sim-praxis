@@ -682,11 +682,12 @@ def test_b_two_tasks_same_candidate_id_isolated_evidence_and_shared_channel(
         ctask_b = f"signoff-{tid_b}-C1"[:64]
         cb_a = next(c for c in gw.cards if c["card_kind"] == "t6_item"
                     and c["task_id"] == ctask_a)
+        dig_a = store.read_result(tid_a)["candidates"][0][
+            "candidate_version_digest"]
         res_a = gw.cstore.handle_callback(
             {"product": PRODUCT_MARKER, "card_kind": "t6_item",
              "task_id": cb_a["task_id"], "card_version": 1,
-             "candidate_id": "C1",
-             "candidate_version_digest": "b" * 64,
+             "candidate_id": "C1", "candidate_version_digest": dig_a,
              "action": "approve_kb_item", "callback_id": "cb-sign-a",
              "expires_at_ms": 10**15},
             "", cfg.human_approver_id, cb_a["message_id"], "oc",
@@ -712,11 +713,12 @@ def test_b_two_tasks_same_candidate_id_isolated_evidence_and_shared_channel(
         # 乙签收回调到达：各自决定/回执正确、不重发
         cb_b = next(c for c in gw.cards if c["card_kind"] == "t6_item"
                     and c["task_id"] == ctask_b)
+        dig_b = store.read_result(tid_b)["candidates"][0][
+            "candidate_version_digest"]
         res_b = gw.cstore.handle_callback(
             {"product": PRODUCT_MARKER, "card_kind": "t6_item",
              "task_id": cb_b["task_id"], "card_version": 1,
-             "candidate_id": "C1",
-             "candidate_version_digest": "b" * 64,
+             "candidate_id": "C1", "candidate_version_digest": dig_b,
              "action": "approve_kb_item", "callback_id": "cb-sign-b",
              "expires_at_ms": 10**15},
             "", cfg.human_approver_id, cb_b["message_id"], "oc",
