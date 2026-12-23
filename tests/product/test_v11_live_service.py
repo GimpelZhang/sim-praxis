@@ -139,7 +139,9 @@ def _design_out(tmp_path: Path) -> Path:
         "task_id": "pt-000000000001",
         "summary": "合成验收设计",
         "public_contract": {"requirements": ["r1"],
-                            "solver_outputs": {"files": ["out.json"]}},
+                            "solver_outputs": {"files": ["out.json"]},
+                            "episode_plan": {"no_episodes": True,
+                                             "reason": "fixture"}},
         "criteria": [{"id": "c1", "requirement": "r1",
                       "observable": "o", "unit": "u", "source":
                       "user_requirement", "boundary": "b",
@@ -207,10 +209,8 @@ def test_result_summary_media_candidate_and_live_adapter_tmp(tmp_path,
     (ws / "README.md").write_text("# readme\n", encoding="utf-8")
     (ws / "frame.png").write_bytes(b"\x89PNG\r\n\x1a\nframe")
     summary = {
-        "schema": "simpraxis.product.b_result_summary.v1",
-        "task_id": task["task_id"], "headline": "合成",
+        "schema": "simpraxis.product.result_summary.v2",
         "answer": "合成答案（范围限定）",
-        "key_values": {"err": "0.01 m"}, "checks": [{"name": "c", "ok": True}],
         "limits": ["合成局限"], "unknowns": [], "rerun_entry": "python out",
         "media": [{"kind": "image", "path": "frame.png",
                    "caption": "合成图", "what_it_shows": "合成"}],
@@ -327,14 +327,15 @@ def test_candidate_binary_files_are_evidence_refs_not_reject(tmp_path):
     (ws / "tool.py").write_text("print('ok')\n", encoding="utf-8")
     (ws / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe")
     (ws / "result_summary.json").write_text(json.dumps({
-        "schema": "simpraxis.product.b_result_summary.v1",
-        "task_id": task["task_id"], "headline": "x", "answer": "a",
+        "schema": "simpraxis.product.result_summary.v2",
+        "answer": "a", "limits": [], "unknowns": [], "rerun_entry": "",
         "candidates": [{"id": "C1", "title": "t", "problem": "p",
                         "approach": "a", "applicable_conditions": "c",
                         "failed_attempts": "f", "limitations": "l",
                         "content": "# c\n", "entry": "tool.py",
                         "files": ["tool.py", "pic.png"]}],
-        "media": []}, ensure_ascii=False), encoding="utf-8")
+        "media": [], "kb_usage": [], "claims": []}, ensure_ascii=False),
+        encoding="utf-8")
     rs = svc._validate_result_summary(task["task_id"], ws, svc.contract)
     c = rs["candidates"][0]
     assert c["kind"] == "solution_package" and c["entry"] == "tool.py"
@@ -1034,7 +1035,9 @@ def _design_dir(tmp_path, hidden, source_files=None):
         (dout / name).write_text(json.dumps(obj), encoding="utf-8")
     plan = {"schema": "simpraxis.product.l3_acceptance_design.v1",
             "task_id": "T1", "summary": "s",
-            "public_contract": {"requirements": ["r"]},
+            "public_contract": {"requirements": ["r"],
+                                "episode_plan": {"no_episodes": True,
+                                                 "reason": "fixture"}},
             "criteria": [{"id": "c"}], "hidden_inputs": hidden,
             "verifier_entry": "verify.py",
             "controls_manifest": "controls/controls.json"}

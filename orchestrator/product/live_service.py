@@ -20,6 +20,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from orchestrator.product import delivery_format as DF
+from orchestrator.product import delivery_host as DH
 from orchestrator.product.acceptance import TwoLookupPolicy
 from orchestrator.product.errors import ProductError
 from orchestrator.product.config import ProductConfig
@@ -89,6 +91,8 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 【路径规范】public_contract 中凡涉及清单/媒体/帧等文件路径字段，必须明确其相对基准目录（例如相对工作区或相对 media/<case_id>/）；verify.py 读取这些路径时须校验位于允许根内并拒绝缺失/越界/sha 不符。
 【证据枚举】若 public_contract 要求 KB/工具使用证据的 adopted_assets.gain_grade，必须写明允许枚举值：none|matched|adopted_not_reproduced|reproduced|measured（区分命中/采用/增益，禁止用未声明的自造等级）。
 【宿主留出运行协议】若验收要求宿主在 verify 前用隐藏初态执行求解方工具：hidden_inputs 须含 host_run_protocol（机器可读命令可放 command 字符串/argv 列表，或 steps 内一行 `run: ...`；占位符 `<workspace>`、`<hidden_state.json>`、`<hidden_case.case_id>` 等）、hidden_case（至少 case_id/run_dir_rel）与 hidden_initial_state.state（隐藏初态 JSON 对象）；宿主在隔离容器以 /workspace 可写副本执行命令（隐藏初态只读挂载于 /host_run/hidden_state.json），待 host_run_protocol.expected_hidden_run_dir_rel 生成后再只读运行 verify.py。expected_hidden_run_dir_rel 同样支持上述 `<...>` 占位符（宿主等值替换；未解析占位符/绝对路径/越界即拒，缺省回退 hidden_case.run_dir_rel）。多隐藏留出用例：hidden_initial_state 可给 `cases: {case_id: 状态对象}`，host_run_protocol 给 `runs: [{case_id, run_dir_rel, state_file_rel?}]`（或 hidden_cases 列表）；命令与 expected_hidden_run_dir_rel 使用 `<hidden_case.case_id>` 等占位符，宿主逐例把对应状态只读挂载 `/host_run/hidden_state.json`、逐例替换并执行命令、逐例校验输出目录（未解析/越界/已存在/缺失/rc≠0 即拒绝）并逐例留证后再只读运行 verify.py。
+【交付格式与接口要求】public_contract 必须声明 `episode_plan`（有回合任务：conditions[{key,n_main}] + required_measurements[{name,unit,formula?,tolerance?}]；无回合任务：no_episodes=true + reason），用 `extra_fields`（{path,type,unit,required,example,formula?,tolerance?,denominator?}）声明专属字段，`claim_baseline` 声明 comparison/components 设计基准。
+verify.py 每条 check 必须带 `category`（format|observation|target），format 类还须带 `field`（公开定义或 extra_fields 中的字段路径）；读未声明字段按 format 报该字段。宿主会按格式定义+extra_fields+episode_plan 生成结构合法占位工作区送 verify.py 做冻结前接口检查。宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），验收器应读取它而不是重算宿主分母/角色。
 【KB 资产摘要】/work/input/KB_SUMMARY.json 为经 KB 授权路径检索得到的公开/已签收资产摘要（清单与元数据，不含其它任务工作区/结果）；如与目标相关可纳入方案设计。
 【用户原话与 Gate1 约束】见 /work/input/USER_GOAL.md 与 /work/input/GATE1_CONTRACT.md。
 """
@@ -278,6 +282,46 @@ class LiveProductionService:
 
     def _save_state(self, tid: str, st: Mapping[str, Any]) -> None:
         _write_json(self._state_path(tid), st)
+
+    def _event(self, tid: str, kind: str, detail: Mapping[str, Any]) -> None:
+        with self.store._tx() as conn:  # noqa: SLF001
+            self.store._event(conn, tid, kind, detail, None)  # noqa: SLF001
+
+    @staticmethod
+    def _hidden_tokens(obj: Any, out: set[str] | None = None) -> set[str]:
+        out = out if out is not None else {"/host_run", "hidden_inputs.json",
+                                           "/verify/"}
+        stack = [obj]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, Mapping):
+                for k, v in x.items():
+                    if isinstance(k, str) and len(k) >= 4:
+                        out.add(k)
+                    stack.append(v)
+            elif isinstance(x, list):
+                stack.extend(x)
+            elif isinstance(x, str) and len(x) >= 4:
+                out.add(x)
+        return out
+
+    @staticmethod
+    def _redact(text: str, tokens: set[str]) -> str:
+        for t in sorted(tokens, key=len, reverse=True):
+            if len(t) >= 4 and t in text:
+                text = text.replace(t, "[hidden]")
+        return text
+
+    def _instrument_stop(self, tid, owner, gen, st, detail, attempt):
+        self._event(tid, "instrument_defect", {"attempt": attempt,
+                                               "detail": str(detail)})
+        return self._publish_error(tid, owner, gen, st, "INSTRUMENT_DEFECT",
+                                   "仪器缺陷：" + str(detail))
+
+    @staticmethod
+    def _fail_feedback(lines):
+        return {"accepted": False, "verdict": "fail", "checks": [],
+                "public_feedback": list(lines)}
 
     def _task_bytes(self, tid: str) -> int:
         total = 0
@@ -476,6 +520,19 @@ class LiveProductionService:
                 raise ProductError("DESIGN_INCOMPLETE", f"缺 {k}")
         if not isinstance(plan.get("public_contract"), Mapping):
             raise ProductError("DESIGN_SCHEMA", "public_contract 非对象")
+        body = plan["public_contract"]
+        if "episode_plan" not in body:
+            raise ProductError("DESIGN_MISSING_EPISODE_PLAN",
+                               "public_contract 缺 episode_plan")
+        derr = DF.validate_episode_plan_declaration(body.get("episode_plan"))
+        derr += DF.validate_extra_fields_declaration(body.get("extra_fields"))
+        if body.get("claim_baseline") is not None:
+            derr += DF.validate_claim_baseline_declaration(
+                body.get("claim_baseline"))
+        if derr:
+            raise ProductError("DESIGN_CONTRACT_INVALID",
+                               "; ".join(DF.format_issue_line(x)
+                                         for x in derr[:4]))
         if str(plan.get("verifier_entry", "verify.py")) != "verify.py":
             raise ProductError("DESIGN_VERIFIER_ENTRY", "verifier_entry 须 verify.py")
         if not (dout / "verify.py").is_file():
@@ -566,6 +623,23 @@ class LiveProductionService:
                            "verifier_error": rep.get("verifier_error"),
                            "passed": accepted is False})
             ok = ok and (accepted is False)
+        sample_root = frozen / "host_interface_sample"
+        DH.build_interface_sample(sample_root, plan["public_contract"])
+        rep_s = run_verifier_container(
+            verifier_dir=vdir, workspace_dir=sample_root, hidden_inputs=None,
+            image=str(self.contract.get("environment", {}).get(
+                "image", DEFAULT_IMAGE)),
+            platform_profile=self._platform_profile_path(),
+            run_host_protocol=False)
+        checks_s = list(rep_s.get("checks") or [])
+        cls_s = DH.classify_verifier_checks(checks_s, plan["public_contract"])
+        iface_issues = [x for x in cls_s if x.get("class") == "instrument"]
+        iface_issues += [{"class": "format", "check_id": c.get("id"),
+                          "field": c.get("field")} for c in checks_s
+                         if isinstance(c, Mapping) and
+                         c.get("category") == "format" and not c.get("ok")]
+        iface_ok = rep_s.get("verifier_error") is None and not iface_issues
+        ok = ok and iface_ok
         freeze = {
             "schema": "simpraxis.product.l3_freeze.v1",
             "task_id": tid, "frozen_utc": now_iso(),
@@ -576,6 +650,8 @@ class LiveProductionService:
                 "criteria": plan.get("criteria")})),
             "design_summary": str(plan.get("summary", "")),
             "controls": results, "host_negative_controls": extras,
+            "interface_check": {"passed": iface_ok,
+                                "issues": iface_issues[:5]},
             "controls_passed": bool(ok)}
         sha = _sha_text(_canon(freeze))
         freeze["freeze_digest"] = sha
@@ -788,8 +864,9 @@ class LiveProductionService:
             raise ProductError("RESULT_SUMMARY_MISSING", "缺 result_summary.json")
         doc = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(doc, dict) or doc.get("schema") != \
-                "simpraxis.product.b_result_summary.v1":
-            raise ProductError("RESULT_SUMMARY_SCHEMA", "schema 不符")
+                DF.RESULT_SUMMARY_SCHEMA_V2:
+            raise ProductError("RESULT_SUMMARY_SCHEMA",
+                               "schema 须为 " + DF.RESULT_SUMMARY_SCHEMA_V2)
         if not str(doc.get("answer", "")).strip():
             raise ProductError("RESULT_SUMMARY_NO_ANSWER", "缺直接答案")
         media: list[dict[str, Any]] = []
@@ -804,91 +881,74 @@ class LiveProductionService:
             src = ws / rel
             if not src.is_file() or src.is_symlink():
                 raise ProductError("MEDIA_MISSING", rel)
-            kind = str(m.get("kind", "image"))
             dst = ev_media / f"{i:02d}_{Path(rel).name}"
             shutil.copyfile(src, dst)
             dst.chmod(0o600)
-            media.append({"kind": kind, "path": str(dst), "source_rel": rel,
+            media.append({"kind": str(m.get("kind", "image")),
+                          "path": str(dst), "source_rel": rel,
                           "bytes": dst.stat().st_size,
                           "sha256": sha256_file(dst),
                           "caption": str(m.get("caption", "")),
                           "what_it_shows": str(m.get("what_it_shows", ""))})
         cands: list[dict[str, Any]] = []
-        need = bool(contract.get("require_candidates", True))
         raw_cands = list(doc.get("candidates") or [])
-        if need and not raw_cands:
+        if bool(contract.get("require_candidates", True)) and not raw_cands:
             raise ProductError("RESULT_NO_CANDIDATES", "缺候选资产列表")
         for raw in raw_cands:
             if not isinstance(raw, Mapping):
                 continue
             cid = str(raw.get("id", ""))
-            if not re.match(r"^[A-Za-z0-9_.-]{1,48}$", cid):
+            if not DF.CANDIDATE_ID_RE.match(cid):
                 raise ProductError("CANDIDATE_ID_INVALID", cid)
-            files_out = []
-            evidence_refs: list[dict[str, Any]] = []
-            skipped_binary: set[str] = set()
-            total = 0
-            declared_files = [str(x) for x in (raw.get("files") or [])]
-            for rel in declared_files:
+            files_out, evidence_refs, skipped, total = [], [], set(), 0
+            declared = [str(x) for x in (raw.get("files") or [])]
+            for rel in declared:
                 if not rel or rel.startswith("/") or ".." in Path(rel).parts:
                     raise ProductError("CANDIDATE_FILE_INVALID", rel)
                 fp = ws / rel
                 if not fp.is_file() or fp.is_symlink():
                     raise ProductError("CANDIDATE_FILE_MISSING", rel)
-                raw_bytes = fp.read_bytes()
-                sha = sha256_bytes(raw_bytes)
-                text = None
-                if len(raw_bytes) <= 524288:
-                    try:
-                        text = raw_bytes.decode("utf-8")
-                    except UnicodeDecodeError:
-                        text = None
-                if text is None or total + len(raw_bytes) > 2 * 1024 * 1024:
-                    # KB 候选 files 限文本/可执行资产；二进制/超大件作为证据引用登记
-                    skipped_binary.add(rel)
-                    evidence_refs.append({"relpath": rel,
-                                          "bytes": len(raw_bytes),
-                                          "sha256": sha,
-                                          "note": "媒体/二进制证据引用，不入文本包"})
-                    continue
-                total += len(raw_bytes)
-                files_out.append({"relpath": rel, "text": text,
-                                  "sha256": _sha_text(text)})
+                raw_b = fp.read_bytes()
+                sha = sha256_bytes(raw_b)
+                try:
+                    text = raw_b.decode("utf-8") \
+                        if len(raw_b) <= 524288 else None
+                except UnicodeDecodeError:
+                    text = None
+                if text is None or total + len(raw_b) > 2 * 1024 * 1024:
+                    skipped.add(rel)
+                    evidence_refs.append({
+                        "relpath": rel, "bytes": len(raw_b), "sha256": sha,
+                        "note": "媒体/二进制证据引用，不入文本包"})
+                else:
+                    total += len(raw_b)
+                    files_out.append({"relpath": rel, "text": text,
+                                      "sha256": _sha_text(text)})
             content = str(raw.get("content", "")).strip()
             if not content:
                 raise ProductError("CANDIDATE_CONTENT_EMPTY", cid)
             entry = str(raw.get("entry", ""))
-            if entry and entry not in declared_files:
+            if entry and entry not in declared:
                 raise ProductError("CANDIDATE_ENTRY_MISSING", entry)
-            if entry and entry in skipped_binary:
+            if entry and entry in skipped:
                 entry = files_out[0]["relpath"] if files_out else ""
-            kind = "doc"
-            if files_out:
-                if not entry:
-                    entry = files_out[0]["relpath"]
-                kind = "solution_package"
-            cand = {
-                "id": cid, "kind": kind,
-                "title": str(raw.get("title", "")),
-                "problem": str(raw.get("problem", "")),
-                "approach": str(raw.get("approach", "")),
-                "applicable_conditions": str(
-                    raw.get("applicable_conditions", "")),
-                "failed_attempts": str(raw.get("failed_attempts", "")),
-                "limitations": str(raw.get("limitations", "")),
-                "content": content, "entry": entry, "files": files_out,
-                "evidence_refs": evidence_refs,
-                "candidate_version_digest": ""}
-            body = {
-                "id": cand["id"], "title": cand["title"],
-                "problem": cand["problem"], "approach": cand["approach"],
-                "applicable_conditions": cand["applicable_conditions"],
-                "failed_attempts": cand["failed_attempts"],
-                "limitations": cand["limitations"], "content": content,
-                "entry": entry,
-                "files": [{"relpath": f["relpath"], "sha256": f["sha256"],
-                           "text_sha256": _sha_text(f["text"])}
-                          for f in files_out]}
+            kind = "solution_package" if files_out else "doc"
+            if files_out and not entry:
+                entry = files_out[0]["relpath"]
+            cand = {"id": cid, "kind": kind, "content": content,
+                    "entry": entry, "files": files_out,
+                    "evidence_refs": evidence_refs,
+                    "candidate_version_digest": "",
+                    **{k: str(raw.get(k, "")) for k in (
+                        "title", "problem", "approach",
+                        "applicable_conditions", "failed_attempts",
+                        "limitations")}}
+            body = {k: cand[k] for k in (
+                "id", "title", "problem", "approach", "applicable_conditions",
+                "failed_attempts", "limitations", "content", "entry")}
+            body["files"] = [{"relpath": f["relpath"], "sha256": f["sha256"],
+                              "text_sha256": _sha_text(f["text"])}
+                             for f in files_out]
             cand["candidate_version_digest"] = _sha_text(_canon(body))
             cands.append(cand)
         return {"summary": doc, "media": media, "candidates": cands,
@@ -900,7 +960,7 @@ class LiveProductionService:
             return
         for p in sorted(prev.rglob("*")):
             rel = p.relative_to(prev)
-            if rel.parts and rel.parts[0] == "input":
+            if rel.parts and rel.parts[0] in ("input", "derived"):
                 continue
             if p.is_symlink() or not p.is_file():
                 continue
@@ -1132,6 +1192,25 @@ class LiveProductionService:
             require_platform(str(env_cfg["platform"]))
         task = self.store.get_task(task_id)
         assert_production_task(task)
+        if int(self.contract.get("delivery_format_version") or 0) != \
+                DF.DELIVERY_FORMAT_VERSION:
+            if task["state"] == "delivered":
+                return {"status": "already_delivered", "task_id": task_id,
+                        "result": self.store.read_result(task_id)}
+            if task["state"] == "cancelled":
+                return {"status": "cancelled", "task_id": task_id}
+            code = "LEGACY_DELIVERY_FORMAT_REAPPROVAL_REQUIRED"
+            try:
+                self.store._transition(  # noqa: SLF001
+                    task_id, "blocked", kind="blocked_for_reapproval",
+                    detail={"code": code},
+                    allowed_from=("queued", "running", "verifying"))
+            except ProductError:
+                pass
+            return {"status": "blocked", "task_id": task_id, "code": code,
+                    "action": "cli revision", "result_written": False,
+                    "detail": "旧版交付格式在途任务已停止（未写 result）；"
+                              "请走 cli revision 重新批准"}
         if read_root_mode(self.cfg.root) is None:
             claim_root_mode(self.cfg.root, "production")
         if (task.get("environment") or {}).get("contract_sha256"):
@@ -1273,7 +1352,7 @@ class LiveProductionService:
                     self._save_state(task_id, st)
                     return self._publish_error(
                         task_id, owner, gen, st, "L3_CONTROL_FAILED",
-                        "宿主正负控未通过；不启动正式求解")
+                        "宿主正负控/接口检查未通过；不启动正式求解")
                 self.store.fenced_write_checkpoint(
                     task_id, owner, gen, "l3_design_frozen", freeze)
                 st["design_frozen_digest"] = freeze["freeze_digest"]
@@ -1296,6 +1375,14 @@ class LiveProductionService:
                                                   kb_stage_dir)
             assert kb_stage_dir is not None
             # ---- Solve/repair loop ----
+            hidden_tokens: set[str] = set()
+            hidden_p = frozen_dir / "verifier" / "hidden_inputs.json"
+            if hidden_p.is_file():
+                try:
+                    hidden_tokens = self._hidden_tokens(json.loads(
+                        hidden_p.read_text(encoding="utf-8")))
+                except Exception:  # noqa: BLE001
+                    hidden_tokens = set()
             accepted = st.get("accepted_result")
             if isinstance(accepted, dict) and "result" not in accepted:
                 try:
@@ -1340,7 +1427,9 @@ class LiveProductionService:
                     "RESULT_SCHEMA.md": RESULT_SCHEMA_TEXT,
                     "KB_SUMMARY.json": json.dumps(
                         self._kb_summary_doc(kb, kb_staged),
-                        ensure_ascii=False, indent=2, sort_keys=True)}
+                        ensure_ascii=False, indent=2, sort_keys=True),
+                    "selfcheck.py": Path(DF.__file__).read_text(
+                        encoding="utf-8")}
                 if public_feedback:
                     inputs["PREVIOUS_FEEDBACK.md"] = (
                         "# 公开失败反馈（上轮验收；不含隐测）\n\n" +
@@ -1410,6 +1499,41 @@ class LiveProductionService:
                                 "code": exc.code, "detail": exc.detail}
                             self._save_state(task_id, st)
                     continue
+                # 宿主格式校验 + 派生汇总（发布前；格式不过不得 accepted）
+                agg = DH.build_aggregate(
+                    ws, task_id=task_id, public_contract=public_contract,
+                    proof_goal_min=self.contract.get("proof_goal_min"),
+                    require_candidates=bool(self.contract.get(
+                        "require_candidates", True)))
+                inst = [x for x in agg["issues"]
+                        if x.get("class") == "instrument"]
+                if inst:
+                    return self._instrument_stop(
+                        task_id, owner, gen, st,
+                        DF.format_issue_line(inst[0]), attempt_no)
+                host_issues = [x for x in agg["issues"]
+                               if x["class"] in ("format", "observation")]
+                if host_issues:
+                    public_feedback = [DF.format_issue_line(x)
+                                       for x in host_issues[:20]]
+                    feedback_doc = self._fail_feedback(public_feedback)
+                    if int(st.get("repairs_used", 0)) >= \
+                            self.cfg.max_repair_rounds:
+                        break
+                    continue
+                derived_rebuilt = False
+                derived_p = ws / "derived" / "aggregate.json"
+                if derived_p.is_file():
+                    try:
+                        existing = json.loads(derived_p.read_text(
+                            encoding="utf-8"))
+                    except Exception:  # noqa: BLE001
+                        existing = None
+                    if existing != agg:
+                        derived_rebuilt = True
+                        self._event(task_id, "derived_aggregate_rebuilt",
+                                    {"attempt": attempt_no,
+                                     "source": "workspace"})
                 # 宿主独立验证（隔离容器执行冻结 verifier）
                 if owner is not None and gen is not None:
                     if not self.store.renew_execution(
@@ -1423,7 +1547,9 @@ class LiveProductionService:
                     platform_profile=self._platform_profile_path(),
                     host_run_evidence_dir=self.store.task_path(
                         task_id, "evidence",
-                        f"host_run_solve-{attempt_no}"))
+                        f"host_run_solve-{attempt_no}"),
+                    aggregate_doc=agg, public_contract=public_contract,
+                    aggregate_rebuilt=derived_rebuilt, task_id=task_id)
                 if owner is not None and gen is not None:
                     if not self.store.renew_execution(
                             task_id, owner, gen, self._lease_ttl_s()):
@@ -1441,14 +1567,28 @@ class LiveProductionService:
                             task_id, "evidence",
                             f"verify_solve-{attempt_no}.json"))})
                 self._save_state(task_id, st)
+                verr = vrep.get("verifier_error")
+                if verr:
+                    solver_errs = ("WORKSPACE_UNSAFE", "host_run_path_exists",
+                                   "host_run_timeout", "host_run_failed",
+                                   "host_run_output_missing")
+                    if verr not in solver_errs:
+                        return self._instrument_stop(
+                            task_id, owner, gen, st,
+                            f"验收器 {verr}", attempt_no)
+                    public_feedback = [self._redact(
+                        f"求解方运行/工作区问题：{verr}", hidden_tokens)]
+                    feedback_doc = self._fail_feedback(public_feedback)
+                    if int(st.get("repairs_used", 0)) >= \
+                            self.cfg.max_repair_rounds:
+                        break
+                    continue
                 if bool(vrep.get("accepted")):
                     try:
                         rs = self._validate_result_summary(
                             task_id, ws, self.contract)
-                        accepted = {"workspace": str(ws),
-                                    "verify": vrep,
-                                    "result": rs,
-                                    "attempt": attempt_no}
+                        accepted = {"workspace": str(ws), "verify": vrep,
+                                    "result": rs, "attempt": attempt_no}
                         st["accepted_result"] = {
                             "workspace": str(ws), "attempt": attempt_no,
                             "verify_report": vrep,
@@ -1458,17 +1598,28 @@ class LiveProductionService:
                     except ProductError as exc:
                         public_feedback = [
                             f"结果包校验失败：{exc.code}: {exc.detail}"]
-                        vrep = {"accepted": False, "verdict": "fail",
-                                "checks": [], "public_feedback":
-                                    public_feedback}
+                        feedback_doc = self._fail_feedback(public_feedback)
                 else:
+                    checks = list(vrep.get("checks") or [])
+                    cls = DH.classify_verifier_checks(
+                        checks, public_contract)
+                    inst_cls = [x for x in cls
+                                if x["class"] == "instrument"]
+                    if inst_cls:
+                        return self._instrument_stop(
+                            task_id, owner, gen, st,
+                            f"验收器检查分类 {inst_cls[0]}", attempt_no)
                     usable = _sanitize_public_report(vrep)
-                    public_feedback = [f"{c.get('id')}: {c.get('public_message')}"
-                                       for c in usable["checks"]
-                                       if not c.get("ok")][:10] or \
-                        [str(x) for x in usable["public_feedback"][:10]] or \
+                    public_feedback = [
+                        self._redact(
+                            f"{c.get('id')}: {c.get('public_message')}",
+                            hidden_tokens)
+                        for c in usable["checks"] if not c.get("ok")
+                    ][:20] or [
+                        self._redact(str(x), hidden_tokens)
+                        for x in usable["public_feedback"][:10]] or \
                         [f"verdict={usable['verdict']}"]
-                feedback_doc = _sanitize_public_report(vrep)
+                    feedback_doc = _sanitize_public_report(vrep)
                 if int(st.get("repairs_used", 0)) >= self.cfg.max_repair_rounds:
                     break
             # ---- If not accepted: publish honest failure + result card ----
@@ -1516,7 +1667,7 @@ class LiveProductionService:
                 "task_id": task_id, "engine_version": self.engine_version,
                 "status": "accepted", "verdict": vrep,
                 "answer": summary.get("answer", ""),
-                "headline": summary.get("headline", ""),
+                "headline": str(summary.get("headline") or summary.get("answer", ""))[:120],
                 "key_values": summary.get("key_values") or {},
                 "checks": summary.get("checks") or [],
                 "limits": summary.get("limits") or [],
@@ -1538,6 +1689,8 @@ class LiveProductionService:
                            "active_seconds": st["active_seconds"],
                            "max_active_seconds": self.cfg.max_active_seconds},
                 "result_workspace": str(ws),
+                "delivery_format_version": DF.DELIVERY_FORMAT_VERSION,
+                "claims": summary.get("claims") or [],
                 "finalized_utc": now_iso()}
             signoff_required = bool(self.contract.get("signoff_required"))
             if not signoff_required:
@@ -1852,7 +2005,38 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
     store = TaskStore(cfg.root)
     ev = store.task_path(task_id, "evidence")
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-    res = store.open_revision(task_id, reason=reason)
+    cpath = store.task_path(task_id, "state", "contract.json")
+    legacy = False
+    if cpath.is_file():
+        try:
+            legacy = int(json.loads(cpath.read_text(encoding="utf-8")).get(
+                "delivery_format_version") or 0) != DF.DELIVERY_FORMAT_VERSION
+        except Exception:  # noqa: BLE001
+            legacy = True
+    res = store.open_revision(
+        task_id, reason=reason,
+        target_state="awaiting_authorization" if legacy else "queued")
+    if legacy:
+        from orchestrator.product import contract_form as CF
+        cres = CF.write_task_contract(store, cfg, task_id)
+        frozen = store.task_path(task_id, "state", "l3_frozen")
+        if frozen.exists():
+            old_frozen = store.task_path(task_id, "state",
+                                         "l3_frozen_legacy_v1")
+            if old_frozen.exists():
+                shutil.rmtree(old_frozen)
+            frozen.rename(old_frozen)
+        with store._tx() as conn:  # noqa: SLF001
+            grow = conn.execute("SELECT * FROM gate_decisions WHERE "
+                                "task_id=? AND gate=1",
+                                (task_id,)).fetchone()
+            if grow:
+                conn.execute("DELETE FROM gate_decisions WHERE task_id=?"
+                             " AND gate=1", (task_id,))
+                store._event(conn, task_id, "gate1_decision_archived",
+                             dict(zip(grow.keys(), grow)), None)
+        res.update({"legacy_revision": True,
+                    "contract": cres.get("contract")})
     sp = store.task_path(task_id, "state", "live_service_state.json")
     st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
     st["revision"] = int(st.get("revision", 1)) + 1

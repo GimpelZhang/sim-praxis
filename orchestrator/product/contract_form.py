@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from orchestrator.product.delivery_format import DELIVERY_FORMAT_VERSION
 from orchestrator.product.errors import ProductError
 
 CONTRACT_SCHEMA = "simpraxis.product.contract.v1"
@@ -130,6 +131,7 @@ def build_contract(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
         "signoff_required": track == 1, "require_candidates": track == 1,
         "acceptance_level": str(defaults.get("acceptance_level") or "L3"),
         "contract_version": 2 if track == 2 else 1,
+        "delivery_format_version": DELIVERY_FORMAT_VERSION,
     }
     if track == 2:
         contract["research_label"] = str(defaults.get("research_label") or "")

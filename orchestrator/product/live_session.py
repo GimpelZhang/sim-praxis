@@ -635,6 +635,16 @@ def _host_run_cases(hidden_doc: Mapping[str, Any]
     runs = runs if isinstance(runs, list) else []
     cases_map = hi.get("cases")
     if isinstance(cases_map, Mapping) and cases_map:
+        seen_ids = set()
+        for src in (hc_list, runs):
+            for r in src:
+                if isinstance(r, Mapping) and r.get("case_id"):
+                    cid0 = str(r["case_id"])
+                    if cid0 in seen_ids:
+                        return None, "host_run_duplicate_case"
+                    seen_ids.add(cid0)
+                    if cid0 not in cases_map:
+                        return None, "host_run_hidden_state_missing"
         meta_by: dict[str, dict[str, Any]] = {}
         for c in hc_list:
             if isinstance(c, Mapping) and c.get("case_id"):
@@ -691,7 +701,11 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                            platform_profile: "str | Path | None" = None,
                            timeout_s: int = 900, gpus: bool = True,
                            run_host_protocol: bool = True,
-                           host_run_evidence_dir: "str | Path | None" = None
+                           host_run_evidence_dir: "str | Path | None" = None,
+                           aggregate_doc: Mapping[str, Any] | None = None,
+                           public_contract: Mapping[str, Any] | None = None,
+                           aggregate_rebuilt: bool = False,
+                           task_id: str = ""
                            ) -> dict[str, Any]:
     """在一次性只读无网络容器中执行设计会话产出的 verifier。"""
     vd = Path(verifier_dir)
@@ -740,6 +754,7 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                 hs_root = cleaned / "host_run_inputs"
                 hs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
                 run_records: list[dict[str, Any]] = []
+                seen_expected: set[str] = set()
                 multi = len(cases) > 1
                 for idx, case in enumerate(cases):
                     cid = str(case["case_id"])
@@ -787,6 +802,13 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                                     "host_run_expected_dir_invalid",
                                 "case_id": cid,
                                 "expected_rel": expected_rel}
+                    if expected_rel in seen_expected:
+                        return {"accepted": False,
+                                "verifier_error":
+                                    "host_run_expected_dir_duplicate",
+                                "case_id": cid,
+                                "expected_rel": expected_rel}
+                    seen_expected.add(expected_rel)
                     exp_abs = (ws_copy / expected_rel).resolve()
                     try:
                         exp_abs.relative_to(ws_copy.resolve())
@@ -892,6 +914,36 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                                                for r in run_records), 2)}
                 else:
                     host_run_info = run_records[0]
+        agg_path = None
+        agg_doc = dict(aggregate_doc) if isinstance(aggregate_doc, Mapping) \
+            else None
+        hidden_records: list[dict[str, Any]] = []
+        for rrec in (locals().get("run_records") or []):
+            rp = cleaned / "ws" / str(rrec.get("expected_rel") or "") / \
+                "records" / "episodes.jsonl"
+            if rp.is_file():
+                for line in rp.read_text(encoding="utf-8",
+                                         errors="replace").splitlines():
+                    try:
+                        obj = json.loads(line) if line.strip() else None
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        hidden_records.append(obj)
+        if agg_doc is not None and hidden_records and public_contract is not None:
+            from orchestrator.product import delivery_host as _DH
+            agg_doc = _DH.build_aggregate(
+                tmp_src, task_id=task_id or str(agg_doc.get("task_id", "")),
+                public_contract=public_contract,
+                host_runs=[{"role": "hidden", "records": hidden_records}],
+                require_candidates=False)
+        if agg_doc is not None:
+            agg_path = cleaned / "derived" / "aggregate.json"
+            agg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            agg_path.write_text(
+                json.dumps(agg_doc, ensure_ascii=False, indent=2,
+                           sort_keys=True) + "\n", encoding="utf-8")
+            agg_path.chmod(0o600)
         argv = ["docker", "run", "--rm", "--network", "none",
                 "--user", "1000:1000", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--read-only",
@@ -908,8 +960,11 @@ def run_verifier_container(*, verifier_dir: "str | Path",
         for vol in platform.volumes:
             argv += ["--volume", vol]
         argv += ["--volume", f"{vd.resolve()}:/verify:ro",
-                 "--volume", f"{(cleaned / 'ws').resolve()}:/workspace:ro",
-                 "--entrypoint", "python", image,
+                 "--volume", f"{(cleaned / 'ws').resolve()}:/workspace:ro"]
+        if agg_path is not None:
+            argv += ["--volume",
+                     f"{agg_path.resolve()}:/derived/aggregate.json:ro"]
+        argv += ["--entrypoint", "python", image,
                  "/verify/verify.py", "--workspace", "/workspace",
                  "--hidden", "/verify/hidden_inputs.json"]
         try:
@@ -929,6 +984,10 @@ def run_verifier_container(*, verifier_dir: "str | Path",
         parsed = dict(parsed)
         parsed["rc"] = rc
         parsed["stderr_tail"] = (err or "")[-1000:]
+        if agg_path is not None:
+            parsed["aggregate_path"] = "/derived/aggregate.json"
+            parsed["aggregate_sha256"] = sha256_bytes(
+                agg_path.read_bytes())
         if host_run_info is not None:
             parsed["host_run"] = host_run_info
         return parsed

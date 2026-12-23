@@ -8,6 +8,14 @@ from orchestrator.product.delivery_format import (
     validate_workspace)
 
 
+def _norm_record(r, role):
+    n = {k: r.get(k) for k in (
+        "episode_id", "condition", "outcome", "measurements", "media",
+        "sampled_at", "rerun_of")}
+    n["role"] = role
+    return n
+
+
 def build_aggregate(workspace, *, task_id="", public_contract=None,
                     host_runs=None, proof_goal_min=None,
                     require_candidates=True):
@@ -34,11 +42,7 @@ def build_aggregate(workspace, *, task_id="", public_contract=None,
             invalid += 0 if ok else 1
         else:
             role = "main"
-        n = {k: r.get(k) for k in ("episode_id", "condition", "outcome",
-                                   "measurements", "media", "sampled_at",
-                                   "rerun_of")}
-        n["role"] = role
-        norm.append(n)
+        norm.append(_norm_record(r, role))
     host = []
     for hr in host_runs or []:
         if not isinstance(hr, Mapping) or hr.get("role") not in (
@@ -55,11 +59,7 @@ def build_aggregate(workspace, *, task_id="", public_contract=None,
                 issues.append({"class": "instrument", "path": "host_runs",
                                "message": "host record must be object"})
                 continue
-            n = {k: r.get(k) for k in ("episode_id", "condition", "outcome",
-                                       "measurements", "media", "sampled_at",
-                                       "rerun_of")}
-            n["role"] = hr["role"]
-            host.append(n)
+            host.append(_norm_record(r, hr["role"]))
     all_norm = norm + host
     ids = {}
     for n in all_norm:
@@ -143,6 +143,129 @@ def build_aggregate(workspace, *, task_id="", public_contract=None,
     }
 
 
-def aggregate_issues(aggregate, cls):
-    return [x for x in (aggregate.get("issues") or [])
-            if isinstance(x, Mapping) and x.get("class") == cls]
+from orchestrator.product.delivery_format import (
+    CANDIDATE_FIELDS, CLAIM_FIELDS, EPISODE_FIELDS, KB_USAGE_FIELDS,
+    MEDIA_ITEM_FIELDS, SUMMARY_FIELDS)
+
+
+def _field_paths(prefix, fields):
+    out = set()
+    for f in fields:
+        p = f"{prefix}.{f['name']}"
+        item = f.get("item")
+        if isinstance(item, list):
+            out |= _field_paths(p + "[]", item)
+        elif isinstance(item, Mapping):
+            out.add(p + "[]")
+        else:
+            out.add(p)
+        if f.get("fields"):
+            out |= _field_paths(p, f["fields"])
+    return out
+
+
+_BASE_FIELDS = (
+    _field_paths("episodes", EPISODE_FIELDS) |
+    _field_paths("result_summary", SUMMARY_FIELDS) |
+    _field_paths("result_summary.candidates[]", CANDIDATE_FIELDS) |
+    _field_paths("result_summary.kb_usage[]", KB_USAGE_FIELDS) |
+    _field_paths("result_summary.claims[]", CLAIM_FIELDS) |
+    {"aggregate.episode_plan_check", "aggregate.conditions",
+     "aggregate.denominators", "episode_plan.conditions",
+     "episode_plan.required_measurements"})
+
+
+def allowed_verifier_fields(public_contract=None):
+    base = set(_BASE_FIELDS)
+    body = public_contract or {}
+    if isinstance(body.get("public_contract"), Mapping) and \
+            "episode_plan" not in body:
+        body = body["public_contract"]
+    for f in body.get("extra_fields") or []:
+        if isinstance(f, Mapping) and isinstance(f.get("path"), str):
+            base.add(f["path"])
+    for req in (body.get("episode_plan") or {}).get(
+            "required_measurements") or []:
+        if isinstance(req, Mapping) and isinstance(req.get("name"), str):
+            base.add(f"episodes.measurements[].{req['name']}")
+    return base
+
+
+def classify_verifier_checks(checks, public_contract=None):
+    """§3.2：缺分类/format 缺 field/未声明字段 → instrument，其余按 category。"""
+    allowed = allowed_verifier_fields(public_contract)
+    out = []
+    for c in checks:
+        if not isinstance(c, Mapping):
+            out.append({"class": "instrument", "check_id": None,
+                        "reason": "check_not_object"})
+            continue
+        cid, cat = c.get("id"), c.get("category")
+        if cat not in ("format", "observation", "target"):
+            out.append({"class": "instrument", "check_id": cid,
+                        "reason": "missing_or_invalid_category",
+                        "category": cat})
+        elif cat == "format" and not str(c.get("field") or "").strip():
+            out.append({"class": "instrument", "check_id": cid,
+                        "reason": "format_check_missing_field"})
+        elif cat == "format" and c.get("field") not in allowed:
+            out.append({"class": "instrument", "check_id": cid,
+                        "reason": "format_field_not_declared",
+                        "field": c.get("field")})
+        else:
+            out.append({"class": cat, "check_id": cid,
+                        "ok": bool(c.get("ok")), "field": c.get("field")})
+    return out
+
+
+def build_interface_sample(workspace, public_contract=None):
+    """§3.3：按格式定义+extra_fields+episode_plan 生成结构合法占位工作区。"""
+    import json
+    from pathlib import Path
+    from orchestrator.product.delivery_format import RESULT_SUMMARY_SCHEMA_V2
+    ws = Path(workspace)
+    (ws / "records").mkdir(parents=True, exist_ok=True)
+    body = public_contract or {}
+    if isinstance(body.get("public_contract"), Mapping) and \
+            "episode_plan" not in body:
+        body = body["public_contract"]
+    plan = body.get("episode_plan") or {}
+    req = plan.get("required_measurements") or []
+    extra = [f for f in (body.get("extra_fields") or [])
+             if str(f.get("path") or "").startswith("episodes.measurements[].")]
+    recs = []
+    for ci, cell in enumerate(plan.get("conditions") or []):
+        if plan.get("no_episodes"):
+            break
+        for j in range(int(cell.get("n_main") or 0)):
+            meas = [{"name": r["name"], "value": 0.0, "unit": r["unit"],
+                     "source": "sim"} for r in req]
+            for f in extra:
+                nm = str(f["path"]).split(".", 1)[1]
+                if not any(m["name"] == nm for m in meas):
+                    val = 0.0 if f.get("type") in ("number", "integer") \
+                        else (True if f.get("type") == "boolean"
+                              else "placeholder")
+                    meas.append({"name": nm, "value": val,
+                                 "unit": f.get("unit") or "1",
+                                 "source": "sim"})
+            recs.append({"episode_id": f"sample-c{ci}-p{j}",
+                         "condition": cell["key"], "outcome": "unknown",
+                         "measurements": meas, "media": [],
+                         "sampled_at": "2026-01-01T00:00:00Z"})
+    (ws / "records" / "episodes.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) +
+        ("\n" if recs else ""), encoding="utf-8")
+    if plan.get("no_episodes"):
+        (ws / "records" / "NO_EPISODES.md").write_text(
+            str(plan.get("reason") or "no episodes"), encoding="utf-8")
+    cand = {"id": "sample-c1", "title": "placeholder", "problem": "p",
+            "approach": "a", "applicable_conditions": "c",
+            "failed_attempts": "f", "limitations": "l",
+            "content": "placeholder"}
+    summary = {"schema": RESULT_SUMMARY_SCHEMA_V2, "answer": "placeholder",
+               "limits": [], "unknowns": [], "rerun_entry": "", "media": [],
+               "candidates": [cand], "kb_usage": [], "claims": []}
+    (ws / "result_summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+    return {"workspace": str(ws), "n_episodes": len(recs)}

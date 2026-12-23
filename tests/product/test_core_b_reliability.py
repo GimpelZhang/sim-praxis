@@ -31,7 +31,7 @@ CONTRACT = {
     "external_contact_scope": ["provider only"],
     "media_scope": ["report"], "design_constraints": "仅依据用户目标",
     "acceptance_level": "L3", "signoff_required": True,
-    "require_candidates": True}
+    "require_candidates": True, "delivery_format_version": 2}
 
 
 def _cfg(tmp_path: Path, *, extra=None, max_repair_rounds=1) -> ProductConfig:

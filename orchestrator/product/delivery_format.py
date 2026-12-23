@@ -155,8 +155,7 @@ SELF_REPORTED_HOST_FIELDS = (
 
 
 def _finite(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and \
-        math.isfinite(float(v))
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
 def _rel_ok(rel) -> bool:
@@ -325,15 +324,14 @@ def validate_episode_plan_declaration(plan):
     if not reqs:
         issues.append(_issue("instrument", base + ".required_measurements",
                              "有回合任务须声明必需测量"))
-    cells = [condition_key(c["key"]) for c in conds
-             if isinstance(c, Mapping) and isinstance(c.get("key"), Mapping)]
-    if len(cells) != len(set(cells)):
-        issues.append(_issue("instrument", base + ".conditions",
-                             "存在重复条件格"))
-    names = [r.get("name") for r in reqs if isinstance(r, Mapping)]
-    if len(names) != len(set(names)):
-        issues.append(_issue("instrument", base + ".required_measurements",
-                             "存在重复测量名"))
+    for label, items, get in (
+            ("conditions", conds, lambda c: condition_key(c["key"])
+             if isinstance(c.get("key"), Mapping) else None),
+            ("required_measurements", reqs, lambda r: r.get("name"))):
+        vals = [get(x) for x in items if isinstance(x, Mapping)]
+        if len(vals) != len(set(vals)):
+            issues.append(_issue("instrument", f"{base}.{label}",
+                                 "存在重复项"))
     return issues
 
 
@@ -353,11 +351,9 @@ def validate_extra_fields_declaration(extra):
 def validate_claim_baseline_declaration(baseline):
     base = "public_contract.claim_baseline"
     issues = _decl_validate(baseline, BASELINE_FIELDS, base)
-    if issues:
+    if issues or baseline.get("per_claim") is None:
         return issues
-    per = baseline.get("per_claim")
-    if per is None:
-        return []
+    per = baseline["per_claim"]
     if not isinstance(per, Mapping):
         return [_issue("instrument", base + ".per_claim", "必须为 object")]
     for cid, b in per.items():
@@ -459,8 +455,8 @@ def validate_episode_plan_against_records(main_records, plan):
             for m in rec.get("measurements") or []:
                 if isinstance(m, Mapping) and isinstance(m.get("name"), str):
                     by.setdefault(m["name"], []).append(str(m.get("unit")))
-            for req in plan["required_measurements"]:
-                nm, unit = req["name"], req["unit"]
+            for nm, unit in ((r["name"], r["unit"])
+                             for r in plan["required_measurements"]):
                 if nm not in by:
                     out["missing_measurements"].append(
                         {"episode_id": eid, "name": nm})
@@ -528,16 +524,21 @@ def validate_workspace(workspace, public_contract=None, *,
     if isinstance(body.get("public_contract"), Mapping) and \
             "episode_plan" not in body:
         body = body["public_contract"]
-    rec_path = ws / "records" / "episodes.jsonl"
+    def _raw_of(rel, role):
+        p = ws / rel
+        if not p.is_file():
+            issues.append(_issue("format", rel, "文件缺失"))
+            return None
+        raw = p.read_bytes()
+        files.append({"path": rel, "bytes": len(raw), "sha256": _sha(raw),
+                      "role": role})
+        return raw
+
     records = []
-    if not rec_path.is_file():
-        issues.append(_issue("format", "records/episodes.jsonl", "文件缺失"))
-    else:
-        raw = rec_path.read_bytes()
-        files.append({"path": "records/episodes.jsonl", "bytes": len(raw),
-                      "sha256": _sha(raw), "role": "records"})
+    raw_rec = _raw_of("records/episodes.jsonl", "records")
+    if raw_rec is not None:
         for ln, line in enumerate(
-                raw.decode("utf-8", errors="replace").splitlines(), 1):
+                raw_rec.decode("utf-8", errors="replace").splitlines(), 1):
             if not line.strip():
                 continue
             try:
@@ -572,16 +573,11 @@ def validate_workspace(workspace, public_contract=None, *,
                     "no_episodes 任务须有非空原因文件"))
                 plan_check["ok"] = False
     issues.extend(plan_check["issues"])
-    sum_path = ws / "result_summary.json"
     summary = None
-    if not sum_path.is_file():
-        issues.append(_issue("format", "result_summary.json", "文件缺失"))
-    else:
-        raw = sum_path.read_bytes()
-        files.append({"path": "result_summary.json", "bytes": len(raw),
-                      "sha256": _sha(raw), "role": "summary"})
+    raw_sum = _raw_of("result_summary.json", "summary")
+    if raw_sum is not None:
         try:
-            summary = json.loads(raw.decode("utf-8"))
+            summary = json.loads(raw_sum.decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             issues.append(_issue("format", "result_summary.json",
                                  f"非法 JSON：{exc}"))
@@ -595,39 +591,33 @@ def validate_workspace(workspace, public_contract=None, *,
         warnings.extend(s_warn)
     bindings = {}
 
-    def add_media(eid, rel):
-        if not _rel_ok(rel):
-            return
+    def _reg_file(rel, role, cls, base):
         p = ws / rel
         if not p.is_file() or p.is_symlink():
-            issues.append(_issue("observation", f"episode:{eid}.media",
-                                 f"媒体缺失或符号链接：{rel}"))
-            return
-        bindings.setdefault(rel, [])
-        if eid not in bindings[rel]:
-            bindings[rel].append(eid)
+            label = "候选文件" if role == "candidate" else "媒体"
+            issues.append(_issue(cls, base, f"{label}缺失或符号链接：{rel}"))
+            return False
         raw = p.read_bytes()
         files.append({"path": rel, "bytes": len(raw), "sha256": _sha(raw),
-                      "role": "media"})
+                      "role": role})
+        return True
 
     for rec in records:
         if isinstance(rec, Mapping):
+            eid = str(rec.get("episode_id"))
             for rel in rec.get("media") or []:
-                add_media(str(rec.get("episode_id")), rel)
+                if _rel_ok(rel) and _reg_file(
+                        rel, "media", "observation", f"episode:{eid}.media"):
+                    bindings.setdefault(rel, [])
+                    if eid not in bindings[rel]:
+                        bindings[rel].append(eid)
+
     if isinstance(summary, Mapping):
         for i, m in enumerate(summary.get("media") or []):
-            if isinstance(m, Mapping) and isinstance(m.get("path"), str):
-                rel = m["path"]
-                if _rel_ok(rel):
-                    p = ws / rel
-                    if not p.is_file() or p.is_symlink():
-                        issues.append(_issue(
-                            "observation", f"result_summary.media[{i}]",
-                            f"媒体缺失或符号链接：{rel}"))
-                    else:
-                        raw = p.read_bytes()
-                        files.append({"path": rel, "bytes": len(raw),
-                                      "sha256": _sha(raw), "role": "media"})
+            if isinstance(m, Mapping) and isinstance(m.get("path"), str) and \
+                    _rel_ok(m["path"]):
+                _reg_file(m["path"], "media", "observation",
+                          f"result_summary.media[{i}]")
         for i, c in enumerate(summary.get("candidates") or []):
             if not isinstance(c, Mapping):
                 continue
@@ -635,17 +625,9 @@ def validate_workspace(workspace, public_contract=None, *,
             if c.get("entry"):
                 paths.append(c["entry"])
             for rel in paths:
-                if not isinstance(rel, str) or not _rel_ok(rel):
-                    continue
-                p = ws / rel
-                if not p.is_file() or p.is_symlink():
-                    issues.append(_issue(
-                        "format", f"result_summary.candidates[{i}].files",
-                        f"候选文件缺失或符号链接：{rel}"))
-                else:
-                    raw = p.read_bytes()
-                    files.append({"path": rel, "bytes": len(raw),
-                                  "sha256": _sha(raw), "role": "candidate"})
+                if isinstance(rel, str) and _rel_ok(rel):
+                    _reg_file(rel, "candidate", "format",
+                              f"result_summary.candidates[{i}].files")
     media_bindings = []
     for rel, eids in sorted(bindings.items()):
         raw = (ws / rel).read_bytes()
@@ -662,53 +644,43 @@ def validate_workspace(workspace, public_contract=None, *,
 
 # ---- 说明文字（与校验同读一张表）------------------------------------------
 
+def _format_tables_text():
+    return f"""`records/episodes.jsonl` 一行一回合（只写观测不写统计）：
+{_fields_text(EPISODE_FIELDS)}
+  measurements 每项：
+{_fields_text(MEASUREMENT_FIELDS, "  ")}
+  无回合任务须空文件 + 非空 `records/NO_EPISODES.md`。
+`result_summary.json`（schema=`{RESULT_SUMMARY_SCHEMA_V2}`）：
+{_fields_text(SUMMARY_FIELDS)}
+嵌套字段：
+{_fields_text(MEDIA_ITEM_FIELDS, "  media:")}
+{_fields_text(CANDIDATE_FIELDS, "  candidates:")}
+{_fields_text(KB_USAGE_FIELDS, "  kb_usage:")}
+{_fields_text(CLAIM_FIELDS, "  claims:")}
+{_fields_text(COMPONENT_FIELDS, "    components:")}
+{_fields_text(COMPARISON_FIELDS, "    comparison:")}
+公开契约 `episode_plan`（设计声明并冻结）：
+{_fields_text(EPISODE_PLAN_FIELDS)}
+`extra_fields` 数组项：
+{_fields_text(EXTRA_FIELD_FIELDS)}"""
+
+
 def render_solve_format_text():
     return f"""【交付格式 v{DELIVERY_FORMAT_VERSION}（由 delivery_format 字段表生成）】
-1) `records/episodes.jsonl` 一行一回合（只写观测不写统计）：
-{_fields_text(EPISODE_FIELDS)}
-   measurements 每项：
-{_fields_text(MEASUREMENT_FIELDS, "   ")}
-   无回合任务须空文件 + 非空 `records/NO_EPISODES.md`。
-2) `result_summary.json`：
-{_fields_text(SUMMARY_FIELDS)}
-   嵌套字段：
-{_fields_text(MEDIA_ITEM_FIELDS, "   - media:")}
-{_fields_text(CANDIDATE_FIELDS, "   - candidates:")}
-{_fields_text(KB_USAGE_FIELDS, "   - kb_usage:")}
-{_fields_text(CLAIM_FIELDS, "   - claims:")}
-{_fields_text(COMPONENT_FIELDS, "      components:")}
-{_fields_text(COMPARISON_FIELDS, "      comparison:")}
-3) 设计会话在 PUBLIC_CONTRACT.json 声明并冻结 `episode_plan`：
-{_fields_text(EPISODE_PLAN_FIELDS)}
-   `extra_fields` 数组项：
-{_fields_text(EXTRA_FIELD_FIELDS)}
-   与 `claim_baseline`（comparison/components 设计基准；求解者只能降级）。
-   不得自报总数/分母/角色/哈希/aggregate 等宿主字段（忽略并记提示）；
-   全部路径相对 /work，不得越界/符号链接；完成前运行 `python -I input/selfcheck.py`。"""
+{_format_tables_text()}
+设计会话在 PUBLIC_CONTRACT.json 声明并冻结 `claim_baseline`（comparison/components
+设计基准；求解者只能降级）。不得自报总数/分母/角色/哈希/aggregate 等宿主字段
+（会被忽略并记提示）；全部路径相对 /work，不得越界/符号链接；完成前运行
+`python -I input/selfcheck.py`。"""
 
 
 def render_result_schema_text():
     return f"""# result_summary.json 契约（宿主统一交付格式 v{DELIVERY_FORMAT_VERSION}）
-- `result_summary.json` 字段：
-{_fields_text(SUMMARY_FIELDS)}
-- 嵌套字段：
-{_fields_text(MEDIA_ITEM_FIELDS, "  media")}
-{_fields_text(CANDIDATE_FIELDS, "  candidates")}
-{_fields_text(KB_USAGE_FIELDS, "  kb_usage")}
-{_fields_text(CLAIM_FIELDS, "  claims")}
-{_fields_text(COMPONENT_FIELDS, "    components")}
-{_fields_text(COMPARISON_FIELDS, "    comparison")}
-- `records/episodes.jsonl` 字段：
-{_fields_text(EPISODE_FIELDS)}
-{_fields_text(MEASUREMENT_FIELDS, "  measurements")}
-- 公开契约 `episode_plan`（冻结）：
-{_fields_text(EPISODE_PLAN_FIELDS)}
-- `extra_fields` 数组项：
-{_fields_text(EXTRA_FIELD_FIELDS)}
+{_format_tables_text()}
 - `claim_baseline`：设计会话声明的 comparison/components 基准（求解者只能降级，
   宿主取较差）；对照条件与组件来源默认应由宿主独立检查核实。
-- 宿主产出 `derived/aggregate.json`（只读挂载），角色由宿主指定（求解者自报
-  无效）；路径均相对 /work，越界/符号链接/缺失按观测错误拒绝。
+- 宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），角色由宿主指定（求解者
+  自报无效）；路径均相对 /work，越界/符号链接/缺失按观测错误拒绝。
 - 自检：`python -I input/selfcheck.py`（本模块复制件）一次列出所有公开可修复
   格式/回合/分母/引用/单位错误；检查通过不等于科学通过。"""
 
@@ -719,13 +691,12 @@ def format_issue_line(issue):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    ws_arg, contract_path, i = ".", None, 0
-    while i < len(args):
-        if args[i] == "--contract" and i + 1 < len(args):
-            contract_path, i = args[i + 1], i + 2
-        else:
-            ws_arg, i = args[i], i + 1
-    ws = Path(ws_arg)
+    contract_path = args[args.index("--contract") + 1] \
+        if "--contract" in args and args.index("--contract") + 1 < len(args) \
+        else None
+    if contract_path:
+        args = [a for a in args if a not in ("--contract", contract_path)]
+    ws = Path(args[0] if args else ".")
     contract = None
     cp = Path(contract_path) if contract_path else (
         ws / "input" / "PUBLIC_CONTRACT.json")

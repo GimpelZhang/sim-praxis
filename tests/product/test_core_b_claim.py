@@ -237,8 +237,10 @@ def test_b_accept_03_single_claim_order(tmp_path, monkeypatch):
         frozen.mkdir(parents=True, exist_ok=True)
         (frozen / "public_contract.json").write_text(json.dumps({
             "schema": "simpraxis.product.public_contract.v1",
-            "task_id": tid_, "public_contract": {}, "criteria": []}),
-            encoding="utf-8")
+            "task_id": tid_, "public_contract": {
+                "episode_plan": {"no_episodes": True,
+                                 "reason": "synthetic claim order test"}},
+            "criteria": []}), encoding="utf-8")
         return {"schema": "simpraxis.product.l3_freeze.v1",
                 "task_id": tid_, "freeze_digest": "f" * 64,
                 "controls_passed": True}
@@ -251,13 +253,16 @@ def test_b_accept_03_single_claim_order(tmp_path, monkeypatch):
                     "cleanup": {}, "error": "", "transcript": "d"}
         order.append("solve")
         ws = Path(workspace)
-        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "records").mkdir(parents=True, exist_ok=True)
+        (ws / "records" / "episodes.jsonl").write_text("", encoding="utf-8")
+        (ws / "records" / "NO_EPISODES.md").write_text(
+            "synthetic\n", encoding="utf-8")
         (ws / "result_summary.json").write_text(json.dumps({
-            "schema": "simpraxis.product.b_result_summary.v1",
-            "task_id": tid_, "headline": "h", "answer": "合成答案",
-            "key_values": {}, "checks": [], "limits": [], "unknowns": [],
+            "schema": "simpraxis.product.result_summary.v2",
+            "answer": "合成答案", "limits": [], "unknowns": [],
             "rerun_entry": "echo ok", "media": [], "candidates": [],
-            "kb_usage": []}, ensure_ascii=False), encoding="utf-8")
+            "kb_usage": [], "claims": []}, ensure_ascii=False),
+            encoding="utf-8")
         return {"ok": True, "rc": 0, "timed_out": False, "elapsed_s": 0.1,
                 "watchdog": {}, "proxy_stats": {}, "cleanup": {},
                 "error": "", "transcript": "s"}
