@@ -244,6 +244,13 @@ def _validate_value(v, spec, path, issues):
     elif typ == "array":
         if not isinstance(v, list):
             issues.append(_issue("format", path, "必须为 array"))
+        elif isinstance(spec.get("item"), list):
+            for i, x in enumerate(v):
+                if not isinstance(x, Mapping):
+                    issues.append(_issue("format", f"{path}[{i}]",
+                                         "数组元素必须为 object"))
+                else:
+                    _validate_fields(x, spec["item"], f"{path}[{i}]", issues)
         elif isinstance(spec.get("item"), Mapping):
             for i, x in enumerate(v):
                 _validate_value(x, spec["item"], f"{path}[{i}]", issues)
@@ -262,7 +269,9 @@ def _validate_fields(obj, fields, base, issues):
 
 def _type_desc(spec):
     t = spec["type"]
-    if isinstance(spec.get("item"), Mapping):
+    if isinstance(spec.get("item"), list):
+        t += " of {" + ",".join(f["name"] for f in spec["item"]) + "}"
+    elif isinstance(spec.get("item"), Mapping):
         t += "[" + _type_desc(spec["item"]) + "]"
     elif spec.get("enum"):
         t += "(" + "|".join(spec["enum"]) + ")"

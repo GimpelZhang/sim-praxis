@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Mapping
 
 import pytest
 
@@ -194,8 +195,24 @@ def test_c_type_arrays_and_extra_fields_definition():
                DF.validate_episode_records([_ep("e1", outcome="maybe")]))
     extra = [{"path": "episodes.measurements[].torque", "type": "number",
               "unit": "N*m", "required": True, "example": 0.1,
-              "formula": "tau = r x F", "tolerance": 1e-3}]
+              "formula": "tau = r x F", "tolerance": 1e-3,
+              "denominator": "mass_kg"}]
     assert DF.validate_extra_fields_declaration(extra) == []
+    # #1/#3/#6 嵌套错例：数组元素缺失/错类型/枚举错必须报对应路径
+    bad_sum = _summary()
+    bad_sum.update({"media": [{}], "candidates": [{}],
+                    "kb_usage": [{}], "claims": [{}]})
+    nested, _ = DF.validate_summary_doc(
+        bad_sum, proof_goal_min="paper_claim", require_candidates=False)
+    paths = [x["path"] for x in nested]
+    assert "result_summary.media[0].kind" in paths
+    assert "result_summary.candidates[0].id" in paths
+    assert "result_summary.kb_usage[0].source_id" in paths
+    assert "result_summary.claims[0].proof_goal" in paths
+    bad_rec = _ep("e1", meas=[{"value": "bad"}, 7])
+    out = DF.validate_episode_records([bad_rec])
+    assert any(x["path"].endswith("measurements[0].unit") for x in out)
+    assert any(x["path"].endswith("measurements[1]") for x in out)
     assert DF.validate_extra_fields_declaration(
         [{"path": "x", "type": "float", "unit": None, "required": "yes",
           "example": 1}])
@@ -225,6 +242,20 @@ def test_c_episode_plan_missing_cell_count_and_unit(tmp_path):
     recs2 = [_ep("e1", "light"), _ep("e2", "light"),
              _ep("e3", "heavy"), _ep("e4", "heavy")]
     ws2 = _write_ws(tmp_path / "ok", recs2, contract=_contract())
+    # #6 嵌套错单位/错类型：measurements 元素缺 unit + 非对象
+    recs_bad = [_ep("e1", "light"),
+                _ep("e2", "light", meas=[{"value": "bad"}, 7]),
+                _ep("e3", "heavy"), _ep("e4", "heavy")]
+    ws_bad = _write_ws(tmp_path / "badm", recs_bad, contract=_contract())
+    agg_bad = DH.build_aggregate(
+        ws_bad, public_contract=_contract()["public_contract"],
+        require_candidates=False)
+    assert any(x["path"].endswith("measurements[0].name")
+               for x in _classes(agg_bad, "format"))
+    assert any(x["path"].endswith("measurements[1]")
+               for x in _classes(agg_bad, "format"))
+    assert any("缺少必需测量" in x["message"]
+               for x in _classes(agg_bad, "observation"))
     agg2 = DH.build_aggregate(ws2,
                               public_contract=_contract()["public_contract"],
                               require_candidates=False)
@@ -430,6 +461,7 @@ def test_c_format_selfcheck_copied_file_isolated_and_host_parity(tmp_path):
         _ep("r9", "light", rerun_of="ghost")]
     bad_summary = _summary()
     del bad_summary["answer"]
+    bad_summary.update({"media": [{}], "kb_usage": [{}], "claims": [{}]})
     ws_bad = _write_ws(tmp_path / "bad", bad_recs, summary=bad_summary,
                        contract=_contract(plan))
     r2 = cli(ws_bad)
@@ -439,6 +471,9 @@ def test_c_format_selfcheck_copied_file_isolated_and_host_parity(tmp_path):
     assert "期望 2 条主回合" in out
     assert "单位不符" in out
     assert "result_summary.answer" in out
+    assert "result_summary.media[0].kind" in out
+    assert "result_summary.kb_usage[0].source_id" in out
+    assert "result_summary.claims[0].proof_goal" in out
     assert "指向不存在回合" in out
     cli_issues = {
         line[len("FORMAT ERROR: "):] for line in out.splitlines()
@@ -447,3 +482,132 @@ def test_c_format_selfcheck_copied_file_isolated_and_host_parity(tmp_path):
         ws_bad, _contract(plan), require_candidates=False)
     host_issues = {DF.format_issue_line(x) for x in host["issues"]}
     assert cli_issues == host_issues
+
+
+def test_c_field_table_recursive_all_levels_and_nested_examples():
+    """从字段表递归遍历所有层级；并覆盖 design 实测的嵌套错例。"""
+    import copy
+
+    def set_at(root, keys, val):
+        cur = root
+        for k in keys[:-1]:
+            cur = cur[k]
+        cur[keys[-1]] = val
+
+    def del_at(root, keys):
+        cur = root
+        for k in keys[:-1]:
+            cur = cur[k]
+        del cur[keys[-1]]
+
+    wrong = {"string": 123, "number": "bad", "integer": "bad",
+             "boolean": "bad", "array": "bad", "object": "bad"}
+
+    def walk(fields, sample, keys, path, validator, root_factory):
+        for spec in fields:
+            name, fpath = spec["name"], path + "." + spec["name"]
+            kc = keys + [name]
+            val = sample.get(name) if isinstance(sample, dict) else None
+            if spec["required"]:
+                bad = root_factory()
+                del_at(bad, kc)
+                out = validator(bad)
+                assert any(x["path"] == fpath and "缺少必需字段" in x["message"]
+                           for x in out), (fpath, out)
+            if spec.get("enum"):
+                bad = root_factory()
+                set_at(bad, kc, "INVALID")
+                out = validator(bad)
+                assert any(x["path"] == fpath and "枚举" in x["message"]
+                           for x in out), (fpath, out)
+            elif spec["type"] in wrong and not spec.get("fields") and \
+                    not isinstance(spec.get("item"), (list, Mapping)):
+                bad = root_factory()
+                set_at(bad, kc, wrong[spec["type"]])
+                out = validator(bad)
+                assert any(x["path"] == fpath for x in out), (fpath, out)
+            if spec.get("fields") and isinstance(val, dict):
+                walk(spec["fields"], val, kc, fpath, validator, root_factory)
+            if isinstance(spec.get("item"), list) and \
+                    isinstance(val, list) and val:
+                walk(spec["item"], val[0], kc + [0], fpath + "[0]",
+                     validator, root_factory)
+            if isinstance(spec.get("item"), Mapping) and \
+                    isinstance(val, list) and val:
+                item = spec["item"]
+                bad = root_factory()
+                set_at(bad, kc, ["INVALID" if item.get("enum")
+                                 else wrong.get(item["type"], 1)])
+                out = validator(bad)
+                assert any(x["path"].startswith(fpath + "[0]") for x in out), \
+                    (fpath, out)
+
+    # 1) 回合记录（含 measurements 数组元素）
+    rec = _ep("e1")
+    walk(DF.EPISODE_FIELDS, rec, [0], "records/episodes.jsonl[0]",
+         lambda r: DF.validate_episode_records(r),
+         lambda: [copy.deepcopy(rec)])
+    # 2) result_summary（含 media/candidates/kb_usage/claims/components）
+    summary = _summary(
+        media=[{"kind": "image", "path": "media/a.png", "caption": "c",
+                "what_it_shows": "w"}],
+        candidates=[{"id": "c1", "title": "t", "problem": "p",
+                     "approach": "a", "applicable_conditions": "x",
+                     "failed_attempts": "f", "limitations": "l",
+                     "content": "body", "entry": "run.py",
+                     "files": ["run.py"]}])
+    summary["kb_usage"] = [{"source_id": "s", "used": True, "how": "h"}]
+    summary["claims"] = [{
+        "id": "c1", "statement": "s", "proof_goal": "functional",
+        "work": ["adaptation"], "source": "",
+        "components": [{"name": "p", "origin": "upstream"}],
+        "comparison": {"data": "same", "metric": "same", "budget": "same"},
+        "evidence": ["e"]}]
+    walk(DF.SUMMARY_FIELDS, summary, [], "result_summary",
+         lambda d: DF.validate_summary_doc(d, require_candidates=False)[0],
+         lambda: copy.deepcopy(summary))
+    # 3) episode_plan（conditions/required_measurements 元素）
+    plan = _plan()
+    walk(DF.EPISODE_PLAN_FIELDS, plan, [], "public_contract.episode_plan",
+         DF.validate_episode_plan_declaration, lambda: copy.deepcopy(plan))
+    # 4) extra_fields 项与 claim_baseline
+    ef = {"path": "episodes.measurements[].torque", "type": "number",
+          "unit": "N*m", "required": True, "example": 0.1,
+          "formula": "tau=r x F", "tolerance": 1e-3}
+    walk(DF.EXTRA_FIELD_FIELDS, ef, [0],
+         "public_contract.extra_fields[0]",
+         DF.validate_extra_fields_declaration,
+         lambda: [copy.deepcopy(ef)])
+    base = {"comparison": {"data": "same", "metric": "same",
+                           "budget": "same"},
+            "components": [{"name": "p", "origin": "upstream"}]}
+    walk(DF.BASELINE_FIELDS, base, [], "public_contract.claim_baseline",
+         DF.validate_claim_baseline_declaration, lambda: copy.deepcopy(base))
+
+    # design 实测嵌套错例：不得静默通过
+    bad_rec = _ep("e1", meas=[{"value": "bad"}, 7])
+    out = DF.validate_episode_records([bad_rec])
+    assert any("measurements[0].name" in x["path"] for x in out), out
+    assert any("measurements[0].unit" in x["path"] for x in out), out
+    assert any("measurements[1]" in x["path"] for x in out), out
+    bad_sum = _summary()
+    bad_sum.update({"media": [{}], "candidates": [{}],
+                    "kb_usage": [{}], "claims": [{}]})
+    out, _ = DF.validate_summary_doc(bad_sum, proof_goal_min="paper_claim",
+                                     require_candidates=False)
+    paths = [x["path"] for x in out]
+    for prefix, field in (("result_summary.media[0]", "kind"),
+                          ("result_summary.candidates[0]", "id"),
+                          ("result_summary.kb_usage[0]", "source_id"),
+                          ("result_summary.claims[0]", "proof_goal")):
+        assert any(p == f"{prefix}.{field}" for p in paths), (prefix, paths)
+    bad_plan = {"no_episodes": False, "conditions": [{}],
+                "required_measurements": [{}]}
+    out = DF.validate_episode_plan_declaration(bad_plan)
+    assert any("conditions[0].key" in x["path"] for x in out), out
+    assert any("required_measurements[0].name" in x["path"]
+               for x in out), out
+    bad_base = {"comparison": {"data": "same"},
+                "components": [{}]}
+    out = DF.validate_claim_baseline_declaration(bad_base)
+    assert any("components[0].name" in x["path"] for x in out), out
