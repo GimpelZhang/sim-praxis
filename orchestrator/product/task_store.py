@@ -725,14 +725,9 @@ class TaskStore:
         return json.loads(p.read_text(encoding="utf-8"))
 
     # -- 修订重开（1.1 B：同一 task 下 revision-2，保留原结果字节） -----------
-    def open_revision(self, task_id: str, *, reason: str,
-                      target_state: str = "queued",
-                      now_ms: int | None = None) -> dict[str, Any]:
-        """将 delivered/blocked 任务重开（默认 queued）；有 result 先逐字节归档。
-
-        旧格式在途 blocked 任务可以无 result 重开（target_state=awaiting_authorization
-        由调用方用于重新批准），不覆盖任何既有结果。
-        """
+    def open_revision(self, task_id: str, *, reason: str, now_ms: int | None = None
+                      ) -> dict[str, Any]:
+        """将 delivered 任务重开为 queued（Gate1 绑定/版本不变）；原结果先逐字节归档。"""
         self._require_task_id(task_id)
         now = now_ms if now_ms is not None else _now_ms()
         with self._tx() as conn:
@@ -744,45 +739,43 @@ class TaskStore:
                 raise ProductError("BAD_STATE",
                                    f"仅 delivered/blocked 可重开修订，当前 {row['state']}")
             rp = self.task_path(task_id, "result", "result.json")
-            raw = rp.read_bytes() if rp.is_file() else None
-            if raw is None and row["state"] != "blocked":
+            if not rp.is_file():
                 raise ProductError("RESULT_MISSING", task_id)
-            sha = hashlib.sha256(raw).hexdigest() if raw is not None else None
-            arch_rel = None
-            if raw is not None:
-                arch_dir = self.task_path(task_id, "result", "revisions")
-                arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                n = 1
-                while (arch_dir / f"r{n}_result.json").exists():
-                    n += 1
-                arch = arch_dir / f"r{n}_result.json"
-                arch.write_bytes(raw)
-                try:
-                    arch.chmod(0o600)
-                except OSError:
-                    pass
-                if hashlib.sha256(arch.read_bytes()).hexdigest() != sha:
-                    raise ProductError("ARCHIVE_VERIFY_FAILED", task_id)
-                arch_rel = str(arch.relative_to(self.task_dir(task_id)))
+            raw = rp.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            arch_dir = self.task_path(task_id, "result", "revisions")
+            arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # 多轮修订：依次取首个未占用的 rN_result.json，不覆盖既有归档
+            n = 1
+            while (arch_dir / f"r{n}_result.json").exists():
+                n += 1
+            arch = arch_dir / f"r{n}_result.json"
+            arch.write_bytes(raw)
+            try:
+                arch.chmod(0o600)
+            except OSError:
+                pass
+            if hashlib.sha256(arch.read_bytes()).hexdigest() != sha:
+                raise ProductError("ARCHIVE_VERIFY_FAILED", task_id)
             prior_status = row["result_status"]
             prior_state = row["state"]
             conn.execute(
-                "UPDATE tasks SET state=?, result_status=NULL,"
+                "UPDATE tasks SET state='queued', result_status=NULL,"
                 " paused=0, lease_owner=NULL, lease_expires_ms=NULL,"
-                " updated_at_ms=? WHERE task_id=?",
-                (target_state, now, task_id))
+                " updated_at_ms=? WHERE task_id=?", (now, task_id))
             self._event(conn, task_id, "task_revision_opened",
-                        {"from": prior_state, "to": target_state,
+                        {"from": prior_state, "to": "queued",
                          "reason": str(reason),
                          "prior_result_status": prior_status,
                          "prior_result_sha256": sha,
-                         "archived_result": arch_rel}, now)
+                         "archived_result": str(arch.relative_to(
+                             self.task_dir(task_id)))}, now)
             out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
                                (task_id,)).fetchone()
         return {"task": self._row_to_dict(out),
                 "prior_result_status": prior_status,
                 "prior_result_sha256": sha,
-                "archived_result": arch_rel}
+                "archived_result": str(arch)}
 
     # -- 全局单活动槽 / 代次 fencing / 三态副作用（1.1 A 批 T1） --------------
     def global_slot(self) -> "dict[str, Any] | None":

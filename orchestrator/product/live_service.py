@@ -1199,7 +1199,7 @@ class LiveProductionService:
                         "result": self.store.read_result(task_id)}
             if task["state"] == "cancelled":
                 return {"status": "cancelled", "task_id": task_id}
-            code = "LEGACY_DELIVERY_FORMAT_REAPPROVAL_REQUIRED"
+            code = "LEGACY_DELIVERY_FORMAT_BLOCKED"
             try:
                 self.store._transition(  # noqa: SLF001
                     task_id, "blocked", kind="blocked_for_reapproval",
@@ -1208,9 +1208,9 @@ class LiveProductionService:
             except ProductError:
                 pass
             return {"status": "blocked", "task_id": task_id, "code": code,
-                    "action": "cli revision", "result_written": False,
+                    "action": "cli run", "result_written": False,
                     "detail": "旧版交付格式在途任务已停止（未写 result）；"
-                              "请走 cli revision 重新批准"}
+                              "请重新 cli run 提交新任务"}
         if read_root_mode(self.cfg.root) is None:
             claim_root_mode(self.cfg.root, "production")
         if (task.get("environment") or {}).get("contract_sha256"):
@@ -2005,38 +2005,7 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
     store = TaskStore(cfg.root)
     ev = store.task_path(task_id, "evidence")
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-    cpath = store.task_path(task_id, "state", "contract.json")
-    legacy = False
-    if cpath.is_file():
-        try:
-            legacy = int(json.loads(cpath.read_text(encoding="utf-8")).get(
-                "delivery_format_version") or 0) != DF.DELIVERY_FORMAT_VERSION
-        except Exception:  # noqa: BLE001
-            legacy = True
-    res = store.open_revision(
-        task_id, reason=reason,
-        target_state="awaiting_authorization" if legacy else "queued")
-    if legacy:
-        from orchestrator.product import contract_form as CF
-        cres = CF.write_task_contract(store, cfg, task_id)
-        frozen = store.task_path(task_id, "state", "l3_frozen")
-        if frozen.exists():
-            old_frozen = store.task_path(task_id, "state",
-                                         "l3_frozen_legacy_v1")
-            if old_frozen.exists():
-                shutil.rmtree(old_frozen)
-            frozen.rename(old_frozen)
-        with store._tx() as conn:  # noqa: SLF001
-            grow = conn.execute("SELECT * FROM gate_decisions WHERE "
-                                "task_id=? AND gate=1",
-                                (task_id,)).fetchone()
-            if grow:
-                conn.execute("DELETE FROM gate_decisions WHERE task_id=?"
-                             " AND gate=1", (task_id,))
-                store._event(conn, task_id, "gate1_decision_archived",
-                             dict(zip(grow.keys(), grow)), None)
-        res.update({"legacy_revision": True,
-                    "contract": cres.get("contract")})
+    res = store.open_revision(task_id, reason=reason)
     sp = store.task_path(task_id, "state", "live_service_state.json")
     st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
     st["revision"] = int(st.get("revision", 1)) + 1

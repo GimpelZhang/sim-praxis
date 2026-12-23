@@ -210,6 +210,20 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
     sent = None
     try:
         prev_card = cstore.card(task_id, "gate1")
+        if prev_card is not None:
+            pdig = str((prev_card.get("expected") or {}).get(
+                "bound_digest") or "")
+            if pdig != bound_digest:
+                detail = {"reason": "card_bound_digest_mismatch",
+                          "card_bound_digest": pdig,
+                          "bound_digest": bound_digest}
+                store.mark_effect_unknown(task_id, ekey, detail=detail)
+                return {"status": "gate1_effect_reconcile_required",
+                        "task_id": task_id, "bound_digest": bound_digest,
+                        "card_bound_digest": pdig,
+                        "detail": "已存 Gate1 卡摘要与本次绑定不一致，"
+                                  "不采用旧卡回调、不重发新卡，停在待对账",
+                        **detail}
         if prev_card is None and eff["action"] == "proceed":
             try:
                 sent = gw.send_product_card(
@@ -237,10 +251,13 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
                 "card_key": f"gate1:{task_id}:v{task['version']}",
                 "preexisting_card": True})
         deadline = time.time() + max(0.0, float(timeout_s))
-        cb = None
+        cb, card_now = None, prev_card
         while True:
+            card_now = cstore.card(task_id, "gate1") or card_now
             rows = [r for r in cstore.callbacks(task_id)
-                    if r["card_kind"] == "gate1"]
+                    if r["card_kind"] == "gate1" and
+                    (card_now is None or
+                     r.get("card_key") == card_now.get("card_key"))]
             if rows:
                 cb = rows[-1]
                 break

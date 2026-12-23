@@ -10,12 +10,14 @@ import pytest
 
 from orchestrator.product import delivery_format as DF
 from orchestrator.product import delivery_host as DH
+from orchestrator.product import live_cards as LC
 from orchestrator.product import live_service as LS
 from orchestrator.product import live_session as LX
 from orchestrator.product.config import ProductConfig
 from orchestrator.product.errors import ProductError
+from orchestrator.product.feishu_live import PRODUCT_MARKER, CallbackStore
 from orchestrator.product.gate1 import (
-    apply_decision, create_gate1_request, fixture_payload)
+    apply_decision, create_gate1_request, fixture_payload, get_decision)
 from orchestrator.product.task_store import TaskStore
 
 PLAN = {"no_episodes": False,
@@ -217,7 +219,7 @@ def test_c_format_validation_precedes_publish_live(tmp_path, monkeypatch):
     assert len(calls["verifiers"]) == 0
 
 
-def test_c_instrument_stop_and_legacy_revision_live(tmp_path, monkeypatch):
+def test_c_instrument_stop_and_legacy_stop_live(tmp_path, monkeypatch):
     """#2 instrument 停（零新会话/不耗轮/可读）+ 旧版在途不写 result、revision 续跑。"""
     cfg = _cfg(tmp_path, max_repair_rounds=2, max_sessions=4)
     store = TaskStore(cfg.root)
@@ -246,7 +248,7 @@ def test_c_instrument_stop_and_legacy_revision_live(tmp_path, monkeypatch):
         "undeclared" in doc["detail"]
     assert store.get_task(tid)["result_status"] != "success"
 
-    # ---- 旧版在途任务（契约无 delivery_format_version）----
+    # ---- 旧版在途任务（契约无 delivery_format_version）：只停，不重批 ----
     cfg2 = _cfg(tmp_path / "legacy", max_repair_rounds=1, max_sessions=4)
     store2 = TaskStore(cfg2.root)
     old_contract = {k: v for k, v in CONTRACT.items()
@@ -256,88 +258,29 @@ def test_c_instrument_stop_and_legacy_revision_live(tmp_path, monkeypatch):
         json.dumps(old_contract, ensure_ascii=False), encoding="utf-8")
     _prefreeze(store2, tid2)
     calls2 = _wire(monkeypatch, lambda spec, c: _ok_result(spec))
+    old_decision = get_decision(store2, tid2)
     svc_old = _service(cfg2, old_contract)
     svc_old._load_state(tid2)
     out2 = svc_old.run(tid2)
-    assert out2["code"] == "LEGACY_DELIVERY_FORMAT_REAPPROVAL_REQUIRED"
+    assert out2["status"] == "blocked"
+    assert out2["code"] == "LEGACY_DELIVERY_FORMAT_BLOCKED"
+    assert out2["action"] == "cli run"
+    assert "重新 cli run 提交" in out2["detail"]
     assert out2["result_written"] is False
     assert store2.read_result(tid2) is None
-    cur = store2.get_task(tid2)
-    assert cur["state"] == "blocked"
+    assert store2.get_task(tid2)["state"] == "blocked"
     assert any(e["kind"] == "blocked_for_reapproval"
                for e in store2.events(tid2))
     assert calls2["sessions"] == []
-    # cli revision：重批新契约、归档旧冻结、不写 result
-    rev = LS.open_task_revision(
-        cfg2, tid2, evidence_root=Path(cfg2.root) / "evidence",
-        reason="legacy-format-reapproval")
-    assert rev.get("legacy_revision") is True
+    # 旧格式任务不再走 cli revision 重批；无 result 的 blocked 任务不可重开
+    with pytest.raises(ProductError) as ei:
+        LS.open_task_revision(
+            cfg2, tid2, evidence_root=Path(cfg2.root) / "evidence",
+            reason="legacy-not-allowed")
+    assert ei.value.code in ("RESULT_MISSING", "BAD_STATE")
     assert store2.read_result(tid2) is None
-    assert store2.get_task(tid2)["state"] == "awaiting_authorization"
-    cpath = store2.task_path(tid2, "state", "contract.json")
-    assert json.loads(cpath.read_text(encoding="utf-8"))[
-        "delivery_format_version"] == 2
-    assert store2.task_path(tid2, "state",
-                            "l3_frozen_legacy_v1/freeze.json").is_file()
-    assert not store2.task_path(tid2, "state", "l3_frozen").exists()
-    _approve(store2, cfg2, tid2, rev["contract"], with_contract_sha=True)
-
-    def write_design_out(ws):
-        dout = Path(ws) / "design_out"
-        for name in ("positive", "fake_success", "boundary_error"):
-            (dout / "controls" / name).mkdir(parents=True, exist_ok=True)
-        (dout / "verify.py").write_text("print('{}')\n", encoding="utf-8")
-        plan = {"schema": "simpraxis.product.l3_acceptance_design.v1",
-                "task_id": tid2, "summary": "s",
-                "public_contract": {"requirements": ["r"],
-                                    "solver_outputs": {},
-                                    "episode_plan": PLAN},
-                "criteria": [{"id": "c1", "requirement": "r",
-                              "observable": "o", "unit": "u",
-                              "source": "user_requirement",
-                              "boundary": "b", "method": "m"}],
-                "hidden_inputs": {"hidden_initial_state":
-                                  {"state": {"x": 1}}},
-                "verifier_entry": "verify.py"}
-        (dout / "acceptance_design.json").write_text(
-            json.dumps(plan, ensure_ascii=False), encoding="utf-8")
-        (dout / "controls" / "controls.json").write_text(json.dumps([
-            {"kind": "positive", "workspace": "controls/positive",
-             "expected_accepted": True},
-            {"kind": "fake_success", "workspace": "controls/fake_success",
-             "expected_accepted": False},
-            {"kind": "boundary_error", "workspace": "controls/boundary_error",
-             "expected_accepted": False}]), encoding="utf-8")
-
-    def sess2(spec, c):
-        if spec.phase == "design":
-            write_design_out(spec.workspace)
-        else:
-            _write_solve_ws(spec.workspace)
-        return _ok_result(spec)
-
-    def verify2(**kw):
-        calls2["verifiers"].append(kw)
-        name = Path(kw["workspace_dir"]).name
-        ok = name in ("positive", "host_interface_sample", "solve-1")
-        return {"accepted": ok, "verdict": "success" if ok else "fail",
-                "checks": [], "rc": 0}
-
-    calls2 = _wire(monkeypatch, sess2, verify2)
-    monkeypatch.setattr(
-        LS.LiveProductionService, "poll_signoff",
-        lambda self, tid, timeout_s=0.0: {
-            "status": "waiting_signoff_callback",
-            "signoff": {"status": "pending"}})
-    out3 = _service(cfg2, rev["contract"]).run(tid2)
-    assert out3["status"].startswith("accepted"), out3
-    doc2 = store2.read_result(tid2)
-    assert store2.get_task(tid2)["state"] == "delivered"
-    assert store2.get_task(tid2)["result_status"] == "success"
-    assert doc2["status"] == "accepted"
-    assert any(s.phase.startswith("solve") for s in calls2["sessions"])
-    assert "host_interface_sample" in {
-        Path(k["workspace_dir"]).name for k in calls2["verifiers"]}
+    assert get_decision(store2, tid2) == old_decision
+    assert store2.task_path(tid2, "state", "l3_frozen").is_dir()
 
 
 def test_c_solver_inputs_exclude_metrics_and_hidden_live(tmp_path, monkeypatch):
@@ -695,3 +638,101 @@ def test_c_freeze_interface_selfcheck_blocks_format_undeclared_only(
     fr2 = svc._freeze_design(tid, {}, dout2, plan2)
     assert fr2["interface_check"]["passed"] is True
     assert fr2["controls_passed"] is True
+
+
+def test_c_gate1_stale_card_digest_reconcile_and_same_digest_resume(
+        tmp_path, monkeypatch):
+    """已存 Gate1 卡摘要≠本次绑定摘要：旧 approve 回调不得批准新契约；
+    0 批准 0 会话、不静默重发；同摘要重启续办仍通过。"""
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid = _new_task(store, cfg, "旧卡摘要不符", approve=False)
+    ev = tmp_path / "ev"
+    ev.mkdir(parents=True, exist_ok=True)
+    cstore = CallbackStore(tmp_path / "cb.sqlite")
+
+    class GW:
+        def __init__(self):
+            self.cards = []
+
+        def send_product_card(self, card, *, card_key, card_kind, task_id,
+                              card_version, expires_at_ms, expected=None,
+                              **kw):
+            msg = "om-" + str(len(self.cards))
+            cstore.register_card(
+                card_key=card_key, card_kind=card_kind, task_id=task_id,
+                card_version=card_version,
+                recipient=cfg.human_approver_id, sent_at_ms=1,
+                expires_at_ms=expires_at_ms,
+                expected=dict(expected or {}), card=card, message_id=msg,
+                open_chat_id="oc", schema_name="2.0")
+            self.cards.append({"card_key": card_key, "message_id": msg,
+                               "expected": dict(expected or {})})
+            return {"message_id": msg, "chat_id": "oc", "schema": "2.0"}
+
+    gw = GW()
+    monkeypatch.setattr(LC, "open_card_channel", lambda d: (gw, cstore))
+    r1 = LC.send_gate1_and_wait(
+        cfg=cfg, store=store, task_id=tid,
+        checklist=list(CONTRACT["checklist"]), contract=CONTRACT,
+        evidence_dir=ev, timeout_s=0)
+    assert r1["status"] == "waiting_gate1_callback"
+    d1 = gw.cards[0]["expected"]["bound_digest"]
+    # 真人点旧卡批准（其回调绑定 d1）
+    hit = cstore.handle_callback(
+        {"product": PRODUCT_MARKER, "card_kind": "gate1", "task_id": tid,
+         "card_version": 1, "action": "approve",
+         "callback_id": "old-click-1", "bound_digest": d1,
+         "expires_at_ms": 10**15},
+        "", cfg.human_approver_id, gw.cards[0]["message_id"], "oc",
+        expected_operator=cfg.human_approver_id, now_ms=2000)
+    assert hit["ok"] and not hit.get("duplicate")
+    # 契约/绑定改变（新 checklist => 新 bound_digest）
+    c2 = {**CONTRACT, "checklist": ["目标可测", "新增约束"]}
+    sessions = []
+
+    def fake_session(spec):
+        sessions.append(spec)
+        return _ok_result(spec)
+
+    monkeypatch.setattr(LS, "run_live_session", fake_session)
+    svc = LS.LiveProductionService(
+        cfg, contract=c2, owner="prod-gate1-test", evidence_root=ev)
+    out = svc.run(tid)
+    assert sessions == [], (out, sessions)  # 0 次会话（不进入设计/求解）
+    assert get_decision(store, tid) is None, out  # 0 次批准/决定
+    assert out["status"] == "gate1_effect_reconcile_required", out
+    g = out.get("gate1") or out
+    assert g.get("reason") == "card_bound_digest_mismatch"
+    assert g["card_bound_digest"] == d1
+    assert g["bound_digest"] != d1
+    assert "待对账" in g.get("detail", "")
+    assert store.get_task(tid)["state"] == "awaiting_authorization"
+    assert len(gw.cards) == 1      # 不静默重发新卡
+
+    # 同摘要重启续办：新任务发卡、记录批准回调、再次调用仍通过
+    tid2 = _new_task(store, cfg, "同摘要续办", approve=False)
+    r2 = LC.send_gate1_and_wait(
+        cfg=cfg, store=store, task_id=tid2,
+        checklist=list(CONTRACT["checklist"]), contract=CONTRACT,
+        evidence_dir=ev, timeout_s=0)
+    assert r2["status"] == "waiting_gate1_callback"
+    card2 = gw.cards[-1]
+    d2 = card2["expected"]["bound_digest"]
+    hit2 = cstore.handle_callback(
+        {"product": PRODUCT_MARKER, "card_kind": "gate1", "task_id": tid2,
+         "card_version": 1, "action": "approve",
+         "callback_id": "click-ok-2", "bound_digest": d2,
+         "expires_at_ms": 10**15},
+        "", cfg.human_approver_id, card2["message_id"], "oc",
+        expected_operator=cfg.human_approver_id, now_ms=3000)
+    assert hit2["ok"]
+    r3 = LC.send_gate1_and_wait(
+        cfg=cfg, store=store, task_id=tid2,
+        checklist=list(CONTRACT["checklist"]), contract=CONTRACT,
+        evidence_dir=ev, timeout_s=0)
+    assert r3["status"] == "gate1_approved", r3
+    assert store.get_task(tid2)["state"] == "queued"
+    dec = get_decision(store, tid2)
+    assert dec and dec["decision"] == "approve" and dec["bound_digest"] == d2
+    assert len([c for c in gw.cards if c["message_id"] == card2["message_id"]]) == 1
