@@ -27,9 +27,8 @@ from orchestrator.product.execution_health import (
     assess_takeover_decision, classify_health, health_from_watchdog)
 from orchestrator.product.gate1 import decision_problem, get_decision
 from orchestrator.product.production import ProductionWorker
-from orchestrator.product.result_schema import (
-    DELIVERY_FORMAT_VERSION, render_result_schema_text,
-    render_solve_format_text)
+from orchestrator.product.delivery_format import (
+    render_result_schema_text, render_solve_format_text)
 from orchestrator.product.live_cards import (
     _open_store, send_gate1_and_wait, send_result_card,
     send_signoff_cards_and_wait)
