@@ -1,6 +1,0 @@
-{
-  "schema": "simpraxis.rsi_s2d1.harness_params.v1",
-  "eps_p": 0.02,
-  "eps_r": 0.15,
-  "note": "H0 pass-through baseline params (ignored by H0 controller); evolution may add keys"
-}
