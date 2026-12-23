@@ -701,6 +701,7 @@ def test_b_two_tasks_same_candidate_id_isolated_evidence_and_shared_channel(
         sb = json.loads(store.task_path(
             tid_b, "state", "signoff_state.json").read_text(encoding="utf-8"))
         assert sa["status"] == "completed" and sa["approved"] == ["C1"]
+        assert "error" not in sa["kb_write"]
         assert sb["status"] == "pending" and sb.get("approved") == []
         versions = sorted(p.name for p in (
             tmp_path / "data" / "product" / "versions").iterdir())
@@ -730,6 +731,7 @@ def test_b_two_tasks_same_candidate_id_isolated_evidence_and_shared_channel(
         sb2 = json.loads(store.task_path(
             tid_b, "state", "signoff_state.json").read_text(encoding="utf-8"))
         assert sb2["status"] == "completed" and sb2["approved"] == ["C1"]
+        assert "error" not in sb2["kb_write"]
         assert sb2["decisions"]["C1"]["callback_id"] == "cb-sign-b"
         assert sa["decisions"]["C1"]["callback_id"] == "cb-sign-a"
         versions2 = sorted(p.name for p in (

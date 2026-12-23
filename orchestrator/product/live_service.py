@@ -1150,35 +1150,40 @@ class LiveProductionService:
                     "task_id": task_id,
                     "signoff": existing.get("decisions") or {},
                     "kb_write": existing.get("kb_write") or {}}
-        if not candidates:
-            return {"status": "signoff_pending", "task_id": task_id,
-                    "pending": [], "decisions": {}}
-        sg = send_signoff_cards_and_wait(
-            task=task, candidates=candidates,
-            evidence_dir=self._task_evidence(task_id),
-            timeout_s=timeout_s, store=self.store,
-            channel_dir=self.channel_dir)
-        if sg.get("status") == "effect_reconciliation_required":
-            return {"status": "effect_reconciliation_required",
-                    "task_id": task_id, "signoff": sg}
-        if sg.get("status") == "waiting_signoff_callback":
+        resume = (existing.get("status") == "write_failed"
+                  and isinstance(existing.get("decisions"), Mapping))
+        if not resume:
+            if not candidates:
+                return {"status": "signoff_pending", "task_id": task_id,
+                        "pending": [], "decisions": {}}
+            sg = send_signoff_cards_and_wait(
+                task=task, candidates=candidates,
+                evidence_dir=self._task_evidence(task_id),
+                timeout_s=timeout_s, store=self.store,
+                channel_dir=self.channel_dir)
+            if sg.get("status") == "effect_reconciliation_required":
+                return {"status": "effect_reconciliation_required",
+                        "task_id": task_id, "signoff": sg}
+            if sg.get("status") == "waiting_signoff_callback":
+                decisions = sg.get("decisions") or {}
+                state = {"schema": "simpraxis.product.signoff_state.v1",
+                         "task_id": task_id, "required": True,
+                         "status": "pending", "candidate_digests": digests,
+                         "decisions": decisions,
+                         "approved": [c["id"] for c in candidates
+                                      if decisions.get(str(c["id"]), {}).get(
+                                          "approved")],
+                         "declined": [c["id"] for c in candidates
+                                      if str(c["id"]) in decisions and not
+                                      decisions.get(str(c["id"]), {}).get(
+                                          "approved")],
+                         "updated_utc": now_iso()}
+                self._save_signoff_state(task_id, state)
+                return {"status": "waiting_signoff_callback",
+                        "task_id": task_id, "signoff": sg}
             decisions = sg.get("decisions") or {}
-            state = {"schema": "simpraxis.product.signoff_state.v1",
-                     "task_id": task_id, "required": True,
-                     "status": "pending", "candidate_digests": digests,
-                     "decisions": decisions,
-                     "approved": [c["id"] for c in candidates
-                                  if decisions.get(str(c["id"]), {}).get(
-                                      "approved")],
-                     "declined": [c["id"] for c in candidates
-                                  if str(c["id"]) in decisions and not
-                                  decisions.get(str(c["id"]), {}).get(
-                                      "approved")],
-                     "updated_utc": now_iso()}
-            self._save_signoff_state(task_id, state)
-            return {"status": "waiting_signoff_callback",
-                    "task_id": task_id, "signoff": sg}
-        decisions = sg.get("decisions") or {}
+        else:
+            decisions = dict(existing.get("decisions") or {})
         approved = [c for c in candidates
                     if decisions.get(str(c["id"]), {}).get("approved")]
         write_res: dict[str, Any] = {
@@ -1193,14 +1198,35 @@ class LiveProductionService:
             except ProductError as exc:
                 write_res["error"] = {"code": exc.code,
                                       "detail": exc.detail}
-        state = {
+        base = {
             "schema": "simpraxis.product.signoff_state.v1",
-            "task_id": task_id, "required": True, "status": "completed",
-            "candidate_digests": digests,
-            "decisions": decisions,
+            "task_id": task_id, "required": True,
+            "candidate_digests": digests, "decisions": decisions,
             "approved": write_res.get("approved", []),
             "declined": write_res.get("declined", []),
             "kb_write": write_res, "updated_utc": now_iso()}
+        if "error" in write_res:
+            err = write_res["error"]
+            code = str(err.get("code") or "")
+            prev = existing if existing.get("status") == "write_failed" else {}
+            prev_err = (prev.get("kb_write") or {}).get("error")
+            failures = int(prev.get("failure_count") or 0) + 1
+            state = {**base, "status": "write_failed",
+                     "reason": code, "failure_count": failures,
+                     "last_error": err}
+            self._save_signoff_state(task_id, state)
+            if not isinstance(prev_err, Mapping) or \
+                    str(prev_err.get("code") or "") != code:
+                self._event(task_id, "signoff_write_failed", {
+                    "error_code": code, "detail": err.get("detail")})
+            status = ("effect_reconciliation_required"
+                      if code == "EFFECT_RECONCILIATION_REQUIRED"
+                      else "write_failed")
+            return {"status": status, "task_id": task_id, "reason": code,
+                    "error": err, "error_code": code,
+                    "attempts": failures, "signoff": decisions,
+                    "kb_write": write_res}
+        state = {**base, "status": "completed"}
         self._save_signoff_state(task_id, state)
         return {"status": "accepted_signoff_done", "task_id": task_id,
                 "signoff": decisions, "kb_write": write_res}
@@ -1970,8 +1996,82 @@ class LiveProductionService:
             self.data_product_root, private_kb_root=self.data_root,
             kb_source=self.kb_root,
             allow_live_private_root=allow_live)
-        receipts = []
+
+        def _targets(it: Mapping[str, Any]) -> list[tuple[str, str]]:
+            out = [(str(it.get("relpath", "")), str(it.get("sha256", "")))]
+            if it.get("kind") == "solution_package":
+                out += [(str(f.get("relpath", "")), str(f.get("sha256", "")))
+                        for f in it.get("files") or []]
+            return out
+
+        def _vbytes(vdir: Path) -> dict[str, str]:
+            return {str(p.relative_to(vdir)): sha256_file(p)
+                    for p in sorted(vdir.rglob("*")) if p.is_file()}
+
+        vroot = prod_root / "versions"
+        prior_vbytes = {vd.name: _vbytes(vd) for vd in sorted(
+            p for p in vroot.iterdir() if p.is_dir())} if vroot.is_dir() else {}
+
+        def _verify(updated: set[str]
+                    ) -> tuple[dict[str, Any], dict[str, Any]]:
+            inv_after = read_only_inventory(self.data_product_root,
+                                            allow_live=allow_live)
+            _write_json(ev / "inventory_after.json", inv_after)
+            try:
+                current_after = json.loads(
+                    (prod_root / "current.json").read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                raise ProductError("LIVE_WRITE_VERIFY_FAILED",
+                                   f"current 读取失败：{exc}") from None
+            old_dir = prod_root / current_before["version_dir"]
+            new_dir = prod_root / current_after["version_dir"]
+            post_versions = {v["name"]: v
+                             for v in inv_after.get("versions", [])}
+            old_versions_unchanged = all(
+                name in post_versions and post_versions[name].get("complete")
+                and (vroot / name).is_dir()
+                and _vbytes(vroot / name) == digest
+                for name, digest in prior_vbytes.items())
+            revoked: set[str] = set()
+            rp = prod_root / "revocations.json"
+            if rp.is_file():
+                for r in json.loads(rp.read_text(encoding="utf-8")):
+                    if r.get("candidate_id"):
+                        revoked.add(str(r["candidate_id"]))
+                    if r.get("candidate_digest"):
+                        revoked.add(str(r["candidate_digest"]))
+            old_items = {it["id"]: it for it in
+                         (current_before.get("items") or [])
+                         if str(it.get("id")) not in revoked
+                         and str(it.get("candidate_digest", "")) not in revoked}
+            new_by_id = {it["id"]: it for it in
+                         (current_after.get("items") or [])}
+            unaffected = {cid: it for cid, it in old_items.items()
+                          if cid not in updated}
+
+            def _same_bytes(it: Mapping[str, Any]) -> bool:
+                return all((old_dir / rel).is_file()
+                           and (new_dir / rel).is_file()
+                           and (old_dir / rel).read_bytes()
+                           == (new_dir / rel).read_bytes()
+                           for rel, _ in _targets(it))
+
+            old_unchanged = all(
+                cid in new_by_id and new_by_id[cid] == it and _same_bytes(it)
+                for cid, it in unaffected.items())
+            ids_ok = set(new_by_id) == (set(unaffected) | updated)
+            if not inv_after.get("consistent") or not old_unchanged or \
+                    not old_versions_unchanged or not ids_ok:
+                raise ProductError(
+                    "LIVE_WRITE_VERIFY_FAILED",
+                    f"写入后盘点/旧版核验失败 old_items={old_unchanged} "
+                    f"old_versions={old_versions_unchanged} ids={ids_ok}")
+            return inv_after, current_after
+
+        receipts: list[Any] = []
         new_receipts: list[str] = []
+        written: list[str] = []
+        inv_after, current_after = None, None
         for c, ekey, action in plan:
             if action == "skip":
                 prior = self.store.effect(tid, ekey) or {}
@@ -2007,57 +2107,31 @@ class LiveProductionService:
                     tid, ekey, detail={"stage": "deliver",
                                        "candidate_id": c["id"]})
                 raise
-            self.store.confirm_effect(tid, ekey, detail={
-                "candidate_id": c["id"], "receipt": rec})
             receipts.append(rec)
             if isinstance(rec, dict) and rec.get("receipt_id"):
                 new_receipts.append(str(rec["receipt_id"]))
+            written.append(str(c["id"]))
+            try:
+                inv_after, current_after = _verify(set(written))
+            except Exception:
+                self.store.mark_effect_unknown(
+                    tid, ekey, detail={"stage": "verify",
+                                       "candidate_id": c["id"]})
+                raise
+            self.store.confirm_effect(tid, ekey, detail={
+                "candidate_id": c["id"], "receipt": rec})
         _write_json(ev / "receipts.json", receipts)
-        inv_after = read_only_inventory(self.data_product_root,
-                                        allow_live=allow_live)
-        _write_json(ev / "inventory_after.json", inv_after)
-        try:
-            current_after = json.loads(
-                (prod_root / "current.json").read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            raise ProductError("LIVE_WRITE_VERIFY_FAILED",
-                               f"current 读取失败：{exc}") from None
-        revoked: set[str] = set()
-        rp = prod_root / "revocations.json"
-        if rp.is_file():
-            for r in json.loads(rp.read_text(encoding="utf-8")):
-                if r.get("candidate_id"):
-                    revoked.add(str(r["candidate_id"]))
-                if r.get("candidate_digest"):
-                    revoked.add(str(r["candidate_digest"]))
-        old_items = {it["id"]: it for it in (current.get("items") or [])
-                     if str(it.get("id")) not in revoked and str(
-                         it.get("candidate_digest", "")) not in revoked}
-        new_by_id = {it["id"]: it for it in
-                     (current_after.get("items") or [])}
-        old_unchanged = all(
-            cid in new_by_id and new_by_id[cid].get("sha256") == it.get("sha256")
-            for cid, it in old_items.items())
-        prior_versions = {v["name"]: v for v in inv_before.get("versions", [])}
-        post_versions = {v["name"]: v for v in inv_after.get("versions", [])}
-        old_versions_unchanged = all(
-            name in post_versions and post_versions[name].get("complete")
-            for name in prior_versions)
-        if not inv_after.get("consistent") or not old_unchanged or \
-                not old_versions_unchanged:
-            raise ProductError(
-                "LIVE_WRITE_VERIFY_FAILED",
-                f"写入后盘点/旧版核验失败 old_items={old_unchanged} "
-                f"old_versions={old_versions_unchanged}")
+        if inv_after is None:
+            inv_after, current_after = _verify(set())
         return {"inventory_before_consistent": True,
                 "backup": backup_info,
                 "receipts": receipts, "new_receipt_ids": new_receipts,
                 "current_version_before": current_before.get("version_name"),
                 "current_version_after":
                     (inv_after.get("current_version")),
-                "prior_items_unchanged": old_unchanged,
-                "prior_items_count": len(old_items),
-                "prior_versions_unchanged": old_versions_unchanged,
+                "prior_items_unchanged": True,
+                "prior_items_count": len(current_before.get("items") or []),
+                "prior_versions_unchanged": True,
                 "inventory_after_consistent": True}
 
 RESULT_SCHEMA_TEXT = render_result_schema_text()

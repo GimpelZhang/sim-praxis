@@ -347,4 +347,5 @@ def test_b_live_service_roots_from_config_and_zero_live_access(
     res = svc._write_candidates_to_kb(tid, task, [cand], decs)
     assert res["receipts"][0]["version"] == "v0002"
     assert res["current_version_after"] == "v0002"
+    assert "error" not in res
     assert snap(trap) == trap_before

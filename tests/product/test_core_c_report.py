@@ -207,6 +207,7 @@ def _revision_signoff_flow(tmp_path, monkeypatch, *, complete_v1):
     _click_signoff(cstore, cfg, card_v2, "click-v2")
     r2 = svc2.poll_signoff(tid, timeout_s=0)
     assert r2["status"] == "accepted_signoff_done", r2
+    assert "error" not in r2["kb_write"], r2["kb_write"]
     new_names = sorted(p.name for p in versions_dir.iterdir())
     assert len(new_names) == len(version_names) + 1
     for name, raw in snap.items():
@@ -671,3 +672,175 @@ def test_c_backup_reuse_verified_restorable_from_receipt_only(
         tid, task, [_cand("C4", "d" * 64)], dec)
     assert r_true["backup"]["reused"] is True
     assert r_true["backup"]["verified_restorable"] is True
+
+
+def _single_pending_signoff(tmp_path, monkeypatch):
+    from tests.product import test_core_c_protocol as PC
+    cfg = PC._cfg(tmp_path, max_repair_rounds=1, max_sessions=3)
+    _seed_kb(tmp_path)
+    contract = {**PC.CONTRACT, "signoff_required": True}
+    store = TaskStore(cfg.root)
+    tid = PC._new_task(store, cfg, "签收写失败重试", contract=contract)
+    PC._prefreeze(store, tid)
+    PC._wire(monkeypatch, lambda spec, c: PC._write_solve_ws(spec.workspace)
+             and PC._ok_result(spec),
+             lambda **kw: {"accepted": True, "verdict": "success",
+                           "checks": [], "rc": 0})
+    cstore = CallbackStore(tmp_path / "cb.sqlite")
+    gw = _GW(cfg, cstore)
+    monkeypatch.setattr(LC, "open_card_channel", lambda d: (gw, cstore))
+    monkeypatch.setattr(LS.LiveProductionService, "notify_result",
+                        lambda self, tid: {"sent": False})
+    svc = PC._service(cfg, contract)
+    assert svc.run(tid)["status"] == "accepted_signoff_pending"
+    card = [c for c in gw.cards if c["card_kind"] == "t6_item"][-1]
+    _click_signoff(cstore, cfg, card, "click-c1")
+    return cfg, store, svc, tid, gw, cstore
+
+
+def test_c_signoff_write_failure_retryable_without_resend(
+        tmp_path, monkeypatch):
+    cfg, store, svc, tid, gw, cstore = _single_pending_signoff(
+        tmp_path, monkeypatch)
+    from orchestrator.product.errors import ProductError
+    real = svc._write_candidates_to_kb
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise ProductError("TRANSIENT_WRITE",
+                               f"injected before write #{calls['n']}")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(svc, "_write_candidates_to_kb", flaky)
+    cards0 = len(gw.cards)
+    r1 = svc.poll_signoff(tid, timeout_s=0)
+    assert r1["status"] == "write_failed", r1
+    assert r1["error"]["code"] == "TRANSIENT_WRITE"
+    assert r1["attempts"] == 1
+    st1 = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st1["status"] == "write_failed"
+    assert st1["decisions"]["C1"]["approved"] is True
+    assert st1["approved"] == ["C1"]
+    assert len(gw.cards) == cards0
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
+    r2 = svc.poll_signoff(tid, timeout_s=0)
+    assert r2["status"] == "write_failed", r2
+    assert r2["error"]["code"] == "TRANSIENT_WRITE" and r2["attempts"] == 2
+    assert len(gw.cards) == cards0
+    assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
+    evs = [e for e in store.events(tid)
+           if e["kind"] == "signoff_write_failed"]
+    assert len(evs) == 1, evs
+    r3 = svc.poll_signoff(tid, timeout_s=0)
+    assert r3["status"] == "accepted_signoff_done", r3
+    assert "error" not in r3["kb_write"]
+    assert len(gw.cards) == cards0
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    st3 = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st3["status"] == "completed"
+    assert svc.poll_signoff(tid, timeout_s=0)["already"] is True
+
+
+def test_c_signoff_verify_failure_effect_unknown_and_reconcile(
+        tmp_path, monkeypatch):
+    cfg, store, svc, tid, gw, cstore = _single_pending_signoff(
+        tmp_path, monkeypatch)
+    orig_inv = LS.read_only_inventory
+    calls = {"n": 0}
+
+    def fake_inv(*a, **kw):
+        calls["n"] += 1
+        r = orig_inv(*a, **kw)
+        if calls["n"] >= 2:
+            r = dict(r)
+            r["consistent"] = False
+            r["problems"] = ["injected_verify_mismatch"]
+        return r
+
+    monkeypatch.setattr(LS, "read_only_inventory", fake_inv)
+    cards0 = len(gw.cards)
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    r1 = svc.poll_signoff(tid, timeout_s=0)
+    assert r1["status"] == "write_failed", r1
+    assert r1["error"]["code"] == "LIVE_WRITE_VERIFY_FAILED"
+    kws = [e for e in store.list_effects(tid)
+           if e["kind"] == "kb_write"]
+    assert len(kws) == 1 and kws[0]["state"] == "unknown", kws
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    monkeypatch.setattr(LS, "read_only_inventory", orig_inv)
+    r2 = svc.poll_signoff(tid, timeout_s=0)
+    assert r2["status"] == "effect_reconciliation_required", r2
+    assert r2["error"]["code"] == "EFFECT_RECONCILIATION_REQUIRED"
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    assert len(gw.cards) == cards0
+    st = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st["status"] == "write_failed"
+    assert st["decisions"]["C1"]["approved"] is True
+
+
+def test_c_signoff_partial_success_retry_no_duplicate_write(
+        tmp_path, monkeypatch):
+    from orchestrator.product.errors import ProductError
+    cfg = _cfg(tmp_path)
+    _seed_kb(tmp_path)
+    store = TaskStore(cfg.root)
+    raws = [
+        {"id": cid, "kind": "doc", "title": cid, "problem": "p",
+         "approach": "a", "applicable_conditions": "c",
+         "failed_attempts": "无", "limitations": "l",
+         "content": f"# {cid}\n", "entry": "", "files": []}
+        for cid in ("C1", "C2")]
+    cands = DH.qualify_candidates(raws, "合成限定")
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": "t",
+           "status": "accepted", "answer": "a", "qualification": "合成限定",
+           "candidates": cands, "media": []}
+    store, tid = _delivered_task(tmp_path, cfg, doc)
+    cstore = CallbackStore(tmp_path / "cb.sqlite")
+    gw = _GW(cfg, cstore)
+    monkeypatch.setattr(LC, "open_card_channel", lambda d: (gw, cstore))
+    svc = LS.LiveProductionService(
+        cfg, contract={"signoff_required": True, "task_id": tid})
+    p0 = svc.poll_signoff(tid, timeout_s=0)
+    assert p0["status"] == "waiting_signoff_callback", p0
+    cards = [c for c in gw.cards if c["card_kind"] == "t6_item"]
+    assert len(cards) == 2
+    for i, c in enumerate(cards):
+        _click_signoff(cstore, cfg, c, f"cb-{i}")
+    cards0 = len(gw.cards)
+    orig_deliver = LS.ProductionWriterAdapter.deliver
+    dcalls = {"n": 0}
+
+    def deliver_second_fails(self, *a, **kw):
+        dcalls["n"] += 1
+        if dcalls["n"] == 2:
+            raise ProductError("DELIVER_SECOND_FAIL", "injected")
+        return orig_deliver(self, *a, **kw)
+
+    monkeypatch.setattr(LS.ProductionWriterAdapter, "deliver",
+                        deliver_second_fails)
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    r1 = svc.poll_signoff(tid, timeout_s=0)
+    assert r1["status"] == "write_failed", r1
+    assert r1["error"]["code"] == "DELIVER_SECOND_FAIL"
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    kw = {e["state"] for e in store.list_effects(tid)
+          if e["kind"] == "kb_write"}
+    assert kw == {"confirmed", "unknown"}, kw
+    # 恢复写入器后重试：已成功的 C1 只 skip 不重写；C2 unknown 必须对账
+    monkeypatch.setattr(LS.ProductionWriterAdapter, "deliver", orig_deliver)
+    r2 = svc.poll_signoff(tid, timeout_s=0)
+    assert r2["status"] == "effect_reconciliation_required", r2
+    assert r2["error"]["code"] == "EFFECT_RECONCILIATION_REQUIRED"
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    assert len(gw.cards) == cards0

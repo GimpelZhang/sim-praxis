@@ -372,6 +372,7 @@ def test_b_worker_loop_drives_pending_signoff_across_restart(
     state = json.loads(store.task_path(
         tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
     assert state["status"] == "completed"
+    assert "error" not in state["kb_write"]
     assert state["kb_write"]["approved"] == ["C1"]
     versions = sorted(p.name for p in (
         tmp_path / "data" / "product" / "versions").iterdir())

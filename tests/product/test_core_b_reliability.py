@@ -742,11 +742,13 @@ def test_b_signoff_publishes_first_then_polls_after_restart(
     svc3 = _service(cfg)
     p2 = svc3.poll_signoff(tid, timeout_s=0)
     assert p2["status"] == "accepted_signoff_done", p2
+    assert "error" not in p2["kb_write"]
     assert p2["kb_write"]["receipts"][0]["version"] == "v0002"
     state1 = json.loads(store.task_path(
         tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
     assert state1["status"] == "completed"
     assert state1["decisions"]["C1"]["approved"] is True
+    assert "error" not in state1["kb_write"]
     assert state1["kb_write"]["approved"] == ["C1"]
     assert store.task_path(tid, "result", "result.json").read_bytes() == \
         result_bytes
@@ -769,6 +771,7 @@ def test_b_signoff_publishes_first_then_polls_after_restart(
     again = svc4._write_candidates_to_kb(tid, task, [pub_cand], decs)
     assert again["new_receipt_ids"] == []
     assert again["receipts"][0]["version"] == "v0002"
+    assert "error" not in again
     assert sorted(p.name for p in (
         tmp_path / "data" / "product" / "versions").iterdir()) == \
         ["v0001", "v0002"]
@@ -793,6 +796,7 @@ def test_b_signoff_declined_no_write_and_pending_stays(
     p = svc2.poll_signoff(tid, timeout_s=0)
     assert p["status"] == "accepted_signoff_done"
     assert p["signoff"]["C1"]["approved"] is False
+    assert "error" not in p["kb_write"]
     assert p["kb_write"]["approved"] == [] and p["kb_write"]["declined"] == [
         "C1"]
     assert sorted(p.name for p in (
