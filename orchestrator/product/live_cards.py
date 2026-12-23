@@ -162,8 +162,13 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
 def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
                         checklist: list[str], contract: Mapping[str, Any],
                         evidence_dir: Path, timeout_s: int = DEFAULT_WAIT_S,
-                        bound_digest: str | None = None) -> dict[str, Any]:
-    """发 Gate1 真实飞书卡并等用户本人点击；已发则沿用不重发。"""
+                        bound_digest: str | None = None,
+                        channel_dir: Path | None = None) -> dict[str, Any]:
+    """发 Gate1 真实飞书卡并等用户本人点击；已发则沿用不重发。
+
+    ``evidence_dir`` 放本任务回执/记录；``channel_dir`` 为进程内共享回调通道根
+    （默认同 evidence_dir，兼容单目录调用）。
+    """
     task = store.get_task(task_id)
     if task["state"] == "awaiting_confirmation":
         task = store.confirm_task(task_id)
@@ -196,7 +201,7 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
         return {"status": "gate1_effect_reconcile_required",
                 "task_id": task_id, "bound_digest": bound_digest,
                 "effect": eff}
-    gw, cstore = open_card_channel(evidence_dir)
+    gw, cstore = open_card_channel(channel_dir or evidence_dir)
     expires = _now_ms() + 24 * 3600 * 1000
     card = build_gate1_card(
         task=task, bound_digest=bound_digest, checklist=list(checklist),
@@ -396,10 +401,14 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                                 candidates: list[Mapping[str, Any]],
                                 evidence_dir: Path,
                                 timeout_s: int = DEFAULT_WAIT_S,
-                                store: Any | None = None
+                                store: Any | None = None,
+                                channel_dir: Path | None = None
                                 ) -> dict[str, Any]:
-    """逐项发签收卡并等回调；已登记卡复用不重发（三态副作用台账幂等）。"""
-    gw, cstore = open_card_channel(evidence_dir)
+    """逐项发签收卡并等回调；已登记卡复用不重发（三态副作用台账幂等）。
+
+    ``evidence_dir`` 的 signoff_cards.json 按任务分开；回调通道用共享 channel_dir。
+    """
+    gw, cstore = open_card_channel(channel_dir or evidence_dir)
     mapping_path = evidence_dir / "signoff_cards.json"
     mapping: dict[str, Any] = {}
     if mapping_path.is_file():

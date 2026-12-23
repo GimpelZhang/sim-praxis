@@ -128,12 +128,15 @@ def _sha_text(t: str) -> str:
 
 def _write_json(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    p.write_text(json.dumps(obj, ensure_ascii=False, indent=2,
-                            sort_keys=True) + "\n", encoding="utf-8")
+    tmp = p.with_name(
+        f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2,
+                              sort_keys=True) + "\n", encoding="utf-8")
     try:
-        p.chmod(0o600)
+        tmp.chmod(0o600)
     except OSError:
         pass
+    os.replace(tmp, p)
 
 
 def _git_head(repo: Path) -> str:
@@ -234,6 +237,7 @@ class LiveProductionService:
             self.data_product_root = str(Path(self.data_root) / "product")
         else:
             self.data_product_root = DATA_PRODUCT_ROOT
+        # 共享通道根（feishu_state/回调库进程内唯一）；任务记录落各自任务 evidence
         self.evidence_root = Path(evidence_root) if evidence_root is not None \
             else Path(cfg.root) / "evidence"
         self.evidence_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -241,6 +245,8 @@ class LiveProductionService:
         self.feishu_dir = Path(feishu_dir) if feishu_dir else \
             self.evidence_root / "feishu_state"
         self.feishu_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.channel_dir = self.feishu_dir.parent if feishu_dir is not None \
+            else self.evidence_root
         self.store = TaskStore(cfg.root)
         self.engine_version = _git_head(self.repo)
         self.worker = ProductionWorker(
@@ -253,6 +259,12 @@ class LiveProductionService:
             .resolve(strict=False)
         prod = Path(self.data_product_root).resolve(strict=False)
         return prod == live
+
+    def _task_evidence(self, tid: str) -> Path:
+        """本任务证据/记录目录（gate1/result 回执、签收映射、修订记录等按任务分开）。"""
+        p = self.store.task_path(tid, "evidence")
+        p.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return p
 
     # -- state/budget -------------------------------------------------------
     def _state_path(self, tid: str) -> Path:
@@ -1054,8 +1066,10 @@ class LiveProductionService:
             return {"status": "signoff_pending", "task_id": task_id,
                     "pending": [], "decisions": {}}
         sg = send_signoff_cards_and_wait(
-            task=task, candidates=candidates, evidence_dir=self.evidence_root,
-            timeout_s=timeout_s, store=self.store)
+            task=task, candidates=candidates,
+            evidence_dir=self._task_evidence(task_id),
+            timeout_s=timeout_s, store=self.store,
+            channel_dir=self.channel_dir)
         if sg.get("status") == "effect_reconciliation_required":
             return {"status": "effect_reconciliation_required",
                     "task_id": task_id, "signoff": sg}
@@ -1136,8 +1150,9 @@ class LiveProductionService:
             gate_res = send_gate1_and_wait(
                 cfg=self.cfg, store=self.store, task_id=task_id,
                 checklist=list(self.contract.get("checklist") or []),
-                contract=self.contract, evidence_dir=self.evidence_root,
-                timeout_s=gate1_timeout_s)
+                contract=self.contract,
+                evidence_dir=self._task_evidence(task_id),
+                timeout_s=gate1_timeout_s, channel_dir=self.channel_dir)
             if gate_res["status"] == "waiting_gate1_callback":
                 return {"status": "waiting_gate1_callback",
                         "task_id": task_id, "gate1": gate_res}
@@ -1489,7 +1504,8 @@ class LiveProductionService:
                                 "detail": "budget exhausted at solve closeout"})
                     card_res = self._deliver_result_card(
                         task_id, task, doc, [], None, None,
-                        self.evidence_root)
+                        self._task_evidence(task_id),
+                        channel_dir=self.channel_dir)
                     return {**out, "result_card": card_res}
                 out = self._publish(task_id, owner, gen, doc, "negative",
                                     detail={"code": "L3_NOT_ACCEPTED"})
@@ -1539,7 +1555,7 @@ class LiveProductionService:
                 v2doc = attach_research_candidates_in_memory(
                     self.contract, task, doc,
                     result_path=rs["summary_path"],
-                    evidence_dir=self.evidence_root)
+                    evidence_dir=self._task_evidence(task_id))
                 if v2doc is not None:
                     doc = v2doc
                 out = self._publish(task_id, owner, gen, doc, "success",
@@ -1601,7 +1617,9 @@ class LiveProductionService:
                              image_paths: list[tuple[str, Path]],
                              video_path: Path | None,
                              cover_path: Path | None,
-                             evidence_dir: Path) -> dict[str, Any]:
+                             evidence_dir: Path,
+                             channel_dir: Path | None = None
+                             ) -> dict[str, Any]:
         digest = _sha_text(_canon({
             "task_id": tid, "status": doc.get("status"),
             "answer": doc.get("answer", ""),
@@ -1637,7 +1655,7 @@ class LiveProductionService:
                         "effect_key": ekey}
         try:
             from orchestrator.product.live_cards import open_card_channel
-            gw, cstore = open_card_channel(evidence_dir)
+            gw, cstore = open_card_channel(channel_dir or evidence_dir)
             res = send_result_card(
                 gw=gw, cstore=cstore, task=task, result_doc=doc,
                 image_paths=image_paths, video_path=video_path,
@@ -1683,7 +1701,8 @@ class LiveProductionService:
             [(m.get("caption") or Path(str(m["path"])).name,
               Path(str(m["path"]))) for m in img_media],
             Path(vid_media[0]["path"]) if vid_media else None,
-            None, self.evidence_root)
+            None, self._task_evidence(task_id),
+            channel_dir=self.channel_dir)
         st = self._load_state(task_id)
         st["result_card_sent"] = card_res
         self._save_state(task_id, st)
@@ -1842,9 +1861,9 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
                        reason: str) -> dict[str, Any]:
     """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。"""
     assert_production_config(cfg)
-    ev = Path(evidence_root) if evidence_root is not None else \
-        Path(cfg.root) / "evidence"
     store = TaskStore(cfg.root)
+    ev = store.task_path(task_id, "evidence")
+    ev.mkdir(parents=True, exist_ok=True, mode=0o700)
     res = store.open_revision(task_id, reason=reason)
     sp = store.task_path(task_id, "state", "live_service_state.json")
     st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}

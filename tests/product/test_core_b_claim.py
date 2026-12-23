@@ -614,3 +614,120 @@ def test_b_side_effect_unique_keys_and_three_states(tmp_path):
     store.confirm_effect(tid, k4, detail={"receipt": "r-1"})
     r5 = store.reserve_effect(tid, k4, "kb_write", payload={"x": 2})
     assert r5["action"] == "skip" and r5["state"] == "confirmed"
+
+
+def test_b_two_tasks_same_candidate_id_isolated_evidence_and_shared_channel(
+        tmp_path, monkeypatch):
+    """缺陷回归：两单同候选 id 交错推进，证据按任务分开、通道只建一次。"""
+    from orchestrator.product import feishu_live as FL
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    channel_root = Path(cfg.root) / "evidence"
+    channel_root.mkdir(parents=True, exist_ok=True)
+    created = []
+
+    def fake_gateway(**kw):
+        gw = _FakeGateway(kw["callback_store"], cfg)
+        created.append(gw)
+        return gw
+
+    monkeypatch.setattr(FL, "gateway_from_product_env", fake_gateway)
+    monkeypatch.setattr(LC.time, "sleep", lambda _s: None)
+    LC.close_card_channels()
+    LC._CHANNELS.clear()
+    try:
+        _seed_kb(tmp_path)
+        tid_a = _raw_task(store, cfg, "交错签收甲")
+        tid_b = _raw_task(store, cfg, "交错签收乙")
+        _preload_accepted(tmp_path, store, tid_a, cand=_cand())
+        _preload_accepted(tmp_path, store, tid_b, cand=_cand())
+        worker = ProductionWorker(cfg, store=store)
+        worker.run_prod_tick()  # 确认 + 写契约 + 发 Gate1 卡（两单）
+        assert len(created) == 1, "回调通道应进程内单一共享"
+        gw = created[0]
+        for tid in (tid_a, tid_b):
+            assert (store.task_path(tid, "evidence") /
+                    "gate1_card_sent.json").is_file(), tid
+            assert not (channel_root / "gate1_card_sent.json").exists()
+            r = _approve_card(gw.cstore, cfg, gw, tid,
+                              callback_id=f"cb-{tid}")
+            assert r["ok"]
+        worker.run_prod_tick()  # 甲执行（发布+发卡，待签收）
+        assert store.get_task(tid_a)["state"] == "delivered"
+        assert store.get_task(tid_b)["state"] == "queued"
+        worker.run_prod_tick()  # 甲待签轮询；乙执行
+        assert store.get_task(tid_b)["state"] == "delivered"
+        # 记录按任务分开；共享根无固定名映射/回执文件
+        map_a = store.task_path(tid_a, "evidence", "signoff_cards.json")
+        map_b = store.task_path(tid_b, "evidence", "signoff_cards.json")
+        assert map_a.is_file() and map_b.is_file()
+        assert json.loads(map_a.read_text(encoding="utf-8"))["C1"][
+            "card_task_id"] == f"signoff-{tid_a}-C1"[:64]
+        assert json.loads(map_b.read_text(encoding="utf-8"))["C1"][
+            "card_task_id"] == f"signoff-{tid_b}-C1"[:64]
+        assert not (channel_root / "signoff_cards.json").exists()
+        assert not (channel_root / "result_card_sent.json").exists()
+        assert (store.task_path(tid_a, "evidence") /
+                "result_card_sent.json").is_file()
+        assert (store.task_path(tid_b, "evidence") /
+                "result_card_sent.json").is_file()
+        assert len(created) == 1, "通道只建一次"
+        # 甲签收回调到达：乙的映射/卡不得影响甲，乙仍 pending
+        ctask_a = f"signoff-{tid_a}-C1"[:64]
+        ctask_b = f"signoff-{tid_b}-C1"[:64]
+        cb_a = next(c for c in gw.cards if c["card_kind"] == "t6_item"
+                    and c["task_id"] == ctask_a)
+        res_a = gw.cstore.handle_callback(
+            {"product": PRODUCT_MARKER, "card_kind": "t6_item",
+             "task_id": cb_a["task_id"], "card_version": 1,
+             "candidate_id": "C1",
+             "candidate_version_digest": "b" * 64,
+             "action": "approve_kb_item", "callback_id": "cb-sign-a",
+             "expires_at_ms": 10**15},
+            "", cfg.human_approver_id, cb_a["message_id"], "oc",
+            expected_operator=cfg.human_approver_id, now_ms=2000)
+        assert res_a["ok"]
+        worker.run_prod_tick()
+        sa = json.loads(store.task_path(
+            tid_a, "state", "signoff_state.json").read_text(encoding="utf-8"))
+        sb = json.loads(store.task_path(
+            tid_b, "state", "signoff_state.json").read_text(encoding="utf-8"))
+        assert sa["status"] == "completed" and sa["approved"] == ["C1"]
+        assert sb["status"] == "pending" and sb.get("approved") == []
+        versions = sorted(p.name for p in (
+            tmp_path / "data" / "product" / "versions").iterdir())
+        assert versions == ["v0001", "v0002"]
+        cards_a = len([c for c in gw.cards
+                       if c["card_kind"] == "t6_item"
+                       and c["task_id"] == ctask_a])
+        cards_b = len([c for c in gw.cards
+                       if c["card_kind"] == "t6_item"
+                       and c["task_id"] == ctask_b])
+        assert cards_a == 1 and cards_b == 1
+        # 乙签收回调到达：各自决定/回执正确、不重发
+        cb_b = next(c for c in gw.cards if c["card_kind"] == "t6_item"
+                    and c["task_id"] == ctask_b)
+        res_b = gw.cstore.handle_callback(
+            {"product": PRODUCT_MARKER, "card_kind": "t6_item",
+             "task_id": cb_b["task_id"], "card_version": 1,
+             "candidate_id": "C1",
+             "candidate_version_digest": "b" * 64,
+             "action": "approve_kb_item", "callback_id": "cb-sign-b",
+             "expires_at_ms": 10**15},
+            "", cfg.human_approver_id, cb_b["message_id"], "oc",
+            expected_operator=cfg.human_approver_id, now_ms=3000)
+        assert res_b["ok"]
+        worker.run_prod_tick()
+        sb2 = json.loads(store.task_path(
+            tid_b, "state", "signoff_state.json").read_text(encoding="utf-8"))
+        assert sb2["status"] == "completed" and sb2["approved"] == ["C1"]
+        assert sb2["decisions"]["C1"]["callback_id"] == "cb-sign-b"
+        assert sa["decisions"]["C1"]["callback_id"] == "cb-sign-a"
+        versions2 = sorted(p.name for p in (
+            tmp_path / "data" / "product" / "versions").iterdir())
+        assert versions2 == ["v0001", "v0002", "v0003"]
+        assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == 2
+        assert len(created) == 1
+    finally:
+        LC.close_card_channels()
+        LC._CHANNELS.clear()

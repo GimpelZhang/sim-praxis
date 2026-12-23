@@ -313,8 +313,9 @@ def test_open_revision_preserves_byte_identical_prior_result(tmp_path):
     assert arch.is_file()
     assert __import__("hashlib").sha256(arch.read_bytes()).hexdigest() == old_sha
     assert store.get_task(tid)["state"] == "queued"
-    st = json.loads((tmp_path / "ev" / "revisions" /
-                     "revision-2_opened.json").read_text(encoding="utf-8"))
+    st = json.loads(store.task_path(
+        tid, "evidence",
+        "revisions/revision-2_opened.json").read_text(encoding="utf-8"))
     assert st["frozen_design_reused"] is False
     assert st["budget_cumulative"]["sessions_used"] == 0
 

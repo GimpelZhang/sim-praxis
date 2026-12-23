@@ -224,7 +224,8 @@ class ProductionWorker:
             self.store._event(conn, task_id, kind, detail, now_ms)  # noqa: SLF001
 
     # -- worker-prod：单一领取入口（循环/--once 复用同一 tick） --------------
-    def _evidence_dir(self) -> Path:
+    def _channel_dir(self) -> Path:
+        """进程内共享回调通道根（feishu_state 只建一次）；任务记录走各自 evidence。"""
         p = Path(self.config.root) / "evidence"
         p.mkdir(parents=True, exist_ok=True, mode=0o700)
         return p
@@ -235,8 +236,9 @@ class ProductionWorker:
         contract = CF.verify_task_contract(
             self.store, self.config, str(task["task_id"]))
         return LiveProductionService(
-            self.config, contract=contract, evidence_root=self._evidence_dir(),
-            owner=self.owner, probe_fn=self.probe_fn)
+            self.config, contract=contract,
+            evidence_root=self._channel_dir(), owner=self.owner,
+            probe_fn=self.probe_fn)
 
     def service_housekeeping(self, *, now_ms: int | None = None
                              ) -> dict[str, Any]:
@@ -249,7 +251,7 @@ class ProductionWorker:
         from orchestrator.product import live_cards as LC
         now = now_ms if now_ms is not None else _now_ms()
         out: dict[str, Any] = {"gate1": [], "notify": [], "signoff": []}
-        ev = self._evidence_dir()
+        ev = self._channel_dir()
         seen_gate1: set[str] = set()
         for tstate in ("awaiting_confirmation", "awaiting_authorization"):
             for task in self.store.list_tasks(state=tstate):
@@ -267,10 +269,13 @@ class ProductionWorker:
                             "clarifications": cres.get("clarifications", [])})
                         continue
                     contract = cres["contract"]
+                    task_ev = self.store.task_path(tid, "evidence")
+                    task_ev.mkdir(parents=True, exist_ok=True, mode=0o700)
                     res = LC.send_gate1_and_wait(
                         cfg=self.config, store=self.store, task_id=tid,
                         checklist=list(contract.get("checklist") or []),
-                        contract=contract, evidence_dir=ev, timeout_s=0.0)
+                        contract=contract, evidence_dir=task_ev,
+                        timeout_s=0.0, channel_dir=ev)
                     out["gate1"].append({"task_id": tid,
                                          "status": res.get("status")})
                 except ProductError as exc:
