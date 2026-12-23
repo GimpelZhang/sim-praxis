@@ -27,6 +27,9 @@ from orchestrator.product.execution_health import (
     assess_takeover_decision, classify_health, health_from_watchdog)
 from orchestrator.product.gate1 import decision_problem, get_decision
 from orchestrator.product.production import ProductionWorker
+from orchestrator.product.result_schema import (
+    DELIVERY_FORMAT_VERSION, render_result_schema_text,
+    render_solve_format_text)
 from orchestrator.product.live_cards import (
     _open_store, send_gate1_and_wait, send_result_card,
     send_signoff_cards_and_wait)
@@ -98,20 +101,12 @@ SOLVE_PROMPT = """你是求解会话。请仅依据【用户原始目标 + Gate1
 【环境事实】{ENVIRONMENT_FACTS}
 
 【输入】/work/input/ 只读：USER_GOAL.md、GATE1_CONTRACT.md、PUBLIC_CONTRACT.json、
-RESULT_SCHEMA.md、可用 KB 摘要与已签收资产（如有，位于 input/kb_assets/，仅可用于本任务），
+RESULT_SCHEMA.md、selfcheck.py（交付格式自检，可用 `python -I input/selfcheck.py` 运行）、
+可用 KB 摘要与已签收资产（如有，位于 input/kb_assets/，仅可用于本任务），
 如为修复轮另有 input/PREVIOUS_FEEDBACK.md（只含公开失败反馈）。
-【必须产出】在 /work/ 按 PUBLIC_CONTRACT 的要求产出真实工件与复跑入口，并写
-/work/result_summary.json（schema=`simpraxis.product.b_result_summary.v1`）：
-{
- "task_id": str, "headline": str, "answer": "直接答案/结论（含范围与限制）",
- "key_values": {名称: 值/单位}, "checks": [{"name","ok","detail"}],
- "limits": [...], "unknowns": [...], "rerun_entry": "一条可从交付物复跑的命令",
- "media": [{"kind":"image"|"video","path":"相对/work路径","caption":"...","what_it_shows":"..."}],
- "candidates": [{"id":"安全ID","title","problem","approach","applicable_conditions",
-   "failed_attempts","limitations","content":"完整可检索知识正文（Markdown）",
-   "entry":"相对/work入口文件（可选）","files":["相对/work可复用脚本/数据文件路径"]}],
- "kb_usage": [{"source_id":"...","used":true/false,"how":"实际调用/仅参考/未用"}]
-}
+【必须产出】在 /work/ 按 PUBLIC_CONTRACT 与下列由统一格式定义生成的交付说明产出真实
+工件与复跑入口：
+""" + render_solve_format_text() + """
 要求：媒体文件必须真实生成（如工程单的视频/帧）；候选仅列本任务真实产出、可复用者，
 不得包含隐藏测试或未验证声明；如某项未达标，在 limits/unknowns 如实写明。
 """
@@ -1847,13 +1842,7 @@ class LiveProductionService:
                 "prior_versions_unchanged": old_versions_unchanged,
                 "inventory_after_consistent": True}
 
-RESULT_SCHEMA_TEXT = """# result_summary.json 契约（宿主通用输出格式 v2）
-- 顶层**必须**包含 `"schema": "simpraxis.product.b_result_summary.v1"`（缺失即宿主校验拒绝）；字段与示例见 TASK.md 或提示；必须真实反映本任务实际产出。
-- `candidates[].id` 仅允许 `[A-Za-z0-9_.-]`，长度 **1–48 字符**（超长或非法字符即宿主校验拒绝）。
-- 路径基准：`media[].path`、候选 `files`/`entry`、`rerun_entry` 中的文件路径均相对 /work 工作区；媒体文件与候选文件必须是 /work 内真实常规文件（非符号链接/不越界）。
-- 若产出 `media_manifest.json`：其中 `video` 与 `frames[].file` 须明确相对基准，推荐相对 `media/<case_id>/`（如 `video.mp4`、`frames/frame_0000.png`）；宿主 verifier 亦对称接受等价的 /work 相对路径（如 `media/<case_id>/video.mp4`）；解析结果必须位于该用例媒体目录内，绝对路径/越界/跨用例路径、缺失文件、sha 不符或不可解码均拒绝。
-- 候选 `content` 为可检索的完整知识正文（问题、做法、适用条件、失败尝试、局限、证据）；若引用 KB 资产请写 kb_usage（source_id/how）如实说明实际取用或未用。
-"""
+RESULT_SCHEMA_TEXT = render_result_schema_text()
 
 
 def open_task_revision(cfg: ProductConfig, task_id: str, *,

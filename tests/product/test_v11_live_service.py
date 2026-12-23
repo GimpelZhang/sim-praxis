@@ -615,12 +615,14 @@ def test_multiple_revisions_archive_without_overwrite(tmp_path):
 
 
 def test_result_schema_text_v2_states_schema_id_and_path_bases():
+    from orchestrator.product import result_schema as RS
     t = LS.RESULT_SCHEMA_TEXT
-    assert '"schema": "simpraxis.product.b_result_summary.v1"' in t
+    assert RS.RESULT_SUMMARY_SCHEMA_V2 in t
     assert "1–48" in t and "48" in t
-    assert "media_manifest.json" in t
-    assert "media/<case_id>/" in t
-    assert "对称接受" in t and "越界" in t
+    assert "episode_plan" in t and "extra_fields" in t
+    assert "rerun_of" in t and "claim_baseline" in t
+    assert "越界" in t and "相对 /work" in t
+    assert t == RS.render_result_schema_text()
 
 
 def test_retrieve_kb_keeps_signed_hits_after_public_ranking(tmp_path,
