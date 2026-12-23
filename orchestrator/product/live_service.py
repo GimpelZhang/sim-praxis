@@ -1127,13 +1127,29 @@ class LiveProductionService:
             required = bool(signoff_meta.get("required"))
         if not required:
             return {"status": "signoff_not_required", "task_id": task_id}
+        candidates = list(doc.get("candidates") or [])
+        digests = {str(c.get("id")): str(c.get("candidate_version_digest"))
+                   for c in candidates if isinstance(c, Mapping)}
         existing = self._load_signoff_state(task_id)
+        if existing and existing.get("candidate_digests") != digests:
+            arch_dir = self.store.task_path(task_id, "state",
+                                            "signoff_archives")
+            arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            n = 1
+            while (arch_dir / f"signoff_state_archive_{n}.json").exists():
+                n += 1
+            _write_json(arch_dir / f"signoff_state_archive_{n}.json", {
+                "archived_utc": now_iso(), "state": existing,
+                "current_candidate_digests": digests})
+            self._event(task_id, "signoff_state_archived", {
+                "archive": f"signoff_state_archive_{n}.json",
+                "prior_status": existing.get("status")})
+            existing = {}
         if existing.get("status") == "completed":
             return {"status": "signoff_completed", "already": True,
                     "task_id": task_id,
                     "signoff": existing.get("decisions") or {},
                     "kb_write": existing.get("kb_write") or {}}
-        candidates = list(doc.get("candidates") or [])
         if not candidates:
             return {"status": "signoff_pending", "task_id": task_id,
                     "pending": [], "decisions": {}}
@@ -1142,15 +1158,14 @@ class LiveProductionService:
             evidence_dir=self._task_evidence(task_id),
             timeout_s=timeout_s, store=self.store,
             channel_dir=self.channel_dir)
-        if sg.get("status") in ("effect_reconciliation_required",
-                                "signoff_card_reconcile_required"):
-            return {"status": sg["status"], "task_id": task_id,
-                    "signoff": sg}
+        if sg.get("status") == "effect_reconciliation_required":
+            return {"status": "effect_reconciliation_required",
+                    "task_id": task_id, "signoff": sg}
         if sg.get("status") == "waiting_signoff_callback":
             decisions = sg.get("decisions") or {}
             state = {"schema": "simpraxis.product.signoff_state.v1",
                      "task_id": task_id, "required": True,
-                     "status": "pending",
+                     "status": "pending", "candidate_digests": digests,
                      "decisions": decisions,
                      "approved": [c["id"] for c in candidates
                                   if decisions.get(str(c["id"]), {}).get(
@@ -1181,6 +1196,7 @@ class LiveProductionService:
         state = {
             "schema": "simpraxis.product.signoff_state.v1",
             "task_id": task_id, "required": True, "status": "completed",
+            "candidate_digests": digests,
             "decisions": decisions,
             "approved": write_res.get("approved", []),
             "declined": write_res.get("declined", []),
@@ -1933,9 +1949,11 @@ class LiveProductionService:
         need_write = any(action == "proceed" for _, _, action in plan)
         backup_dest = ev / "first_write_backup"
         backup_info = None
-        if need_write:
-            if backup_dest.exists():
-                raise ProductError("BACKUP_EXISTS", str(backup_dest))
+        if need_write and backup_dest.exists():
+            backup_info = {"dest": str(backup_dest), "reused": True,
+                           "verified_restorable": (
+                               ev / "backup_receipt.json").is_file()}
+        elif need_write:
             backup = backup_before_first_write(
                 self.data_product_root, backup_dest, allow_live=allow_live)
             _write_json(ev / "backup_receipt.json", backup)
@@ -2051,6 +2069,7 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
     res = store.open_revision(task_id, reason=reason)
     sp = store.task_path(task_id, "state", "live_service_state.json")
     st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    st.pop("accepted_result", None)
     st["revision"] = int(st.get("revision", 1)) + 1
     st["revision_fresh_pending"] = True
     st["revision_reason"] = reason

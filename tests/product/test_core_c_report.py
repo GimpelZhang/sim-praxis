@@ -50,7 +50,8 @@ class _GW:
             message_id=msg, open_chat_id="oc", schema_name="2.0")
         self.cards.append({"card_key": kw["card_key"], "message_id": msg,
                            "expected": dict(kw.get("expected") or {}),
-                           "card": card})
+                           "card": card, "task_id": kw["task_id"],
+                           "card_kind": kw["card_kind"]})
         return {"message_id": msg, "chat_id": "oc", "schema": "2.0"}
 
     def upload_image_file(self, path):
@@ -77,68 +78,151 @@ def _delivered_task(tmp_path, cfg, doc):
     return store, tid
 
 
-def test_c_signoff_stale_digest_old_click_not_written(tmp_path, monkeypatch):
-    cfg = _cfg(tmp_path)
+def _seed_kb(tmp_path):
+    from orchestrator.product.writer_core import (
+        ProductionWriterAdapter, candidate_summary_digest)
+    data = tmp_path / "data"
+    prod = data / "product"
+    prod.mkdir(parents=True, exist_ok=True)
+    kb = tmp_path / "kb"
+    ad = ProductionWriterAdapter(str(prod), private_kb_root=str(data),
+                                 kb_source=str(kb))
+    seed = {"id": "S1", "title": "seed", "problem": "p", "approach": "a",
+            "applicable_conditions": "c", "failed_attempts": "无",
+            "limitations": "l", "content": "# seed\n\nseed_unique\n",
+            "entry": None, "files": [],
+            "candidate_version_digest": "a" * 64}
+    ad.deliver(seed, {
+        "schema": "simpraxis.product.kb_approval.v1",
+        "kb_state": "已签收，待入库", "candidate_digest": "a" * 64,
+        "target_scope": "private_kb", "approver_id": "human:owner",
+        "decision_id": "seed-cb",
+        "signoff_receipt": {
+            "schema": "simpraxis.product.signoff_receipt.v1",
+            "decision_id": "seed-cb", "approver_id": "human:owner",
+            "candidate_digest": "a" * 64,
+            "candidate_summary_digest": candidate_summary_digest(seed),
+            "purpose": "private_kb_signoff",
+            "visibility_scope": "private"}})
+
+
+def _click_signoff(cstore, cfg, card, cb_id):
+    exp = card["expected"]
+    out = cstore.handle_callback(
+        {"product": PRODUCT_MARKER, "card_kind": "t6_item",
+         "task_id": card["task_id"], "card_version": 1,
+         "candidate_id": exp["candidate_id"],
+         "candidate_version_digest": exp["candidate_version_digest"],
+         "action": "approve_kb_item", "callback_id": cb_id,
+         "expires_at_ms": 10**15},
+        "", cfg.human_approver_id, card["message_id"], "oc",
+        expected_operator=cfg.human_approver_id, now_ms=2000)
+    assert out["ok"], out
+
+
+def _revision_signoff_flow(tmp_path, monkeypatch, *, complete_v1):
+    from tests.product import test_core_c_protocol as PC
+    monkeypatch.setattr(LS.LiveProductionService, "notify_result",
+                        lambda self, tid: {"sent": False})
+    cfg = PC._cfg(tmp_path, max_repair_rounds=1, max_sessions=4)
+    _seed_kb(tmp_path)
+    contract = {**PC.CONTRACT, "signoff_required": True}
+    store = TaskStore(cfg.root)
+    tid = PC._new_task(store, cfg, "签收版本返工", contract=contract)
+    PC._prefreeze(store, tid)
     ev = tmp_path / "ev"
     ev.mkdir(exist_ok=True)
     cstore = CallbackStore(tmp_path / "cb.sqlite")
     gw = _GW(cfg, cstore)
-    monkeypatch.setattr(LC, "open_card_channel", lambda d: (gw, cstore))
-    old_dig = "a" * 64
-    new_dig = "b" * 64
-    cid = "C1"
-    old_cand = {"id": cid, "title": "t", "problem": "p", "approach": "a",
-                "applicable_conditions": "c", "failed_attempts": "f",
-                "limitations": "l", "content": "body",
-                "candidate_version_digest": old_dig,
-                "qualification": "旧限定语"}
-    new_cand = dict(old_cand, candidate_version_digest=new_dig,
-                    qualification="新限定语")
-    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": "t",
-           "status": "accepted", "answer": "a", "limits": [],
-           "unknowns": [], "candidates": [new_cand],
-           "signoff": {"required": True, "status": "pending"},
-           "qualification": "新限定语"}
-    store, tid = _delivered_task(tmp_path, cfg, doc)
-    ctask = f"signoff-{tid}-{cid}"[:64]
-    card, expected = LC.build_signoff_card(
-        task=store.get_task(tid), candidate=old_cand,
-        card_task_id=ctask, expires_at_ms=10**15)
-    cstore.register_card(
-        card_key=f"signoff:{tid}:{cid}:{old_dig[:12]}", card_kind="t6_item",
-        task_id=ctask, card_version=1, recipient=cfg.human_approver_id,
-        sent_at_ms=1, expires_at_ms=10**15, expected=expected, card=card,
-        message_id="om-old", open_chat_id="oc", schema_name="2.0")
-    hit = cstore.handle_callback(
-        {"product": PRODUCT_MARKER, "card_kind": "t6_item",
-         "task_id": ctask, "card_version": 1, "candidate_id": cid,
-         "candidate_version_digest": old_dig, "action": "approve_kb_item",
-         "callback_id": "old-sign-1", "expires_at_ms": 10**15},
-        "", cfg.human_approver_id, "om-old", "oc",
-        expected_operator=cfg.human_approver_id, now_ms=2000)
-    assert hit["ok"]
-    task_ev = store.task_path(tid, "evidence")
-    (task_ev / "signoff_cards.json").write_text(json.dumps({
-        cid: {"card_task_id": ctask, "candidate_version_digest": old_dig,
-              "sent": {"message_id": "om-old"}, "expires_at_ms": 10**15}}),
-        encoding="utf-8")
-    writes = []
-    monkeypatch.setattr(
-        LS.LiveProductionService, "_write_candidates_to_kb",
-        lambda self, *a, **kw: writes.append((a, kw)) or {"approved": []})
-    svc = LS.LiveProductionService(cfg, contract={}, owner="prod-report-test",
-                                   evidence_root=ev)
-    out = svc.poll_signoff(tid, timeout_s=0)
-    assert out["status"] == "signoff_card_reconcile_required", out
-    sg = out.get("signoff") or out
-    assert sg.get("reason") == "signoff_card_digest_mismatch"
-    assert sg.get("card_digest") == old_dig
-    assert sg.get("candidate_digest") == new_dig
-    assert "待对账" in sg.get("detail", "")
-    assert writes == []
-    assert gw.cards == []  # 不静默重发新卡
-    assert store.task_path(tid, "state", "signoff_state.json").is_file() is False
 
+    def sess(spec, c):
+        ws = Path(spec.workspace)
+        PC._write_solve_ws(ws)
+        if spec.phase == "solve-2":
+            sp = ws / "result_summary.json"
+            d = json.loads(sp.read_text(encoding="utf-8"))
+            d["candidates"][0]["content"] = "body-v2"
+            sp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        return PC._ok_result(spec)
+
+    def verify(**kw):
+        return {"accepted": True, "verdict": "success", "checks": [], "rc": 0}
+
+    PC._wire(monkeypatch, sess, verify)
+    monkeypatch.setattr(LC, "open_card_channel", lambda d: (gw, cstore))
+    monkeypatch.setattr(LS.LiveProductionService, "notify_result",
+                        lambda self, tid: {"sent": False})
+    svc = PC._service(cfg, contract)
+    out1 = svc.run(tid)
+    assert out1["status"] == "accepted_signoff_pending", out1
+    t6 = [c for c in gw.cards if c["card_kind"] == "t6_item"]
+    assert len(t6) == 1
+    card_v1 = t6[0]
+    d1 = card_v1["expected"]["candidate_version_digest"]
+    mp = store.task_path(tid, "evidence", "signoff_cards.json")
+    map_v1 = json.loads(mp.read_text(encoding="utf-8"))["C1"]
+    assert map_v1["candidate_version_digest"] == d1
+    assert d1[:16] in map_v1["card_task_id"]
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    if complete_v1:
+        _click_signoff(cstore, cfg, card_v1, "click-v1")
+        r1 = svc.poll_signoff(tid, timeout_s=0)
+        assert r1["status"] == "accepted_signoff_done", r1
+        assert sorted(p.name for p in versions_dir.iterdir()) == \
+            ["v0001", "v0002"]
+    else:
+        assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
+    version_names = sorted(p.name for p in versions_dir.iterdir())
+    snap = {str(p.relative_to(versions_dir)): p.read_bytes()
+            for p in versions_dir.rglob("*") if p.is_file()}
+    # revision → 新结果 v2
+    rev = LS.open_task_revision(cfg, tid, evidence_root=ev, reason="rev2")
+    assert rev["prior_result_status"] == "success"
+    svc2 = PC._service(cfg, contract)
+    out2 = svc2.run(tid)
+    assert out2["status"] == "accepted_signoff_pending", out2
+    t6_2 = [c for c in gw.cards if c["card_kind"] == "t6_item"]
+    assert len(t6_2) == 2, "revision 后必须发新一轮签收卡"
+    card_v2 = t6_2[-1]
+    d2 = card_v2["expected"]["candidate_version_digest"]
+    assert d2 != d1
+    map_v2 = json.loads(mp.read_text(encoding="utf-8"))["C1"]
+    assert map_v2["candidate_version_digest"] == d2
+    assert map_v2["card_task_id"] != map_v1["card_task_id"]
+    assert d2[:16] in map_v2["card_task_id"]
+    arch = store.task_path(tid, "state", "signoff_archives")
+    archs = sorted(arch.glob("signoff_state_archive_*.json"))
+    assert len(archs) == 1
+    old_state = json.loads(archs[0].read_text(encoding="utf-8"))["state"]
+    assert old_state["candidate_digests"]["C1"] == d1
+    # 旧 v1 卡点击（无论已记录还是新到）对 v2 无效
+    if not complete_v1:
+        _click_signoff(cstore, cfg, card_v1, "late-v1-click")
+    r_old = svc2.poll_signoff(tid, timeout_s=0)
+    assert r_old["status"] == "waiting_signoff_callback", r_old
+    assert sorted(p.name for p in versions_dir.iterdir()) == version_names
+    # v2 点击写入一次；旧版本字节不动
+    _click_signoff(cstore, cfg, card_v2, "click-v2")
+    r2 = svc2.poll_signoff(tid, timeout_s=0)
+    assert r2["status"] == "accepted_signoff_done", r2
+    new_names = sorted(p.name for p in versions_dir.iterdir())
+    assert len(new_names) == len(version_names) + 1
+    for name, raw in snap.items():
+        assert (versions_dir / name).read_bytes() == raw
+    # 重复轮询不重写
+    r3 = svc2.poll_signoff(tid, timeout_s=0)
+    assert r3["status"] == "signoff_completed" and r3["already"] is True
+    assert sorted(p.name for p in versions_dir.iterdir()) == new_names
+
+
+def test_c_signoff_revision_completed_v1_new_card_old_click_ignored(
+        tmp_path, monkeypatch):
+    _revision_signoff_flow(tmp_path, monkeypatch, complete_v1=True)
+
+
+def test_c_signoff_revision_pending_v1_new_card_old_click_ignored(
+        tmp_path, monkeypatch):
+    _revision_signoff_flow(tmp_path, monkeypatch, complete_v1=False)
 
 PLAN = {"no_episodes": False,
         "conditions": [{"key": {"mass_level": "light"}, "n_main": 1}],

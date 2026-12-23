@@ -444,23 +444,10 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
         for cand in candidates:
             cid = str(cand["id"])
             dig = str(cand["candidate_version_digest"])
-            ctask = f"signoff-{task['task_id']}-{cid}"[:64]
+            ctask = f"signoff-{dig[:16]}-{task['task_id']}-{cid}"[:64]
             mrec = mapping.get(cid) if isinstance(mapping.get(cid),
                                                   dict) else {}
-            mdig = str(mrec.get("candidate_version_digest") or "")
-            stored = cstore.card(ctask, "t6_item")
-            sdig = str((stored.get("expected") or {}).get(
-                "candidate_version_digest") or "") if stored else ""
-            if (stored is not None and sdig != dig) or \
-                    (mdig and mdig != dig):
-                cd = sdig or mdig
-                return {"status": "signoff_card_reconcile_required",
-                        "task_id": task["task_id"], "candidate_id": cid,
-                        "candidate_digest": dig, "card_digest": cd,
-                        "reason": "signoff_card_digest_mismatch",
-                        "detail": "已存签收卡摘要与当前候选摘要不一致，"
-                                  "不采用旧卡点击、不重发新卡，停在待对账"}
-            if mdig == dig:
+            if str(mrec.get("candidate_version_digest") or "") == dig:
                 continue
             card, expected = build_signoff_card(
                 task=task, candidate=cand, card_task_id=ctask,

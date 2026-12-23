@@ -666,10 +666,12 @@ def test_b_two_tasks_same_candidate_id_isolated_evidence_and_shared_channel(
         map_a = store.task_path(tid_a, "evidence", "signoff_cards.json")
         map_b = store.task_path(tid_b, "evidence", "signoff_cards.json")
         assert map_a.is_file() and map_b.is_file()
-        assert json.loads(map_a.read_text(encoding="utf-8"))["C1"][
-            "card_task_id"] == f"signoff-{tid_a}-C1"[:64]
-        assert json.loads(map_b.read_text(encoding="utf-8"))["C1"][
-            "card_task_id"] == f"signoff-{tid_b}-C1"[:64]
+        ma = json.loads(map_a.read_text(encoding="utf-8"))["C1"]
+        mb = json.loads(map_b.read_text(encoding="utf-8"))["C1"]
+        assert ma["card_task_id"].startswith(
+            f"signoff-{ma['candidate_version_digest'][:16]}-{tid_a}-")
+        assert mb["card_task_id"].startswith(
+            f"signoff-{mb['candidate_version_digest'][:16]}-{tid_b}-")
         assert not (channel_root / "signoff_cards.json").exists()
         assert not (channel_root / "result_card_sent.json").exists()
         assert (store.task_path(tid_a, "evidence") /
@@ -678,8 +680,8 @@ def test_b_two_tasks_same_candidate_id_isolated_evidence_and_shared_channel(
                 "result_card_sent.json").is_file()
         assert len(created) == 1, "通道只建一次"
         # 甲签收回调到达：乙的映射/卡不得影响甲，乙仍 pending
-        ctask_a = f"signoff-{tid_a}-C1"[:64]
-        ctask_b = f"signoff-{tid_b}-C1"[:64]
+        ctask_a = ma["card_task_id"]
+        ctask_b = mb["card_task_id"]
         cb_a = next(c for c in gw.cards if c["card_kind"] == "t6_item"
                     and c["task_id"] == ctask_a)
         dig_a = store.read_result(tid_a)["candidates"][0][
