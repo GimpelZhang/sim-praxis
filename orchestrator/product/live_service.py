@@ -210,13 +210,24 @@ def _resolve_design_hidden_inputs(dout: Path, hidden: Any) -> Any:
 
 
 class LiveProductionService:
-    def __init__(self, cfg: ProductConfig, *, evidence_root: Path,
-                 contract: Mapping[str, Any],
+    def __init__(self, cfg: ProductConfig, *, contract: Mapping[str, Any],
+                 evidence_root: Path | None = None,
                  feishu_dir: Path | None = None):
         assert_production_config(cfg)
         self.cfg = cfg
         self.repo = Path(__file__).resolve().parents[2]
-        self.evidence_root = Path(evidence_root)
+        extra = dict(getattr(cfg, "extra", {}) or {})
+        # 数据根由配置 extra 给出；缺省值等于现行常量（旧配置行为不变）
+        self.data_root = str(extra.get("data_root") or DATA_ROOT)
+        self.kb_root = str(extra.get("kb_root") or KB_ROOT)
+        if extra.get("data_product_root"):
+            self.data_product_root = str(extra["data_product_root"])
+        elif extra.get("data_root"):
+            self.data_product_root = str(Path(self.data_root) / "product")
+        else:
+            self.data_product_root = DATA_PRODUCT_ROOT
+        self.evidence_root = Path(evidence_root) if evidence_root is not None \
+            else Path(cfg.root) / "evidence"
         self.evidence_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.contract = dict(contract)
         self.feishu_dir = Path(feishu_dir) if feishu_dir else \
@@ -224,6 +235,13 @@ class LiveProductionService:
         self.feishu_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = TaskStore(cfg.root)
         self.engine_version = _git_head(self.repo)
+
+    def _live_product_root_allowed(self) -> bool:
+        """仅当配置的 product 根就是默认活数据层根时才需要显式 live 授权。"""
+        live = Path(ProductionWriterAdapter.LIVE_PRIVATE_PRODUCT_ROOT) \
+            .resolve(strict=False)
+        prod = Path(self.data_product_root).resolve(strict=False)
+        return prod == live
 
     # -- state/budget -------------------------------------------------------
     def _state_path(self, tid: str) -> Path:
@@ -468,7 +486,7 @@ class LiveProductionService:
         status = {}
         try:
             from orchestrator.product.retrieval import RetrievalIndex
-            idx = RetrievalIndex(KB_ROOT, semantic_index_dir=False)
+            idx = RetrievalIndex(self.kb_root, semantic_index_dir=False)
             res = idx.search(query, top_k=5, phase="startup", log_path=log)
             status = {"public": {"status": res["status"], "mode": res["mode"],
                                  "hits": len(res["hits"])}}
@@ -484,12 +502,12 @@ class LiveProductionService:
         try:
             # 只读检索已签收私库（不建锁/不 recover/不写活库）：直接读 current
             from orchestrator.product.retrieval import RetrievalIndex
-            rootp = Path(DATA_PRODUCT_ROOT)
+            rootp = Path(self.data_product_root)
             cur = json.loads((rootp / "current.json").read_text(
                 encoding="utf-8"))
             vdir = rootp / cur["version_dir"]
             revoked = self._revoked_keys(rootp)
-            idx2 = RetrievalIndex(KB_ROOT, signed_root=vdir,
+            idx2 = RetrievalIndex(self.kb_root, signed_root=vdir,
                                   semantic_index_dir=False)
             # signed 索引同时含公开源；取足量候选再按 signed: 过滤，避免
             # 公开条目挤占 top3 导致已签收资产（跨单复用）不可见
@@ -564,7 +582,7 @@ class LiveProductionService:
         assets = input_dir / "kb_assets"
         signed_hits = [h for h in hits if h.get("source") == "signed"][:3]
         if signed_hits:
-            rootp = Path(DATA_PRODUCT_ROOT)
+            rootp = Path(self.data_product_root)
             cur = json.loads((rootp / "current.json").read_text(
                 encoding="utf-8"))
             vdir = rootp / cur["version_dir"]
@@ -629,7 +647,7 @@ class LiveProductionService:
             dest = assets / iid
             try:
                 from orchestrator.solutions.resolver import load_manifest
-                sdir = Path(KB_ROOT) / "solutions" / sid
+                sdir = Path(self.kb_root) / "solutions" / sid
                 man = load_manifest(sdir)
                 if dest.exists():
                     shutil.rmtree(dest)
@@ -1318,7 +1336,10 @@ class LiveProductionService:
                                 ) -> dict[str, Any]:
         ev = self.store.task_path(tid, "evidence", "kb_write")
         ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-        inv_before = read_only_inventory(DATA_PRODUCT_ROOT, allow_live=True)
+        allow_live = self._live_product_root_allowed()
+        prod_root = Path(self.data_product_root)
+        inv_before = read_only_inventory(self.data_product_root,
+                                         allow_live=allow_live)
         _write_json(ev / "inventory_before.json", inv_before)
         if not inv_before.get("consistent"):
             raise ProductError("LIVE_INVENTORY_INCONSISTENT",
@@ -1328,19 +1349,20 @@ class LiveProductionService:
         if backup_dest.exists():
             raise ProductError("BACKUP_EXISTS", str(backup_dest))
         backup = backup_before_first_write(
-            DATA_PRODUCT_ROOT, backup_dest, allow_live=True)
+            self.data_product_root, backup_dest, allow_live=allow_live)
         _write_json(ev / "backup_receipt.json", backup)
-        current = json.loads(Path(DATA_PRODUCT_ROOT, "current.json").read_text(
+        current = json.loads((prod_root / "current.json").read_text(
             encoding="utf-8"))
         current_before = current
         adapter = ProductionWriterAdapter(
-            DATA_PRODUCT_ROOT, private_kb_root=DATA_ROOT,
-            kb_source=KB_ROOT, allow_live_private_root=True)
+            self.data_product_root, private_kb_root=self.data_root,
+            kb_source=self.kb_root,
+            allow_live_private_root=allow_live)
         receipts = []
         for c in approved:
             dec = decisions[str(c["id"])]
             # 每候选写前重读 current（缺陷#3 修复：顺序多写不得复用旧版本绑定）
-            current = json.loads(Path(DATA_PRODUCT_ROOT, "current.json")
+            current = json.loads((prod_root / "current.json")
                                  .read_text(encoding="utf-8"))
             approval = {
                 "schema": "simpraxis.product.kb_approval.v1",
@@ -1362,16 +1384,17 @@ class LiveProductionService:
             rec = adapter.deliver(c, approval)
             receipts.append(rec)
         _write_json(ev / "receipts.json", receipts)
-        inv_after = read_only_inventory(DATA_PRODUCT_ROOT, allow_live=True)
+        inv_after = read_only_inventory(self.data_product_root,
+                                        allow_live=allow_live)
         _write_json(ev / "inventory_after.json", inv_after)
         try:
-            current_after = json.loads(Path(
-                DATA_PRODUCT_ROOT, "current.json").read_text(encoding="utf-8"))
+            current_after = json.loads(
+                (prod_root / "current.json").read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
             raise ProductError("LIVE_WRITE_VERIFY_FAILED",
                                f"current 读取失败：{exc}") from None
         revoked: set[str] = set()
-        rp = Path(DATA_PRODUCT_ROOT, "revocations.json")
+        rp = prod_root / "revocations.json"
         if rp.is_file():
             for r in json.loads(rp.read_text(encoding="utf-8")):
                 if r.get("candidate_id"):

@@ -113,6 +113,15 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
             "bound_digest": bound_digest, "expires_at_ms": int(expires_at_ms)}
     budget = task.get("budget") or {}
     env = contract.get("environment") or {}
+    timeouts = env.get("timeouts") if isinstance(env, Mapping) else None
+    timeouts = timeouts if isinstance(timeouts, Mapping) else {}
+    pres = env.get("platform_resolution") if isinstance(env, Mapping) else None
+    pres = pres if isinstance(pres, Mapping) else {}
+    platform_note = ""
+    if pres.get("source") == "default_research_platform":
+        platform_note = (
+            f"**平台来源**：default_research_platform=``{pres.get('key')}``"
+            "（工单未写明可识别工具链，按显式配置默认研究平台）\n\n")
     md = (
         f"**用户原话**：{task['statement']}\n\n"
         f"**任务号**：`{task['task_id']}`　**轨道**：track_{task.get('track')}\n\n"
@@ -121,6 +130,12 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         f"\n\n**验收等级**：{contract.get('acceptance_level', 'L3')} 候选"
         "（批准后由独立设计会话形成可执行验收方案并宿主正负控冻结；不看结果定线）\n\n"
         f"**环境/版本**：{json.dumps(env, ensure_ascii=False, sort_keys=True)}\n\n"
+        f"**超时策略**：设计 {timeouts.get('design_timeout_s', 2400)}s / "
+        f"求解 {timeouts.get('solve_timeout_s', 2700)}s / "
+        f"Gate1 {timeouts.get('gate1_timeout_s', 3600)}s / "
+        f"签收 {timeouts.get('signoff_timeout_s', 3600)}s"
+        "（单会话实际超时=min(策略值, 剩余活动额度-60s)）\n\n" +
+        platform_note +
         f"**预算硬帽**：{budget.get('max_sessions', cfg.max_sessions)} fresh 会话"
         f"（含 L3 设计会话）/ {budget.get('max_repair_rounds', cfg.max_repair_rounds)} 修复轮"
         f" / {budget.get('max_active_seconds', cfg.max_active_seconds)} 秒活动时间"
@@ -154,9 +169,13 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
         task = store.confirm_task(task_id)
     if task["state"] == "awaiting_authorization":
         from orchestrator.product.gate1 import create_gate1_request
+        env = dict(contract.get("environment") or {})
+        task_env = task.get("environment") or {}
+        if isinstance(task_env, Mapping) and task_env.get("contract_sha256"):
+            env["contract_sha256"] = str(task_env["contract_sha256"])
         req = create_gate1_request(
             store, task_id, checklist=list(checklist),
-            environment=dict(contract.get("environment") or {}),
+            environment=env,
             external_contact_scope=list(contract.get(
                 "external_contact_scope") or
                 task.get("external_contact_scope") or []),

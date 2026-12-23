@@ -17,7 +17,7 @@ from orchestrator.product.writer_core import (
     ProductionWriterAdapter, candidate_summary_digest)
 
 
-def _cfg(tmp_path: Path) -> ProductConfig:
+def _cfg(tmp_path: Path, extra=None) -> ProductConfig:
     tmp_path.mkdir(parents=True, exist_ok=True)
     b1 = tmp_path / "b1.txt"
     b1.write_text("Track 1: tools\n1. mujoco\nmu\n", encoding="utf-8")
@@ -25,11 +25,12 @@ def _cfg(tmp_path: Path) -> ProductConfig:
     b2.write_text("Track 2: q\n1. q\n", encoding="utf-8")
     return ProductConfig(root=tmp_path / "prod", track1_bank=b1,
                          track2_bank=b2, run_mode="production",
-                         human_approver_id="ou_owner")
+                         human_approver_id="ou_owner",
+                         extra=dict(extra or {}))
 
 
-def _service(tmp_path, **contract):
-    cfg = _cfg(tmp_path)
+def _service(tmp_path, *, extra=None, **contract):
+    cfg = _cfg(tmp_path, extra=extra)
     base = {"title": "Gate1：合成任务", "checklist": ["目标可测"],
             "environment": {"mode": "production",
                             "image": LX.DEFAULT_IMAGE},
@@ -398,12 +399,12 @@ def test_card_channel_singleton_reused_across_cards(tmp_path, monkeypatch):
 
 def test_multi_candidate_write_refreshes_current_binding(tmp_path,
                                                          monkeypatch):
-    svc, cfg, store, task = _service(tmp_path)
     live = tmp_path / "live_data"
     prod = live / "product"
     prod.mkdir(parents=True)
-    monkeypatch.setattr(LS, "DATA_ROOT", str(live))
-    monkeypatch.setattr(LS, "DATA_PRODUCT_ROOT", str(prod))
+    svc, cfg, store, task = _service(
+        tmp_path, extra={"data_root": str(live),
+                         "data_product_root": str(prod)})
     monkeypatch.setattr(ProductionWriterAdapter,
                         "LIVE_PRIVATE_PRODUCT_ROOT", str(live))
     ad = ProductionWriterAdapter(str(prod), private_kb_root=str(live),
@@ -535,8 +536,7 @@ def test_public_kb_solution_staged_to_solver_input(tmp_path, monkeypatch):
     kb = tmp_path / "kb"
     src_fixture = Path("/home/vipuser/sim-praxis/tests/fixtures/solutions")
     shutil.copytree(src_fixture, kb / "solutions")
-    monkeypatch.setattr(LS, "KB_ROOT", str(kb))
-    svc, cfg, store, task = _service(tmp_path)
+    svc, cfg, store, task = _service(tmp_path, extra={"kb_root": str(kb)})
     hits = [{"source": "public",
              "source_id": "solution:track1_tools/01_maniskill_pushcube",
              "kind": "solution", "relpath": "solutions/track1_tools/01_maniskill_pushcube/manifest.yaml",
@@ -630,9 +630,9 @@ def test_retrieve_kb_keeps_signed_hits_after_public_ranking(tmp_path,
         "version_dir": "versions/v0001", "version_name": "v0001",
         "items": [{"id": "s1", "candidate_digest": "d" * 64,
                    "version": "v0001"}]}), encoding="utf-8")
-    monkeypatch.setattr(LS, "DATA_PRODUCT_ROOT", str(cur))
-    monkeypatch.setattr(LS, "DATA_ROOT", str(tmp_path / "live"))
-    svc, cfg, store, task = _service(tmp_path)
+    svc, cfg, store, task = _service(
+        tmp_path, extra={"data_root": str(tmp_path / "live"),
+                         "data_product_root": str(cur)})
     calls = {"signed_top_k": None}
 
     class FakeIdx:
