@@ -288,17 +288,16 @@ class ProductionWorker:
         for task in self.store.list_tasks(state="delivered"):
             tid = task["task_id"]
             try:
-                lsp = self.store.task_path(tid, "state",
-                                           "live_service_state.json")
-                lsd = json.loads(lsp.read_text(encoding="utf-8")) \
-                    if lsp.is_file() else {}
-                rcs = lsd.get("result_card_sent")
-                if isinstance(rcs, Mapping) and rcs.get("status") in (
-                        "failed", "unknown", "reconcile_required"):
-                    svc = self._live_service_for_task(task)
-                    nres = svc.notify_result(tid)
+                svc = self._live_service_for_task(task)
+                nres = svc.notify_result(tid)
+                if not nres.get("skipped"):
                     out["notify"].append({"task_id": tid,
                                           "status": nres.get("status")})
+                doc = self.store.read_result(tid) or {}
+                if (doc.get("signoff") or {}).get("required"):
+                    pres = svc.poll_signoff(tid, timeout_s=0.0)
+                    out["signoff"].append({"task_id": tid,
+                                           "status": pres.get("status")})
             except ProductError as exc:
                 out["notify"].append({"task_id": tid, "status": "error",
                                       "code": exc.code, "detail": exc.detail})
@@ -306,19 +305,6 @@ class ProductionWorker:
                 out["notify"].append({
                     "task_id": tid, "status": "error",
                     "error": f"{type(exc).__name__}: {exc}"})
-            try:
-                sp = self.store.task_path(tid, "state", "signoff_state.json")
-                if sp.is_file():
-                    sd = json.loads(sp.read_text(encoding="utf-8"))
-                    if sd.get("status") == "completed":
-                        continue
-                doc = self.store.read_result(tid) or {}
-                if not (doc.get("signoff") or {}).get("required"):
-                    continue
-                svc = self._live_service_for_task(task)
-                pres = svc.poll_signoff(tid, timeout_s=0.0)
-                out["signoff"].append({"task_id": tid,
-                                       "status": pres.get("status")})
             except ProductError as exc:
                 out["signoff"].append({"task_id": tid, "status": "error",
                                        "code": exc.code, "detail": exc.detail})

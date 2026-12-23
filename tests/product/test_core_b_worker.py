@@ -415,3 +415,144 @@ def test_b_worker_prod_cli_once_and_revision_and_no_live_main(
     assert rev["state_update"]["revision"] == 2
     assert store.get_task(tid)["state"] == "queued"
     cstore.close()
+
+
+def _tick_click_signoff(cstore, cfg, card, cb_id):
+    exp = card["expected"]
+    out = cstore.handle_callback(
+        {"product": PRODUCT_MARKER, "card_kind": "t6_item",
+         "task_id": card["task_id"], "card_version": 1,
+         "candidate_id": exp["candidate_id"],
+         "candidate_version_digest": exp["candidate_version_digest"],
+         "action": "approve_kb_item", "callback_id": cb_id,
+         "expires_at_ms": 10**15},
+        "", cfg.human_approver_id, card["message_id"], "oc",
+        expected_operator=cfg.human_approver_id, now_ms=2000)
+    assert out["ok"], out
+
+
+def test_b_worker_tick_revision_sends_v2_signoff_card_and_writes(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    tid, _ = _cf_task(store, cfg, "值班 revision 签收", approve=True)
+    _preload_accepted(tmp_path, store, tid, cand=_cand())
+    worker = ProductionWorker(cfg, store=store)
+    t1 = worker.run_prod_tick()
+    assert t1["started"] == 1
+    t6 = [c for c in gw.cards if c["card_kind"] == "t6_item"]
+    assert len(t6) == 1
+    _tick_click_signoff(cstore, cfg, t6[0], "cb-v1-a")
+    worker.run_prod_tick()
+    st1 = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st1["status"] == "completed"
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    ack1 = len([c for c in gw.cards if c["card_kind"] == "result_ack"])
+    # revision → 新结果 v2
+    LS.open_task_revision(cfg, tid, evidence_root=ev, reason="rev-v2")
+    cand2 = _cand()
+    cand2["content"] = "# c1\n\nv2 body unique\n"
+    cand2["candidate_version_digest"] = "c" * 64
+    _preload_accepted(tmp_path, store, tid, cand=cand2)
+    t3 = worker.run_prod_tick()
+    assert t3["started"] == 1, t3
+    t6_all = [c for c in gw.cards if c["card_kind"] == "t6_item"]
+    assert len(t6_all) == 2, "revision 后必须发 v2 签收卡"
+    assert len([c for c in gw.cards
+                if c["card_kind"] == "result_ack"]) == ack1 + 1
+    _tick_click_signoff(cstore, cfg, t6_all[-1], "cb-v2-a")
+    t4 = worker.run_prod_tick()
+    assert t4["started"] == 0
+    st2 = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st2["status"] == "completed", st2
+    assert "error" not in st2["kb_write"], st2["kb_write"]
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002", "v0003"]
+    cstore.close()
+
+
+def test_b_worker_tick_retries_write_failed_signoff(tmp_path, monkeypatch):
+    from orchestrator.product.errors import ProductError
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    tid, _ = _cf_task(store, cfg, "值班补写签收失败", approve=True)
+    _preload_accepted(tmp_path, store, tid, cand=_cand())
+    worker = ProductionWorker(cfg, store=store)
+    assert worker.run_prod_tick()["started"] == 1
+    t6 = [c for c in gw.cards if c["card_kind"] == "t6_item"]
+    assert len(t6) == 1
+    _tick_click_signoff(cstore, cfg, t6[0], "cb-fail-a")
+    real = LS.LiveProductionService._write_candidates_to_kb
+    calls = {"n": 0}
+
+    def flaky(self, *a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ProductError("TRANSIENT_WRITE", "tick injected")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(LS.LiveProductionService,
+                        "_write_candidates_to_kb", flaky)
+    t2 = worker.run_prod_tick()
+    assert t2["started"] == 0
+    st1 = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st1["status"] == "write_failed" and \
+        st1["last_error"]["code"] == "TRANSIENT_WRITE"
+    assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == 1
+    t3 = worker.run_prod_tick()
+    assert t3["started"] == 0
+    st2 = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st2["status"] == "completed", st2
+    assert "error" not in st2["kb_write"]
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == 1
+    cstore.close()
+
+
+def test_b_worker_tick_stale_completed_signoff_state_still_sends_v2_cards(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    tid, _ = _cf_task(store, cfg, "旧 completed 状态不短路 v2", approve=True)
+    _preload_accepted(tmp_path, store, tid, cand=_cand())
+    worker = ProductionWorker(cfg, store=store)
+    assert worker.run_prod_tick()["started"] == 1
+    t6 = [c for c in gw.cards if c["card_kind"] == "t6_item"]
+    _tick_click_signoff(cstore, cfg, t6[0], "cb-v1-b")
+    worker.run_prod_tick()
+    st1 = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert st1["status"] == "completed"
+    ack1 = len([c for c in gw.cards if c["card_kind"] == "result_ack"])
+    # 模拟 revision 后新结果已发布但尚未发 v2 卡（旧完成状态仍在）
+    LS.open_task_revision(cfg, tid, evidence_root=ev, reason="stale-state")
+    cand = _cand()
+    cand["content"] = "# c1\n\nv3 body\n"
+    cand["qualification"] = "合成限定"
+    cand["candidate_version_digest"] = "e" * 64
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "v2答案",
+           "qualification": "合成限定", "candidates": [cand],
+           "media": [], "signoff": {"required": True, "status": "pending"}}
+    slot = store.acquire_execution_slot(tid, "w", 60)
+    store.fenced_publish(tid, "w", int(slot["lease_generation"]), doc,
+                         "success")
+    tick = worker.run_prod_tick()
+    assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == 2
+    assert len([c for c in gw.cards
+                if c["card_kind"] == "result_ack"]) == ack1 + 1, tick
+    cstore.close()

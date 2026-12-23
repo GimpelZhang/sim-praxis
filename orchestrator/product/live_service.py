@@ -1855,7 +1855,10 @@ class LiveProductionService:
         digest = _sha_text(_canon({
             "task_id": tid, "status": doc.get("status"),
             "answer": doc.get("answer", ""),
-            "candidates": [c.get("id") for c in (doc.get("candidates") or [])],
+            "qualification": doc.get("qualification", ""),
+            "candidates": [{"id": c.get("id"),
+                            "digest": c.get("candidate_version_digest")}
+                           for c in (doc.get("candidates") or [])],
             "media": [m.get("sha256") for m in (doc.get("media") or [])]}))
         version = int(task.get("version", 1))
         attempt = 1
