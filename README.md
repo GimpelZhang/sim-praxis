@@ -100,6 +100,68 @@ $PY -m orchestrator.product.cli --config ~/simpraxis-demo/config.json toy-e2e \
   白名单代理，凭据隔离启动层见 `orchestrator/product/session_launch.py`），
   工作流编排见 `orchestrator/product/b3_live.py`。
 
+### 6. 后台生产服务（`worker-prod`）部署与试用
+
+一次部署后，用户只需在前台 `run` 一句话并关掉终端；后台服务自动从队列领取任务：
+发 Gate1 卡 → 批准后设计/求解/修复 → 宿主独立验证 → 发布与报告 → 逐项签收（未签收保持 pending）。
+离线测试与真实运行走同一段调度代码，只在容器/模型、传输、存储边界换替身。
+
+**配置示例**（在 §2 的配置基础上补齐；不含任何密钥与真实接收人 ID，`human_approver_id` 用占位符）：
+
+```json
+{
+  "root": "/home/<user>/simpraxis-demo/product_root",
+  "bank_mode": "private",
+  "track1_bank": "/path/to/track_1.txt",
+  "track2_bank": "/path/to/track_2.txt",
+  "run_mode": "production",
+  "human_approver_id": "human:owner",
+  "external_contact_scope": ["model provider endpoint only"],
+  "authorized_link_hosts": [],
+  "extra": {
+    "execution_enabled": true,
+    "worker_poll_s": 2.0,
+    "lease_ttl_s": 120,
+    "executor": {"kind": "container", "image": "<runtime-image>"},
+    "platforms": {
+      "mujoco": {
+        "image": "<runtime-image>",
+        "platform_profile": "<optional-platform-profile.json>",
+        "design_timeout_s": 2400,
+        "solve_timeout_s": 2700,
+        "gate1_timeout_s": 3600,
+        "signoff_timeout_s": 3600
+      }
+    },
+    "default_research_platform": "<optional-platform-key-for-research-orders>",
+    "data_root": "/path/to/kb-data",
+    "kb_root": "/path/to/public-kb"
+  }
+}
+```
+
+- **兼容门**：只有 `extra.execution_enabled` 显式为 `true` 才执行；否则 `worker-prod` 行为同旧版只读检查
+  （输出 `blocked`/`ready_check`，`started=0`，不执行）。
+- **能力不足阻塞**：缺 `extra.executor`/镜像/平台依赖时输出阻塞原因与 `fallback="none"`，绝不回退 toy。
+- **领取与选取顺序**：每个 tick 先 `reconcile_stale()`（到期租约先审原进程/容器/未决副作用，原进程活着不动）；
+  再做非阻塞值班（`awaiting_confirmation/authorization` 确认+生成契约+发/轮询 Gate1 卡；
+  `delivered` 且签收 pending 调 `poll_signoff`，重启后由循环续办）；最后按队列 FIFO
+  至多领取/执行 **一单** 已批准的 `queued` 任务。值班不占主槽、不消耗“一单”配额，
+  因此待批/待签轮询不会让后面的已批准任务饿死。
+- **后台启动（一条命令）与停止（不安装系统服务）**：
+
+```bash
+CFG=~/simpraxis-demo/config.json
+nohup $PY -m orchestrator.product.cli --config "$CFG" worker-prod \
+  > ~/simpraxis-demo/worker.log 2>&1 &
+echo $! > ~/simpraxis-demo/worker.pid
+# 停止：kill $(cat ~/simpraxis-demo/worker.pid)
+# 单次最多执行一单（含非阻塞值班）：worker-prod --once
+```
+
+- **修订子命令**：重开已交付任务走 `cli revision <task_id> [--reason ...]`；`live_service` 不再有独立 `__main__` 入口。
+- 研究单（track_2 契约 v2）默认不弹签收卡、发布后生成研究候选；track_1 结果发布后逐项签收。
+
 ## 两条工单真实演示记录（2026-12-19）
 
 所有数字均引用已归档证据，不重写历史读数；证据根

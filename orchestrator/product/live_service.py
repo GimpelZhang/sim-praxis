@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
@@ -27,6 +26,7 @@ from orchestrator.product.config import ProductConfig
 from orchestrator.product.execution_health import (
     assess_takeover_decision, classify_health, health_from_watchdog)
 from orchestrator.product.gate1 import decision_problem, get_decision
+from orchestrator.product.production import ProductionWorker
 from orchestrator.product.live_cards import (
     _open_store, send_gate1_and_wait, send_result_card,
     send_signoff_cards_and_wait)
@@ -243,6 +243,9 @@ class LiveProductionService:
         self.feishu_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = TaskStore(cfg.root)
         self.engine_version = _git_head(self.repo)
+        self.worker = ProductionWorker(
+            cfg, None, owner=self.owner, lease_ttl_s=self._lease_ttl_s(),
+            probe_fn=probe_fn, store=self.store)
 
     def _live_product_root_allowed(self) -> bool:
         """仅当配置的 product 根就是默认活数据层根时才需要显式 live 授权。"""
@@ -1013,163 +1016,6 @@ class LiveProductionService:
         self._save_state(tid, st)
         return {"status": "blocked", "code": code, "detail": detail}
 
-    # -- recovery / health / signoff helpers --------------------------------
-    def _record_event(self, task_id: str, kind: str,
-                      detail: Mapping[str, Any]) -> None:
-        try:
-            with self.store._tx() as conn:  # noqa: SLF001
-                self.store._event(conn, task_id, kind, dict(detail),  # noqa: SLF001
-                                  int(time.time() * 1000))
-        except Exception:  # noqa: BLE001
-            pass
-
-    @staticmethod
-    def _owner_process_alive(owner: Any) -> bool:
-        if not owner or not str(owner).startswith("prod-"):
-            return False
-        parts = str(owner).split("-")
-        if len(parts) < 3:
-            return False
-        try:
-            pid = int(parts[1])
-        except ValueError:
-            return False
-        if pid <= 0:
-            return False
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        return True
-
-    def _container_running(self, task_id: str) -> bool:
-        short = task_id.replace("pt-", "")[-8:]
-        prefix = f"simpraxis-b-{short}-"
-        try:
-            r = subprocess.run(
-                ["docker", "ps", "--format", "{{.Names}}"],
-                capture_output=True, text=True, timeout=5)
-        except Exception:  # noqa: BLE001
-            return False
-        if r.returncode != 0:
-            return False
-        return any(line.startswith(prefix) for line in r.stdout.splitlines())
-
-    def _probe_task(self, task: Mapping[str, Any]) -> dict[str, Any]:
-        tid = str(task["task_id"])
-        pending = self.store.task_path(tid, "state", "pending_result.json")
-        result = self.store.task_path(tid, "result", "result.json")
-        alive = self._owner_process_alive(task.get("lease_owner"))
-        probe = {"process_alive": alive,
-                 "container_running": False if alive else
-                 self._container_running(tid),
-                 "result_ready": pending.is_file(),
-                 "result_published": result.is_file()}
-        if self.probe_fn is not None:
-            probe.update(dict(self.probe_fn(task) or {}))
-        return probe
-
-    def reconcile_task(self, task_id: str, *,
-                       now_ms: int | None = None) -> dict[str, Any]:
-        now = now_ms if now_ms is not None else int(time.time() * 1000)
-        task = self.store.get_task(task_id)
-        if task["state"] not in ("running", "verifying"):
-            return {"task_id": task_id, "action": "none",
-                    "state": task["state"]}
-        holding = None
-        for h in self.store.expired_holdings(now_ms=now):
-            if h["task_id"] == task_id:
-                holding = h
-                break
-        if holding is None:
-            return {"task_id": task_id, "action": "lease_active",
-                    "state": task["state"]}
-        unresolved = [e for e in self.store.unresolved_effects(task_id)
-                      if e["state"] in ("reserved", "unknown")]
-        probe = self._probe_task(task)
-        decision = assess_takeover_decision(
-            holding=holding, probe=probe,
-            unresolved_effects=unresolved, now_ms=now)
-        action = decision["action"]
-        self._record_event(task_id, "takeover_decision",
-                           {"owner": self.owner, **decision})
-        if action == "wait_alive":
-            return {"task_id": task_id, "action": action,
-                    "decision": decision}
-        if action == "needs_reconciliation":
-            return {"task_id": task_id, "action": action,
-                    "decision": decision,
-                    "effects": decision.get("effects", [])}
-        leased = self.store.acquire_execution_slot(
-            task_id, self.owner, self._lease_ttl_s(), takeover=True,
-            now_ms=now)
-        if leased is None:
-            return {"task_id": task_id, "action": "takeover_failed"}
-        gen = int(leased["lease_generation"])
-        if action == "take_over_no_new_session":
-            pending = self.store.task_path(task_id, "state",
-                                           "pending_result.json")
-            if not pending.is_file():
-                self.store.release_execution(task_id, self.owner, gen,
-                                             requeue=True, now_ms=now)
-                return {"task_id": task_id,
-                        "action": "take_over_requeue",
-                        "generation": gen, "reason": "no_pending_result"}
-            try:
-                bundle = json.loads(pending.read_text(encoding="utf-8"))
-                if isinstance(bundle, Mapping) and bundle.get("schema") == \
-                        "simpraxis.product.pending_result.v1":
-                    doc = dict(bundle.get("doc") or {})
-                    status = str(bundle.get("result_status")
-                                 or "external_blocked")
-                    detail = dict(bundle.get("detail") or {})
-                else:
-                    doc = dict(bundle)
-                    status = ("success" if doc.get("verdict") == "success"
-                              else "negative" if doc.get("verdict") ==
-                              "negative" else "partial")
-                    detail = {}
-                out = self._publish(
-                    task_id, self.owner, gen, doc, status,
-                    detail={**detail, "recovered_publish": True,
-                            "generation": gen})
-                self._record_event(task_id,
-                                   "takeover_published_pending_result",
-                                   {"generation": gen, "owner": self.owner})
-                return {"task_id": task_id, "action": action,
-                        "generation": gen, "published": out}
-            except Exception as exc:  # noqa: BLE001
-                self._record_event(task_id, "takeover_publish_failed",
-                                   {"generation": gen,
-                                    "error": f"{type(exc).__name__}: {exc}"})
-                return {"task_id": task_id,
-                        "action": "takeover_publish_failed",
-                        "generation": gen, "error": str(exc)}
-        self.store.release_execution(task_id, self.owner, gen, requeue=True,
-                                     now_ms=now)
-        self._record_event(task_id, "takeover_requeued",
-                           {"generation": gen, "owner": self.owner,
-                            "reason": decision.get("reason", "")})
-        return {"task_id": task_id, "action": "take_over_requeue",
-                "generation": gen, "reason": decision.get("reason", "")}
-
-    def reconcile_stale(self, *, now_ms: int | None = None
-                        ) -> list[dict[str, Any]]:
-        now = now_ms if now_ms is not None else int(time.time() * 1000)
-        seen: set[str] = set()
-        out: list[dict[str, Any]] = []
-        for h in self.store.expired_holdings(now_ms=now):
-            tid = str(h["task_id"])
-            if tid in seen:
-                continue
-            seen.add(tid)
-            out.append(self.reconcile_task(tid, now_ms=now))
-        return out
-
     def _signoff_state_path(self, task_id: str) -> Path:
         return self.store.task_path(task_id, "state", "signoff_state.json")
 
@@ -1260,7 +1106,9 @@ class LiveProductionService:
     def run(self, task_id: str, *, gate1_timeout_s: int | None = None,
             signoff_timeout_s: int | None = None,
             design_timeout_s: int | None = None,
-            solve_timeout_s: int | None = None) -> dict[str, Any]:
+            solve_timeout_s: int | None = None,
+            preclaimed_owner: str | None = None,
+            preclaimed_generation: int | None = None) -> dict[str, Any]:
         assert_production_config(self.cfg)
         gate1_timeout_s = self._resolve_timeout(
             "gate1_timeout_s", 3600, gate1_timeout_s)
@@ -1309,32 +1157,42 @@ class LiveProductionService:
         if task["state"] == "delivered":
             return {"status": "already_delivered", "task_id": task_id,
                     "result": self.store.read_result(task_id)}
-        owner = self.owner
+        preclaimed = (preclaimed_owner is not None
+                      and preclaimed_generation is not None)
+        owner = preclaimed_owner if preclaimed else self.owner
         st = self._load_state(task_id)
         gen = None
         try:
-            if task["state"] in ("running", "verifying"):
-                rec = self.reconcile_task(task_id)
-                if rec["action"] == "take_over_no_new_session":
-                    cur = self.store.get_task(task_id)
-                    return {"status": "already_delivered"
-                            if cur["state"] == "delivered"
-                            else rec["action"],
-                            "task_id": task_id, "reconcile": rec,
-                            "result": self.store.read_result(task_id)}
-                if rec["action"] in ("wait_alive", "needs_reconciliation",
-                                     "lease_active", "takeover_failed",
-                                     "takeover_publish_failed"):
-                    return {"status": rec["action"], "task_id": task_id,
-                            "reconcile": rec}
-                if rec["action"] == "take_over_requeue":
-                    task = self.store.get_task(task_id)
-            lease_ttl_s = self._lease_ttl_s()
-            leased = self.store.acquire_execution_slot(
-                task_id, owner, lease_ttl_s)
-            if leased is None:
-                raise ProductError("SLOT_BUSY", "全局活动槽被占或任务不可启动")
-            gen = int(leased["lease_generation"])
+            if preclaimed:
+                gen = int(preclaimed_generation)
+                self.store.verify_fence(task_id, owner, gen,
+                                        states=("running", "verifying"))
+            else:
+                if task["state"] in ("running", "verifying"):
+                    rec = self.worker.reconcile_task(
+                        task_id, publish_fn=self._publish)
+                    if rec["action"] == "take_over_no_new_session":
+                        cur = self.store.get_task(task_id)
+                        return {"status": "already_delivered"
+                                if cur["state"] == "delivered"
+                                else rec["action"],
+                                "task_id": task_id, "reconcile": rec,
+                                "result": self.store.read_result(task_id)}
+                    if rec["action"] in ("wait_alive",
+                                         "needs_reconciliation",
+                                         "lease_active", "takeover_failed",
+                                         "takeover_publish_failed"):
+                        return {"status": rec["action"], "task_id": task_id,
+                                "reconcile": rec}
+                    if rec["action"] == "take_over_requeue":
+                        task = self.store.get_task(task_id)
+                lease_ttl_s = self._lease_ttl_s()
+                leased = self.store.acquire_execution_slot(
+                    task_id, self.owner, lease_ttl_s)
+                if leased is None:
+                    raise ProductError("SLOT_BUSY",
+                                       "全局活动槽被占或任务不可启动")
+                gen = int(leased["lease_generation"])
             # ---- L3 design (independent, before any solve result) ----
             frozen = self.store.task_path(task_id, "state",
                                           "l3_frozen/freeze.json")
@@ -1935,14 +1793,13 @@ RESULT_SCHEMA_TEXT = """# result_summary.json 契约（宿主通用输出格式 
 """
 
 
-def _load_contract(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def open_task_revision(cfg: ProductConfig, task_id: str, *,
-                       evidence_root: Path, reason: str) -> dict[str, Any]:
+                       evidence_root: Path | None = None,
+                       reason: str) -> dict[str, Any]:
     """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。"""
     assert_production_config(cfg)
+    ev = Path(evidence_root) if evidence_root is not None else \
+        Path(cfg.root) / "evidence"
     store = TaskStore(cfg.root)
     res = store.open_revision(task_id, reason=reason)
     sp = store.task_path(task_id, "state", "live_service_state.json")
@@ -1954,7 +1811,7 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
     st["revision_prior_result_sha256"] = res["prior_result_sha256"]
     st["revision_engine_version"] = _git_head(Path(__file__).resolve().parents[2])
     _write_json(sp, st)
-    _write_json(Path(evidence_root) / "revisions" / (
+    _write_json(ev / "revisions" / (
         f"revision-{st['revision']}_opened.json"), {
             "task_id": task_id, "revision": st["revision"],
             "reason": reason,
@@ -1969,43 +1826,3 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
                 task_id, "state", "l3_frozen/freeze.json").is_file(),
             "opened_utc": now_iso()})
     return {**res, "state_update": st}
-
-
-def main(argv: "list[str] | None" = None) -> int:
-    ap = argparse.ArgumentParser(prog="orchestrator.product.live_service")
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--task-id", required=True)
-    ap.add_argument("--contract", required=True)
-    ap.add_argument("--evidence-root", required=True)
-    ap.add_argument("--feishu-dir", default=None)
-    ap.add_argument("--gate1-timeout", type=int, default=3600)
-    ap.add_argument("--signoff-timeout", type=int, default=3600)
-    ap.add_argument("--design-timeout", type=int, default=2400)
-    ap.add_argument("--solve-timeout", type=int, default=2700)
-    ap.add_argument("--open-revision", action="store_true")
-    ap.add_argument("--reason", default="")
-    ns = ap.parse_args(argv)
-    cfg = ProductConfig.from_file(ns.config)
-    contract = _load_contract(Path(ns.contract))
-    if ns.open_revision:
-        out = open_task_revision(cfg, ns.task_id,
-                                 evidence_root=Path(ns.evidence_root),
-                                 reason=ns.reason or "revision-2")
-        print(json.dumps(out, ensure_ascii=False, sort_keys=True))
-        return 0
-    svc = LiveProductionService(
-        cfg, evidence_root=Path(ns.evidence_root), contract=contract,
-        feishu_dir=Path(ns.feishu_dir) if ns.feishu_dir else None)
-    try:
-        out = svc.run(ns.task_id, gate1_timeout_s=ns.gate1_timeout,
-                      signoff_timeout_s=ns.signoff_timeout,
-                      design_timeout_s=ns.design_timeout,
-                      solve_timeout_s=ns.solve_timeout)
-    except ProductError as exc:
-        out = {"status": "error", "code": exc.code, "detail": exc.detail}
-    print(json.dumps(out, ensure_ascii=False, sort_keys=True))
-    return 0
-
-
-if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(main())

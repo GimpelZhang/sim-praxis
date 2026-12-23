@@ -1,0 +1,415 @@
+"""Core B3：worker-prod 单一入口（循环/--once、兼容门、值班不饿死、重启续签收）。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from orchestrator.product import contract_form as CF
+from orchestrator.product import live_cards as LC
+from orchestrator.product import live_service as LS
+from orchestrator.product.cli import main as cli_main
+from orchestrator.product.config import ProductConfig
+from orchestrator.product.feishu_live import PRODUCT_MARKER, CallbackStore
+from orchestrator.product.gate1 import (
+    apply_decision, create_gate1_request, fixture_payload)
+from orchestrator.product.production import ProductionWorker
+from orchestrator.product.task_store import TaskStore
+from orchestrator.product.writer_core import (
+    ProductionWriterAdapter, candidate_summary_digest)
+
+TIMEOUTS = {"design_timeout_s": 600, "solve_timeout_s": 600,
+            "gate1_timeout_s": 10, "signoff_timeout_s": 10}
+
+
+def _cfg(tmp_path: Path, *, execution_enabled: bool = False,
+         executor: bool = True, extra_extra=None) -> ProductConfig:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    b1 = tmp_path / "b1.txt"
+    b1.write_text("Track 1: tools\n1. mujoco\nmu\n", encoding="utf-8")
+    b2 = tmp_path / "b2.txt"
+    b2.write_text("Track 2: q\n1. q\n", encoding="utf-8")
+    extra = {
+        "data_root": str(tmp_path / "data"),
+        "kb_root": str(tmp_path / "kb"),
+        "data_product_root": str(tmp_path / "data" / "product"),
+        "lease_ttl_s": 60, "worker_poll_s": 0.05,
+        "platforms": {
+            "mujoco": {"image": "synthetic:1", "timeouts": dict(TIMEOUTS)},
+            "research_box": {"image": "synthetic:1",
+                             "timeouts": dict(TIMEOUTS)},
+        },
+        "default_research_platform": "research_box",
+    }
+    if executor:
+        extra["executor"] = {"kind": "container", "image": "synthetic:1"}
+    if execution_enabled:
+        extra["execution_enabled"] = True
+    if extra_extra:
+        extra.update(extra_extra)
+    return ProductConfig(
+        root=tmp_path / "prod", track1_bank=b1, track2_bank=b2,
+        run_mode="production", human_approver_id="human:owner",
+        external_contact_scope=["provider only"], max_sessions=4,
+        max_repair_rounds=1, max_active_seconds=5400, min_free_bytes=1,
+        extra=extra)
+
+
+class _FakeGateway:
+    def __init__(self, cstore: CallbackStore, cfg: ProductConfig):
+        self.cstore = cstore
+        self.cfg = cfg
+        self.cards: list[dict] = []
+
+    def send_product_card(self, card, *, card_key: str, card_kind: str,
+                          task_id: str, card_version: int,
+                          expires_at_ms: int, expected=None, recipient=None,
+                          **kw):
+        msg = "om-" + hashlib.sha256(card_key.encode()).hexdigest()[:10]
+        self.cstore.register_card(
+            card_key=card_key, card_kind=card_kind, task_id=task_id,
+            card_version=card_version,
+            recipient=recipient or self.cfg.human_approver_id,
+            sent_at_ms=1, expires_at_ms=expires_at_ms,
+            expected=dict(expected or {}), card=card, message_id=msg,
+            open_chat_id="oc", schema_name="2.0")
+        rec = {"card_key": card_key, "card_kind": card_kind,
+               "task_id": task_id, "card_version": card_version,
+               "message_id": msg, "expected": dict(expected or {})}
+        self.cards.append(rec)
+        return {"message_id": msg, "chat_id": "oc", "schema": "2.0"}
+
+    def upload_image_file(self, path):
+        return "img-key"
+
+    def send_video_native(self, path, cover_png=None):
+        return {"ok": True}
+
+    def stop_ws(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _fake_channel(monkeypatch, cfg: ProductConfig):
+    ev = Path(cfg.root) / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    cstore = CallbackStore(ev / "feishu_state" / "callback_state.sqlite")
+    gw = _FakeGateway(cstore, cfg)
+    monkeypatch.setattr(LC, "open_card_channel",
+                        lambda evidence_dir: (gw, cstore))
+    return ev, gw, cstore
+
+
+def _raw_task(store: TaskStore, cfg: ProductConfig, text: str, *,
+              track: int = 1, toolchain: str | None = "mujoco"):
+    task, _ = store.create_task(
+        submission_key="k-" + hashlib.sha256(
+            (text + str(time.time_ns())).encode()).hexdigest()[:12],
+        statement=text, track=track, question_no=1, toolchain=toolchain,
+        title="合成", question_snapshot=None, budget=cfg.budget_dict,
+        environment={"mode": "production", "run_mode": "production"},
+        external_contact_scope=["provider only"], media_scope=["report"])
+    return task["task_id"]
+
+
+def _cf_task(store: TaskStore, cfg: ProductConfig, text: str, *,
+             approve: bool = False, track: int = 1,
+             toolchain: str | None = "mujoco"):
+    tid = _raw_task(store, cfg, text, track=track, toolchain=toolchain)
+    store.confirm_task(tid)
+    cf = CF.write_task_contract(store, cfg, tid)
+    assert cf["status"] == "ok", cf
+    contract = cf["contract"]
+    task = store.get_task(tid)
+    env = dict(contract["environment"])
+    env["contract_sha256"] = task["environment"]["contract_sha256"]
+    req = create_gate1_request(
+        store, tid, checklist=contract["checklist"], environment=env,
+        external_contact_scope=contract["external_contact_scope"],
+        media_scope=contract["media_scope"])
+    if approve:
+        dec = apply_decision(
+            store, tid,
+            fixture_payload(task_id=tid, bound_digest=req.bound_digest,
+                            expires_at_ms=10**15,
+                            approver_id=cfg.human_approver_id,
+                            source="human_card", nonce="n-" + tid[:8]),
+            config=cfg, now_ms=1000)
+        assert dec.ok, dec.to_dict()
+    return tid, contract
+
+
+def _frozen(store: TaskStore, tid: str, digest: str = "f" * 64):
+    frozen = store.task_path(tid, "state", "l3_frozen")
+    frozen.mkdir(parents=True, exist_ok=True)
+    (frozen / "freeze.json").write_text(json.dumps({
+        "schema": "simpraxis.product.l3_freeze.v1", "task_id": tid,
+        "freeze_digest": digest, "controls_passed": True}), encoding="utf-8")
+    (frozen / "public_contract.json").write_text(json.dumps({
+        "schema": "simpraxis.product.public_contract.v1", "task_id": tid,
+        "public_contract": {}, "criteria": []}), encoding="utf-8")
+
+
+def _preload_accepted(tmp_path: Path, store: TaskStore, tid: str,
+                      cand: dict | None = None):
+    _frozen(store, tid)
+    ws = tmp_path / f"ws_{tid}"
+    ws.mkdir(parents=True, exist_ok=True)
+    sp = ws / "result_summary.json"
+    sp.write_text("{}\n", encoding="utf-8")
+    cands = [cand] if cand else []
+    st = {
+        "schema": "simpraxis.product.live_service_state.v1",
+        "task_id": tid, "engine_version": "test", "sessions": [],
+        "solve_attempts": 0, "repairs_used": 0, "active_seconds": 0.0,
+        "start_task_bytes": 0,
+        "accepted_result": {
+            "workspace": str(ws), "attempt": 1,
+            "verify": {"accepted": True, "verdict": "success"},
+            "verify_report": {"accepted": True, "verdict": "success"},
+            "result": {
+                "summary": {"answer": "合成答案", "headline": "合成",
+                            "key_values": {}, "checks": [{"ok": True}],
+                            "limits": [], "unknowns": [],
+                            "rerun_entry": "echo ok", "kb_usage": []},
+                "media": [], "candidates": cands,
+                "summary_path": str(sp),
+                "summary_sha256": hashlib.sha256(sp.read_bytes()).hexdigest()},
+            "summary_path": str(sp)}}
+    store.task_path(tid, "state", "live_service_state.json").write_text(
+        json.dumps(st, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
+
+
+def _seed_kb(tmp_path: Path):
+    data = tmp_path / "data"
+    prod = data / "product"
+    prod.mkdir(parents=True, exist_ok=True)
+    kb = tmp_path / "kb"
+    ad = ProductionWriterAdapter(str(prod), private_kb_root=str(data),
+                                 kb_source=str(kb))
+    seed = {"id": "S1", "title": "seed", "problem": "p", "approach": "a",
+            "applicable_conditions": "c", "failed_attempts": "无",
+            "limitations": "l", "content": "# seed\n\nseed_unique\n",
+            "entry": None, "files": [],
+            "candidate_version_digest": "a" * 64}
+    ad.deliver(seed, {
+        "schema": "simpraxis.product.kb_approval.v1",
+        "kb_state": "已签收，待入库", "candidate_digest": "a" * 64,
+        "target_scope": "private_kb", "approver_id": "ou_owner",
+        "decision_id": "seed-cb",
+        "signoff_receipt": {
+            "schema": "simpraxis.product.signoff_receipt.v1",
+            "decision_id": "seed-cb", "approver_id": "ou_owner",
+            "candidate_digest": "a" * 64,
+            "candidate_summary_digest": candidate_summary_digest(seed),
+            "purpose": "private_kb_signoff",
+            "visibility_scope": "private"}})
+
+
+def _cand():
+    return {"id": "C1", "title": "候选一", "problem": "p", "approach": "a",
+            "applicable_conditions": "cond", "failed_attempts": "无",
+            "limitations": "l", "content": "# c1\n\nuniq\n", "entry": None,
+            "files": [], "candidate_version_digest": "b" * 64}
+
+
+def test_b_worker_prod_compat_gate_and_capability_guard(
+        tmp_path, monkeypatch, capsys):
+    # 1) 未显式启用 → 只读检查，不执行（即使能力齐备）
+    cfg = _cfg(tmp_path / "c1", execution_enabled=False, executor=True)
+    cfgp = tmp_path / "c1" / "cfg.json"
+    cfgp.write_text(json.dumps(cfg.to_dict(), ensure_ascii=False),
+                    encoding="utf-8")
+    assert cli_main(["--config", str(cfgp), "run",
+                     "使用纸浅，帮我做一个 mujoco 的稳定输出验证"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    tid = first["task_id"]
+    assert cli_main(["--config", str(cfgp), "worker-prod", "--once"]) == 0
+    off = json.loads(capsys.readouterr().out)
+    assert off["status"] == "ready_check" and off["started"] == 0
+    assert off["fallback"] == "none"
+    assert TaskStore(cfg.root).get_task(tid)["state"] == "awaiting_confirmation"
+    # 2) 启用但能力不足（无 executor）→ 阻塞说明原因，不回退 toy
+    cfg2 = _cfg(tmp_path / "c2", execution_enabled=True, executor=False)
+    cfgp2 = tmp_path / "c2" / "cfg.json"
+    cfgp2.write_text(json.dumps(cfg2.to_dict(), ensure_ascii=False),
+                     encoding="utf-8")
+    assert cli_main(["--config", str(cfgp2), "worker-prod", "--once"]) == 0
+    blk = json.loads(capsys.readouterr().out)
+    assert blk["status"] == "blocked" and blk["started"] == 0
+    assert "NO_REAL_EXECUTION_CAPABILITY" in blk["code"]
+    assert blk["fallback"] == "none"
+
+
+def test_b_worker_prod_once_selection_order_no_starvation(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    # A：待确认→待授权（未发卡），应由值班推进但不占执行配额
+    tid_a = _raw_task(store, cfg, "待批任务A")
+    # S：已发布但签收 pending，值班 poll_signoff 不应阻塞后续任务
+    tid_s, contract_s = _cf_task(store, cfg, "待签任务S", approve=True)
+    _preload_accepted(tmp_path, store, tid_s, cand=_cand())
+    svc_s = LS.LiveProductionService(cfg, contract=contract_s,
+                                     evidence_root=ev)
+    out_s = svc_s.run(tid_s)
+    assert out_s["status"] == "accepted_signoff_pending"
+    result_s_bytes = store.task_path(tid_s, "result", "result.json").read_bytes()
+    # B：已批准 queued，必须在本 tick 真正执行（不被 A/S 饿死）
+    tid_b, _ = _cf_task(store, cfg, "已批准任务B", approve=True)
+    _preload_accepted(tmp_path, store, tid_b)
+    worker = ProductionWorker(cfg, None, store=store)
+    tick = worker.run_prod_tick()
+    assert tick["started"] == 1
+    assert store.get_task(tid_b)["state"] == "delivered"
+    assert store.get_task(tid_b)["result_status"] == "success"
+    # A 已由值班发卡/推进；S 仍 pending 且结果字节未改
+    assert store.get_task(tid_a)["state"] == "awaiting_authorization"
+    gate1_a = [c for c in gw.cards
+               if c["card_kind"] == "gate1" and c["task_id"] == tid_a]
+    assert len(gate1_a) == 1
+    assert any(x.get("task_id") == tid_a and
+               x.get("status") == "waiting_gate1_callback"
+               for x in tick["housekeeping"]["gate1"])
+    assert any(x.get("task_id") == tid_s for x in tick["housekeeping"]["signoff"])
+    assert store.task_path(tid_s, "result", "result.json").read_bytes() == \
+        result_s_bytes
+    assert store.get_task(tid_s)["state"] == "delivered"
+    cstore.close()
+
+
+def test_b_worker_prod_once_at_most_one_execution_fifo(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    tids = []
+    for i in (1, 2):
+        tid, _ = _cf_task(store, cfg, f"队列任务{i}", approve=True)
+        _preload_accepted(tmp_path, store, tid)
+        tids.append(tid)
+    worker = ProductionWorker(cfg, None, store=store)
+    t1 = worker.run_prod_tick()
+    assert t1["started"] == 1
+    states1 = [store.get_task(t)["state"] for t in tids]
+    assert states1.count("delivered") == 1
+    assert states1.count("queued") == 1
+    t2 = worker.run_prod_tick()
+    assert t2["started"] == 1
+    states2 = [store.get_task(t)["state"] for t in tids]
+    assert states2 == ["delivered", "delivered"]
+    # 第三次无队列任务：不再执行
+    t3 = worker.run_prod_tick()
+    assert t3["started"] == 0 and t3["results"] == []
+    cstore.close()
+
+
+def test_b_worker_reconcile_first_alive_not_touched(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    tid_e, _ = _cf_task(store, cfg, "原进程仍活任务E", approve=True)
+    old = store.acquire_execution_slot(tid_e, "worker-old", 1, now_ms=1)
+    assert old is not None
+    tid_f, _ = _cf_task(store, cfg, "已批准任务F", approve=True)
+    _preload_accepted(tmp_path, store, tid_f)
+    worker = ProductionWorker(
+        cfg, None, store=store,
+        probe_fn=lambda task: {"process_alive": True,
+                               "container_running": False})
+    tick = worker.run_prod_tick()
+    assert any(r.get("task_id") == tid_e and
+               r.get("action") == "wait_alive" for r in tick["reconciled"])
+    cur_e = store.get_task(tid_e)
+    assert cur_e["state"] == "running"
+    assert cur_e["lease_owner"] == "worker-old"
+    # 原进程活着的任务不接管；其过期槽仍保守挡住新执行（单槽不双跑）
+    assert tick["started"] == 0
+    assert store.get_task(tid_f)["state"] == "queued"
+    assert any(r.get("task_id") == tid_f and not r.get("started")
+               and r.get("reason") == "global_slot_busy_or_lease"
+               for r in tick["results"])
+    cstore.close()
+
+
+def test_b_worker_loop_drives_pending_signoff_across_restart(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    cand = _cand()
+    tid, contract = _cf_task(store, cfg, "发布后由循环续签收", approve=True)
+    _preload_accepted(tmp_path, store, tid, cand=cand)
+    svc = LS.LiveProductionService(cfg, contract=contract, evidence_root=ev)
+    out = svc.run(tid)
+    assert out["status"] == "accepted_signoff_pending"
+    result_bytes = store.task_path(tid, "result", "result.json").read_bytes()
+    signoff_card_n = len([c for c in gw.cards if c["card_kind"] == "t6_item"])
+    assert signoff_card_n == 1
+    # 回调到达后“重启”：新 worker 实例的循环 tick 自动续办签收
+    rec = next(c for c in gw.cards if c["card_kind"] == "t6_item")
+    res_cb = cstore.handle_callback(
+        {"product": PRODUCT_MARKER, "card_kind": "t6_item",
+         "task_id": rec["task_id"], "card_version": 1,
+         "candidate_id": cand["id"],
+         "candidate_version_digest": cand["candidate_version_digest"],
+         "action": "approve_kb_item", "callback_id": "cb-loop-sign",
+         "expires_at_ms": 10**15},
+        "", cfg.human_approver_id, rec["message_id"], "oc",
+        expected_operator=cfg.human_approver_id, now_ms=2000)
+    assert res_cb["ok"]
+    worker2 = ProductionWorker(cfg, None)  # 新进程语义：独立 store/owner
+    summary = worker2.run_prod_loop(max_ticks=2, poll_s=0.01)
+    assert summary["ticks"] == 2
+    state = json.loads(store.task_path(
+        tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
+    assert state["status"] == "completed"
+    assert state["kb_write"]["approved"] == ["C1"]
+    versions = sorted(p.name for p in (
+        tmp_path / "data" / "product" / "versions").iterdir())
+    assert versions == ["v0001", "v0002"]
+    assert store.task_path(tid, "result", "result.json").read_bytes() == \
+        result_bytes
+    assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == \
+        signoff_card_n
+    # 再次“重启”循环：不重发卡、不重复写库
+    worker3 = ProductionWorker(cfg, None)
+    worker3.run_prod_tick()
+    assert sorted(p.name for p in (
+        tmp_path / "data" / "product" / "versions").iterdir()) == \
+        ["v0001", "v0002"]
+    assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == \
+        signoff_card_n
+    cstore.close()
+
+
+def test_b_worker_prod_cli_once_and_revision_and_no_live_main(
+        tmp_path, monkeypatch, capsys):
+    assert not hasattr(LS, "main")
+    cfg = _cfg(tmp_path, execution_enabled=True, executor=True)
+    cfgp = tmp_path / "cfg.json"
+    cfgp.write_text(json.dumps(cfg.to_dict(), ensure_ascii=False),
+                    encoding="utf-8")
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    tid, _ = _cf_task(store, cfg, "后台一次性执行", approve=True)
+    _preload_accepted(tmp_path, store, tid, cand=_cand())
+    assert cli_main(["--config", str(cfgp), "worker-prod", "--once"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "worker_once" and out["started"] == 1
+    assert out["execution_enabled"] is True
+    assert store.get_task(tid)["state"] == "delivered"
+    # revision 改走 cli 子命令（live_service 已无 main）
+    assert cli_main(["--config", str(cfgp), "revision", tid,
+                     "--reason", "test-rev"]) == 0
+    rev = json.loads(capsys.readouterr().out)
+    assert rev["state_update"]["revision"] == 2
+    assert store.get_task(tid)["state"] == "queued"
+    cstore.close()

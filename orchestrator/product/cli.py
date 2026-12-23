@@ -2,8 +2,9 @@
 
 命令：``run``（接单，立即返回任务号并显示理解的题面/轨道/验收目标/预算/
 外联/接收人）、``confirm``、``status``、``report``、``resume``、``cancel``、
-``worker --once``（独立工作进程跑一件）、``toy-e2e``（离线演示）。
-status/report/resume/cancel 共用同一任务号；不维护两套参数与状态。
+``worker --once``（演示工作进程跑一件）、``worker-prod [--once]``（生产领取循环，
+仅 extra.execution_enabled=true 才执行）、``revision``（重开已交付任务）、
+``toy-e2e``（离线演示）。status/report/resume/cancel 共用同一任务号；不维护两套参数与状态。
 """
 from __future__ import annotations
 
@@ -98,6 +99,10 @@ def main(argv: "list[str] | None" = None) -> int:
     w.add_argument("--kb-root", default=None)
     wp = sub.add_parser("worker-prod")
     wp.add_argument("--once", action="store_true")
+    rv = sub.add_parser("revision")
+    rv.add_argument("task_id")
+    rv.add_argument("--reason", default="")
+    rv.add_argument("--evidence-root", default=None)
     dp = sub.add_parser("deps")
     dp.add_argument("--layer", default=None)
     dp.add_argument("--platform", default=None)
@@ -153,6 +158,14 @@ def main(argv: "list[str] | None" = None) -> int:
             _print({"run_mode": mode, "demo_handler": "ToyHandler",
                     **worker.run_once()})
             return 0
+        if ns.cmd == "revision":
+            from orchestrator.product.live_service import open_task_revision
+            ev = Path(ns.evidence_root) if ns.evidence_root else None
+            out = open_task_revision(
+                cfg, ns.task_id, evidence_root=ev,
+                reason=ns.reason or "revision-2")
+            _print(out)
+            return 0
         if ns.cmd == "worker-prod":
             # 生产 worker：显式生产配置；无真实能力即阻塞，绝不回退 ToyHandler
             mode = normalize_run_mode(cfg.run_mode)
@@ -162,9 +175,35 @@ def main(argv: "list[str] | None" = None) -> int:
                     f"worker-prod 需要 run_mode=production，当前 {mode}")
             claim_root_mode(cfg.root, "production")
             ok_cap, why = real_execution_capability(cfg)
-            _print({"status": "blocked" if not ok_cap else "ready_check",
-                    "run_mode": mode, "code": why if not ok_cap else "ok",
-                    "started": 0, "fallback": "none"})
+            enabled = (cfg.extra or {}).get("execution_enabled") is True
+            if not enabled:
+                # 兼容门：未显式启用执行时保持旧只读检查行为
+                _print({"status": "blocked" if not ok_cap else "ready_check",
+                        "run_mode": mode, "code": why if not ok_cap else "ok",
+                        "started": 0, "fallback": "none"})
+                return 0
+            if not ok_cap:
+                _print({"status": "blocked", "run_mode": mode,
+                        "code": why, "started": 0, "fallback": "none",
+                        "execution_enabled": True})
+                return 0
+            from orchestrator.product.production import ProductionWorker
+            worker = ProductionWorker(cfg, None)
+            if ns.once:
+                out = worker.run_prod_tick()
+                _print({"status": "worker_once", "run_mode": mode,
+                        "execution_enabled": True, "fallback": "none",
+                        **out})
+                return 0
+            _print({"status": "worker_running", "run_mode": mode,
+                    "owner": worker.owner, "execution_enabled": True,
+                    "fallback": "none"})
+            try:
+                summary = worker.run_prod_loop()
+                _print({"status": "worker_stopped", **summary})
+            except KeyboardInterrupt:
+                _print({"status": "worker_stopped", "owner": worker.owner,
+                        "stopped_by": "KeyboardInterrupt"})
             return 0
         if ns.cmd == "deps":
             from orchestrator.product import install_layers as IL

@@ -43,8 +43,11 @@ triggers: ["使用纸浅", "用纸浅回答", "纸浅", "track_2", "题号"]
 结果处理：
 
 - `status=needs_clarification`：把 `clarifications` 原样转告用户并等待回答，不猜、不替用户补全。
-- `status=accepted`：向用户展示 `task_id` 与 `understood`（轨道/题面/验收目标/预算帽/预计外联/接收人）；
+- `status=accepted`：**提交后必须把 `task_id` 告诉用户**，并展示 `understood`（轨道/题面/验收目标/预算帽/预计外联/接收人）；
   同一句话重复提交由 CLI 幂等返回同一 `task_id`。
+- **后台服务未运行时直说「未领取」**：`run` 只负责接单入队，实际领取/发 Gate1 卡由后台
+  `worker-prod` 服务完成（部署与启停见 `README.md` §6）。若服务没在跑（或配置未启用执行），
+  不得声称任务已开始/已执行，明确告诉用户「未领取」。
 
 ## 状态 / 确认 / 报告（同一 `task_id` + 同一配置）
 

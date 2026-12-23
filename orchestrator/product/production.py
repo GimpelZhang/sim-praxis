@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -1116,106 +1117,390 @@ class _NoopGuard:
 
 
 class ProductionWorker:
-    """生产后台工作进程：全局单活动槽 + 代次 fencing + 过期接管审查。"""
+    """生产后台工作进程：全局单活动槽 + 代次 fencing + 过期接管审查 + worker-prod 领取循环。"""
 
-    def __init__(self, config: ProductConfig, handler: ProductionHandler, *,
-                 owner: str | None = None, lease_ttl_s: int = 120,
-                 probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None):
+    def __init__(self, config: ProductConfig, handler: "ProductionHandler | None" = None, *,
+                 owner: str | None = None, lease_ttl_s: float | None = None,
+                 probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None,
+                 store: TaskStore | None = None):
         assert_production_config(config)
         self.config = config
         claim_root_mode(config.root, "production")
-        self.store = TaskStore(config.root)
+        self.store = store or TaskStore(config.root)
         self.handler = handler
-        self.owner = owner or f"prod-{uuid.uuid4().hex[:8]}"
+        self.owner = owner or f"prod-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        if lease_ttl_s is None:
+            extra = dict(getattr(config, "extra", {}) or {})
+            val = extra.get("lease_ttl_s", 120)
+            lease_ttl_s = val if isinstance(val, (int, float)) and \
+                not isinstance(val, bool) and val > 0 else 120
         self.lease_ttl_s = lease_ttl_s
         self.probe_fn = probe_fn
 
+    @staticmethod
+    def _owner_process_alive(owner: Any) -> bool:
+        if not owner or not str(owner).startswith("prod-"):
+            return False
+        parts = str(owner).split("-")
+        if len(parts) < 3:
+            return False
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            return False
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _container_running(self, task_id: str) -> bool:
+        short = task_id.replace("pt-", "")[-8:]
+        prefix = f"simpraxis-b-{short}-"
+        try:
+            r = subprocess.run(
+                ["docker", "ps", "--format", "{{.Names}}"],
+                capture_output=True, text=True, timeout=5)
+        except Exception:  # noqa: BLE001
+            return False
+        if r.returncode != 0:
+            return False
+        return any(line.startswith(prefix) for line in r.stdout.splitlines())
+
+    def _default_probe(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        tid = str(task["task_id"])
+        alive = self._owner_process_alive(task.get("lease_owner"))
+        return {
+            "process_alive": alive,
+            "container_running": False if alive else self._container_running(tid),
+            "result_ready": self.store.task_path(
+                tid, "state", "pending_result.json").is_file(),
+            "result_published": self.store.task_path(
+                tid, "result", "result.json").is_file(),
+        }
+
     def _probe(self, task: Mapping[str, Any]) -> dict[str, Any]:
         if self.probe_fn is not None:
-            return dict(self.probe_fn(task) or {})
-        if hasattr(self.handler, "runner") and hasattr(
-                self.handler.runner, "probe"):
+            if self.handler is None:
+                tid = str(task["task_id"])
+                base = {
+                    "process_alive": False, "container_running": False,
+                    "result_ready": self.store.task_path(
+                        tid, "state", "pending_result.json").is_file(),
+                    "result_published": self.store.task_path(
+                        tid, "result", "result.json").is_file()}
+            else:
+                base = {"process_alive": False, "container_running": False}
+            base.update(dict(self.probe_fn(task) or {}))
+            return base
+        if self.handler is not None and hasattr(self.handler, "runner") and \
+                hasattr(self.handler.runner, "probe"):
             return dict(self.handler.runner.probe(
-                task["task_id"],
-                self.store.task_dir(task["task_id"])) or {})
+                task["task_id"], self.store.task_dir(task["task_id"])) or {})
+        if self.handler is None:
+            return self._default_probe(task)
         return {"process_alive": False, "container_running": False}
+
+    def reconcile_task(self, task_id: str, *, now_ms: int | None = None,
+                       publish_fn: "Callable[..., Any] | None" = None
+                       ) -> dict[str, Any]:
+        """单任务租约过期接管审查；接管只经 assess_takeover_decision。"""
+        now = now_ms if now_ms is not None else _now_ms()
+        task = self.store.get_task(task_id)
+        if task["state"] in ("delivered", "cancelled", "blocked"):
+            return {"task_id": task_id, "action": "none",
+                    "state": task["state"]}
+        holding = None
+        for h in self.store.expired_holdings(now_ms=now):
+            if h["task_id"] == task_id:
+                holding = h
+                break
+        if holding is None:
+            return {"task_id": task_id, "action": "lease_active",
+                    "state": task["state"]}
+        unresolved = [e for e in self.store.unresolved_effects(task_id)
+                      if e["state"] in ("reserved", "unknown")]
+        probe = self._probe(task)
+        probe.setdefault("result_ready", self.store.task_path(
+            task_id, "state", "pending_result.json").is_file())
+        probe.setdefault("result_published", self.store.task_path(
+            task_id, "result", "result.json").is_file())
+        decision = assess_takeover_decision(
+            holding=holding, probe=probe,
+            unresolved_effects=unresolved, now_ms=now)
+        action = decision["action"]
+        if action == "wait_alive":
+            self._event(task_id, "takeover_wait_alive",
+                        {"owner": self.owner, **decision}, now)
+            return {"task_id": task_id, "action": "wait_alive",
+                    "decision": decision}
+        if action == "needs_reconciliation":
+            self._event(task_id, "reconciliation_required",
+                        {"owner": self.owner, **decision}, now)
+            return {"task_id": task_id, "action": "needs_reconciliation",
+                    "decision": decision,
+                    "effects": decision.get("effects", [])}
+        leased = self.store.acquire_execution_slot(
+            task_id, self.owner, self.lease_ttl_s, takeover=True, now_ms=now)
+        if leased is None:
+            return {"task_id": task_id, "action": "takeover_failed"}
+        gen = int(leased["lease_generation"])
+        if action == "take_over_no_new_session":
+            pending = self.store.task_path(task_id, "state",
+                                           "pending_result.json")
+            if pending.is_file():
+                try:
+                    bundle = json.loads(pending.read_text(encoding="utf-8"))
+                    if isinstance(bundle, Mapping) and bundle.get("schema") == \
+                            "simpraxis.product.pending_result.v1":
+                        doc = dict(bundle.get("doc") or {})
+                        status = str(bundle.get("result_status")
+                                     or "external_blocked")
+                        detail = dict(bundle.get("detail") or {})
+                    else:
+                        doc = dict(bundle)
+                        status = str(doc.get("result_status_override") or (
+                            "success" if doc.get("verdict") == "success"
+                            else "negative" if doc.get("verdict") == "negative"
+                            else "partial"))
+                        detail = {}
+                    detail = {**detail, "recovered_publish": True,
+                              "generation": gen}
+                    if publish_fn is not None:
+                        res = publish_fn(task_id, self.owner, gen, doc,
+                                         status, detail)
+                    else:
+                        self.store.fenced_publish(
+                            task_id, self.owner, gen, doc, status,
+                            detail=detail, now_ms=now)
+                        res = {"published": True, "state": "delivered",
+                               "result_status": status}
+                    self._event(task_id, "takeover_published_pending_result",
+                                {"generation": gen}, now)
+                    return {"task_id": task_id, "action": action,
+                            "generation": gen, "published": res}
+                except ProductError as exc:
+                    self._event(task_id, "takeover_publish_failed",
+                                {"code": exc.code, "detail": exc.detail}, now)
+        self.store.release_execution(task_id, self.owner, gen, requeue=True,
+                                     now_ms=now)
+        self._event(task_id, "takeover_requeued",
+                    {"generation": gen, "reason": decision["reason"]}, now)
+        return {"task_id": task_id, "action": "take_over_requeue",
+                "generation": gen, "reason": decision["reason"]}
 
     def reconcile_stale(self, *, now_ms: int | None = None
                         ) -> list[dict[str, Any]]:
         """租约过期先查原进程/容器/未决副作用再决定（不盲起第二会话）。"""
         now = now_ms if now_ms is not None else _now_ms()
         out: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for holding in self.store.expired_holdings(now_ms=now):
             tid = holding["task_id"]
+            if tid in seen:
+                continue
+            seen.add(tid)
             try:
-                task = self.store.get_task(tid)
+                self.store.get_task(tid)
             except ProductError:
                 continue
-            unresolved = [e for e in self.store.unresolved_effects(tid)
-                          if e["state"] in ("reserved", "unknown")]
-            probe = self._probe(task)
-            pending = self.store.task_path(tid, "state", "pending_result.json")
-            probe.setdefault("result_ready", pending.is_file())
-            probe.setdefault("result_published",
-                             self.store.task_path(
-                                 tid, "result", "result.json").is_file())
-            decision = assess_takeover_decision(
-                holding=holding, probe=probe,
-                unresolved_effects=unresolved, now_ms=now)
-            if decision["action"] == "wait_alive":
-                self._event(tid, "takeover_wait_alive",
-                            {"owner": self.owner, **decision}, now)
-                out.append({"task_id": tid, "action": "wait_alive"})
-                continue
-            if decision["action"] == "needs_reconciliation":
-                self._event(tid, "reconciliation_required",
-                            {"owner": self.owner, **decision}, now)
-                out.append({"task_id": tid, "action": "needs_reconciliation",
-                            "effects": decision.get("effects", [])})
-                continue
-            # 接管：递增代次（旧持有者 fencing 失效）
-            leased = self.store.acquire_execution_slot(
-                tid, self.owner, self.lease_ttl_s, takeover=True, now_ms=now)
-            if leased is None:
-                out.append({"task_id": tid, "action": "takeover_failed"})
-                continue
-            gen = int(leased["lease_generation"])
-            if decision["action"] == "take_over_no_new_session" and \
-                    pending.is_file():
-                try:
-                    doc = json.loads(pending.read_text(encoding="utf-8"))
-                    status = doc.get("result_status_override") or (
-                        "success" if doc.get("verdict") == "success"
-                        else "negative" if doc.get("verdict") == "negative"
-                        else "partial")
-                    self.store.fenced_publish(tid, self.owner, gen, doc,
-                                              status,
-                                              detail={"recovered_publish": True,
-                                                      "generation": gen},
-                                              now_ms=now)
-                    self._event(tid, "takeover_published_pending_result",
-                                {"generation": gen}, now)
-                    out.append({"task_id": tid,
-                                "action": "take_over_no_new_session",
-                                "generation": gen})
-                    continue
-                except ProductError as exc:
-                    self._event(tid, "takeover_publish_failed",
-                                {"code": exc.code, "detail": exc.detail}, now)
-            # 明确中止或回队（回队后由普通扫描重新领取，仍受预算/副作用约束）
-            self.store.release_execution(tid, self.owner, gen, requeue=True,
-                                         now_ms=now)
-            self._event(tid, "takeover_requeued",
-                        {"generation": gen, "reason": decision["reason"]},
-                        now)
-            out.append({"task_id": tid, "action": "take_over_requeue",
-                        "generation": gen})
+            res = self.reconcile_task(tid, now_ms=now)
+            if res.get("action") not in ("none", "lease_active"):
+                out.append(res)
         return out
 
     def _event(self, task_id: str, kind: str, detail: Mapping[str, Any],
                now_ms: int) -> None:
         with self.store._tx() as conn:  # noqa: SLF001
             self.store._event(conn, task_id, kind, detail, now_ms)  # noqa: SLF001
+
+    # -- worker-prod：单一领取入口（循环/--once 复用同一 tick） --------------
+    def _evidence_dir(self) -> Path:
+        p = Path(self.config.root) / "evidence"
+        p.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return p
+
+    def _live_service_for_task(self, task: Mapping[str, Any]):
+        from orchestrator.product import contract_form as CF
+        from orchestrator.product.live_service import LiveProductionService
+        contract = CF.verify_task_contract(
+            self.store, self.config, str(task["task_id"]))
+        return LiveProductionService(
+            self.config, contract=contract, evidence_root=self._evidence_dir(),
+            owner=self.owner, probe_fn=self.probe_fn)
+
+    def service_housekeeping(self, *, now_ms: int | None = None
+                             ) -> dict[str, Any]:
+        """非阻塞轮询：Gate1 确认/卡/回调、发布后签收 pending；不占主槽。
+
+        选取顺序：本函数不消耗“一单”执行配额，只做无槽状态推进，因此不会
+        让后面的已批准 queued 任务饿死。
+        """
+        from orchestrator.product import contract_form as CF
+        from orchestrator.product import live_cards as LC
+        now = now_ms if now_ms is not None else _now_ms()
+        out: dict[str, Any] = {"gate1": [], "signoff": []}
+        ev = self._evidence_dir()
+        for tstate in ("awaiting_confirmation", "awaiting_authorization"):
+            for task in self.store.list_tasks(state=tstate):
+                tid = task["task_id"]
+                if task.get("paused"):
+                    continue
+                try:
+                    if tstate == "awaiting_confirmation":
+                        self.store.confirm_task(tid, now_ms=now)
+                    cres = CF.write_task_contract(self.store, self.config, tid)
+                    if cres["status"] != "ok":
+                        out["gate1"].append({
+                            "task_id": tid, "status": "needs_clarification",
+                            "clarifications": cres.get("clarifications", [])})
+                        continue
+                    contract = cres["contract"]
+                    res = LC.send_gate1_and_wait(
+                        cfg=self.config, store=self.store, task_id=tid,
+                        checklist=list(contract.get("checklist") or []),
+                        contract=contract, evidence_dir=ev, timeout_s=0.0)
+                    out["gate1"].append({"task_id": tid,
+                                         "status": res.get("status")})
+                except ProductError as exc:
+                    out["gate1"].append({"task_id": tid, "status": "error",
+                                         "code": exc.code, "detail": exc.detail})
+                except Exception as exc:  # noqa: BLE001
+                    out["gate1"].append({
+                        "task_id": tid, "status": "error",
+                        "error": f"{type(exc).__name__}: {exc}"})
+        for task in self.store.list_tasks(state="delivered"):
+            tid = task["task_id"]
+            try:
+                sp = self.store.task_path(tid, "state", "signoff_state.json")
+                if sp.is_file():
+                    sd = json.loads(sp.read_text(encoding="utf-8"))
+                    if sd.get("status") == "completed":
+                        continue
+                doc = self.store.read_result(tid) or {}
+                if not (doc.get("signoff") or {}).get("required"):
+                    continue
+                svc = self._live_service_for_task(task)
+                pres = svc.poll_signoff(tid, timeout_s=0.0)
+                out["signoff"].append({"task_id": tid,
+                                       "status": pres.get("status")})
+            except ProductError as exc:
+                out["signoff"].append({"task_id": tid, "status": "error",
+                                       "code": exc.code, "detail": exc.detail})
+            except Exception as exc:  # noqa: BLE001
+                out["signoff"].append({
+                    "task_id": tid, "status": "error",
+                    "error": f"{type(exc).__name__}: {exc}"})
+        return out
+
+    def run_prod_tick(self, *, now_ms: int | None = None) -> dict[str, Any]:
+        """一个 worker-prod tick：先 reconcile，再非阻塞值班，再最多执行一单。"""
+        now = now_ms if now_ms is not None else _now_ms()
+        reconciled = self.reconcile_stale(now_ms=now)
+        house = self.service_housekeeping(now_ms=now)
+        results: list[dict[str, Any]] = []
+        started = 0
+        for task in self.store.list_tasks(state="queued"):
+            tid = task["task_id"]
+            if task.get("paused"):
+                continue
+            toy, why = is_toy_task(task)
+            if toy:
+                self._event(tid, "production_blocked",
+                            {"code": "PRODUCTION_REJECTS_TOY",
+                             "reason": why, "owner": self.owner}, now)
+                results.append({"task_id": tid, "started": False,
+                                "reason": "PRODUCTION_REJECTS_TOY",
+                                "detail": why})
+                continue
+            try:
+                assert_production_task(task)
+            except ProductError as exc:
+                results.append({"task_id": tid, "started": False,
+                                "reason": exc.code, "detail": exc.detail})
+                continue
+            ok, reason = can_start(self.store, tid, config=self.config,
+                                   now_ms=now)
+            if not ok:
+                results.append({"task_id": tid, "started": False,
+                                "reason": reason})
+                continue
+            try:
+                from orchestrator.product import contract_form as CF
+                CF.verify_task_contract(self.store, self.config, tid)
+            except ProductError as exc:
+                results.append({"task_id": tid, "started": False,
+                                "reason": exc.code, "detail": exc.detail})
+                continue
+            leased = self.store.acquire_execution_slot(
+                tid, self.owner, self.lease_ttl_s, now_ms=now)
+            if leased is None:
+                results.append({"task_id": tid, "started": False,
+                                "reason": "global_slot_busy_or_lease"})
+                break
+            gen = int(leased["lease_generation"])
+            try:
+                svc = self._live_service_for_task(self.store.get_task(tid))
+                outcome = svc.run(
+                    tid, preclaimed_owner=self.owner,
+                    preclaimed_generation=gen)
+                results.append({"task_id": tid, "started": True,
+                                "generation": gen, "outcome": outcome})
+                started = 1
+            except ProductError as exc:
+                self._event(tid, "worker_error",
+                            {"owner": self.owner, "generation": gen,
+                             "error": f"{exc.code}: {exc.detail}"}, now)
+                if exc.code != "FENCED_OUT":
+                    self.store.release_execution(
+                        tid, self.owner, gen, requeue=False, now_ms=now)
+                results.append({"task_id": tid, "started": True,
+                                "generation": gen, "error": exc.code,
+                                "detail": exc.detail})
+                started = 1
+            except Exception as exc:  # noqa: BLE001
+                self._event(tid, "worker_error",
+                            {"owner": self.owner, "generation": gen,
+                             "error": f"{type(exc).__name__}: {exc}"}, now)
+                self.store.release_execution(
+                    tid, self.owner, gen, requeue=False, now_ms=now)
+                results.append({"task_id": tid, "started": True,
+                                "generation": gen,
+                                "error": f"{type(exc).__name__}: {exc}"})
+                started = 1
+            break
+        return {"owner": self.owner, "reconciled": reconciled,
+                "housekeeping": house, "started": started,
+                "results": results}
+
+    def run_prod_loop(self, *, stop_event: Any | None = None,
+                      max_ticks: int | None = None,
+                      poll_s: float | None = None) -> dict[str, Any]:
+        extra = dict(getattr(self.config, "extra", {}) or {})
+        if poll_s is None:
+            poll_s = extra.get("worker_poll_s", 2.0)
+        poll_s = max(0.05, float(poll_s))
+        ticks = 0
+        last: dict[str, Any] | None = None
+        while max_ticks is None or ticks < max_ticks:
+            if stop_event is not None and stop_event.is_set():
+                break
+            last = self.run_prod_tick()
+            ticks += 1
+            if max_ticks is not None and ticks >= max_ticks:
+                break
+            if stop_event is not None:
+                if stop_event.wait(poll_s):
+                    break
+            else:
+                time.sleep(poll_s)
+        return {"owner": self.owner, "ticks": ticks, "last": last}
 
     def run_once(self, *, now_ms: int | None = None) -> dict[str, Any]:
         now = now_ms if now_ms is not None else _now_ms()
