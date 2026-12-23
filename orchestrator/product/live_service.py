@@ -1950,9 +1950,14 @@ class LiveProductionService:
         backup_dest = ev / "first_write_backup"
         backup_info = None
         if need_write and backup_dest.exists():
+            receipt_p = ev / "backup_receipt.json"
+            try:
+                receipt = json.loads(receipt_p.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                receipt = {}
             backup_info = {"dest": str(backup_dest), "reused": True,
-                           "verified_restorable": (
-                               ev / "backup_receipt.json").is_file()}
+                           "verified_restorable":
+                               receipt.get("verified_restorable") is True}
         elif need_write:
             backup = backup_before_first_write(
                 self.data_product_root, backup_dest, allow_live=allow_live)

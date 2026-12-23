@@ -12,8 +12,8 @@ import pytest
 
 from orchestrator.product import delivery_format as DF
 from orchestrator.product import delivery_host as DH
+from orchestrator.product import evidence_check as EC
 from orchestrator.product import live_service as LS
-from orchestrator.product import result_schema as RS
 
 
 def _plan(n_main=2, reqs=None, no_episodes=False, reason=None):
@@ -150,23 +150,47 @@ def test_c_field_table_drives_validation_and_description():
     assert DF.MEASUREMENT_FIELDS[1]["desc"] in LS.RESULT_SCHEMA_TEXT
 
 
+def _canon_bytes(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
 def test_c_canonical_bytes_and_digest_roundtrip():
     a = {"b": [1, 2], "a": "中文"}
     b = {"a": "中文", "b": [1, 2]}
-    assert RS.canonical_json(a) == RS.canonical_json(b)
-    assert hashlib.sha256(RS.canonical_json(a).encode()).hexdigest() == \
-        hashlib.sha256(RS.canonical_json(b).encode()).hexdigest()
-    assert len(hashlib.sha256(RS.canonical_json(a).encode()).hexdigest()) == 64
+    assert _canon_bytes(a) == _canon_bytes(b)
+    assert hashlib.sha256(_canon_bytes(a)).hexdigest() == \
+        hashlib.sha256(_canon_bytes(b)).hexdigest()
+    assert len(hashlib.sha256(_canon_bytes(a)).hexdigest()) == 64
     c1, c2 = {"freq_level": "low", "mass_level": "light"}, \
         {"mass_level": "light", "freq_level": "low"}
     assert DF.condition_key(c1) == DF.condition_key(c2)
+    raw = {"id": "C1", "kind": "doc", "title": "t", "problem": "p",
+           "approach": "a", "applicable_conditions": "c",
+           "failed_attempts": "f", "limitations": "l", "content": "body",
+           "entry": "", "files": []}
+    q1 = DH.qualify_candidates([raw], "限定")[0]
+    q2 = DH.qualify_candidates([raw], "限定")[0]
+    assert q1["candidate_version_digest"] == q2["candidate_version_digest"]
+    assert len(q1["candidate_version_digest"]) == 64
+    q3 = DH.qualify_candidates([raw], "限定-改")[0]
+    assert q3["candidate_version_digest"] != q1["candidate_version_digest"]
 
 
-def test_c_write_rejects_stale_digest(sample, tmp_path):
-    s = sample["summary"]
-    s.result.headline = "改了标题但没重算摘要"
-    with pytest.raises(ValueError):
-        RS.dump_summary(s, tmp_path / "stale.json")
+def test_c_write_rejects_stale_digest(tmp_path):
+    raw = {"id": "C1", "kind": "doc", "title": "t", "problem": "p",
+           "approach": "a", "applicable_conditions": "c",
+           "failed_attempts": "f", "limitations": "l", "content": "body",
+           "entry": "", "files": []}
+    q = DH.qualify_candidates([raw], "限定")[0]
+    doc = {"schema": "simpraxis.product.live_result.v1",
+           "qualification": "限定", "candidates": [q], "media": []}
+    assert EC.check_candidates(doc, EC.verify_live_result(
+        doc, tmp_path))[0].status == EC.STATUS_VERIFIED
+    stale = dict(q, content="tampered-without-digest-recompute")
+    doc2 = dict(doc, candidates=[stale])
+    cc = EC.check_candidates(doc2, EC.verify_live_result(doc2, tmp_path))
+    assert cc[0].status == EC.STATUS_MISMATCH and "digest" in cc[0].detail
 
 
 def test_c_missing_required_fields_rejected():

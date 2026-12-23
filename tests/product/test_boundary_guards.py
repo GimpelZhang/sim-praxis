@@ -234,7 +234,6 @@ def test_product_import_does_not_pull_old_engines():
         "orchestrator.product.evidence_check, "
         "orchestrator.product.delivery_format, "
         "orchestrator.product.delivery_host, "
-        "orchestrator.product.result_schema, "
         "orchestrator.product.sanitize, "
         "orchestrator.product.config, "
         "orchestrator.product.errors, "

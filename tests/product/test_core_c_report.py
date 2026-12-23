@@ -170,6 +170,8 @@ def _revision_signoff_flow(tmp_path, monkeypatch, *, complete_v1):
         assert r1["status"] == "accepted_signoff_done", r1
         assert sorted(p.name for p in versions_dir.iterdir()) == \
             ["v0001", "v0002"]
+        b1 = r1["kb_write"]["backup"]
+        assert b1["verified_restorable"] is True and "reused" not in b1
     else:
         assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
     version_names = sorted(p.name for p in versions_dir.iterdir())
@@ -601,3 +603,71 @@ def test_c_publish_report_failure_tolerant_and_cli_report(
     assert rc3 == 0
     txt = capsys.readouterr().out
     assert "旧版结果，未按新口径核验" in txt and "旧答案" in txt
+
+
+def test_c_backup_reuse_verified_restorable_from_receipt_only(
+        tmp_path, monkeypatch):
+    """复用 first_write_backup 时 verified_restorable 只沿用回执里核验结果。"""
+    from tests.product import test_core_c_protocol as PC
+    cfg = PC._cfg(tmp_path, max_repair_rounds=1, max_sessions=3)
+    _seed_kb(tmp_path)
+    contract = {**PC.CONTRACT, "signoff_required": True}
+    store = TaskStore(cfg.root)
+    tid = PC._new_task(store, cfg, "备份复用", contract=contract)
+    PC._prefreeze(store, tid)
+    PC._wire(monkeypatch, lambda spec, c: PC._write_solve_ws(spec.workspace)
+             and PC._ok_result(spec),
+             lambda **kw: {"accepted": True, "verdict": "success",
+                           "checks": [], "rc": 0})
+    cstore = CallbackStore(tmp_path / "cb.sqlite")
+    gw = _GW(cfg, cstore)
+    monkeypatch.setattr(LC, "open_card_channel", lambda d: (gw, cstore))
+    monkeypatch.setattr(LS.LiveProductionService, "notify_result",
+                        lambda self, tid: {"sent": False})
+    svc = PC._service(cfg, contract)
+    assert svc.run(tid)["status"] == "accepted_signoff_pending"
+    card = [c for c in gw.cards if c["card_kind"] == "t6_item"][-1]
+    _click_signoff(cstore, cfg, card, "click-c1")
+    assert svc.poll_signoff(tid, timeout_s=0)["status"] == \
+        "accepted_signoff_done"
+    brp = (store.task_path(tid, "evidence", "kb_write")
+           / "backup_receipt.json")
+    task = store.get_task(tid)
+
+    def _cand(cid, dig):
+        return {"id": cid, "title": cid, "problem": "p", "approach": "a",
+                "applicable_conditions": "c", "failed_attempts": "无",
+                "limitations": "l", "content": f"# {cid}\n",
+                "entry": None, "files": [],
+                "candidate_version_digest": dig}
+
+    def _write(cid, dig, cb):
+        br = json.loads(brp.read_text(encoding="utf-8"))
+        br["verified_restorable"] = False
+        brp.write_text(json.dumps(br, ensure_ascii=False), encoding="utf-8")
+        dec = {cid: {"approved": True,
+                     "operator_open_id": cfg.human_approver_id,
+                     "callback_id": cb}}
+        return svc._write_candidates_to_kb(tid, task, [_cand(cid, dig)], dec)
+
+    r_false = _write("C2", "b" * 64, "cb-c2")
+    assert r_false["backup"]["reused"] is True
+    assert r_false["backup"]["verified_restorable"] is False
+    # 回执缺失时同样只能写 false
+    brp.unlink()
+    dec = {"C3": {"approved": True, "operator_open_id": cfg.human_approver_id,
+                  "callback_id": "cb-c3"}}
+    r_missing = svc._write_candidates_to_kb(
+        tid, task, [_cand("C3", "c" * 64)], dec)
+    assert r_missing["backup"]["reused"] is True
+    assert r_missing["backup"]["verified_restorable"] is False
+    # 回执字面为真才写 true
+    br = {"schema": "simpraxis.product.pre_write_backup.v1",
+          "verified_restorable": True, "files": 1}
+    brp.write_text(json.dumps(br, ensure_ascii=False), encoding="utf-8")
+    dec = {"C4": {"approved": True, "operator_open_id": cfg.human_approver_id,
+                  "callback_id": "cb-c4"}}
+    r_true = svc._write_candidates_to_kb(
+        tid, task, [_cand("C4", "d" * 64)], dec)
+    assert r_true["backup"]["reused"] is True
+    assert r_true["backup"]["verified_restorable"] is True
