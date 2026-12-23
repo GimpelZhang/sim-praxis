@@ -265,7 +265,7 @@ def test_b_worker_prod_once_selection_order_no_starvation(
     # B：已批准 queued，必须在本 tick 真正执行（不被 A/S 饿死）
     tid_b, _ = _cf_task(store, cfg, "已批准任务B", approve=True)
     _preload_accepted(tmp_path, store, tid_b)
-    worker = ProductionWorker(cfg, None, store=store)
+    worker = ProductionWorker(cfg, store=store)
     tick = worker.run_prod_tick()
     assert tick["started"] == 1
     assert store.get_task(tid_b)["state"] == "delivered"
@@ -294,7 +294,7 @@ def test_b_worker_prod_once_at_most_one_execution_fifo(tmp_path, monkeypatch):
         tid, _ = _cf_task(store, cfg, f"队列任务{i}", approve=True)
         _preload_accepted(tmp_path, store, tid)
         tids.append(tid)
-    worker = ProductionWorker(cfg, None, store=store)
+    worker = ProductionWorker(cfg, store=store)
     t1 = worker.run_prod_tick()
     assert t1["started"] == 1
     states1 = [store.get_task(t)["state"] for t in tids]
@@ -320,7 +320,7 @@ def test_b_worker_reconcile_first_alive_not_touched(tmp_path, monkeypatch):
     tid_f, _ = _cf_task(store, cfg, "已批准任务F", approve=True)
     _preload_accepted(tmp_path, store, tid_f)
     worker = ProductionWorker(
-        cfg, None, store=store,
+        cfg, store=store,
         probe_fn=lambda task: {"process_alive": True,
                                "container_running": False})
     tick = worker.run_prod_tick()
@@ -365,7 +365,7 @@ def test_b_worker_loop_drives_pending_signoff_across_restart(
         "", cfg.human_approver_id, rec["message_id"], "oc",
         expected_operator=cfg.human_approver_id, now_ms=2000)
     assert res_cb["ok"]
-    worker2 = ProductionWorker(cfg, None)  # 新进程语义：独立 store/owner
+    worker2 = ProductionWorker(cfg)  # 新进程语义：独立 store/owner
     summary = worker2.run_prod_loop(max_ticks=2, poll_s=0.01)
     assert summary["ticks"] == 2
     state = json.loads(store.task_path(
@@ -380,7 +380,7 @@ def test_b_worker_loop_drives_pending_signoff_across_restart(
     assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == \
         signoff_card_n
     # 再次“重启”循环：不重发卡、不重复写库
-    worker3 = ProductionWorker(cfg, None)
+    worker3 = ProductionWorker(cfg)
     worker3.run_prod_tick()
     assert sorted(p.name for p in (
         tmp_path / "data" / "product" / "versions").iterdir()) == \

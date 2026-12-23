@@ -244,7 +244,7 @@ class LiveProductionService:
         self.store = TaskStore(cfg.root)
         self.engine_version = _git_head(self.repo)
         self.worker = ProductionWorker(
-            cfg, None, owner=self.owner, lease_ttl_s=self._lease_ttl_s(),
+            cfg, owner=self.owner, lease_ttl_s=self._lease_ttl_s(),
             probe_fn=probe_fn, store=self.store)
 
     def _live_product_root_allowed(self) -> bool:
@@ -1482,17 +1482,20 @@ class LiveProductionService:
                     "solve_attempts": st.get("solve_attempts", 0),
                     "design_freeze_digest": st.get("design_frozen_digest"),
                     "finalized_utc": now_iso()}
-                self._deliver_result_card(task_id, task, doc, [], None,
-                                          None, self.evidence_root)
                 if exhausted:
-                    return self._deterministic_closeout(
+                    out = self._deterministic_closeout(
                         task_id, st, doc, "resource_exhausted",
                         detail={"code": "BUDGET_STOP",
                                 "detail": "budget exhausted at solve closeout"})
+                    card_res = self._deliver_result_card(
+                        task_id, task, doc, [], None, None,
+                        self.evidence_root)
+                    return {**out, "result_card": card_res}
                 out = self._publish(task_id, owner, gen, doc, "negative",
                                     detail={"code": "L3_NOT_ACCEPTED"})
+                card_res = self.notify_result(task_id)
                 return {"status": "not_accepted", "task_id": task_id,
-                        **out}
+                        "result_card": card_res, **out}
             # ---- Build accepted result doc ----
             ws = Path(accepted["workspace"])
             rs = accepted["result"]
@@ -1526,26 +1529,11 @@ class LiveProductionService:
                            "max_active_seconds": self.cfg.max_active_seconds},
                 "result_workspace": str(ws),
                 "finalized_utc": now_iso()}
-            # result card first (送达与签收分离)
-            img_media = [m for m in rs["media"] if m["kind"] == "image"]
-            vid_media = [m for m in rs["media"] if m["kind"] == "video"]
-            card_res = st.get("result_card_sent")
-            if card_res is None:
-                card_res = self._deliver_result_card(
-                    task_id, task, doc,
-                    [(m.get("caption", Path(m["path"]).name), Path(m["path"]))
-                     for m in img_media],
-                    Path(vid_media[0]["path"]) if vid_media else None,
-                    None, self.evidence_root)
-                st["result_card_sent"] = card_res
-                self._save_state(task_id, st)
-            doc["result_card"] = card_res
             signoff_required = bool(self.contract.get("signoff_required"))
             if not signoff_required:
-                # A2/研究单：结果卡发送后即结案；无签收入库
+                # A2/研究单：无签收入库；契约 v2 默认生成研究候选
                 doc["signoff"] = {"required": False,
                                   "note": "本单不要求逐项签收入库"}
-                # 契约 v2：研究单默认生成候选（确定性提取，不改写原 result）
                 from orchestrator.product.research_extract import \
                     attach_research_candidates_in_memory
                 v2doc = attach_research_candidates_in_memory(
@@ -1554,16 +1542,13 @@ class LiveProductionService:
                     evidence_dir=self.evidence_root)
                 if v2doc is not None:
                     doc = v2doc
-                self.store.fenced_write_checkpoint(
-                    task_id, owner, gen, "result_accepted",
-                    {"freeze_digest": doc["design_freeze_digest"],
-                     "result_card_sent": True})
                 out = self._publish(task_id, owner, gen, doc, "success",
                                     detail={"freeze_digest":
                                             doc["design_freeze_digest"]})
-                self._save_state(task_id, st)
-                return {"status": "accepted", "task_id": task_id, **out}
-            # ---- 先发布（delivered，签收 pending）并释放槽；签收为发布后独立步骤 ----
+                card_res = self.notify_result(task_id)
+                return {"status": "accepted", "task_id": task_id,
+                        "result_card": card_res, **out}
+            # ---- 先发布（delivered，签收 pending）并释放槽；送往/签收为发布后步骤 ----
             doc["signoff"] = {
                 "required": True, "status": "pending",
                 "note": ("结果已发布；签收在发布后独立进行，未签收保持 pending，"
@@ -1576,11 +1561,13 @@ class LiveProductionService:
                 "status": "pending", "published_utc": now_iso(),
                 "result_status": "success"}
             self._save_state(task_id, st)
+            card_res = self.notify_result(task_id)
             sg = self.poll_signoff(task_id, timeout_s=0.0)
             status = ("accepted_signoff_done"
                       if sg.get("status") == "accepted_signoff_done"
                       else "accepted_signoff_pending")
             return {"status": status, "task_id": task_id, **out,
+                    "result_card": card_res,
                     "signoff": sg.get("signoff") or sg,
                     "signoff_timeout_s": signoff_timeout_s}
         except ProductError as exc:
@@ -1620,30 +1607,87 @@ class LiveProductionService:
             "answer": doc.get("answer", ""),
             "candidates": [c.get("id") for c in (doc.get("candidates") or [])],
             "media": [m.get("sha256") for m in (doc.get("media") or [])]}))
-        ekey = TaskStore.effect_key(tid, int(task.get("version", 1)),
-                                    "result_card", digest)
-        eff = self.store.reserve_effect(tid, ekey, "result_card",
-                                        payload={"digest": digest})
-        if eff["action"] == "skip":
-            prior = self.store.effect(tid, ekey) or {}
-            return dict((prior.get("detail") or {}).get("result")
-                        or {"card_sent": True, "skipped": True})
-        if eff["action"] == "reconcile":
-            raise ProductError("EFFECT_RECONCILIATION_REQUIRED",
-                               "结果卡发送状态未决，先核对外发回执")
-        from orchestrator.product.live_cards import open_card_channel
-        gw, cstore = open_card_channel(evidence_dir)
+        version = int(task.get("version", 1))
+        attempt = 1
+        ekey = None
+        while True:
+            ekey = TaskStore.effect_key(tid, version,
+                                        f"result_card-attempt-{attempt}",
+                                        digest)
+            existing = self.store.effect(tid, ekey)
+            if existing is None:
+                eff = self.store.reserve_effect(
+                    tid, ekey, "result_card",
+                    payload={"attempt": attempt, "digest": digest})
+                if eff["action"] == "proceed":
+                    break
+                existing = self.store.effect(tid, ekey)
+            if existing is not None:
+                if existing["state"] == "confirmed":
+                    detail = existing.get("detail") or {}
+                    if detail.get("outcome") == "sent":
+                        prior = detail.get("result") or {}
+                        return {**prior, "status": "sent",
+                                "skipped": True}
+                    attempt += 1
+                    continue
+                return {"status": "reconcile_required",
+                        "reconcile_required": True,
+                        "effect_state": existing["state"],
+                        "effect_key": ekey}
         try:
+            from orchestrator.product.live_cards import open_card_channel
+            gw, cstore = open_card_channel(evidence_dir)
             res = send_result_card(
                 gw=gw, cstore=cstore, task=task, result_doc=doc,
                 image_paths=image_paths, video_path=video_path,
                 cover_path=cover_path, evidence_dir=evidence_dir)
         except Exception as exc:  # noqa: BLE001
             self.store.mark_effect_unknown(
-                tid, ekey, detail={"error": f"{type(exc).__name__}: {exc}"})
-            raise
-        self.store.confirm_effect(tid, ekey, detail={"result": res})
-        return res
+                tid, ekey, detail={"attempt": attempt,
+                                   "error": f"{type(exc).__name__}: {exc}"})
+            return {"status": "unknown", "reconcile_required": True,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        sent = res.get("card_sent")
+        failed = (not sent) or (isinstance(sent, Mapping) and (
+            sent.get("ok") is False or sent.get("success") is False
+            or bool(sent.get("error"))))
+        if failed:
+            err = (str(sent.get("error")) if isinstance(sent, Mapping)
+                   and sent.get("error") else "SEND_FAILED")
+            out = {"status": "failed", "error": err, "attempt": attempt,
+                   "card_sent": sent}
+            self.store.confirm_effect(
+                tid, ekey, detail={"outcome": "failed", "attempt": attempt,
+                                   "error": err, "result": out})
+            return out
+        out = {**res, "status": "sent", "attempt": attempt}
+        self.store.confirm_effect(
+            tid, ekey, detail={"outcome": "sent", "attempt": attempt,
+                               "result": out})
+        return out
+
+    def notify_result(self, task_id: str) -> dict[str, Any]:
+        """发布后独立结果卡投递（失败只补通知，不重跑实验）。"""
+        task = self.store.get_task(task_id)
+        doc = self.store.read_result(task_id)
+        if task["state"] != "delivered" or not isinstance(doc, Mapping):
+            return {"status": "not_delivered", "task_id": task_id,
+                    "state": task["state"]}
+        img_media = [m for m in doc.get("media") or []
+                     if m.get("kind") == "image"]
+        vid_media = [m for m in doc.get("media") or []
+                     if m.get("kind") == "video"]
+        card_res = self._deliver_result_card(
+            task_id, task, doc,
+            [(m.get("caption") or Path(str(m["path"])).name,
+              Path(str(m["path"]))) for m in img_media],
+            Path(vid_media[0]["path"]) if vid_media else None,
+            None, self.evidence_root)
+        st = self._load_state(task_id)
+        st["result_card_sent"] = card_res
+        self._save_state(task_id, st)
+        return card_res
 
     # -- real KB write -------------------------------------------------------
     def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],

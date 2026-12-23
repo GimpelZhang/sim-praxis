@@ -233,11 +233,13 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
                 "preexisting_card": True})
         deadline = time.time() + max(0.0, float(timeout_s))
         cb = None
-        while time.time() < deadline:
+        while True:
             rows = [r for r in cstore.callbacks(task_id)
                     if r["card_kind"] == "gate1"]
             if rows:
                 cb = rows[-1]
+                break
+            if time.time() >= deadline:
                 break
             time.sleep(1.0)
         if cb is None:

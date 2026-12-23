@@ -13,14 +13,7 @@ from orchestrator.product.acceptance import (
     AcceptancePlan, SOURCE_LABELS, TwoLookupPolicy, evaluate_suggestion,
     freeze_instrument_error, plan_acceptance, record_quadrants,
     run_l3_controls, stop_classification, verify_claim)
-from orchestrator.product.config import ProductConfig
 from orchestrator.product.errors import ProductError
-from orchestrator.product.gate1 import (
-    apply_decision, create_gate1_request, fixture_payload)
-from orchestrator.product.production import (
-    ProductionHandler, ProductionWorker, RehearsalSessionRunner)
-from orchestrator.product.question_bank import parse_request, submission_key
-from orchestrator.product.task_store import TaskStore
 
 REPO = Path(__file__).resolve().parents[2]
 SYNTH_GOAL = "合成目标：在误差 0.5 mm 内稳定输出并记录失败样本"
@@ -265,20 +258,6 @@ def test_ac12_l3_controls_gate_blocks_formal_solve(tmp_path):
     rep3 = run_l3_controls(_plan({}), weak_neg)
     assert rep3["passed"] is False
     assert rep3["code"] == "PROTOCOL_NEGATIVE_CONTROL_NOT_REJECTED"
-    # 集成：正控失败时生产处理器零会话发布阻塞
-    cfg, kb, tid = _prod_setup(tmp_path)
-    runner = RehearsalSessionRunner(artifact_builder=_ok_builder)
-    handler = ProductionHandler(
-        cfg, runner, kb_root=kb, host_evaluator=_eval_pass,
-        instrument_checker=bad_pos, allow_rehearsal=True)
-    out = ProductionWorker(cfg, handler, owner="w-ctl").run_once()
-    assert out["started"] == 1 and len(runner.calls) == 0
-    st = TaskStore(cfg.root).get_task(tid)
-    assert st["state"] == "delivered"
-    assert st["result_status"] == "external_blocked"
-    doc = TaskStore(cfg.root).read_result(tid)
-    assert doc["status"] == "blocked_by_controls"
-    assert doc["sessions_started"] == 0
 
 
 def test_ac13_two_lookup_policy_suggestions_instrument_error_and_quadrants(
@@ -346,114 +325,3 @@ def test_ac13_two_lookup_policy_suggestions_instrument_error_and_quadrants(
     assert set(q) >= {"unattended_completion", "engineering_scientific",
                       "knowledge_used", "notification_signoff"}
     assert "有效负结果" in q["note"] and "≠入库" in q["note"]
-
-
-def test_ac13_instrument_error_in_production_freezes_and_records(tmp_path):
-    cfg, kb, tid = _prod_setup(tmp_path)
-    runner = RehearsalSessionRunner(artifact_builder=_ok_builder)
-
-    def broken_eval(raw, ctx):
-        raise RuntimeError("measurement chain corrupt")
-
-    handler = ProductionHandler(cfg, runner, kb_root=kb,
-                                host_evaluator=broken_eval,
-                                allow_rehearsal=True)
-    out = ProductionWorker(cfg, handler, owner="w-inst").run_once()
-    assert out["started"] == 1 and len(runner.calls) == 1
-    store = TaskStore(cfg.root)
-    st = store.get_task(tid)
-    assert st["state"] == "delivered"
-    assert st["result_status"] == "external_blocked"
-    doc = store.read_result(tid)
-    assert doc["status"] == "instrument_error_frozen"
-    assert doc["instrument_repair"]["frozen"] is True
-    assert doc["instrument_repair"]["solver_may_change_criteria"] is False
-    assert "HOST_RECOMPUTE_FAILED" in doc["verification"]["codes"]
-    repair_file = store.task_path(tid, "state", "repair_records.jsonl")
-    assert repair_file.is_file()
-    # 冻结的计划本身未被求解者改写
-    cps = store.checkpoints(tid)
-    assert cps["acceptance_plan_frozen"]["frozen_digest"] == \
-        (json.loads(json.dumps(cps["acceptance_plan_frozen"]))["frozen_digest"])
-
-
-def test_ac11_l4_handler_reports_restricted_no_full_win(tmp_path):
-    cfg, kb, tid = _prod_setup(
-        tmp_path, context={"environment_available": False,
-                           "independent_baseline": False})
-    runner = RehearsalSessionRunner(artifact_builder=_ok_builder)
-    handler = ProductionHandler(cfg, runner, kb_root=kb,
-                                host_evaluator=_eval_pass,
-                                allow_rehearsal=True,
-                                plan_context={
-                                    "environment_available": False,
-                                    "independent_baseline": False})
-    ProductionWorker(cfg, handler, owner="w-l4").run_once()
-    store = TaskStore(cfg.root)
-    t = store.get_task(tid)
-    assert t["state"] == "delivered" and t["result_status"] == "partial"
-    doc = store.read_result(tid)
-    assert doc["status"] == "restricted_missing_prerequisites"
-    assert doc["verdict"] == "restricted"
-    assert doc["doable_part"] and len(doc["supplement_conditions"]) == 2
-    assert len(runner.calls) == 0  # 未证核心不启动求解冒充成功
-
-
-# ---- 集成用最小夹具（合成题库/任务/构建器，均非真实六题） -----------------
-def _prod_setup(tmp_path, context=None):
-    b1 = tmp_path / "b1.txt"
-    b1.write_text("Track 1: tools\n1. synth-tool\n合成\n", encoding="utf-8")
-    b2 = tmp_path / "b2.txt"
-    b2.write_text("Track 2: questions\n1. 合成题面\n", encoding="utf-8")
-    kb = tmp_path / "kb"
-    (kb / "knowledge").mkdir(parents=True, exist_ok=True)
-    (kb / "knowledge" / "g.md").write_text(
-        "# 合成\n\n稳定输出验证说明。\n", encoding="utf-8")
-    cfg = ProductConfig(root=tmp_path / "prod", track1_bank=b1,
-                        track2_bank=b2, run_mode="production",
-                        human_approver_id="human:owner",
-                        external_contact_scope=["none"],
-                        max_sessions=3, max_repair_rounds=1)
-    cfg.validate()
-    text = "使用纸浅，帮我做一个 synth-tool 的稳定输出验证"
-    decision = parse_request(text, cfg)
-    store = TaskStore(cfg.root)
-    task, _ = store.create_task(
-        submission_key=submission_key(decision, mode=cfg.bank_mode),
-        statement=decision.statement, track=decision.track,
-        question_no=decision.question_no, toolchain=decision.toolchain,
-        title=decision.title, bank_path=decision.bank_path,
-        bank_sha256=decision.bank_sha256, bank_version=decision.bank_version,
-        question_snapshot=decision.question_snapshot, budget=cfg.budget_dict,
-        environment={"mode": "production", "run_mode": "production"},
-        external_contact_scope=["none"], media_scope=["report"])
-    tid = task["task_id"]
-    store.confirm_task(tid)
-    req = create_gate1_request(store, tid, checklist=["合成检查"],
-                               environment={"mode": "production"},
-                               external_contact_scope=["none"],
-                               media_scope=["report"])
-    ap = fixture_payload(task_id=tid, bound_digest=req.bound_digest,
-                         expires_at_ms=10**15,
-                         approver_id=cfg.human_approver_id,
-                         source="human_card", nonce="n-l4")
-    assert apply_decision(store, tid, ap, config=cfg, now_ms=1000).ok
-    return cfg, kb, tid
-
-
-def _ok_builder(request, round_no, previous_error):
-    ws = Path(request.workspace)
-    ws.mkdir(parents=True, exist_ok=True)
-    tool = ws / "tool.py"
-    tool.write_text("print('ok')\n", encoding="utf-8")
-    plan = request.acceptance_plan
-    ids = [it["id"] for it in plan["items"]]
-    return {
-        "claimed_success": True, "claimed_unit": plan["items"][0]["unit"],
-        "claimed_metrics": {"cases_total": 1, "cases_passed": 1,
-                            "cases_failed": 0, "cases_missing": 0},
-        "raw_states": [{"ok": True}],
-        "answered_criteria": ids,
-        "criteria_evidence": {i: {"v": 1} for i in ids},
-        "tool_path": str(tool),
-    }

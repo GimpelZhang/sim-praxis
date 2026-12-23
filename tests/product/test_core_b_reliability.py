@@ -367,23 +367,23 @@ def test_b_reentry_validates_can_start_and_contract(tmp_path, monkeypatch):
 
 
 def test_b_heartbeat_silent_session_keeps_lease(tmp_path, monkeypatch):
-    cfg = _cfg(tmp_path, extra={"lease_ttl_s": 0.4})
+    cfg = _cfg(tmp_path, extra={"lease_ttl_s": 1.0})
     store = TaskStore(cfg.root)
     tid = _new_task(store, cfg, "静默心跳")
     task = store.get_task(tid)
     svc = _service(cfg)
-    leased = store.acquire_execution_slot(tid, svc.owner, 0.4)
+    leased = store.acquire_execution_slot(tid, svc.owner, 1.0)
     assert leased is not None
     gen = int(leased["lease_generation"])
     ws = tmp_path / "ws"
     ws.mkdir()
 
     def slow_live(spec):
-        time.sleep(0.75)
+        time.sleep(1.6)
         return LX.LiveSessionResult(
             session_id=spec.session_id, task_id=spec.task_id,
             phase=spec.phase, ok=True, rc=0, timed_out=False,
-            elapsed_s=0.75, stdout_path="", stderr_path="",
+            elapsed_s=1.6, stdout_path="", stderr_path="",
             transcript="done", watchdog={}, proxy_stats={}, cleanup={},
             error="")
 
@@ -394,7 +394,7 @@ def test_b_heartbeat_silent_session_keeps_lease(tmp_path, monkeypatch):
         tid, st, phase="solve-1", session_id="solve-1", workspace=ws,
         prompt="p", input_files={}, timeout_s=100, task=task,
         owner=svc.owner, generation=gen)
-    assert time.time() - t0 >= 0.7
+    assert time.time() - t0 >= 1.5
     assert out["ok"] is True
     cur = store.get_task(tid)
     assert cur["lease_owner"] == svc.owner

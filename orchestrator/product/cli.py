@@ -188,7 +188,7 @@ def main(argv: "list[str] | None" = None) -> int:
                         "execution_enabled": True})
                 return 0
             from orchestrator.product.production import ProductionWorker
-            worker = ProductionWorker(cfg, None)
+            worker = ProductionWorker(cfg)
             if ns.once:
                 out = worker.run_prod_tick()
                 _print({"status": "worker_once", "run_mode": mode,
