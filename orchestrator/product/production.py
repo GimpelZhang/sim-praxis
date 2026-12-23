@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.product.config import ProductConfig
+from orchestrator.product.delivery_format import DELIVERY_FORMAT_VERSION
 from orchestrator.product.errors import ProductError
 from orchestrator.product.execution_health import assess_takeover_decision
 from orchestrator.product.gate1 import can_start
@@ -288,12 +289,22 @@ class ProductionWorker:
         for task in self.store.list_tasks(state="delivered"):
             tid = task["task_id"]
             try:
-                svc = self._live_service_for_task(task)
-                nres = svc.notify_result(tid)
-                if not nres.get("skipped"):
-                    out["notify"].append({"task_id": tid,
-                                          "status": nres.get("status")})
                 doc = self.store.read_result(tid) or {}
+                lsp = self.store.task_path(tid, "state",
+                                           "live_service_state.json")
+                lsd = json.loads(lsp.read_text(encoding="utf-8")) \
+                    if lsp.is_file() else {}
+                status = (lsd.get("result_card_sent") or {}).get("status")
+                need_notify = (
+                    doc.get("delivery_format_version")
+                    == DELIVERY_FORMAT_VERSION) or status in (
+                        "failed", "unknown", "reconcile_required")
+                svc = self._live_service_for_task(task)
+                if need_notify:
+                    nres = svc.notify_result(tid)
+                    if not nres.get("skipped"):
+                        out["notify"].append({"task_id": tid,
+                                              "status": nres.get("status")})
                 if (doc.get("signoff") or {}).get("required"):
                     pres = svc.poll_signoff(tid, timeout_s=0.0)
                     out["signoff"].append({"task_id": tid,

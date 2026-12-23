@@ -1131,7 +1131,17 @@ class LiveProductionService:
         digests = {str(c.get("id")): str(c.get("candidate_version_digest"))
                    for c in candidates if isinstance(c, Mapping)}
         existing = self._load_signoff_state(task_id)
-        if existing and existing.get("candidate_digests") != digests:
+        stored = existing.get("candidate_digests")
+        if existing and not isinstance(stored, Mapping):
+            derived = {str(cid): str(dec.get("candidate_version_digest"))
+                       for cid, dec in (existing.get("decisions") or {}).items()
+                       if isinstance(dec, Mapping)
+                       and dec.get("candidate_version_digest")}
+            if existing.get("status") == "completed":
+                stored = derived if set(derived) == set(digests) else digests
+            else:
+                stored = digests
+        if existing and stored != digests:
             arch_dir = self.store.task_path(task_id, "state",
                                             "signoff_archives")
             arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1852,14 +1862,18 @@ class LiveProductionService:
                              evidence_dir: Path,
                              channel_dir: Path | None = None
                              ) -> dict[str, Any]:
-        digest = _sha_text(_canon({
+        fields = {
             "task_id": tid, "status": doc.get("status"),
             "answer": doc.get("answer", ""),
-            "qualification": doc.get("qualification", ""),
-            "candidates": [{"id": c.get("id"),
-                            "digest": c.get("candidate_version_digest")}
-                           for c in (doc.get("candidates") or [])],
-            "media": [m.get("sha256") for m in (doc.get("media") or [])]}))
+            "candidates": [c.get("id") for c in (doc.get("candidates") or [])],
+            "media": [m.get("sha256") for m in (doc.get("media") or [])]}
+        if int(doc.get("delivery_format_version") or 0) == \
+                DF.DELIVERY_FORMAT_VERSION:
+            fields["qualification"] = doc.get("qualification", "")
+            fields["candidates"] = [
+                {"id": c.get("id"), "digest": c.get("candidate_version_digest")}
+                for c in (doc.get("candidates") or [])]
+        digest = _sha_text(_canon(fields))
         version = int(task.get("version", 1))
         attempt = 1
         ekey = None

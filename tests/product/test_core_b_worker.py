@@ -545,8 +545,9 @@ def test_b_worker_tick_stale_completed_signoff_state_still_sends_v2_cards(
     cand["qualification"] = "合成限定"
     cand["candidate_version_digest"] = "e" * 64
     doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
-           "status": "accepted", "answer": "v2答案",
-           "qualification": "合成限定", "candidates": [cand],
+           "delivery_format_version": 2, "status": "accepted",
+           "answer": "v2答案", "qualification": "合成限定",
+           "candidates": [cand],
            "media": [], "signoff": {"required": True, "status": "pending"}}
     slot = store.acquire_execution_slot(tid, "w", 60)
     store.fenced_publish(tid, "w", int(slot["lease_generation"]), doc,
@@ -555,4 +556,204 @@ def test_b_worker_tick_stale_completed_signoff_state_still_sends_v2_cards(
     assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == 2
     assert len([c for c in gw.cards
                 if c["card_kind"] == "result_ack"]) == ack1 + 1, tick
+    cstore.close()
+
+
+def _old_main_result_doc(tid, *, signoff_required=True, answer="旧答案"):
+    cand = {"id": "C1", "kind": "doc", "title": "旧候选", "problem": "p",
+            "approach": "a", "applicable_conditions": "cond",
+            "failed_attempts": "无", "limitations": "l",
+            "content": "# c1\n\nold main body\n", "entry": "", "files": [],
+            "evidence_refs": [], "candidate_version_digest": "b" * 64}
+    return {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+            "engine_version": "main-81db72c", "status": "accepted",
+            "answer": answer, "headline": "旧结论", "key_values": {},
+            "checks": [], "limits": [], "unknowns": [], "rerun_entry": "",
+            "media": [], "candidates": [cand], "kb_usage": [],
+            "signoff": {"required": bool(signoff_required),
+                        "status": "pending"},
+            "finalized_utc": "2026-12-23T00:00:00Z"}
+
+
+def _publish_old_delivered(store, tid, doc):
+    slot = store.acquire_execution_slot(tid, "w", 60)
+    store.fenced_publish(tid, "w", int(slot["lease_generation"]), doc,
+                         "success")
+
+
+def _old_result_key(store, tid, doc):
+    digest = LS._sha_text(LS._canon({
+        "task_id": tid, "status": doc.get("status"),
+        "answer": doc.get("answer", ""),
+        "candidates": [c.get("id") for c in (doc.get("candidates") or [])],
+        "media": [m.get("sha256") for m in (doc.get("media") or [])]}))
+    task = store.get_task(tid)
+    ekey = TaskStore.effect_key(tid, int(task.get("version", 1)),
+                                "result_card-attempt-1", digest)
+    return ekey, digest
+
+
+def _old_completed_state(tid, *, digest="b" * 64, include_digest=True):
+    dec = {"callback_id": "cb-old-sign", "action": "approve_kb_item",
+           "approved": True, "kb_state": "已签收，待入库",
+           "operator_open_id": "human:owner", "human_notes": "",
+           "received_at_ms": 1000}
+    if include_digest:
+        dec["candidate_version_digest"] = digest
+    return {"schema": "simpraxis.product.signoff_state.v1", "task_id": tid,
+            "required": True, "status": "completed", "decisions": {"C1": dec},
+            "approved": ["C1"], "declined": [],
+            "kb_write": {"approved": ["C1"], "declined": [],
+                         "receipts": [{"version": "v0002"}]},
+            "updated_utc": "2026-12-23T00:00:00Z"}
+
+
+def _write_live_state(store, tid, result_card_status):
+    p = store.task_path(tid, "state", "live_service_state.json")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({
+        "schema": "simpraxis.product.live_service_state.v1",
+        "task_id": tid, "result_card_sent": {"status": result_card_status}},
+        ensure_ascii=False), encoding="utf-8")
+
+
+def test_b_worker_upgrade_old_sent_result_and_completed_signoff_no_resend(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    tid, _ = _cf_task(store, cfg, "旧版已发结果与已完成签收", approve=True)
+    doc = _old_main_result_doc(tid)
+    ekey, _ = _old_result_key(store, tid, doc)
+    store.reserve_effect(tid, ekey, "result_card",
+                         payload={"attempt": 1})
+    store.confirm_effect(tid, ekey, detail={
+        "outcome": "sent", "attempt": 1,
+        "result": {"status": "sent", "attempt": 1,
+                   "card_sent": {"ok": True}, "images_uploaded": 0,
+                   "video_send": None, "expires_at_ms": 10**15}})
+    _write_live_state(store, tid, "sent")
+    _publish_old_delivered(store, tid, doc)
+    store.task_path(tid, "state", "signoff_state.json").write_text(
+        json.dumps(_old_completed_state(tid), ensure_ascii=False),
+        encoding="utf-8")
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    worker = ProductionWorker(cfg, store=store)
+    for _ in range(2):
+        tick = worker.run_prod_tick()
+        assert tick["started"] == 0
+        assert not [x for x in tick["housekeeping"]["notify"]
+                    if x.get("task_id") == tid], tick["housekeeping"]
+    assert [c for c in gw.cards if c["card_kind"] == "result_ack"] == []
+    assert [c for c in gw.cards if c["card_kind"] == "t6_item"] == []
+    assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
+    assert not store.task_path(
+        tid, "state", "signoff_archives").exists()
+    # 直接调用也不能按新公式重发旧结果卡
+    svc = worker._live_service_for_task(store.get_task(tid))
+    res = svc.notify_result(tid)
+    assert res.get("skipped") is True, res
+    assert [c for c in gw.cards if c["card_kind"] == "result_ack"] == []
+    cstore.close()
+
+
+def test_b_worker_upgrade_old_completed_no_digest_treated_completed(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    tid, _ = _cf_task(store, cfg, "旧版完成但无摘要", approve=True)
+    doc = _old_main_result_doc(tid)
+    ekey, _ = _old_result_key(store, tid, doc)
+    store.reserve_effect(tid, ekey, "result_card", payload={"attempt": 1})
+    store.confirm_effect(tid, ekey, detail={
+        "outcome": "sent", "attempt": 1,
+        "result": {"status": "sent", "attempt": 1,
+                   "card_sent": {"ok": True}, "images_uploaded": 0,
+                   "video_send": None, "expires_at_ms": 10**15}})
+    _write_live_state(store, tid, "sent")
+    _publish_old_delivered(store, tid, doc)
+    st = _old_completed_state(tid, include_digest=False)
+    st["decisions"] = {}
+    store.task_path(tid, "state", "signoff_state.json").write_text(
+        json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    worker = ProductionWorker(cfg, store=store)
+    for _ in range(2):
+        tick = worker.run_prod_tick()
+        assert tick["started"] == 0
+    assert gw.cards == []
+    assert not store.task_path(
+        tid, "state", "signoff_archives").exists()
+    cstore.close()
+
+
+def test_b_worker_upgrade_old_failed_notify_still_retried(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    tid, _ = _cf_task(store, cfg, "旧版失败结果卡补发", approve=True)
+    doc = _old_main_result_doc(tid, signoff_required=False)
+    ekey, _ = _old_result_key(store, tid, doc)
+    store.reserve_effect(tid, ekey, "result_card", payload={"attempt": 1})
+    store.confirm_effect(tid, ekey, detail={
+        "outcome": "failed", "attempt": 1, "error": "SEND_FAILED",
+        "result": {"status": "failed", "attempt": 1, "error": "SEND_FAILED",
+                   "card_sent": {"ok": False, "error": "SEND_FAILED"}}})
+    _write_live_state(store, tid, "failed")
+    _publish_old_delivered(store, tid, doc)
+    worker = ProductionWorker(cfg, store=store)
+    tick = worker.run_prod_tick()
+    assert tick["started"] == 0
+    assert len([c for c in gw.cards if c["card_kind"] == "result_ack"]) == 1
+    assert [x for x in tick["housekeeping"]["notify"]
+            if x.get("task_id") == tid]
+    st = json.loads(store.task_path(
+        tid, "state", "live_service_state.json").read_text(encoding="utf-8"))
+    assert st["result_card_sent"]["status"] == "sent"
+    cstore.close()
+
+
+def test_b_worker_upgrade_old_pending_signoff_card_not_resent(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    ev, gw, cstore = _fake_channel(monkeypatch, cfg)
+    _seed_kb(tmp_path)
+    tid, _ = _cf_task(store, cfg, "旧版待签卡不重发", approve=True)
+    doc = _old_main_result_doc(tid)
+    ekey, _ = _old_result_key(store, tid, doc)
+    store.reserve_effect(tid, ekey, "result_card", payload={"attempt": 1})
+    store.confirm_effect(tid, ekey, detail={
+        "outcome": "sent", "attempt": 1,
+        "result": {"status": "sent", "attempt": 1,
+                   "card_sent": {"ok": True}, "images_uploaded": 0,
+                   "video_send": None, "expires_at_ms": 10**15}})
+    _write_live_state(store, tid, "sent")
+    _publish_old_delivered(store, tid, doc)
+    store.task_path(tid, "state", "signoff_state.json").write_text(
+        json.dumps({"schema": "simpraxis.product.signoff_state.v1",
+                    "task_id": tid, "required": True, "status": "pending",
+                    "decisions": {}, "approved": [], "declined": [],
+                    "updated_utc": "2026-12-23T00:00:00Z"},
+                   ensure_ascii=False), encoding="utf-8")
+    mp = store.task_path(tid, "evidence", "signoff_cards.json")
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    mp.write_text(json.dumps({"C1": {
+        "card_task_id": f"signoff-{tid}-C1",
+        "candidate_version_digest": "b" * 64,
+        "sent": {"message_id": "old-main-msg"},
+        "expires_at_ms": 10**15}}, ensure_ascii=False), encoding="utf-8")
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    worker = ProductionWorker(cfg, store=store)
+    for _ in range(2):
+        tick = worker.run_prod_tick()
+        assert tick["started"] == 0
+    assert gw.cards == []
+    assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
+    assert not store.task_path(
+        tid, "state", "signoff_archives").exists()
     cstore.close()
