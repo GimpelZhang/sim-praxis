@@ -205,8 +205,13 @@ class ProductContainer:
         return self
 
     def down(self) -> None:
-        subprocess.run(["docker", "rm", "-f", self.name],
-                       capture_output=True)
+        p = subprocess.run(["docker", "rm", "-f", self.name],
+                           capture_output=True, text=True)
+        if getattr(p, "returncode", 1) != 0:
+            raise ProductError(
+                "CONTAINER_DOWN_FAILED",
+                f"docker rm -f {self.name} rc={getattr(p, 'returncode', None)}:"
+                f" {(getattr(p, 'stderr', '') or '')[-400:]}")
         self.started = False
 
     def exec_claude(self, claude_argv: "list[str]", *, proxy_url: str,
@@ -430,12 +435,10 @@ class AuthInjectingProxy:
             return
         entry = {"ts_utc": _now_iso(), **entry}
         line = json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n"
-        try:
-            with self._log_lock:
-                with self._log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line)
-        except OSError:
-            pass
+        # W4：代理日志写入失败不得被吞掉（fail-closed，向上传播 OSError）。
+        with self._log_lock:
+            with self._log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
 
     def _client_token(self, headers: Mapping[str, str]) -> str:
         auth = headers.get("Authorization") or headers.get("authorization")
@@ -738,8 +741,17 @@ def start_auth_sidecar_proxy(
 
 def stop_auth_sidecar_proxy(handle: Mapping[str, Any]) -> None:
     name = str(handle.get("sidecar_name") or _SIDECAR_NAME)
+    rm_error = None
     if name:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        try:
+            r = subprocess.run(["docker", "rm", "-f", name],
+                               capture_output=True, text=True)
+            if getattr(r, "returncode", 1) != 0:
+                rm_error = (
+                    f"docker rm -f {name} rc={getattr(r, 'returncode', None)}:"
+                    f" {(getattr(r, 'stderr', '') or '')[-400:]}")
+        except Exception as exc:  # noqa: BLE001
+            rm_error = f"docker rm -f {name} 异常：{type(exc).__name__}: {exc}"
     proc = handle.get("proxy_proc")
     if proc is not None:
         try:
@@ -759,6 +771,8 @@ def stop_auth_sidecar_proxy(handle: Mapping[str, Any]) -> None:
     rdir = handle.get("relay_dir")
     if rdir:
         shutil.rmtree(str(rdir), ignore_errors=True)
+    if rm_error is not None:
+        raise ProductError("PROXY_STOP_FAILED", rm_error)
 
 
 def _serve_main(argv: "list[str] | None" = None) -> int:

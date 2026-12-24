@@ -19,9 +19,10 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from orchestrator.product.errors import ProductError
+from orchestrator.product.no_start_proof import VerifiedNoStartProof
 
 STATES = ("awaiting_confirmation", "awaiting_authorization", "queued",
           "running", "verifying", "delivered", "cancelled", "blocked")
@@ -118,6 +119,13 @@ CREATE TABLE IF NOT EXISTS side_effects(
   detail_json TEXT NOT NULL DEFAULT '{}',
   updated_ms INTEGER NOT NULL,
   PRIMARY KEY(task_id, effect_key)
+);
+CREATE TABLE IF NOT EXISTS delivery_fences(
+  task_id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 0,
+  expires_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
 );
 """
 
@@ -265,6 +273,178 @@ class TaskStore:
         except OSError:
             pass
         return p
+
+    def verify_write_fence(self, task_id: str, owner: str, generation: int,
+                           *, fence_kind: str = "run",
+                           now_ms: int | None = None,
+                           conn: "sqlite3.Connection | None" = None
+                           ) -> dict[str, Any]:
+        """W5 写入栅栏（区分 run / delivery 两类代次）。
+
+        - 运行/验证中只接受 run fence（lease_owner/lease_generation + 持槽）；
+        - 终结态（delivered/blocked）只接受 delivery_fences 表中的 owner/
+          generation/expiry；运行代次 fence 一律不得用于终态写入。
+        """
+        now = now_ms if now_ms is not None else _now_ms()
+        use_conn = conn if conn is not None else self._conn
+        row = use_conn.execute("SELECT * FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+        if row is None:
+            raise ProductError("TASK_NOT_FOUND", task_id)
+        if row["state"] in ("running", "verifying"):
+            if fence_kind != "run":
+                raise ProductError(
+                    "FENCED_OUT",
+                    f"{task_id}: 运行态写入只接受 run fence，拒绝 "
+                    f"kind={fence_kind}")
+            return self.verify_fence(task_id, owner, generation, now_ms=now,
+                                     conn=use_conn)
+        if row["state"] in ("delivered", "blocked", "cancelled"):
+            if fence_kind != "delivery":
+                raise ProductError(
+                    "FENCED_OUT",
+                    f"{task_id}: 终结态写入只接受 delivery fence，运行代次 "
+                    "fence 不得用于终态写入")
+            df = use_conn.execute(
+                "SELECT * FROM delivery_fences WHERE task_id=?",
+                (task_id,)).fetchone()
+            if df is None or df["owner"] != owner or \
+                    int(df["generation"] or 0) != int(generation):
+                raise ProductError(
+                    "FENCED_OUT",
+                    f"{task_id}: delivery fence 代次不符（当前 "
+                    f"{None if df is None else (df['owner'], df['generation'])}"
+                    f"，本写入 ({owner}, {generation})）")
+            if int(df["expires_ms"] or 0) < now:
+                raise ProductError("FENCED_OUT",
+                                   f"{task_id}: delivery fence 已过期")
+            slot = use_conn.execute(
+                "SELECT * FROM global_slot WHERE slot_id=1").fetchone()
+            if slot is not None and slot["task_id"] == task_id and \
+                    slot["owner"] is not None and \
+                    (slot["expires_ms"] or 0) > now and \
+                    slot["owner"] != owner:
+                raise ProductError(
+                    "FENCED_OUT",
+                    f"{task_id}: 同任务全局执行槽仍被其它持有者占用"
+                    f"（slot owner={slot['owner']}）")
+            return self._row_to_dict(row)
+        raise ProductError("FENCED_OUT",
+                           f"{task_id}: 状态 {row['state']} 不允许带栅栏写入")
+
+    def delivery_fence(self, task_id: str) -> "dict[str, Any] | None":
+        self._require_task_id(task_id)
+        row = self._conn.execute(
+            "SELECT * FROM delivery_fences WHERE task_id=?",
+            (task_id,)).fetchone()
+        if row is None or int(row["expires_ms"] or 0) <= _now_ms():
+            return None
+        return dict(row)
+
+    def _issue_delivery_fence_in_tx(
+            self, conn: sqlite3.Connection, task_id: str, owner: str,
+            ttl_s: int, now: int, *, event: bool = True) -> int:
+        prev = conn.execute(
+            "SELECT * FROM delivery_fences WHERE task_id=?",
+            (task_id,)).fetchone()
+        if prev is not None and int(prev["expires_ms"] or 0) > now and \
+                prev["owner"] != owner:
+            raise ProductError(
+                "FENCED_OUT",
+                f"{task_id}: delivery fence 仍被 {prev['owner']} 持有")
+        gen = int(prev["generation"] or 0) + 1 if prev is not None else 1
+        exp = now + int(ttl_s * 1000)
+        conn.execute(
+            "INSERT INTO delivery_fences(task_id, owner, generation,"
+            " expires_ms, updated_ms) VALUES(?,?,?,?,?)"
+            " ON CONFLICT(task_id) DO UPDATE SET owner=excluded.owner,"
+            " generation=excluded.generation, expires_ms=excluded.expires_ms,"
+            " updated_ms=excluded.updated_ms",
+            (task_id, owner, gen, exp, now))
+        if event:
+            self._event(conn, task_id, "delivery_fence_acquired",
+                        {"owner": owner, "ttl_s": ttl_s,
+                         "generation": gen}, now)
+        return gen
+
+    def acquire_delivery_fence(self, task_id: str, owner: str, ttl_s: int, *,
+                               now_ms: int | None = None
+                               ) -> "dict[str, Any] | None":
+        """W5 housekeeping：为终结任务签发 fresh delivery generation（持久化表）。"""
+        if not owner or ttl_s <= 0:
+            raise ProductError("BAD_LEASE", "owner 非空且 ttl_s>0")
+        now = now_ms if now_ms is not None else _now_ms()
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            if row is None:
+                raise ProductError("TASK_NOT_FOUND", task_id)
+            if row["state"] not in ("delivered", "blocked", "cancelled"):
+                return None
+            # 同任务仍有活动 run lease（含 hold_slot=True）或全局槽仍被
+            # 本任务持有 → housekeeping 必须等待/拒绝，不得并发无 fence 写入。
+            if row["lease_owner"] is not None and \
+                    (row["lease_expires_ms"] or 0) > now:
+                return None
+            slot = conn.execute(
+                "SELECT * FROM global_slot WHERE slot_id=1").fetchone()
+            if slot is not None and slot["task_id"] == task_id and \
+                    slot["owner"] is not None and \
+                    (slot["expires_ms"] or 0) > now:
+                return None
+            prev = conn.execute(
+                "SELECT * FROM delivery_fences WHERE task_id=?",
+                (task_id,)).fetchone()
+            if prev is not None and int(prev["expires_ms"] or 0) > now:
+                return None
+            gen = self._issue_delivery_fence_in_tx(
+                conn, task_id, owner, ttl_s, now)
+            out = conn.execute(
+                "SELECT owner, generation, expires_ms, updated_ms"
+                " FROM delivery_fences WHERE task_id=?",
+                (task_id,)).fetchone()
+        return {"task_id": task_id, "state": row["state"],
+                "lease_generation": gen,
+                "delivery_fence": dict(out)}
+
+    def release_delivery_fence(self, task_id: str, owner: str,
+                               generation: int, *,
+                               now_ms: int | None = None) -> bool:
+        now = now_ms if now_ms is not None else _now_ms()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM delivery_fences WHERE task_id=?",
+                (task_id,)).fetchone()
+            if row is None or row["owner"] != owner or \
+                    int(row["generation"] or 0) != int(generation):
+                return False
+            # 保留 generation 单调序号，只把租约作废（expires_ms=0）
+            conn.execute(
+                "UPDATE delivery_fences SET owner='', expires_ms=0,"
+                " updated_ms=? WHERE task_id=?", (now, task_id))
+            self._event(conn, task_id, "delivery_fence_released",
+                        {"owner": owner, "generation": int(generation)}, now)
+            return True
+
+    def revoke_delivery_fence(self, task_id: str,
+                              conn: "sqlite3.Connection | None" = None) -> None:
+        use_conn = conn if conn is not None else self._conn
+        use_conn.execute(
+            "UPDATE delivery_fences SET owner='', expires_ms=0,"
+            " updated_ms=? WHERE task_id=?", (_now_ms(), task_id))
+
+    def write_task_file_fenced(self, task_id: str, owner: str,
+                               generation: int, area: str, rel: str,
+                               data: "str | bytes", *, mode: int = 0o600,
+                               fence_kind: str = "run",
+                               now_ms: int | None = None) -> Path:
+        """W5：带代次 fencing 的写入（区分 run / delivery）。"""
+        now = now_ms if now_ms is not None else _now_ms()
+        with self._tx() as conn:
+            self.verify_write_fence(task_id, owner, generation,
+                                    fence_kind=fence_kind, now_ms=now,
+                                    conn=conn)
+            return self.write_task_file(task_id, area, rel, data, mode=mode)
 
     def read_task_file(self, task_id: str, area: str,
                        rel: str) -> bytes:
@@ -533,6 +713,7 @@ class TaskStore:
 
     # -- 租约（同一时刻至多一个执行者） -------------------------------------
     def acquire_lease(self, task_id: str, owner: str, ttl_s: int, *,
+                      takeover: bool = False,
                       now_ms: int | None = None) -> "dict[str, Any] | None":
         if not owner or ttl_s <= 0:
             raise ProductError("BAD_LEASE", "owner 非空且 ttl_s>0")
@@ -555,14 +736,17 @@ class TaskStore:
                     None, owner) and (row["lease_expires_ms"] or 0) > now:
                 return None
             cur_state = row["state"]
-            if cur_state not in ("queued", "running"):
+            if cur_state not in ("queued", "running", "verifying"):
                 return None
+            self.revoke_delivery_fence(task_id, conn=conn)
             gen = int(row["lease_generation"] or 0) + 1
+            new_state = "verifying" if cur_state == "verifying" else "running"
             conn.execute(
-                "UPDATE tasks SET state='running', lease_owner=?,"
+                "UPDATE tasks SET state=?, lease_owner=?,"
                 " lease_expires_ms=?, lease_generation=?, updated_at_ms=?"
                 " WHERE task_id=?",
-                (owner, now + int(ttl_s * 1000), gen, now, task_id))
+                (new_state, owner, now + int(ttl_s * 1000), gen, now,
+                 task_id))
             if cur_state != "running":
                 self._event(conn, task_id, "lease_acquired",
                             {"owner": owner, "ttl_s": ttl_s}, now)
@@ -725,57 +909,79 @@ class TaskStore:
         return json.loads(p.read_text(encoding="utf-8"))
 
     # -- 修订重开（1.1 B：同一 task 下 revision-2，保留原结果字节） -----------
-    def open_revision(self, task_id: str, *, reason: str, now_ms: int | None = None
+    def open_revision(self, task_id: str, *, reason: str,
+                      on_open: "Callable[[dict[str, Any]], None] | None" = None,
+                      now_ms: int | None = None
                       ) -> dict[str, Any]:
-        """将 delivered 任务重开为 queued（Gate1 绑定/版本不变）；原结果先逐字节归档。"""
+        """将 delivered 任务重开为 queued（Gate1 绑定/版本不变）；原结果先逐字节归档。
+
+        ``on_open`` 在同一 DB 事务提交前调用（用于写入 live state / revision
+        sidecar，使 DB 可见 queued 时配套文件已就绪）；回调抛错则整体回滚并
+        清理本次新建归档，避免留下半状态。
+        """
         self._require_task_id(task_id)
         now = now_ms if now_ms is not None else _now_ms()
-        with self._tx() as conn:
-            row = conn.execute("SELECT * FROM tasks WHERE task_id=?",
-                               (task_id,)).fetchone()
-            if row is None:
-                raise ProductError("TASK_NOT_FOUND", task_id)
-            if row["state"] not in ("delivered", "blocked"):
-                raise ProductError("BAD_STATE",
-                                   f"仅 delivered/blocked 可重开修订，当前 {row['state']}")
-            rp = self.task_path(task_id, "result", "result.json")
-            if not rp.is_file():
-                raise ProductError("RESULT_MISSING", task_id)
-            raw = rp.read_bytes()
-            sha = hashlib.sha256(raw).hexdigest()
-            arch_dir = self.task_path(task_id, "result", "revisions")
-            arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # 多轮修订：依次取首个未占用的 rN_result.json，不覆盖既有归档
-            n = 1
-            while (arch_dir / f"r{n}_result.json").exists():
-                n += 1
-            arch = arch_dir / f"r{n}_result.json"
-            arch.write_bytes(raw)
-            try:
-                arch.chmod(0o600)
-            except OSError:
-                pass
-            if hashlib.sha256(arch.read_bytes()).hexdigest() != sha:
-                raise ProductError("ARCHIVE_VERIFY_FAILED", task_id)
-            prior_status = row["result_status"]
-            prior_state = row["state"]
-            conn.execute(
-                "UPDATE tasks SET state='queued', result_status=NULL,"
-                " paused=0, lease_owner=NULL, lease_expires_ms=NULL,"
-                " updated_at_ms=? WHERE task_id=?", (now, task_id))
-            self._event(conn, task_id, "task_revision_opened",
-                        {"from": prior_state, "to": "queued",
-                         "reason": str(reason),
-                         "prior_result_status": prior_status,
-                         "prior_result_sha256": sha,
-                         "archived_result": str(arch.relative_to(
-                             self.task_dir(task_id)))}, now)
-            out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
-                               (task_id,)).fetchone()
-        return {"task": self._row_to_dict(out),
-                "prior_result_status": prior_status,
-                "prior_result_sha256": sha,
-                "archived_result": str(arch)}
+        created_arch: "Path | None" = None
+        try:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM tasks WHERE task_id=?",
+                                   (task_id,)).fetchone()
+                if row is None:
+                    raise ProductError("TASK_NOT_FOUND", task_id)
+                if row["state"] not in ("delivered", "blocked"):
+                    raise ProductError(
+                        "BAD_STATE",
+                        f"仅 delivered/blocked 可重开修订，当前 {row['state']}")
+                rp = self.task_path(task_id, "result", "result.json")
+                if not rp.is_file():
+                    raise ProductError("RESULT_MISSING", task_id)
+                raw = rp.read_bytes()
+                sha = hashlib.sha256(raw).hexdigest()
+                arch_dir = self.task_path(task_id, "result", "revisions")
+                arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                # 多轮修订：依次取首个未占用的 rN_result.json，不覆盖既有归档
+                n = 1
+                while (arch_dir / f"r{n}_result.json").exists():
+                    n += 1
+                arch = arch_dir / f"r{n}_result.json"
+                arch.write_bytes(raw)
+                created_arch = arch
+                try:
+                    arch.chmod(0o600)
+                except OSError:
+                    pass
+                if hashlib.sha256(arch.read_bytes()).hexdigest() != sha:
+                    raise ProductError("ARCHIVE_VERIFY_FAILED", task_id)
+                prior_status = row["result_status"]
+                prior_state = row["state"]
+                self.revoke_delivery_fence(task_id, conn=conn)
+                conn.execute(
+                    "UPDATE tasks SET state='queued', result_status=NULL,"
+                    " paused=0, lease_owner=NULL, lease_expires_ms=NULL,"
+                    " updated_at_ms=? WHERE task_id=?", (now, task_id))
+                self._event(conn, task_id, "task_revision_opened",
+                            {"from": prior_state, "to": "queued",
+                             "reason": str(reason),
+                             "prior_result_status": prior_status,
+                             "prior_result_sha256": sha,
+                             "archived_result": str(arch.relative_to(
+                                 self.task_dir(task_id)))}, now)
+                out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
+                                   (task_id,)).fetchone()
+                result = {"task": self._row_to_dict(out),
+                          "prior_result_status": prior_status,
+                          "prior_result_sha256": sha,
+                          "archived_result": str(arch)}
+                if on_open is not None:
+                    on_open(result)
+            return result
+        except Exception:
+            if created_arch is not None:
+                try:
+                    created_arch.unlink()
+                except OSError:
+                    pass
+            raise
 
     # -- 全局单活动槽 / 代次 fencing / 三态副作用（1.1 A 批 T1） --------------
     def global_slot(self) -> "dict[str, Any] | None":
@@ -852,6 +1058,7 @@ class TaskStore:
                     (task_id, owner, gen, now, exp, now))
             cur_state = row["state"]
             new_state = "verifying" if cur_state == "verifying" else "running"
+            self.revoke_delivery_fence(task_id, conn=conn)
             conn.execute(
                 "UPDATE tasks SET state=?, lease_owner=?,"
                 " lease_expires_ms=?, lease_generation=?, updated_at_ms=?"
@@ -913,6 +1120,7 @@ class TaskStore:
                                (task_id,)).fetchone()
             if row is not None and row["lease_owner"] == owner and \
                     int(row["lease_generation"] or 0) == int(generation):
+                self.revoke_delivery_fence(task_id, conn=conn)
                 if requeue and row["state"] in ("running", "verifying"):
                     conn.execute(
                         "UPDATE tasks SET state='queued', lease_owner=NULL,"
@@ -930,6 +1138,85 @@ class TaskStore:
                                 {"owner": owner,
                                  "generation": int(generation)}, now)
             return released
+
+    def reclaim_expired_terminal_slots(self, *, now_ms: int | None = None
+                                       ) -> list[dict[str, Any]]:
+        """P0：受代次保护地回收终态任务遗留的过期 lease/slot（发布后崩溃）。
+
+        仅当任务为终态（delivered/blocked/cancelled）且其 lease 或 global_slot
+        已过期时生效；清槽用 task_id+owner+generation 条件（只清自己持有的），
+        并作废该 owner 遗留的 delivery fence，旧持有者随后写入一律 FENCED_OUT。
+        """
+        now = now_ms if now_ms is not None else _now_ms()
+        reclaimed: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            slot = conn.execute(
+                "SELECT * FROM global_slot WHERE slot_id=1").fetchone()
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE state IN"
+                " ('delivered','blocked','cancelled')").fetchall()
+            for row in rows:
+                tid = row["task_id"]
+                lease_owner = row["lease_owner"]
+                lease_exp = row["lease_expires_ms"]
+                lease_expired = (
+                    lease_owner is not None and lease_exp is not None
+                    and int(lease_exp) < now)
+                slot_row = (slot if slot is not None
+                            and slot["task_id"] == tid else None)
+                slot_expired = (
+                    slot_row is not None
+                    and slot_row["owner"] is not None
+                    and slot_row["expires_ms"] is not None
+                    and int(slot_row["expires_ms"]) < now)
+                if not lease_expired and not slot_expired:
+                    continue
+                gen_lease = int(row["lease_generation"] or 0)
+                if lease_expired:
+                    conn.execute(
+                        "UPDATE tasks SET lease_owner=NULL,"
+                        " lease_expires_ms=NULL, updated_at_ms=?"
+                        " WHERE task_id=? AND lease_owner=?"
+                        " AND lease_generation=? AND lease_expires_ms < ?",
+                        (now, tid, lease_owner, gen_lease, now))
+                cleared_slot = False
+                if slot_expired and slot_row is not None:
+                    cur = conn.execute(
+                        "UPDATE global_slot SET task_id=NULL, owner=NULL,"
+                        " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
+                        " WHERE slot_id=1 AND task_id=? AND owner=?"
+                        " AND generation=? AND expires_ms < ?",
+                        (tid, slot_row["owner"], int(slot_row["generation"]),
+                         now))
+                    cleared_slot = cur.rowcount == 1
+                # 只作废与该过期持有者同 owner 的 delivery fence（保留新持有者）
+                fence_owner = (str(lease_owner) if lease_expired else
+                               str(slot_row["owner"]) if slot_row is not None
+                               else "")
+                if fence_owner:
+                    conn.execute(
+                        "UPDATE delivery_fences SET owner='', expires_ms=0,"
+                        " updated_ms=? WHERE task_id=? AND owner=?",
+                        (now, tid, fence_owner))
+                self._event(conn, tid, "terminal_slot_reclaimed", {
+                    "lease_owner": lease_owner,
+                    "lease_generation": gen_lease if lease_expired else None,
+                    "slot_owner": slot_row["owner"] if slot_row is not None
+                    else None,
+                    "slot_generation": int(slot_row["generation"])
+                    if slot_row is not None else None,
+                    "slot_cleared": cleared_slot,
+                    "lease_cleared": lease_expired}, now)
+                reclaimed.append({
+                    "task_id": tid, "lease_owner": lease_owner,
+                    "lease_generation": gen_lease if lease_expired else None,
+                    "slot_owner": slot_row["owner"] if slot_row is not None
+                    else None,
+                    "slot_generation": int(slot_row["generation"])
+                    if slot_row is not None else None,
+                    "slot_cleared": cleared_slot,
+                    "lease_cleared": lease_expired})
+        return reclaimed
 
     def expired_holdings(self, *, now_ms: int | None = None
                          ) -> list[dict[str, Any]]:
@@ -1051,6 +1338,8 @@ class TaskStore:
 
     def deterministic_closeout(self, task_id: str,
                                result_doc: Mapping[str, Any], *,
+                               owner: str | None = None,
+                               generation: int | None = None,
                                result_status: str = "resource_exhausted",
                                detail: Mapping[str, Any] | None = None,
                                allowed_from: "tuple[str, ...]" = (
@@ -1080,6 +1369,14 @@ class TaskStore:
             if row["state"] not in allowed_from:
                 raise ProductError("BAD_TRANSITION",
                                    f"{task_id}: {row['state']} -> blocked 不允许")
+            if not owner or generation is None or \
+                    row["lease_owner"] != owner or \
+                    int(row["lease_generation"] or 0) != int(generation):
+                raise ProductError(
+                    "FENCED_OUT",
+                    f"{task_id}: deterministic_closeout 需要有效的当前 "
+                    f"owner/generation（当前 owner={row['lease_owner']} "
+                    f"gen={row['lease_generation']}，本调用 {owner}/{generation}）")
             rp = self.task_dir(task_id) / "result" / "result.json"
             if rp.exists():
                 raise ProductError("RESULT_EXISTS",
@@ -1092,11 +1389,16 @@ class TaskStore:
             conn.execute(
                 "UPDATE global_slot SET task_id=NULL, owner=NULL,"
                 " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
-                " WHERE slot_id=1 AND task_id=?", (task_id,))
+                " WHERE slot_id=1 AND task_id=? AND owner=? AND generation=?",
+                (task_id, owner, int(generation)))
+            conn.execute(
+                "UPDATE delivery_fences SET owner='', expires_ms=0,"
+                " updated_ms=? WHERE task_id=?", (now, task_id))
             self._event(conn, task_id, "task_closeout_blocked",
                         {"from": row["state"], "to": "blocked",
                          "result_status": result_status,
-                         "deterministic": True, "fenced": False,
+                         "deterministic": True, "fenced": True,
+                         "owner": owner, "generation": int(generation),
                          **(dict(detail or {}))}, now)
             out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
                                (task_id,)).fetchone()
@@ -1105,8 +1407,15 @@ class TaskStore:
     def fenced_publish(self, task_id: str, owner: str, generation: int,
                        result_doc: Mapping[str, Any], result_status: str, *,
                        detail: Mapping[str, Any] | None = None,
+                       release_slot: bool = True,
+                       delivery_ttl_s: int = 60,
                        now_ms: int | None = None) -> dict[str, Any]:
-        """在 fenced 事务内写结果并终结（旧代次不得发布结果）。"""
+        """在 fenced 事务内写结果并终结（旧代次不得发布结果）。
+
+        ``release_slot=False`` 时保留本代次 lease/slot，供发布后的报告、
+        结果卡、签收与 KB 写入继续在代次 fencing 下执行；调用方写完后必须
+        ``release_execution`` 显式释放。
+        """
         if result_status not in RESULT_STATUSES:
             raise ProductError("BAD_RESULT_STATUS",
                                f"结果状态非法：{result_status!r}")
@@ -1119,19 +1428,30 @@ class TaskStore:
             if row["state"] == "delivered":
                 raise ProductError("ALREADY_DELIVERED", task_id)
             self.write_task_file(task_id, "result", "result.json", doc_text)
-            conn.execute(
-                "UPDATE tasks SET state='delivered', result_status=?,"
-                " lease_owner=NULL, lease_expires_ms=NULL, updated_at_ms=?"
-                " WHERE task_id=?", (result_status, now, task_id))
+            if release_slot:
+                conn.execute(
+                    "UPDATE tasks SET state='delivered', result_status=?,"
+                    " lease_owner=NULL, lease_expires_ms=NULL, updated_at_ms=?"
+                    " WHERE task_id=?", (result_status, now, task_id))
+            else:
+                conn.execute(
+                    "UPDATE tasks SET state='delivered', result_status=?,"
+                    " updated_at_ms=? WHERE task_id=?",
+                    (result_status, now, task_id))
+                # 终态写入使用独立 delivery fence；run lease 仅保留到释放槽。
+                self._issue_delivery_fence_in_tx(
+                    conn, task_id, owner, int(delivery_ttl_s), now)
             self._event(conn, task_id, "task_delivered",
                         {"from": row["state"], "result_status": result_status,
                          "generation": int(generation),
+                         "slot_held": not bool(release_slot),
                          **(dict(detail or {}))}, now)
-            conn.execute(
-                "UPDATE global_slot SET task_id=NULL, owner=NULL,"
-                " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
-                " WHERE slot_id=1 AND task_id=? AND owner=? AND generation=?",
-                (task_id, owner, int(generation)))
+            if release_slot:
+                conn.execute(
+                    "UPDATE global_slot SET task_id=NULL, owner=NULL,"
+                    " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
+                    " WHERE slot_id=1 AND task_id=? AND owner=? AND generation=?",
+                    (task_id, owner, int(generation)))
             out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
                                (task_id,)).fetchone()
         return self._row_to_dict(out)
@@ -1170,9 +1490,41 @@ class TaskStore:
             out.append(d)
         return out
 
+    #: W2/W6 统一判定：未决副作用（含启动中 starting）不得结算/重开/重试。
+    EFFECT_UNRESOLVED_STATES = ("reserved", "unknown", "starting")
+
     def unresolved_effects(self, task_id: str) -> list[dict[str, Any]]:
         return [e for e in self.list_effects(task_id)
-                if e["state"] in ("reserved", "unknown")]
+                if e["state"] in self.EFFECT_UNRESOLVED_STATES]
+
+    def execution_holdings(self, task_id: str, *,
+                           now_ms: int | None = None) -> dict[str, Any]:
+        """W2/W4/W6 统一状态判定：活动 lease、活动 slot 与未决副作用。"""
+        self._require_task_id(task_id)
+        now = now_ms if now_ms is not None else _now_ms()
+        row = self._conn.execute(
+            "SELECT state, lease_owner, lease_expires_ms FROM tasks"
+            " WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ProductError("TASK_NOT_FOUND", task_id)
+        slot = self._conn.execute(
+            "SELECT * FROM global_slot WHERE slot_id=1").fetchone()
+        lease_active = bool(
+            row["lease_owner"] is not None
+            and (row["lease_expires_ms"] or 0) > now)
+        slot_active = bool(
+            slot is not None and slot["task_id"] == task_id
+            and slot["owner"] is not None
+            and (slot["expires_ms"] or 0) > now)
+        return {
+            "task_id": task_id,
+            "state": row["state"],
+            "lease_owner": row["lease_owner"],
+            "lease_expires_ms": row["lease_expires_ms"],
+            "lease_active": lease_active,
+            "slot_active": slot_active,
+            "unresolved_effects": self.unresolved_effects(task_id),
+        }
 
     def reserve_effect(self, task_id: str, effect_key: str, kind: str, *,
                        payload: Mapping[str, Any] | None = None,
@@ -1211,11 +1563,55 @@ class TaskStore:
         return {"action": "proceed", "state": "reserved",
                 "effect_key": effect_key}
 
+    def begin_effect(self, task_id: str, effect_key: str, *,
+                     detail: Mapping[str, Any] | None = None,
+                     now_ms: int | None = None) -> dict[str, Any]:
+        """W2 CAS：仅把 reserved 副作用原子转为 starting，成功后才允许启动。"""
+        self._require_task_id(task_id)
+        now = now_ms if now_ms is not None else _now_ms()
+        conflict_state: str | None = None
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT state FROM side_effects WHERE task_id=? AND"
+                " effect_key=?", (task_id, effect_key)).fetchone()
+            if row is None:
+                raise ProductError("EFFECT_NOT_RESERVED", effect_key)
+            cur = str(row["state"])
+            if cur != "reserved":
+                conflict_state = cur
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "begin",
+                    "from_state": cur, "to_state": "starting",
+                    "reason": "EFFECT_STATE_CONFLICT"}, now)
+            else:
+                cur_upd = conn.execute(
+                    "UPDATE side_effects SET state='starting', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?"
+                    " AND state='reserved'",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+                if cur_upd.rowcount != 1:
+                    conflict_state = "changed"
+                    self._event(conn, task_id, "effect_transition_rejected", {
+                        "effect_key": effect_key, "attempt": "begin",
+                        "from_state": cur, "to_state": "starting",
+                        "reason": "EFFECT_STATE_CONFLICT"}, now)
+                else:
+                    self._event(conn, task_id, "effect_starting", {
+                        "effect_key": effect_key, "from_state": "reserved",
+                        "to_state": "starting"}, now)
+        if conflict_state is not None:
+            raise ProductError(
+                "EFFECT_STATE_CONFLICT",
+                f"仅 reserved 可转 starting，当前 {conflict_state}")
+        return {"state": "starting", "effect_key": effect_key}
+
     def confirm_effect(self, task_id: str, effect_key: str, *,
                        detail: Mapping[str, Any] | None = None,
                        now_ms: int | None = None) -> dict[str, Any]:
         self._require_task_id(task_id)
         now = now_ms if now_ms is not None else _now_ms()
+        terminal_state: str | None = None
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
@@ -1224,11 +1620,60 @@ class TaskStore:
                 raise ProductError("EFFECT_NOT_RESERVED", effect_key)
             if row["state"] == "confirmed":
                 return {"state": "confirmed", "already": True}
-            conn.execute(
-                "UPDATE side_effects SET state='confirmed', detail_json=?,"
-                " updated_ms=? WHERE task_id=? AND effect_key=?",
-                (json.dumps(dict(detail or {}), ensure_ascii=False,
-                            sort_keys=True), now, task_id, effect_key))
+            if row["state"] in ("aborted_before_start",):
+                terminal_state = str(row["state"])
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "confirm",
+                    "from_state": terminal_state, "to_state": "confirmed",
+                    "reason": "EFFECT_TERMINAL"}, now)
+            else:
+                conn.execute(
+                    "UPDATE side_effects SET state='confirmed', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+        if terminal_state is not None:
+            raise ProductError(
+                "EFFECT_TERMINAL",
+                f"副作用已是终态 {terminal_state}，拒绝 confirm")
+        return {"state": "confirmed", "already": False}
+
+    def confirm_effect_fenced(self, task_id: str, effect_key: str,
+                              owner: str, generation: int, *,
+                              fence_kind: str = "delivery",
+                              detail: Mapping[str, Any] | None = None,
+                              now_ms: int | None = None) -> dict[str, Any]:
+        """H2：在同一 fencing 事务内校验 generation 并确认副作用。"""
+        self._require_task_id(task_id)
+        now = now_ms if now_ms is not None else _now_ms()
+        terminal_state: str | None = None
+        with self._tx() as conn:
+            self.verify_write_fence(task_id, owner, generation,
+                                    fence_kind=fence_kind, now_ms=now,
+                                    conn=conn)
+            row = conn.execute(
+                "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
+                (task_id, effect_key)).fetchone()
+            if row is None:
+                raise ProductError("EFFECT_NOT_RESERVED", effect_key)
+            if row["state"] == "confirmed":
+                return {"state": "confirmed", "already": True}
+            if row["state"] == "aborted_before_start":
+                terminal_state = str(row["state"])
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "confirm",
+                    "from_state": terminal_state, "to_state": "confirmed",
+                    "reason": "EFFECT_TERMINAL"}, now)
+            else:
+                conn.execute(
+                    "UPDATE side_effects SET state='confirmed', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+        if terminal_state is not None:
+            raise ProductError(
+                "EFFECT_TERMINAL",
+                f"副作用已是终态 {terminal_state}，拒绝 confirm")
         return {"state": "confirmed", "already": False}
 
     def mark_effect_unknown(self, task_id: str, effect_key: str, *,
@@ -1236,6 +1681,7 @@ class TaskStore:
                             now_ms: int | None = None) -> dict[str, Any]:
         self._require_task_id(task_id)
         now = now_ms if now_ms is not None else _now_ms()
+        terminal_state: str | None = None
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT state FROM side_effects WHERE task_id=? AND"
@@ -1244,37 +1690,51 @@ class TaskStore:
                 raise ProductError("EFFECT_NOT_RESERVED", effect_key)
             if row["state"] == "confirmed":
                 raise ProductError("EFFECT_ALREADY_CONFIRMED", effect_key)
-            conn.execute(
-                "UPDATE side_effects SET state='unknown', detail_json=?,"
-                " updated_ms=? WHERE task_id=? AND effect_key=?",
-                (json.dumps(dict(detail or {}), ensure_ascii=False,
-                            sort_keys=True), now, task_id, effect_key))
+            if row["state"] in ("aborted_before_start",):
+                terminal_state = str(row["state"])
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "unknown",
+                    "from_state": terminal_state, "to_state": "unknown",
+                    "reason": "EFFECT_TERMINAL"}, now)
+            else:
+                conn.execute(
+                    "UPDATE side_effects SET state='unknown', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+        if terminal_state is not None:
+            raise ProductError(
+                "EFFECT_TERMINAL",
+                f"副作用已是终态 {terminal_state}，拒绝 unknown")
         return {"state": "unknown"}
 
-    def mark_effect_aborted_before_start(
-            self, task_id: str, effect_key: str, *,
-            evidence: Mapping[str, Any], now_ms: int | None = None
-    ) -> dict[str, Any]:
-        """把 reserved 的 session_budget 结案为 aborted_before_start。
+    def _mark_effect_aborted_before_start(
+            self, proof: VerifiedNoStartProof, *,
+            now_ms: int | None = None) -> dict[str, Any]:
+        """低层/internal 结案：仅接受 collector 产出的 VerifiedNoStartProof。
 
-        仅在调用方已证明“未启动会话”时允许（evidence 须为 no_session_started 且
-        三个 absent 标志均为 True）；保留原 effect 行/payload/detail，只在 detail
-        追加 closure 证据并记录事件，不删除、不手改原记录。
+        不提供公开兼容别名；不接受 mapping/裸布尔/伪造 evidence。在 CAS 事务内
+        校验 task_id/effect_key/session_id/reserved_ms/revision 与 DB 行绑定。
         """
+        if not isinstance(proof, VerifiedNoStartProof):
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                "低层结案仅接受 collector 产出的 VerifiedNoStartProof，"
+                "不接受 mapping/裸证据（伪造完整 evidence 一律拒绝）")
+        task_id = proof.task_id
+        effect_key = proof.effect_key
         self._require_task_id(task_id)
-        if not effect_key:
-            raise ProductError("BAD_EFFECT", "effect_key 非空")
-        if not isinstance(evidence, Mapping) or not evidence:
-            raise ProductError("EVIDENCE_REQUIRED",
-                               "aborted_before_start 必须附未启动证据")
-        if (evidence.get("verdict") != "no_session_started"
-                or evidence.get("session_start_absent") is not True
-                or evidence.get("container_absent") is not True
-                or evidence.get("proxy_absent") is not True):
-            raise ProductError("EVIDENCE_INSUFFICIENT",
-                               "证据未证明“未启动会话”，拒绝结案")
         now = now_ms if now_ms is not None else _now_ms()
+        bad_state: str | None = None
+        binding_mismatch: str | None = None
+        detail: dict[str, Any] = {}
+        evidence_doc = proof.evidence_doc()
         with self._tx() as conn:
+            trow = conn.execute(
+                "SELECT version FROM tasks WHERE task_id=?",
+                (task_id,)).fetchone()
+            if trow is None:
+                raise ProductError("TASK_NOT_FOUND", task_id)
             row = conn.execute(
                 "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
                 (task_id, effect_key)).fetchone()
@@ -1284,33 +1744,75 @@ class TaskStore:
                 raise ProductError(
                     "EFFECT_KIND_INVALID",
                     f"仅 session_budget 可结案，当前 {row['kind']}")
-            if row["state"] != "reserved":
-                raise ProductError(
-                    "EFFECT_STATE_INVALID",
-                    "仅 reserved 可结案为 aborted_before_start，当前 "
-                    f"{row['state']}")
             try:
                 detail = json.loads(row["detail_json"] or "{}")
             except ValueError:
                 detail = {"raw_detail": row["detail_json"]}
             if not isinstance(detail, dict):
                 detail = {"original_detail": detail}
-            detail["closure"] = {
-                "state": "aborted_before_start",
-                "from_state": "reserved",
-                "reason": "no_session_started_evidence",
-                "evidence": dict(evidence),
-                "closed_ms": now,
-            }
-            conn.execute(
-                "UPDATE side_effects SET state='aborted_before_start',"
-                " detail_json=?, updated_ms=? WHERE task_id=? AND effect_key=?",
-                (json.dumps(detail, ensure_ascii=False, sort_keys=True),
-                 now, task_id, effect_key))
-            self._event(conn, task_id, "effect_aborted_before_start", {
-                "effect_key": effect_key, "kind": row["kind"],
-                "from_state": "reserved",
-                "to_state": "aborted_before_start",
-                "evidence": dict(evidence)}, now)
+            if row["state"] != "reserved":
+                bad_state = str(row["state"])
+            else:
+                db_session = str(detail.get("session_id") or "")
+                if int(trow["version"]) != int(proof.revision):
+                    binding_mismatch = "revision"
+                elif not db_session or db_session != proof.session_id:
+                    binding_mismatch = "session_id"
+                elif "revision" in detail and \
+                        int(detail.get("revision") or 0) != int(proof.revision):
+                    binding_mismatch = "revision_detail"
+                elif int(row["updated_ms"]) != int(proof.reserved_ms):
+                    binding_mismatch = "reserved_ms"
+            if bad_state is not None:
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "abort",
+                    "from_state": bad_state,
+                    "to_state": "aborted_before_start",
+                    "reason": "EFFECT_STATE_INVALID"}, now)
+            elif binding_mismatch is not None:
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "abort",
+                    "from_state": "reserved",
+                    "to_state": "aborted_before_start",
+                    "reason": "PROOF_BINDING_MISMATCH",
+                    "mismatch": binding_mismatch}, now)
+            else:
+                detail["closure"] = {
+                    "state": "aborted_before_start",
+                    "from_state": "reserved",
+                    "reason": "no_session_started_evidence",
+                    "proof": proof.as_dict(),
+                    "evidence": evidence_doc,
+                    "closed_ms": now,
+                }
+                cur_upd = conn.execute(
+                    "UPDATE side_effects SET state='aborted_before_start',"
+                    " detail_json=?, updated_ms=? WHERE task_id=?"
+                    " AND effect_key=? AND state='reserved' AND updated_ms=?",
+                    (json.dumps(detail, ensure_ascii=False, sort_keys=True),
+                     now, task_id, effect_key, int(proof.reserved_ms)))
+                if cur_upd.rowcount != 1:
+                    bad_state = "changed"
+                    self._event(conn, task_id, "effect_transition_rejected", {
+                        "effect_key": effect_key, "attempt": "abort",
+                        "from_state": "reserved",
+                        "to_state": "aborted_before_start",
+                        "reason": "EFFECT_STATE_INVALID"}, now)
+                else:
+                    self._event(conn, task_id, "effect_aborted_before_start", {
+                        "effect_key": effect_key, "kind": row["kind"],
+                        "from_state": "reserved",
+                        "to_state": "aborted_before_start",
+                        "proof": proof.as_dict(),
+                        "evidence": evidence_doc}, now)
+        if bad_state is not None:
+            raise ProductError(
+                "EFFECT_STATE_INVALID",
+                "仅 reserved 可结案为 aborted_before_start，当前 "
+                f"{bad_state}")
+        if binding_mismatch is not None:
+            raise ProductError(
+                "PROOF_BINDING_MISMATCH",
+                f"VerifiedNoStartProof 与 DB 行绑定不符：{binding_mismatch}")
         return {"state": "aborted_before_start", "effect_key": effect_key,
-                "detail": detail}
+                "detail": detail, "proof": proof.as_dict()}

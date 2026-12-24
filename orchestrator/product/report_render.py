@@ -5,7 +5,7 @@ import hashlib
 import html
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from orchestrator.product.evidence_check import (
     STATUS_VERIFIED, check_candidates, verdict_display, verify_live_result)
@@ -178,22 +178,34 @@ def render_report(doc: Mapping[str, Any], report: Any, *,
 
 def write_report(doc: Mapping[str, Any], *, task_dir: "str | Path",
                  out_path: "str | Path",
-                 extra_terms: tuple[str, ...] = ()) -> dict[str, Any]:
-    """写 report.html（及外发脱敏版 report_external.html）；返回核验/路径信息。"""
+                 extra_terms: tuple[str, ...] = (),
+                 file_writer: "Callable[[Path, str], None] | None" = None
+                 ) -> dict[str, Any]:
+    """写 report.html（及外发脱敏版 report_external.html）；返回核验/路径信息。
+
+    ``file_writer`` 若提供则逐文件经其写入（W5：live_service 传入带代次
+    fencing 的 writer，每个文件写入前独立校验 generation）。
+    """
     root = Path(task_dir)
     out = Path(out_path)
     report = verify_live_result(doc, root)
     local = render_report(doc, report)
     external, sanitized_n = sanitize_html(local, extra_terms=extra_terms)
     out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    out.write_text(local, encoding="utf-8")
-    out.chmod(0o600)
+
+    def _emit(path: Path, text: str) -> None:
+        if file_writer is not None:
+            file_writer(path, text)
+            return
+        path.write_text(text, encoding="utf-8")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+
+    _emit(out, local)
     ext_path = out.with_name("report_external.html")
-    ext_path.write_text(external, encoding="utf-8")
-    try:
-        ext_path.chmod(0o600)
-    except OSError:
-        pass
+    _emit(ext_path, external)
     cands = check_candidates(doc, report)
     return {"report_path": str(out), "external_path": str(ext_path),
             "result_digest": live_result_digest(doc), "evidence_ok": report.ok,

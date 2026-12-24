@@ -344,7 +344,20 @@ def test_b_live_service_roots_from_config_and_zero_live_access(
             "limitations": "l", "content": "# c1\n\nuniq\n", "entry": None,
             "files": [], "candidate_version_digest": "b" * 64}
     decs = {"C1": {"operator_open_id": "ou_owner", "callback_id": "cb-1"}}
-    res = svc._write_candidates_to_kb(tid, task, [cand], decs)
+    store.confirm_task(tid)
+    store.queue_task(tid)
+    lease_rt = store.acquire_execution_slot(tid, "kb-owner-rt", 60)
+    assert lease_rt is not None
+    store.fenced_publish(tid, "kb-owner-rt",
+                         int(lease_rt["lease_generation"]),
+                         {"schema": "simpraxis.product.live_result.v1",
+                          "task_id": tid, "status": "accepted"},
+                         "success", release_slot=False)
+    df_rt = store.delivery_fence(tid)
+    assert df_rt is not None
+    res = svc._write_candidates_to_kb(
+        tid, task, [cand], decs,
+        fence=("delivery", "kb-owner-rt", int(df_rt["generation"])))
     assert res["receipts"][0]["version"] == "v0002"
     assert res["current_version_after"] == "v0002"
     assert "error" not in res

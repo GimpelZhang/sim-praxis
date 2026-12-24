@@ -384,7 +384,8 @@ def test_b_heartbeat_silent_session_keeps_lease(tmp_path, monkeypatch):
             session_id=spec.session_id, task_id=spec.task_id,
             phase=spec.phase, ok=True, rc=0, timed_out=False,
             elapsed_s=1.6, stdout_path="", stderr_path="",
-            transcript="done", watchdog={}, proxy_stats={}, cleanup={},
+            transcript="done", watchdog={}, proxy_stats={},
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True},
             error="")
 
     monkeypatch.setattr(LS, "run_live_session", slow_live)
@@ -462,6 +463,17 @@ def test_b_side_effect_gate1_card_kb_publish_and_unknown(
             "purpose": "private_kb_signoff",
             "visibility_scope": "private"}})
     tid_k = _new_task(store, cfg, "KB写台账")
+    store.queue_task(tid_k)
+    lease_k = store.acquire_execution_slot(tid_k, "kb-owner", 60)
+    assert lease_k is not None
+    store.fenced_publish(tid_k, "kb-owner",
+                         int(lease_k["lease_generation"]),
+                         {"schema": "simpraxis.product.live_result.v1",
+                          "task_id": tid_k, "status": "accepted"},
+                         "success", release_slot=False)
+    df_k = store.delivery_fence(tid_k)
+    assert df_k is not None
+    fence_k = ("delivery", "kb-owner", int(df_k["generation"]))
     task_k = store.get_task(tid_k)
     svc = _service(cfg, contract={**CONTRACT, "signoff_required": True})
     cand = {"id": "C1", "title": "c1", "problem": "p", "approach": "a",
@@ -469,15 +481,30 @@ def test_b_side_effect_gate1_card_kb_publish_and_unknown(
             "limitations": "l", "content": "# c1\n\nuniq\n", "entry": None,
             "files": [], "candidate_version_digest": "b" * 64}
     decs = {"C1": {"operator_open_id": "ou_owner", "callback_id": "cb-1"}}
-    res1 = svc._write_candidates_to_kb(tid_k, task_k, [cand], decs)
+    res1 = svc._write_candidates_to_kb(tid_k, task_k, [cand], decs,
+                                       fence=fence_k)
     assert res1["receipts"][0]["version"] == "v0002"
-    res2 = svc._write_candidates_to_kb(tid_k, task_k, [cand], decs)
+    res2 = svc._write_candidates_to_kb(tid_k, task_k, [cand], decs,
+                                       fence=fence_k)
     assert res2["new_receipt_ids"] == []
     assert res2["receipts"][0]["version"] == "v0002"
     versions = sorted(p.name for p in (prod / "versions").iterdir()
                       if p.is_dir())
     assert versions == ["v0001", "v0002"]
+    store.release_execution(tid_k, "kb-owner",
+                            int(lease_k["lease_generation"]), requeue=False)
     tid_u = _new_task(store, cfg, "KB写未决")
+    store.queue_task(tid_u)
+    lease_u = store.acquire_execution_slot(tid_u, "kb-owner-u", 60)
+    assert lease_u is not None
+    store.fenced_publish(tid_u, "kb-owner-u",
+                         int(lease_u["lease_generation"]),
+                         {"schema": "simpraxis.product.live_result.v1",
+                          "task_id": tid_u, "status": "accepted"},
+                         "success", release_slot=False)
+    df_u = store.delivery_fence(tid_u)
+    assert df_u is not None
+    fence_u = ("delivery", "kb-owner-u", int(df_u["generation"]))
     task_u = store.get_task(tid_u)
     cand_u = dict(cand, id="C2", candidate_version_digest="c" * 64)
     key_u = store.effect_key(tid_u, 1, "kb_write", "c" * 64)
@@ -487,7 +514,7 @@ def test_b_side_effect_gate1_card_kb_publish_and_unknown(
         svc._write_candidates_to_kb(
             tid_u, task_u, [cand_u],
             {"C2": {"operator_open_id": "ou_owner",
-                    "callback_id": "cb-2"}})
+                    "callback_id": "cb-2"}}, fence=fence_u)
     assert ei.value.code == "EFFECT_RECONCILIATION_REQUIRED"
     cstore.close()
 
@@ -570,27 +597,39 @@ def test_b_session_timeout_policy_and_health_mapping(tmp_path, monkeypatch):
             timed_out=False, elapsed_s=1.0, stdout_path="", stderr_path="",
             transcript="ok", watchdog={"run_watched_rc": 0,
                                        "watch_loop_rc": 4, "exit_code": 0},
-            proxy_stats={}, cleanup={}, error=""),
+            proxy_stats={},
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True}, error=""),
         LX.LiveSessionResult(
             session_id="s2", task_id=tid, phase="solve-2", ok=False, rc=9,
             timed_out=False, elapsed_s=1.0, stdout_path="", stderr_path="",
             transcript="", watchdog={"run_watched_rc": 0,
                                      "watch_loop_rc": 3, "exit_code": 9},
-            proxy_stats={}, cleanup={}, error=""),
+            proxy_stats={},
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True}, error=""),
     ]
 
     def fake_live(spec):
         return results.pop(0)
 
     monkeypatch.setattr(LS, "run_live_session", fake_live)
+    cur_t = store.get_task(tid)
+    if cur_t["state"] == "awaiting_confirmation":
+        store.confirm_task(tid)
+    if store.get_task(tid)["state"] == "awaiting_authorization":
+        store.queue_task(tid)
+    lease_h = store.acquire_execution_slot(tid, "health-owner", 60)
+    assert lease_h is not None
+    gen_h = int(lease_h["lease_generation"])
     st = svc._load_state(tid)
     svc._run_session(tid, st, phase="solve-1", session_id="s1",
                      workspace=ws, prompt="p", input_files={},
-                     timeout_s=1234, task=task)
+                     timeout_s=1234, task=task,
+                     owner="health-owner", generation=gen_h)
     assert st["sessions"][-1]["health"]["state"] == "alive_silent_stdout"
     svc._run_session(tid, st, phase="solve-2", session_id="s2",
                      workspace=ws, prompt="p", input_files={},
-                     timeout_s=1234, task=task)
+                     timeout_s=1234, task=task,
+                     owner="health-owner", generation=gen_h)
     assert st["sessions"][-1]["health"]["state"] == "dead"
 
 
@@ -609,11 +648,20 @@ def test_b_session_effect_unknown_stops_reconcile(tmp_path, monkeypatch):
         raise RuntimeError("container crashed")
 
     monkeypatch.setattr(LS, "run_live_session", boom)
+    cur_t = store.get_task(tid)
+    if cur_t["state"] == "awaiting_confirmation":
+        store.confirm_task(tid)
+    if store.get_task(tid)["state"] == "awaiting_authorization":
+        store.queue_task(tid)
+    lease_e = store.acquire_execution_slot(tid, "eff-owner", 60)
+    assert lease_e is not None
+    gen_e = int(lease_e["lease_generation"])
     st = svc._load_state(tid)
     with pytest.raises(RuntimeError):
         svc._run_session(tid, st, phase="solve-1", session_id="solve-1",
                          workspace=ws, prompt="same-prompt", input_files={},
-                         timeout_s=100, task=task)
+                         timeout_s=100, task=task,
+                         owner="eff-owner", generation=gen_e)
     effs = [e for e in store.list_effects(tid)
             if e["kind"] == "session_budget"]
     assert len(effs) == 1 and effs[0]["state"] == "unknown"
@@ -621,9 +669,22 @@ def test_b_session_effect_unknown_stops_reconcile(tmp_path, monkeypatch):
     with pytest.raises(ProductError) as ei:
         svc._run_session(tid, st, phase="solve-1", session_id="solve-1",
                          workspace=ws, prompt="same-prompt", input_files={},
-                         timeout_s=100, task=task)
+                         timeout_s=100, task=task,
+                         owner="eff-owner", generation=gen_e)
     assert ei.value.code == "EFFECT_RECONCILIATION_REQUIRED"
     assert calls["n"] == 1
+
+
+def _poll_fenced(svc, store, tid, **kw):
+    """测试专用：签发 fresh delivery fence 后调用 poll_signoff，结束后释放。"""
+    owner = "test-delivery-fence"
+    leased = store.acquire_delivery_fence(tid, owner, 60)
+    assert leased is not None, "test delivery fence acquisition failed"
+    gen = int(leased["lease_generation"])
+    try:
+        return svc.poll_signoff(tid, fence=("delivery", owner, gen), **kw)
+    finally:
+        store.release_delivery_fence(tid, owner, gen)
 
 
 def _signoff_setup(tmp_path, monkeypatch):
@@ -678,7 +739,10 @@ def _signoff_setup(tmp_path, monkeypatch):
             "summary_path": str(sp),
             "summary_sha256": hashlib.sha256(sp.read_bytes()).hexdigest()},
         "summary_path": str(sp)}
-    svc._save_state(tid, st)
+    sp_state = store.task_path(tid, "state", "live_service_state.json")
+    sp_state.write_text(json.dumps(st, ensure_ascii=False, indent=2,
+                                   sort_keys=True) + "\n", encoding="utf-8")
+    sp_state.chmod(0o600)
     monkeypatch.setattr(
         LS.LiveProductionService, "_kb_lookup",
         lambda self, tid_, task_, *, query, phase: {
@@ -729,7 +793,7 @@ def test_b_signoff_publishes_first_then_polls_after_restart(
     assert versions0 == ["v0001"]
     # 重启：新服务实例只轮询签收，不重发卡、不写库、不改结果
     svc2 = _service(cfg)
-    p1 = svc2.poll_signoff(tid, timeout_s=0)
+    p1 = _poll_fenced(svc2, store, tid, timeout_s=0)
     assert p1["status"] == "waiting_signoff_callback"
     assert len([c for c in gw.cards if c["card_kind"] == "t6_item"]) == 1
     assert sorted(p.name for p in (
@@ -740,7 +804,7 @@ def test_b_signoff_publishes_first_then_polls_after_restart(
     _register_signoff_callbacks(gw, cstore, cfg, cand, "approve_kb_item",
                                 "cb-sign-1")
     svc3 = _service(cfg)
-    p2 = svc3.poll_signoff(tid, timeout_s=0)
+    p2 = _poll_fenced(svc3, store, tid, timeout_s=0)
     assert p2["status"] == "accepted_signoff_done", p2
     assert "error" not in p2["kb_write"]
     assert p2["kb_write"]["receipts"][0]["version"] == "v0002"
@@ -758,7 +822,7 @@ def test_b_signoff_publishes_first_then_polls_after_restart(
     cards_after = len(gw.cards)
     # 再次重启：不重发卡、不重复写库
     svc4 = _service(cfg)
-    p3 = svc4.poll_signoff(tid, timeout_s=0)
+    p3 = _poll_fenced(svc4, store, tid, timeout_s=0)
     assert p3["status"] == "signoff_completed" and p3["already"] is True
     assert len(gw.cards) == cards_after
     assert sorted(p.name for p in (
@@ -768,7 +832,15 @@ def test_b_signoff_publishes_first_then_polls_after_restart(
     task = store.get_task(tid)
     decs = {k: v for k, v in state1["decisions"].items()}
     pub_cand = store.read_result(tid)["candidates"][0]
-    again = svc4._write_candidates_to_kb(tid, task, [pub_cand], decs)
+    leased_again = store.acquire_delivery_fence(tid, "test-kb-fence", 60)
+    assert leased_again is not None
+    gen_again = int(leased_again["lease_generation"])
+    fence_again = ("delivery", "test-kb-fence", gen_again)
+    try:
+        again = svc4._write_candidates_to_kb(tid, task, [pub_cand], decs,
+                                             fence=fence_again)
+    finally:
+        store.release_delivery_fence(tid, "test-kb-fence", gen_again)
     assert again["new_receipt_ids"] == []
     assert again["receipts"][0]["version"] == "v0002"
     assert "error" not in again
@@ -793,7 +865,7 @@ def test_b_signoff_declined_no_write_and_pending_stays(
     _register_signoff_callbacks(gw, cstore, cfg, cand, "decline_kb_item",
                                 "cb-sign-decline")
     svc2 = _service(cfg)
-    p = svc2.poll_signoff(tid, timeout_s=0)
+    p = _poll_fenced(svc2, store, tid, timeout_s=0)
     assert p["status"] == "accepted_signoff_done"
     assert p["signoff"]["C1"]["approved"] is False
     assert "error" not in p["kb_write"]

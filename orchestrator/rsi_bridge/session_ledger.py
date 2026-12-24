@@ -62,9 +62,12 @@ class SessionLedger:
     """append-only 会话账；每次 start/finish 追加一行并维护哈希链。"""
 
     def __init__(self, path: Path | str, *,
-                 hard_cap_sessions: int = DEFAULT_SESSION_CAP):
+                 hard_cap_sessions: int = DEFAULT_SESSION_CAP,
+                 read_only: bool = False):
         self.path = Path(path)
-        ensure_private_dir(self.path.parent, mode=0o700)
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            ensure_private_dir(self.path.parent, mode=0o700)
         if isinstance(hard_cap_sessions, bool) or hard_cap_sessions <= 0:
             raise SessionLedgerError("CAP_INVALID", f"{hard_cap_sessions!r}")
         self.hard_cap_sessions = int(hard_cap_sessions)
@@ -88,6 +91,9 @@ class SessionLedger:
     def _read_head_doc(self) -> "dict[str, Any] | None":
         anchor = self._head_path()
         if not anchor.is_file():
+            if self.read_only:
+                raise SessionLedgerError(
+                    "HEAD_MISSING", f"只读取证缺链头锚：{anchor}")
             return None  # 旧账无锚：放行，下一次 append 补写
         try:
             doc = json.loads(anchor.read_text(encoding="utf-8"))
@@ -130,6 +136,11 @@ class SessionLedger:
             raise SessionLedgerError(
                 "TAIL_TRUNCATED", f"{self.path} 空账但锚头非零")
         if count < n:
+            if self.read_only:
+                raise SessionLedgerError(
+                    "UNTRUSTED_BASELINE",
+                    f"{self.path} 链头 count={count} 落后 journal {n} 行；"
+                    "只读取证不修补，基线不可信")
             # 未提交尾：把 head 推进到真实链头（并发持锁/竞争时静默跳过，
             # 由持锁者或下一次读取收敛）。
             self._try_repair_head(rows)
@@ -174,6 +185,9 @@ class SessionLedger:
         # 尾），不会制造"head 领先 journal"的假截断。
         head_doc = self._read_head_doc()
         if not self.path.exists():
+            if self.read_only:
+                raise SessionLedgerError(
+                    "LEDGER_MISSING", f"只读取证缺会话账：{self.path}")
             if head_doc is not None and int(head_doc.get("count", 0)) > 0:
                 raise SessionLedgerError(
                     "TAIL_TRUNCATED", f"尾部锚存在但账本缺失：{self.path}")
@@ -209,6 +223,8 @@ class SessionLedger:
 
     # -- 写 --------------------------------------------------------------
     def _append(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        if self.read_only:
+            raise SessionLedgerError("READ_ONLY", "只读取证账本禁止写入")
         # 整个临界区持排他锁，并在锁内以**盘上现状**重算 seq/prev：否则两进程
         # 各自从内存续链会产出同 seq/prev 的分叉行（L4-03）。
         with self._exclusive():
@@ -239,8 +255,27 @@ class SessionLedger:
         return full
 
     # -- 对外 API --------------------------------------------------------
+    _RESERVED_ROW_KEYS = ("schema", "schema_version", "seq", "kind",
+                          "session_id", "prev_sha256", "ts_iso",
+                          "usage", "exit_status", "elapsed_s")
+
+    @classmethod
+    def _meta_fields(cls, meta: "Mapping[str, Any] | None"
+                     ) -> dict[str, Any]:
+        if meta is None:
+            return {}
+        if not isinstance(meta, Mapping):
+            raise SessionLedgerError("BAD_META", "meta 必须为对象")
+        out: dict[str, Any] = {}
+        for k, v in meta.items():
+            if not isinstance(k, str) or not k or k in cls._RESERVED_ROW_KEYS:
+                raise SessionLedgerError("BAD_META", f"保留/非法键：{k!r}")
+            out[k] = v
+        return out
+
     def start(self, *, session_id: str, model: str, task: str,
-              touchpoint: str = "") -> dict[str, Any]:
+              touchpoint: str = "",
+              meta: "Mapping[str, Any] | None" = None) -> dict[str, Any]:
         if not session_id or not model:
             raise SessionLedgerError("FIELD_EMPTY",
                                      "session_id/model 不能为空")
@@ -254,10 +289,12 @@ class SessionLedger:
                 "SESSION_CAP", f"会话数 {started} >= 硬帽 {self.hard_cap_sessions}")
         return self._append({"kind": "session_start", "session_id": session_id,
                              "model": model, "task": task,
-                             "touchpoint": touchpoint})
+                             "touchpoint": touchpoint,
+                             **self._meta_fields(meta)})
 
     def finish(self, *, session_id: str, usage: "Mapping[str, Any] | None",
-               exit_status: str) -> dict[str, Any]:
+               exit_status: str, elapsed_s: "float | None" = None,
+               meta: "Mapping[str, Any] | None" = None) -> dict[str, Any]:
         started = [r for r in self._rows
                    if r.get("kind") == "session_start"
                    and r.get("session_id") == session_id]
@@ -273,8 +310,18 @@ class SessionLedger:
         else:
             usage_doc = dict(usage)
             usage_doc.setdefault("status", "REPORTED")
+        extra: dict[str, Any] = {}
+        if elapsed_s is not None:
+            if isinstance(elapsed_s, bool) or \
+                    not isinstance(elapsed_s, (int, float)) or \
+                    float(elapsed_s) < 0:
+                raise SessionLedgerError("BAD_ELAPSED",
+                                         f"elapsed_s 非法：{elapsed_s!r}")
+            extra["elapsed_s"] = round(float(elapsed_s), 3)
         return self._append({"kind": "session_end", "session_id": session_id,
-                             "usage": usage_doc, "exit_status": str(exit_status)})
+                             "usage": usage_doc,
+                             "exit_status": str(exit_status),
+                             **extra, **self._meta_fields(meta)})
 
     # -- 汇总 ------------------------------------------------------------
     def read(self) -> list[dict[str, Any]]:

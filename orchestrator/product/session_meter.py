@@ -24,19 +24,26 @@ class SessionMeter:
         self.gateway_rows: list[dict[str, Any]] = []
 
     def start_session(self, *, session_id: str, touchpoint: str,
-                      model: str = "mock-session") -> dict[str, Any]:
+                      model: str = "mock-session",
+                      meta: "Mapping[str, Any] | None" = None
+                      ) -> dict[str, Any]:
         try:
             return self.ledger.start(session_id=session_id, model=model,
-                                     task=touchpoint, touchpoint=touchpoint)
+                                     task=touchpoint, touchpoint=touchpoint,
+                                     meta=meta)
         except SessionLedgerError as exc:
             raise ProductError(exc.code, exc.detail) from None
 
     def finish_session(self, *, session_id: str,
                        usage: "Mapping[str, Any] | None",
-                       exit_status: str = "OK") -> dict[str, Any]:
+                       exit_status: str = "OK",
+                       elapsed_s: "float | None" = None,
+                       meta: "Mapping[str, Any] | None" = None
+                       ) -> dict[str, Any]:
         try:
             return self.ledger.finish(session_id=session_id,
-                                      usage=usage, exit_status=exit_status)
+                                      usage=usage, exit_status=exit_status,
+                                      elapsed_s=elapsed_s, meta=meta)
         except SessionLedgerError as exc:
             raise ProductError(exc.code, exc.detail) from None
 

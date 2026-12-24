@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -149,11 +150,37 @@ def main(argv: "list[str] | None" = None) -> int:
             rpath = store.task_path(ns.task_id, "result", "report.html")
             rerr = None
             if not rpath.is_file():
+                # H1：CLI report 不得无 fence 直写；须取得 delivery fence 后
+                # 逐文件在 fencing 事务内写；无法取得 fence 时 fail-closed 抛错。
+                owner = f"cli-report-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                leased = store.acquire_delivery_fence(ns.task_id, owner, 60)
+                if leased is None:
+                    raise ProductError(
+                        "FENCED_OUT",
+                        "无法取得 delivery fence（任务非终态或有活动持有者），"
+                        "拒绝写入报告")
+                fgen = int(leased["lease_generation"])
+
+                def _fenced_report_writer(path: Path, text: str) -> None:
+                    name = Path(path).name
+                    if name not in ("report.html", "report_external.html"):
+                        raise ProductError("BAD_REPORT_FILE",
+                                           f"非法报告文件名：{name}")
+                    store.write_task_file_fenced(
+                        ns.task_id, owner, fgen, "result", name, text,
+                        mode=0o600, fence_kind="delivery")
+
                 try:
-                    RR.write_report(res, task_dir=store.task_dir(ns.task_id),
-                                    out_path=rpath)
-                except Exception as exc:  # noqa: BLE001
-                    rerr = f"{type(exc).__name__}: {exc}"
+                    try:
+                        RR.write_report(
+                            res, task_dir=store.task_dir(ns.task_id),
+                            out_path=rpath, file_writer=_fenced_report_writer)
+                    except ProductError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        rerr = f"{type(exc).__name__}: {exc}"
+                finally:
+                    store.release_delivery_fence(ns.task_id, owner, fgen)
             new_fmt = int(res.get("delivery_format_version") or 0)
             qual = str(res.get("qualification") or "") if new_fmt \
                 else "旧版结果，未按新口径核验"
@@ -187,13 +214,15 @@ def main(argv: "list[str] | None" = None) -> int:
                     **worker.run_once()})
             return 0
         if ns.cmd == "revision":
-            from orchestrator.product.live_service import open_task_revision
-            ev = Path(ns.evidence_root) if ns.evidence_root else None
-            out = open_task_revision(
-                cfg, ns.task_id, evidence_root=ev,
-                reason=ns.reason or "revision-2")
-            _print(out)
-            return 0
+            # P1：停用原地重开（revision）作为恢复路径，一律 fail-closed 拒绝；
+            # 只读校验任务存在，不触碰任务态/结果/副作用。替代路径 cli retry。
+            store = _store(cfg)
+            task = store.get_task(ns.task_id)
+            raise ProductError(
+                "REVISION_DISABLED_USE_RETRY",
+                f"原地重开（revision）已停用（task state={task.get('state')},"
+                f" result_status={task.get('result_status')}）；"
+                f"请使用 cli retry {ns.task_id} 创建显式关联的新任务")
         if ns.cmd == "retry":
             from orchestrator.product.live_service import open_linked_retry
             out = open_linked_retry(

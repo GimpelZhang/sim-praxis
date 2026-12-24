@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -27,6 +28,8 @@ from orchestrator.product import delivery_host as DH
 from orchestrator.product import report_render as RR
 from orchestrator.product.acceptance import TwoLookupPolicy
 from orchestrator.product.errors import ProductError
+from orchestrator.product.no_start_proof import (
+    VerifiedNoStartProof, _build_verified_no_start_proof)
 from orchestrator.product.config import ProductConfig
 from orchestrator.product.execution_health import (
     assess_takeover_decision, classify_health, health_from_watchdog)
@@ -252,6 +255,8 @@ class LiveProductionService:
         self.channel_dir = self.feishu_dir.parent if feishu_dir is not None \
             else self.evidence_root
         self.store = TaskStore(cfg.root)
+        # W5：发布后持有 slot 期间的活动代次 fencing 上下文。
+        self._write_fence: "tuple[str, int] | None" = None
         self.engine_version = _git_head(self.repo)
         self.worker = ProductionWorker(
             cfg, owner=self.owner, lease_ttl_s=self._lease_ttl_s(),
@@ -286,8 +291,32 @@ class LiveProductionService:
         _write_json(p, st)
         return st
 
-    def _save_state(self, tid: str, st: Mapping[str, Any]) -> None:
-        _write_json(self._state_path(tid), st)
+    @staticmethod
+    def _fence_parts(fence: Any) -> "tuple[str, str, int]":
+        """解析 fence：("run"|"delivery", owner, generation) 或兼容 2 元组=run。"""
+        if isinstance(fence, (tuple, list)):
+            if len(fence) == 3:
+                kind, owner, gen = fence
+                if kind not in ("run", "delivery"):
+                    raise ProductError("FENCED_OUT", f"非法 fence kind：{kind!r}")
+                return str(kind), str(owner), int(gen)
+            if len(fence) == 2:
+                return "run", str(fence[0]), int(fence[1])
+        raise ProductError("FENCED_OUT", f"非法 fence：{fence!r}")
+
+    def _save_state(self, tid: str, st: Mapping[str, Any], *,
+                    fence: Any = None) -> None:
+        fence = fence or self._write_fence
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT",
+                "_save_state 需要显式 generation fence（禁止无 fence 写 state）")
+        kind, owner, generation = self._fence_parts(fence)
+        text = json.dumps(dict(st), ensure_ascii=False, indent=2,
+                          sort_keys=True) + "\n"
+        self.store.write_task_file_fenced(
+            tid, owner, generation, "state",
+            "live_service_state.json", text, fence_kind=kind)
 
     def _event(self, tid: str, kind: str, detail: Mapping[str, Any]) -> None:
         with self.store._tx() as conn:  # noqa: SLF001
@@ -397,6 +426,23 @@ class LiveProductionService:
         elif is_retry and not tid:
             raise ProductError("BUDGET_STATE_MISSING",
                                "linked retry 预算核验缺 task_id")
+        if is_retry and tid:
+            # W6 实时家族预算：覆盖同源所有后代与 sibling；不从 state 快照
+            # 取数（快照仅校验不可变摘要），缺失/未结账即 fail-closed。
+            try:
+                _root, family_ids, _by_id = _retry_family(self.store, tid)
+                fam_s, fam_a, fam_r = 0, 0.0, 0
+                for fid in family_ids:
+                    own = _retry_ledger_usage(
+                        self.store, fid, label=f"家族任务 {fid}")
+                    fam_s += int(own["sessions"])
+                    fam_a += float(own["active_seconds"])
+                    fam_r += int(own["repairs"])
+            except ProductError as exc:
+                raise ProductError(
+                    "BUDGET_STATE_UNKNOWN",
+                    f"家族预算实时聚合失败：{exc.code}: {exc.detail}") from None
+            return fam_s, float(int(math.ceil(fam_a))), fam_r
         return cur_sessions + ih_s, cur_active + ih_a, cur_repairs + ih_r
 
     def _check_budget(self, tid: str, st: dict[str, Any],
@@ -468,7 +514,8 @@ class LiveProductionService:
                      input_files: Mapping[str, str],
                      timeout_s: int, task: Mapping[str, Any],
                      owner: str | None = None,
-                     generation: int | None = None
+                     generation: int | None = None,
+                     repair: bool = False
                      ) -> dict[str, Any]:
         self._check_budget(tid, st, check_repair=False)
         eff_sessions, eff_active, _ = self._effective_usage(st, tid)
@@ -483,21 +530,28 @@ class LiveProductionService:
             session_digest)
         eff = self.store.reserve_effect(
             tid, eff_key, "session_budget",
-            payload={"session_id": session_id, "phase": phase})
+            payload={"session_id": session_id, "phase": phase,
+                     "revision": int(task.get("version", 1))})
         if eff["action"] == "skip":
             raise ProductError("EFFECT_ALREADY_CONFIRMED",
                                "同输入会话额度已确认，拒绝重放")
         if eff["action"] == "reconcile":
             raise ProductError("EFFECT_RECONCILIATION_REQUIRED",
                                f"会话副作用未决（{eff['state']}），停在待对账")
+        # W2：reserved→starting 的 CAS 必须在写会话账与启动之前成功；
+        # CAS 失败即中止，不写 start、不启动容器。
+        self.store.begin_effect(tid, eff_key, detail={
+            "session_id": session_id, "phase": phase})
         inherited_sessions = max(0, eff_sessions - len(st.get("sessions") or []))
         meter = SessionMeter(self.store.task_path(tid, "state",
                                                   "sessions.jsonl"),
                              hard_cap_sessions=max(
                                  1, int(self.cfg.max_sessions) - inherited_sessions))
         try:
-            meter.start_session(session_id=session_id, model=model,
-                                touchpoint=f"b:{phase}")
+            meter.start_session(
+                session_id=session_id, model=model,
+                touchpoint=f"b:{phase}",
+                meta={"repair": bool(repair), "phase": phase})
         except ProductError as exc:
             raise ProductError("BUDGET_STOP", exc.code) from None
         hb_stop = None
@@ -545,14 +599,47 @@ class LiveProductionService:
             if hb_thread is not None:
                 hb_thread.join(timeout=max(1.0, hb_interval * 2))
         if crashed_exc is not None:
-            meter.finish_session(session_id=session_id, usage=None,
-                                 exit_status="ERROR")
+            # 崩溃路径 state 未写：账本以显式补偿标记结案，保持与 state 可对账
+            meter.finish_session(
+                session_id=session_id, usage=None, exit_status="ERROR",
+                meta={"state_uncommitted": True,
+                      "compensation": "session_crashed_before_state_write"})
             raise crashed_exc
-        self.store.confirm_effect(
-            tid, eff_key, detail={"session_id": session_id, "ok": res.ok,
-                                  "rc": res.rc})
-        meter.finish_session(session_id=session_id, usage=None,
-                             exit_status="OK" if res.ok else "ERROR")
+        # W4：仅进程与清理状态可信时才确认副作用；超时/异常/清理不可信保持 unknown。
+        if _session_result_trusted(res):
+            self.store.confirm_effect(
+                tid, eff_key, detail={"session_id": session_id, "ok": res.ok,
+                                      "rc": res.rc})
+        else:
+            self.store.mark_effect_unknown(
+                tid, eff_key, detail={
+                    "session_id": session_id, "phase": phase,
+                    "reason": "untrusted_session_result",
+                    "timed_out": bool(res.timed_out), "rc": res.rc,
+                    "error": str(res.error or ""),
+                    "cleanup": dict(res.cleanup)
+                    if isinstance(res.cleanup, Mapping) else {}})
+        fence_ok = True
+        if owner is None or generation is None:
+            fence_ok = False
+        elif hb_lost["lost"]:
+            fence_ok = False
+        else:
+            try:
+                self.store.verify_write_fence(
+                    tid, str(owner), int(generation), fence_kind="run")
+            except ProductError:
+                fence_ok = False
+        if not fence_ok:
+            # 先检查 heartbeat/fence 再写；失权时不得写 state，账本以补偿标记结案
+            meter.finish_session(
+                session_id=session_id, usage=None,
+                exit_status="OK" if res.ok else "ERROR",
+                elapsed_s=res.elapsed_s,
+                meta={"state_uncommitted": True,
+                      "compensation": "fence_lost_before_state_write"})
+            raise ProductError(
+                "FENCED_OUT", "会话期心跳/代次丢失（state 未写入，账本已补偿标记）")
         wd = res.watchdog if isinstance(res.watchdog, Mapping) else {}
         if wd.get("run_watched_rc") is not None:
             health = health_from_watchdog(wd)
@@ -571,9 +658,23 @@ class LiveProductionService:
             "watchdog": res.watchdog, "proxy_stats": res.proxy_stats,
             "cleanup": res.cleanup, "error": res.error, "health": health})
         st["active_seconds"] = round(float(st["active_seconds"]) + res.elapsed_s, 2)
-        self._save_state(tid, st)
-        if hb_lost["lost"]:
-            raise ProductError("FENCED_OUT", "会话期心跳丢失")
+        try:
+            self._save_state(tid, st, fence=("run", str(owner), int(generation)))
+        except ProductError:
+            # 校验后竞争失权：回滚内存 st，账本以补偿标记结案，保持可对账
+            st["sessions"].pop()
+            st["active_seconds"] = round(
+                float(st["active_seconds"]) - res.elapsed_s, 2)
+            meter.finish_session(
+                session_id=session_id, usage=None,
+                exit_status="OK" if res.ok else "ERROR",
+                elapsed_s=res.elapsed_s,
+                meta={"state_uncommitted": True,
+                      "compensation": "fence_lost_rate_race"})
+            raise
+        meter.finish_session(session_id=session_id, usage=None,
+                             exit_status="OK" if res.ok else "ERROR",
+                             elapsed_s=res.elapsed_s)
         return res.to_dict()
 
     # -- L3 design ----------------------------------------------------------
@@ -926,18 +1027,53 @@ class LiveProductionService:
         return staged
 
     # -- result summary / candidates ----------------------------------------
-    def _write_report(self, tid: str, doc: Mapping[str, Any]) -> dict[str, Any]:
+    def _verify_write_fence(self, tid: str, fence: Any) -> None:
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT", "写入需要有效 generation fence（禁止无 fence 写入）")
+        kind, owner, generation = self._fence_parts(fence)
+        self.store.verify_write_fence(tid, owner, generation,
+                                      fence_kind=kind)
+
+    def _write_report(self, tid: str, doc: Mapping[str, Any], *,
+                      fence: "tuple[str, int] | None" = None
+                      ) -> dict[str, Any]:
+        fence = fence or self._write_fence
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT", "_write_report 需要有效 generation fence")
+        self._verify_write_fence(tid, fence)
         out = self.store.task_path(tid, "result", "report.html")
+        kind, owner, generation = self._fence_parts(fence)
+
+        def _fenced_file_writer(path: Path, text: str) -> None:
+            name = Path(path).name
+            if name not in ("report.html", "report_external.html"):
+                raise ProductError("BAD_REPORT_FILE", f"非法报告文件名：{name}")
+            # 每个文件写入前都在同一事务内重新校验 generation（无保护窗口）
+            self.store.write_task_file_fenced(
+                tid, owner, generation, "result", name, text, mode=0o600,
+                fence_kind=kind)
+
         try:
             info = RR.write_report(doc, task_dir=self.store.task_dir(tid),
-                                   out_path=out)
+                                   out_path=out,
+                                   file_writer=_fenced_file_writer)
             self._event(tid, "report_generated", {
                 "path": str(out), "result_digest": info.get("result_digest")})
             return info
+        except ProductError:
+            raise
         except Exception as exc:  # noqa: BLE001
             err = {"path": str(out), "error": f"{type(exc).__name__}: {exc}"}
-            _write_json(self.store.task_path(tid, "evidence",
-                                             "report_error.json"), err)
+            try:
+                self.store.write_task_file_fenced(
+                    tid, owner, generation, "evidence", "report_error.json",
+                    json.dumps(err, ensure_ascii=False, indent=2,
+                               sort_keys=True) + "\n", fence_kind=kind)
+            except ProductError as fence_exc:
+                # 不二次掩盖原异常：记录证据写失败原因后返回原错误
+                err["evidence_write_error"] = fence_exc.code
             self._event(tid, "report_failed", err)
             return {"error": err}
 
@@ -1090,29 +1226,47 @@ class LiveProductionService:
     def _deterministic_closeout(self, tid: str, st: dict[str, Any],
                                 doc: Mapping[str, Any],
                                 status: str = "resource_exhausted",
-                                detail: Mapping[str, Any] | None = None
+                                detail: Mapping[str, Any] | None = None, *,
+                                owner: str | None = None,
+                                generation: int | None = None
                                 ) -> dict[str, Any]:
-        """达帽任务本地确定性结案：不经 fenced publish/不依赖租约。"""
+        """达帽任务本地确定性结案：必须校验当前 owner/generation。"""
         out = self.store.deterministic_closeout(
-            tid, dict(doc), result_status=status, detail=detail)
-        self._save_state(tid, st)
+            tid, dict(doc), result_status=status, detail=detail,
+            owner=owner, generation=generation)
+        ttl = int(max(1, int(self._lease_ttl_s())))
+        leased = self.store.acquire_delivery_fence(tid, self.owner, ttl)
+        if leased is None:
+            raise ProductError(
+                "FENCED_OUT", "确定性结案后无法取得 delivery fence 写 state")
+        dgen = int(leased["lease_generation"])
+        try:
+            self._save_state(tid, st,
+                             fence=("delivery", self.owner, dgen))
+        finally:
+            self.store.release_delivery_fence(tid, self.owner, dgen)
+            self._write_fence = None
         return {"published": True, "deterministic": True,
                 "state": out["state"], "result_status": status}
 
     def _publish(self, tid: str, owner: str, gen: int,
                  doc: Mapping[str, Any], status: str,
-                 detail: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                 detail: Mapping[str, Any] | None = None, *,
+                 hold_slot: bool = False) -> dict[str, Any]:
         # 先验栅栏：被 fencing 的旧代次不预留副作用
         if not self.store.renew_execution(tid, owner, gen,
                                           self._lease_ttl_s()):
             raise ProductError("FENCED_OUT", "发布前心跳续约失败")
         self.store.verify_fence(tid, owner, gen,
                                 states=("running", "verifying"))
-        pending = self.store.task_path(tid, "state", "pending_result.json")
-        _write_json(pending, {
+        pending_text = json.dumps({
             "schema": "simpraxis.product.pending_result.v1",
             "result_status": status, "detail": dict(detail or {}),
-            "doc": dict(doc)})
+            "doc": dict(doc)}, ensure_ascii=False, indent=2,
+            sort_keys=True) + "\n"
+        self.store.write_task_file_fenced(
+            tid, owner, int(gen), "state", "pending_result.json",
+            pending_text)
         task = self.store.get_task(tid)
         digest = _sha_text(_canon(doc))
         ekey = TaskStore.effect_key(tid, int(task.get("version", 1)),
@@ -1138,8 +1292,10 @@ class LiveProductionService:
                     "EFFECT_RECONCILIATION_REQUIRED",
                     "发布副作用未决且既有结果摘要不符，停在待对账")
         try:
-            out = self.store.fenced_publish(tid, owner, gen, dict(doc),
-                                            status, detail=detail)
+            out = self.store.fenced_publish(
+                tid, owner, gen, dict(doc), status, detail=detail,
+                release_slot=not hold_slot,
+                delivery_ttl_s=int(max(1, int(self._lease_ttl_s()))))
         except Exception:
             self.store.mark_effect_unknown(
                 tid, ekey, detail={"stage": "fenced_publish"})
@@ -1147,8 +1303,28 @@ class LiveProductionService:
         self.store.confirm_effect(tid, ekey, detail={
             "result_status": status, "digest": digest,
             "generation": int(gen)})
+        if hold_slot:
+            df = self.store.delivery_fence(tid)
+            if df is None or df.get("owner") != str(owner):
+                raise ProductError("FENCED_OUT",
+                                   "发布后未签发 delivery fence")
+            self._write_fence = ("delivery", str(owner),
+                                 int(df["generation"]))
         return {"published": True, "state": out["state"],
                 "result_status": status, "generation": int(gen)}
+
+    def _release_write_fence(self, tid: str, owner: str, gen: int) -> None:
+        """W5：报告/结果卡/签收/KB 写入全部结束后才释放本代次 slot/fence。"""
+        token = self._write_fence
+        if token:
+            try:
+                kind, fowner, fgen = self._fence_parts(token)
+            except ProductError:
+                kind, fowner, fgen = "", "", 0
+            if kind == "delivery":
+                self.store.release_delivery_fence(tid, fowner, fgen)
+        self._write_fence = None
+        self.store.release_execution(tid, owner, gen, requeue=False)
 
     def _publish_error(self, tid: str, owner: str, gen: int, st: dict[str, Any],
                        code: str, detail: str) -> dict[str, Any]:
@@ -1159,17 +1335,45 @@ class LiveProductionService:
             "sessions": st.get("sessions", []),
             "active_seconds": st.get("active_seconds", 0),
             "finalized_utc": now_iso()}
+        held = False
         try:
-            self._publish(tid, owner, gen, doc, "external_blocked",
-                          detail={"code": code})
-            card_res = self.notify_result(tid)
-        except ProductError as exc:
-            self._save_state(tid, st)
+            try:
+                self._publish(tid, owner, gen, doc, "external_blocked",
+                              detail={"code": code}, hold_slot=True)
+                held = True
+                card_res = self.notify_result(tid)
+            except ProductError as exc:
+                if exc.code == "FENCED_OUT":
+                    raise
+                save_fence = self._write_fence or (
+                    "run", str(owner), int(gen))
+                self._save_state(tid, st, fence=save_fence)
+                return {"status": "blocked", "code": code, "detail": detail,
+                        "publish_error": exc.code}
+            post_fence = self._write_fence or (
+                "run", str(owner), int(gen))
+            self._save_state(tid, st, fence=post_fence)
             return {"status": "blocked", "code": code, "detail": detail,
-                    "publish_error": exc.code}
-        self._save_state(tid, st)
-        return {"status": "blocked", "code": code, "detail": detail,
-                "result_card": card_res}
+                    "result_card": card_res}
+        finally:
+            if held:
+                self._release_write_fence(tid, owner, gen)
+
+    def _notify_result_with_delivery_fence(self, task_id: str) -> dict[str, Any]:
+        """确定性结案后（blocked/delivered）签发 fresh delivery fence 再投递卡。"""
+        owner = self.owner
+        ttl = int(max(1, int(self._lease_ttl_s())))
+        leased = self.store.acquire_delivery_fence(task_id, owner, ttl)
+        if leased is None:
+            raise ProductError(
+                "FENCED_OUT",
+                "无法取得 delivery fence（存在活动持有者），拒绝写入结果卡状态")
+        gen = int(leased["lease_generation"])
+        try:
+            return self.notify_result(
+                task_id, fence=("delivery", owner, gen))
+        finally:
+            self.store.release_delivery_fence(task_id, owner, gen)
 
     def _signoff_state_path(self, task_id: str) -> Path:
         return self.store.task_path(task_id, "state", "signoff_state.json")
@@ -1180,13 +1384,29 @@ class LiveProductionService:
             return json.loads(p.read_text(encoding="utf-8"))
         return {}
 
-    def _save_signoff_state(self, task_id: str, state: Mapping[str, Any]
-                            ) -> None:
+    def _save_signoff_state(self, task_id: str, state: Mapping[str, Any], *,
+                            fence: "tuple[str, int] | None" = None) -> None:
+        fence = fence or self._write_fence
+        if fence:
+            kind, owner, generation = self._fence_parts(fence)
+            text = json.dumps(dict(state), ensure_ascii=False, indent=2,
+                              sort_keys=True) + "\n"
+            self.store.write_task_file_fenced(
+                task_id, owner, generation, "state",
+                "signoff_state.json", text, fence_kind=kind)
+            return
         _write_json(self._signoff_state_path(task_id), dict(state))
 
     def poll_signoff(self, task_id: str, *,
-                     timeout_s: float = 0.0) -> dict[str, Any]:
+                     timeout_s: float = 0.0,
+                     fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立签收步骤（非阻塞轮询；不改写已发布结果）。"""
+        fence = fence or self._write_fence
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT",
+                "poll_signoff 必须携带有效 generation fence（禁止无 fence 签收写入）")
+        self._verify_write_fence(task_id, fence)
         task = self.store.get_task(task_id)
         if task["state"] != "delivered":
             return {"status": "not_delivered", "task_id": task_id,
@@ -1219,9 +1439,19 @@ class LiveProductionService:
             n = 1
             while (arch_dir / f"signoff_state_archive_{n}.json").exists():
                 n += 1
-            _write_json(arch_dir / f"signoff_state_archive_{n}.json", {
+            archive_doc = {
                 "archived_utc": now_iso(), "state": existing,
-                "current_candidate_digests": digests})
+                "current_candidate_digests": digests}
+            if fence:
+                kind, owner, generation = self._fence_parts(fence)
+                self.store.write_task_file_fenced(
+                    task_id, owner, generation, "state",
+                    f"signoff_archives/signoff_state_archive_{n}.json",
+                    json.dumps(archive_doc, ensure_ascii=False, indent=2,
+                               sort_keys=True) + "\n", fence_kind=kind)
+            else:
+                _write_json(arch_dir / f"signoff_state_archive_{n}.json",
+                            archive_doc)
             self._event(task_id, "signoff_state_archived", {
                 "archive": f"signoff_state_archive_{n}.json",
                 "prior_status": existing.get("status")})
@@ -1237,11 +1467,32 @@ class LiveProductionService:
             if not candidates:
                 return {"status": "signoff_pending", "task_id": task_id,
                         "pending": [], "decisions": {}}
+            kind, fowner, fgen = self._fence_parts(fence)
+            ev_dir = self._task_evidence(task_id)
+
+            def _signoff_ev_writer(path: Path, text: str) -> None:
+                name = Path(path).name
+                if name != "signoff_cards.json":
+                    raise ProductError("BAD_EVIDENCE_FILE",
+                                       f"非法签收证据文件名：{name}")
+                self.store.write_task_file_fenced(
+                    task_id, fowner, fgen, "evidence", name, text,
+                    mode=0o600, fence_kind=kind)
+
+            def _signoff_effect_confirm(ekey: str,
+                                        detail: Mapping[str, Any]) -> None:
+                self.store.confirm_effect_fenced(
+                    task_id, ekey, fowner, fgen, fence_kind=kind,
+                    detail=detail)
+
             sg = send_signoff_cards_and_wait(
                 task=task, candidates=candidates,
-                evidence_dir=self._task_evidence(task_id),
+                evidence_dir=ev_dir,
                 timeout_s=timeout_s, store=self.store,
-                channel_dir=self.channel_dir)
+                channel_dir=self.channel_dir,
+                fence_check=lambda: self._verify_write_fence(task_id, fence),
+                evidence_writer=_signoff_ev_writer,
+                effect_confirm=_signoff_effect_confirm)
             if sg.get("status") == "effect_reconciliation_required":
                 return {"status": "effect_reconciliation_required",
                         "task_id": task_id, "signoff": sg}
@@ -1259,7 +1510,7 @@ class LiveProductionService:
                                       decisions.get(str(c["id"]), {}).get(
                                           "approved")],
                          "updated_utc": now_iso()}
-                self._save_signoff_state(task_id, state)
+                self._save_signoff_state(task_id, state, fence=fence)
                 return {"status": "waiting_signoff_callback",
                         "task_id": task_id, "signoff": sg}
             decisions = sg.get("decisions") or {}
@@ -1275,7 +1526,7 @@ class LiveProductionService:
         if approved:
             try:
                 write_res.update(self._write_candidates_to_kb(
-                    task_id, task, approved, decisions))
+                    task_id, task, approved, decisions, fence=fence))
             except ProductError as exc:
                 write_res["error"] = {"code": exc.code,
                                       "detail": exc.detail}
@@ -1295,7 +1546,7 @@ class LiveProductionService:
             state = {**base, "status": "write_failed",
                      "reason": code, "failure_count": failures,
                      "last_error": err}
-            self._save_signoff_state(task_id, state)
+            self._save_signoff_state(task_id, state, fence=fence)
             if not isinstance(prev_err, Mapping) or \
                     str(prev_err.get("code") or "") != code:
                 self._event(task_id, "signoff_write_failed", {
@@ -1308,7 +1559,7 @@ class LiveProductionService:
                     "attempts": failures, "signoff": decisions,
                     "kb_write": write_res}
         state = {**base, "status": "completed"}
-        self._save_signoff_state(task_id, state)
+        self._save_signoff_state(task_id, state, fence=fence)
         return {"status": "accepted_signoff_done", "task_id": task_id,
                 "signoff": decisions, "kb_write": write_res}
 
@@ -1423,6 +1674,8 @@ class LiveProductionService:
                     raise ProductError("SLOT_BUSY",
                                        "全局活动槽被占或任务不可启动")
                 gen = int(leased["lease_generation"])
+            # 运行期 state 写入使用显式 run generation fence
+            self._write_fence = ("run", str(owner), int(gen))
             # ---- L3 design (independent, before any solve result) ----
             frozen = self.store.task_path(task_id, "state",
                                           "l3_frozen/freeze.json")
@@ -1615,7 +1868,8 @@ class LiveProductionService:
                     session_id=solve_sid, workspace=ws,
                     prompt=prompt, input_files=inputs,
                     timeout_s=solve_timeout_s, task=task,
-                    owner=owner, generation=gen)
+                    owner=owner, generation=gen,
+                    repair=bool(attempt_no > 1 and not fresh_revision))
                 st["solve_attempts"] = attempt_no
                 self._save_state(task_id, st)
                 if not sres["ok"]:
@@ -1801,12 +2055,20 @@ class LiveProductionService:
                     out = self._deterministic_closeout(
                         task_id, st, doc, "resource_exhausted",
                         detail={"code": "BUDGET_STOP",
-                                "detail": "budget exhausted at solve closeout"})
-                    card_res = self.notify_result(task_id)
+                                "detail": "budget exhausted at solve closeout"},
+                        owner=owner, generation=gen)
+                    card_res = self._notify_result_with_delivery_fence(task_id)
                     return {**out, "result_card": card_res}
-                out = self._publish(task_id, owner, gen, doc, "negative",
-                                    detail={"code": "L3_NOT_ACCEPTED"})
-                card_res = self.notify_result(task_id)
+                held = False
+                try:
+                    out = self._publish(task_id, owner, gen, doc, "negative",
+                                        detail={"code": "L3_NOT_ACCEPTED"},
+                                        hold_slot=True)
+                    held = True
+                    card_res = self.notify_result(task_id)
+                finally:
+                    if held:
+                        self._release_write_fence(task_id, owner, gen)
                 return {"status": "not_accepted", "task_id": task_id,
                         "result_card": card_res, **out}
             # ---- Build accepted result doc ----
@@ -1876,11 +2138,18 @@ class LiveProductionService:
                     evidence_dir=self._task_evidence(task_id))
                 if v2doc is not None:
                     doc = v2doc
-                out = self._publish(task_id, owner, gen, doc, "success",
-                                    detail={"freeze_digest":
-                                            doc["design_freeze_digest"]})
-                self._write_report(task_id, doc)
-                card_res = self.notify_result(task_id)
+                held = False
+                try:
+                    out = self._publish(task_id, owner, gen, doc, "success",
+                                        detail={"freeze_digest":
+                                                doc["design_freeze_digest"]},
+                                        hold_slot=True)
+                    held = True
+                    self._write_report(task_id, doc)
+                    card_res = self.notify_result(task_id)
+                finally:
+                    if held:
+                        self._release_write_fence(task_id, owner, gen)
                 return {"status": "accepted", "task_id": task_id,
                         "result_card": card_res, **out}
             # ---- 先发布（delivered，签收 pending）并释放槽；送往/签收为发布后步骤 ----
@@ -1888,17 +2157,23 @@ class LiveProductionService:
                 "required": True, "status": "pending",
                 "note": ("结果已发布；签收在发布后独立进行，未签收保持 pending，"
                          "不代签；决定与写库回执单独记录，不改写已发布结果。")}
-            out = self._publish(
-                task_id, owner, gen, doc, "success",
-                detail={"freeze_digest": doc["design_freeze_digest"],
-                        "signoff": "pending"})
-            self._write_report(task_id, doc)
-            st["published_signoff"] = {
-                "status": "pending", "published_utc": now_iso(),
-                "result_status": "success"}
-            self._save_state(task_id, st)
-            card_res = self.notify_result(task_id)
-            sg = self.poll_signoff(task_id, timeout_s=0.0)
+            held = False
+            try:
+                out = self._publish(
+                    task_id, owner, gen, doc, "success",
+                    detail={"freeze_digest": doc["design_freeze_digest"],
+                            "signoff": "pending"}, hold_slot=True)
+                held = True
+                self._write_report(task_id, doc)
+                st["published_signoff"] = {
+                    "status": "pending", "published_utc": now_iso(),
+                    "result_status": "success"}
+                self._save_state(task_id, st)
+                card_res = self.notify_result(task_id)
+                sg = self.poll_signoff(task_id, timeout_s=0.0)
+            finally:
+                if held:
+                    self._release_write_fence(task_id, owner, gen)
             status = ("accepted_signoff_done"
                       if sg.get("status") == "accepted_signoff_done"
                       else "accepted_signoff_pending")
@@ -1907,8 +2182,11 @@ class LiveProductionService:
                     "signoff": sg.get("signoff") or sg,
                     "signoff_timeout_s": signoff_timeout_s}
         except ProductError as exc:
-            if exc.code == "BUDGET_STOP" or (
-                    exc.code == "FENCED_OUT" and self._budget_exhausted(st)):
+            if exc.code == "FENCED_OUT":
+                # 已失权旧 worker：不得结案、不得无校验发布/写 state。
+                self._write_fence = None
+                raise
+            if exc.code == "BUDGET_STOP":
                 doc = {"schema": "simpraxis.product.live_result.v1",
                        "task_id": task_id, "engine_version": self.engine_version,
                        "status": "resource_exhausted",
@@ -1920,8 +2198,10 @@ class LiveProductionService:
                 try:
                     out = self._deterministic_closeout(
                         task_id, st, doc, "resource_exhausted",
-                        detail={"code": exc.code, "detail": exc.detail})
-                    return {**out, "result_card": self.notify_result(task_id)}
+                        detail={"code": exc.code, "detail": exc.detail},
+                        owner=owner, generation=gen)
+                    return {**out, "result_card":
+                            self._notify_result_with_delivery_fence(task_id)}
                 except ProductError as close_exc:
                     if close_exc.code in ("ALREADY_BLOCKED", "RESULT_EXISTS"):
                         pass
@@ -1939,8 +2219,12 @@ class LiveProductionService:
                              video_path: Path | None,
                              cover_path: Path | None,
                              evidence_dir: Path,
-                             channel_dir: Path | None = None
+                             channel_dir: Path | None = None,
+                             fence: "tuple[str, int] | None" = None
                              ) -> dict[str, Any]:
+        fence = fence or self._write_fence
+        if fence:
+            self._verify_write_fence(tid, fence)
         fields = {
             "task_id": tid, "status": doc.get("status"),
             "answer": doc.get("answer", ""),
@@ -1981,13 +2265,32 @@ class LiveProductionService:
                         "reconcile_required": True,
                         "effect_state": existing["state"],
                         "effect_key": ekey}
+        ev_writer = None
+        if fence:
+            fkind, fowner, fgen = self._fence_parts(fence)
+
+            def _result_ev_writer(path: Path, text: str) -> None:
+                name = Path(path).name
+                if name != "result_card_sent.json":
+                    raise ProductError("BAD_EVIDENCE_FILE",
+                                       f"非法结果卡证据文件名：{name}")
+                self.store.write_task_file_fenced(
+                    tid, fowner, fgen, "evidence", name, text,
+                    mode=0o600, fence_kind=fkind)
+
+            ev_writer = _result_ev_writer
         try:
             from orchestrator.product.live_cards import open_card_channel
             gw, cstore = open_card_channel(channel_dir or evidence_dir)
             res = send_result_card(
                 gw=gw, cstore=cstore, task=task, result_doc=doc,
                 image_paths=image_paths, video_path=video_path,
-                cover_path=cover_path, evidence_dir=evidence_dir)
+                cover_path=cover_path, evidence_dir=evidence_dir,
+                fence_check=(lambda: self._verify_write_fence(tid, fence))
+                if fence else None,
+                evidence_writer=ev_writer)
+        except ProductError:
+            raise
         except Exception as exc:  # noqa: BLE001
             self.store.mark_effect_unknown(
                 tid, ekey, detail={"attempt": attempt,
@@ -2008,13 +2311,25 @@ class LiveProductionService:
                                    "error": err, "result": out})
             return out
         out = {**res, "status": "sent", "attempt": attempt}
-        self.store.confirm_effect(
-            tid, ekey, detail={"outcome": "sent", "attempt": attempt,
-                               "result": out})
+        confirm_detail = {"outcome": "sent", "attempt": attempt,
+                          "result": out}
+        if fence:
+            fkind, fowner, fgen = self._fence_parts(fence)
+            self.store.confirm_effect_fenced(
+                tid, ekey, fowner, fgen, fence_kind=fkind,
+                detail=confirm_detail)
+        else:
+            self.store.confirm_effect(tid, ekey, detail=confirm_detail)
         return out
 
-    def notify_result(self, task_id: str) -> dict[str, Any]:
+    def notify_result(self, task_id: str, *,
+                      fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立结果卡投递（失败只补通知，不重跑实验）。"""
+        fence = fence or self._write_fence
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT", "notify_result 需要有效 generation fence")
+        self._verify_write_fence(task_id, fence)
         task = self.store.get_task(task_id)
         doc = self.store.read_result(task_id)
         if task["state"] not in ("delivered", "blocked", "cancelled") \
@@ -2031,19 +2346,33 @@ class LiveProductionService:
               Path(str(m["path"]))) for m in img_media],
             Path(vid_media[0]["path"]) if vid_media else None,
             None, self._task_evidence(task_id),
-            channel_dir=self.channel_dir)
+            channel_dir=self.channel_dir, fence=fence)
         st = self._load_state(task_id)
         st["result_card_sent"] = card_res
-        self._save_state(task_id, st)
+        self._save_state(task_id, st, fence=fence)
         return card_res
 
     # -- real KB write -------------------------------------------------------
     def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],
                                 approved: list[dict[str, Any]],
-                                decisions: Mapping[str, Any]
+                                decisions: Mapping[str, Any], *,
+                                fence: "tuple[str, int] | None" = None
                                 ) -> dict[str, Any]:
+        fence = fence or self._write_fence
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT", "_write_candidates_to_kb 需要有效 generation fence")
+        self._verify_write_fence(tid, fence)
+        kind, owner, generation = self._fence_parts(fence)
         ev = self.store.task_path(tid, "evidence", "kb_write")
         ev.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        def _write_ev(rel: str, obj: Any) -> None:
+            self.store.write_task_file_fenced(
+                tid, owner, generation, "evidence",
+                f"kb_write/{rel}",
+                json.dumps(obj, ensure_ascii=False, indent=2,
+                           sort_keys=True) + "\n", fence_kind=kind)
         allow_live = self._live_product_root_allowed()
         prod_root = Path(self.data_product_root)
         version = int(task.get("version", 1))
@@ -2061,7 +2390,7 @@ class LiveProductionService:
             plan.append((c, ekey, eff["action"]))
         inv_before = read_only_inventory(self.data_product_root,
                                          allow_live=allow_live)
-        _write_json(ev / "inventory_before.json", inv_before)
+        _write_ev("inventory_before.json", inv_before)
         if not inv_before.get("consistent"):
             raise ProductError("LIVE_INVENTORY_INCONSISTENT",
                                f"首次真写前盘点不一致，停在写入前："
@@ -2084,7 +2413,7 @@ class LiveProductionService:
         elif need_write:
             backup = backup_before_first_write(
                 self.data_product_root, backup_dest, allow_live=allow_live)
-            _write_json(ev / "backup_receipt.json", backup)
+            _write_ev("backup_receipt.json", backup)
             backup_info = {"dest": str(backup_dest),
                            "files": backup.get("files"),
                            "verified_restorable": backup.get(
@@ -2113,7 +2442,7 @@ class LiveProductionService:
                     ) -> tuple[dict[str, Any], dict[str, Any]]:
             inv_after = read_only_inventory(self.data_product_root,
                                             allow_live=allow_live)
-            _write_json(ev / "inventory_after.json", inv_after)
+            _write_ev("inventory_after.json", inv_after)
             try:
                 current_after = json.loads(
                     (prod_root / "current.json").read_text(encoding="utf-8"))
@@ -2197,6 +2526,8 @@ class LiveProductionService:
                     "visibility_scope": "private",
                     "expected_current_version":
                         str(current.get("version_name", ""))}}
+            if fence:
+                self._verify_write_fence(tid, fence)
             try:
                 rec = adapter.deliver(c, approval)
             except Exception:
@@ -2215,9 +2546,15 @@ class LiveProductionService:
                     tid, ekey, detail={"stage": "verify",
                                        "candidate_id": c["id"]})
                 raise
-            self.store.confirm_effect(tid, ekey, detail={
-                "candidate_id": c["id"], "receipt": rec})
-        _write_json(ev / "receipts.json", receipts)
+            if fence:
+                kind_c, owner_c, gen_c = self._fence_parts(fence)
+                self.store.confirm_effect_fenced(
+                    tid, ekey, owner_c, gen_c, fence_kind=kind_c,
+                    detail={"candidate_id": c["id"], "receipt": rec})
+            else:
+                self.store.confirm_effect(tid, ekey, detail={
+                    "candidate_id": c["id"], "receipt": rec})
+        _write_ev("receipts.json", receipts)
         if inv_after is None:
             inv_after, current_after = _verify(set())
         return {"inventory_before_consistent": True,
@@ -2232,6 +2569,23 @@ class LiveProductionService:
                 "inventory_after_consistent": True}
 
 RESULT_SCHEMA_TEXT = render_result_schema_text()
+
+
+def _session_result_trusted(res: Any) -> bool:
+    """W4：进程与清理状态均可信才允许把 session_budget 记为 confirmed。"""
+    if bool(getattr(res, "timed_out", False)):
+        return False
+    if str(getattr(res, "error", "") or ""):
+        return False
+    rc = getattr(res, "rc", None)
+    if not isinstance(rc, int) or isinstance(rc, bool):
+        return False
+    cleanup = getattr(res, "cleanup", None)
+    if not isinstance(cleanup, Mapping):
+        return False
+    return (cleanup.get("container_down") is True
+            and cleanup.get("proxy_stopped") is True
+            and cleanup.get("container_absent_after") is True)
 
 
 def _utc_iso_to_ms(value: Any) -> int:
@@ -2273,9 +2627,13 @@ def _default_task_container_probe(task_id: str) -> list[str]:
 
 def collect_unstarted_session_evidence(
         store: TaskStore, task_id: str, effect: Mapping[str, Any], *,
-        container_probe: "Callable[[str], Any] | None" = None,
         now_ms: int | None = None) -> dict[str, Any]:
-    """只读收集“该 reserved session_budget 未启动会话”的证据（fail-closed）。"""
+    """只读收集“该 reserved session_budget 未启动会话”的证据（fail-closed）。
+
+    生产路径固定使用本模块默认 docker 探针（无调用方可注入 probe）；测试
+    依赖注入仅通过测试模块 monkeypatch ``_default_task_container_probe``。
+    仅在 verdict=no_session_started 时构造并附带 VerifiedNoStartProof。
+    """
     now = now_ms if now_ms is not None else int(time.time() * 1000)
     reserved_ms = int(effect.get("updated_ms") or 0)
     if reserved_ms <= 0:
@@ -2285,18 +2643,57 @@ def collect_unstarted_session_evidence(
     payload = effect.get("detail")
     if not isinstance(payload, Mapping):
         payload = {}
+    reserved_sid = str(payload.get("session_id") or "")
+    if not reserved_sid:
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           "session_budget 副作用缺 reserved session_id")
     ledger_p = store.task_path(task_id, "state", "sessions.jsonl")
+    head_p = ledger_p.with_name(ledger_p.name + ".head.json")
+    if not ledger_p.is_file():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺会话账 state/sessions.jsonl（不得默认零）")
+    if not head_p.is_file():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺会话账链头 state/sessions.jsonl.head.json（基线不可信）")
     try:
-        ledger = SessionLedger(ledger_p, hard_cap_sessions=1_000_000)
+        # W3：只读验链，不创建目录、不修补 head、不写锁/元数据。
+        ledger = SessionLedger(ledger_p, hard_cap_sessions=1_000_000,
+                               read_only=True)
         rows = ledger.read()
     except SessionLedgerError as exc:
         raise ProductError(
             "EVIDENCE_INSUFFICIENT",
             f"会话账不可取证：{exc.code}: {exc.detail}") from None
+    state_p = store.task_path(task_id, "state", "live_service_state.json")
+    if not state_p.is_file():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺 live state（基线不可信，不得默认零会话）")
+    try:
+        st_doc = json.loads(state_p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"live state 不可读：{type(exc).__name__}") from None
+    if not isinstance(st_doc, Mapping) or \
+            not isinstance(st_doc.get("sessions"), list):
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           "live state 缺 sessions 列表（基线不可信）")
+    state_sessions = len(st_doc["sessions"])
     starts = [r for r in rows if r.get("kind") == "session_start"]
     ends = [r for r in rows if r.get("kind") == "session_end"]
-    end_ids = {r.get("session_id") for r in ends}
-    open_starts = [s for s in starts if s.get("session_id") not in end_ids]
+    end_by = {str(r.get("session_id")): r for r in ends}
+    open_starts = [s for s in starts
+                   if str(s.get("session_id")) not in end_by]
+    compensated_starts = [
+        s for s in starts
+        if (end_by.get(str(s.get("session_id"))) or {}).get(
+            "state_uncommitted") is True]
+    compensated_n = len(compensated_starts)
+    matching_reserved = [s for s in starts
+                         if str(s.get("session_id")) == reserved_sid]
     rows_after = 0
     latest: tuple[int, str] | None = None
     for r in rows:
@@ -2311,17 +2708,16 @@ def collect_unstarted_session_evidence(
         ts = str(r.get("ts_iso") or "")
         if latest is None or ms > latest[0]:
             latest = (ms, ts)
-    state_p = store.task_path(task_id, "state", "live_service_state.json")
-    state_sessions = 0
-    if state_p.is_file():
-        try:
-            st_doc = json.loads(state_p.read_text(encoding="utf-8"))
-            state_sessions = len(st_doc.get("sessions") or [])
-        except Exception as exc:  # noqa: BLE001
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                f"live state 不可读：{type(exc).__name__}") from None
-    probe = container_probe or _default_task_container_probe
+    # 与 state 对账：state.sessions 覆盖未补偿 starts；失权/崩溃未写 state 的
+    # 会话在账本 end 行以 state_uncommitted=True 显式补偿，可恢复对账。
+    uncompensated_n = len(starts) - compensated_n
+    baseline_ok = uncompensated_n == state_sessions
+    if not baseline_ok:
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"基线不一致：ledger starts={len(starts)} compensated="
+            f"{compensated_n} state sessions={state_sessions}")
+    probe = _default_task_container_probe
     try:
         probe_res = probe(task_id)
     except ProductError:
@@ -2331,22 +2727,56 @@ def collect_unstarted_session_evidence(
             "EVIDENCE_INSUFFICIENT",
             f"容器探针异常：{type(exc).__name__}: {exc}") from None
     if isinstance(probe_res, Mapping):
-        c_names = list(probe_res.get("matching") or
-                       probe_res.get("names") or [])
-    elif isinstance(probe_res, bool):
-        c_names = ["container"] if probe_res else []
+        if "matching" in probe_res:
+            raw_names = probe_res.get("matching")
+        elif "names" in probe_res:
+            raw_names = probe_res.get("names")
+        else:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                "容器探针结构畸形：缺 matching/names，不得算 absent")
+        if not isinstance(raw_names, (list, tuple)):
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                "容器探针结构畸形：matching/names 不是列表")
+        c_names = list(raw_names)
+    elif isinstance(probe_res, (list, tuple)):
+        c_names = list(probe_res)
     else:
-        c_names = list(probe_res or [])
-    c_names = sorted({str(x) for x in c_names if str(x)})
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"容器探针返回结构非法：{type(probe_res).__name__}")
+    if any(not isinstance(x, str) for x in c_names):
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           "容器探针结构畸形：matching/names 含非字符串")
+    c_names = sorted({x for x in c_names if x})
     proxy_dir = store.task_path(
         task_id, "evidence", "live_sessions/sessions/proxy_logs")
-    proxy_files = sorted(proxy_dir.glob("*.jsonl")) \
-        if proxy_dir.is_dir() else []
+    if not proxy_dir.is_dir():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺代理日志目录 evidence/live_sessions/sessions/proxy_logs"
+            "（不得当作零记录/absent）")
+    proxy_files = sorted(proxy_dir.glob("*.jsonl"))
+    if not proxy_files:
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "代理日志目录无 *.jsonl（不得当作零记录/absent）")
     proxy_total = 0
     proxy_after = 0
     proxy_latest: tuple[int, str] | None = None
     pmeta: list[dict[str, Any]] = []
     for f in proxy_files:
+        try:
+            fbytes = f.stat().st_size
+        except OSError as exc:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"代理日志不可读：{f.name}: {exc}") from None
+        if fbytes == 0:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"代理日志为零字节（不得算 absent）：{f.name}")
         lines = 0
         for line_no, raw in enumerate(
                 f.read_text(encoding="utf-8", errors="replace").splitlines(),
@@ -2367,23 +2797,27 @@ def collect_unstarted_session_evidence(
             ts = str(rec.get("ts_utc") or "")
             if proxy_latest is None or ms > proxy_latest[0]:
                 proxy_latest = (ms, ts)
+        if lines == 0:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"代理日志仅空白（不得当作零记录/absent）：{f.name}")
         pmeta.append({
             "file": str(f.relative_to(store.task_path(
                 task_id, "evidence", "live_sessions"))),
-            "records": lines})
-    ledger_ok = (rows_after == 0 and len(open_starts) == 0 and
-                 len(starts) == state_sessions)
+            "records": lines, "bytes": fbytes})
+    ledger_ok = (len(matching_reserved) == 0 and rows_after == 0
+                 and len(open_starts) == 0 and baseline_ok)
     container_ok = len(c_names) == 0
     proxy_ok = proxy_after == 0
     verdict = ("no_session_started"
                if (ledger_ok and container_ok and proxy_ok)
                else "start_evidence_present")
-    return {
+    evidence: dict[str, Any] = {
         "task_id": task_id,
         "effect_key": effect.get("effect_key"),
         "effect_kind": effect.get("kind"),
         "reserved_ms": reserved_ms,
-        "reserved_session_id": str(payload.get("session_id") or ""),
+        "reserved_session_id": reserved_sid,
         "reserved_phase": str(payload.get("phase") or ""),
         "checked_utc": now_iso(),
         "verdict": verdict,
@@ -2393,18 +2827,22 @@ def collect_unstarted_session_evidence(
         "details": {
             "session_ledger": {
                 "path": "state/sessions.jsonl",
+                "read_only": True,
                 "rows": len(rows),
                 "session_start_count": len(starts),
                 "session_end_count": len(ends),
                 "open_session_start_count": len(open_starts),
+                "compensated_state_uncommitted_count": compensated_n,
+                "reserved_session_id": reserved_sid,
+                "reserved_session_id_matches": len(matching_reserved),
                 "rows_at_or_after_reserved": rows_after,
                 "state_sessions_count": state_sessions,
+                "baseline_ok": baseline_ok,
                 "latest_ts_utc": latest[1] if latest else None,
                 "latest_ts_ms": latest[0] if latest else None,
             },
             "containers": {
-                "probe": ("injected" if container_probe is not None
-                          else "docker_ps_a"),
+                "probe": "docker_ps_a",
                 "matching": c_names,
                 "count": len(c_names),
             },
@@ -2418,13 +2856,40 @@ def collect_unstarted_session_evidence(
             },
         },
     }
+    if verdict == "no_session_started":
+        task_row = store.get_task(task_id)
+        try:
+            head_doc = json.loads(head_p.read_text(encoding="utf-8"))
+            head_count = int(head_doc.get("count"))
+            if isinstance(head_doc.get("count"), bool) or head_count < 0:
+                raise ValueError("head_count")
+            ledger_sha = hashlib.sha256(ledger_p.read_bytes()).hexdigest()
+            head_sha = hashlib.sha256(head_p.read_bytes()).hexdigest()
+            details_json = json.dumps(evidence["details"],
+                                      ensure_ascii=False, sort_keys=True)
+            proof = _build_verified_no_start_proof(
+                task_id=task_id,
+                effect_key=str(effect.get("effect_key") or ""),
+                session_id=reserved_sid, reserved_ms=int(reserved_ms),
+                revision=int(task_row["version"]),
+                ledger_sha256=ledger_sha, head_sha256=head_sha,
+                head_count=head_count, probe_source="docker_ps_a",
+                probe_trusted=True, verdict="no_session_started",
+                session_start_absent=True, container_absent=True,
+                proxy_absent=True, checked_utc=evidence["checked_utc"],
+                details_json=details_json)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"VerifiedNoStartProof 构造失败：{exc}") from None
+        evidence["verified_proof"] = proof
+    return evidence
 
 
 def reconcile_unstarted_session_budget_effect(
         store: TaskStore, task_id: str, effect_key: str, *,
-        container_probe: "Callable[[str], Any] | None" = None,
         now_ms: int | None = None) -> dict[str, Any]:
-    """仅在证据证明未启动会话时，把 reserved session_budget 结案 aborted_before_start。"""
+    """仅在 collector 产出绑定证明时，把 reserved session_budget 结案。"""
     eff = store.effect(task_id, effect_key)
     if eff is None:
         raise ProductError("EFFECT_NOT_FOUND", effect_key)
@@ -2435,7 +2900,7 @@ def reconcile_unstarted_session_budget_effect(
         raise ProductError("EFFECT_STATE_INVALID",
                            f"仅 reserved 可结案，当前 {eff.get('state')}")
     evidence = collect_unstarted_session_evidence(
-        store, task_id, eff, container_probe=container_probe, now_ms=now_ms)
+        store, task_id, eff, now_ms=now_ms)
     if evidence["verdict"] != "no_session_started":
         raise ProductError(
             "EVIDENCE_START_PRESENT",
@@ -2445,74 +2910,171 @@ def reconcile_unstarted_session_budget_effect(
                 "container_absent": evidence["container_absent"],
                 "proxy_absent": evidence["proxy_absent"],
                 "details": evidence["details"]}, ensure_ascii=False)[:1500])
-    return store.mark_effect_aborted_before_start(
-        task_id, effect_key, evidence=evidence, now_ms=now_ms)
+    proof = evidence.get("verified_proof")
+    if not isinstance(proof, VerifiedNoStartProof):
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "collector 未产出 VerifiedNoStartProof，拒绝低层结案")
+    return store._mark_effect_aborted_before_start(proof, now_ms=now_ms)
+
+
+def _revision_execution_preflight(store: TaskStore, task_id: str, *,
+                                  now_ms: int | None = None) -> dict[str, Any]:
+    """W4/W6：活动 lease/slot 或 unknown/starting/非会话 reserved 均拒绝结算与重开。"""
+    holdings = store.execution_holdings(task_id, now_ms=now_ms)
+    if holdings["lease_active"] or holdings["slot_active"]:
+        raise ProductError(
+            "REVISION_SOURCE_ACTIVE",
+            "任务仍有活动 lease/slot（执行可能仍在进行），拒绝结算/重开")
+    unresolved = holdings["unresolved_effects"]
+    bad = [e for e in unresolved
+           if e.get("state") in ("unknown", "starting")
+           or (e.get("state") == "reserved"
+               and e.get("kind") != "session_budget")]
+    if bad:
+        raise ProductError(
+            "REVISION_EFFECTS_UNRECONCILED",
+            "存在未对账/启动中/非 session_budget 未决副作用："
+            + ", ".join(f"{e.get('kind')}:{e.get('state')}"
+                        for e in bad))
+    return holdings
 
 
 def reconcile_unstarted_session_budget_effects(
         store: TaskStore, task_id: str, *,
-        container_probe: "Callable[[str], Any] | None" = None,
         now_ms: int | None = None) -> list[dict[str, Any]]:
+    _revision_execution_preflight(store, task_id, now_ms=now_ms)
     closed: list[dict[str, Any]] = []
     for eff in store.list_effects(task_id):
         if eff.get("kind") == "session_budget" and \
                 eff.get("state") == "reserved":
             closed.append(reconcile_unstarted_session_budget_effect(
-                store, task_id, str(eff["effect_key"]),
-                container_probe=container_probe, now_ms=now_ms))
+                store, task_id, str(eff["effect_key"]), now_ms=now_ms))
+    remaining = store.unresolved_effects(task_id)
+    if remaining:
+        raise ProductError(
+            "REVISION_EFFECTS_UNRECONCILED",
+            f"结案后仍有未决副作用 {len(remaining)} 项")
     return closed
 
 
 def open_task_revision(cfg: ProductConfig, task_id: str, *,
                        evidence_root: Path | None = None,
-                       reason: str,
-                       effect_container_probe: "Callable[[str], Any] | None" = None
-                       ) -> dict[str, Any]:
-    """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。
-
-    revision 前只读取证并结案“未启动会话”的 reserved session_budget；
-    若存在启动证据/取证不足则拒绝重开。
-    """
+                       reason: str) -> dict[str, Any]:
+    """在原 task_id 下重开 revision-2（与 linked retry 共用家族锁/互斥门）。"""
     assert_production_config(cfg)
     store = TaskStore(cfg.root)
+    with _RetryCreateLock(store):
+        return _open_task_revision_locked(
+            cfg, store, task_id, evidence_root=evidence_root, reason=reason)
+
+
+def _open_task_revision_locked(cfg: ProductConfig, store: TaskStore,
+                               task_id: str, *,
+                               evidence_root: Path | None,
+                               reason: str) -> dict[str, Any]:
     task = store.get_task(task_id)
+    # P1：revision 与 linked retry 互斥（家族无 retry 子任务、源非 retry 成员）
+    if task.get("revision_of"):
+        raise ProductError(
+            "REVISION_FAMILY_HAS_RETRY",
+            "源任务本身是 linked retry 子任务，禁止原地 revision")
+    if any(t.get("revision_of") == task_id for t in store.list_tasks()):
+        raise ProductError(
+            "REVISION_FAMILY_HAS_RETRY",
+            "源任务已存在 linked retry 子任务，禁止原地 revision")
     if task["state"] not in ("delivered", "blocked"):
         raise ProductError(
             "BAD_STATE",
             f"仅 delivered/blocked 可重开修订，当前 {task['state']}")
     if not store.task_path(task_id, "result", "result.json").is_file():
         raise ProductError("RESULT_MISSING", task_id)
+    _revision_execution_preflight(store, task_id)
     closed_effects = reconcile_unstarted_session_budget_effects(
-        store, task_id, container_probe=effect_container_probe)
+        store, task_id)
     ev = store.task_path(task_id, "evidence")
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-    res = store.open_revision(task_id, reason=reason)
     sp = store.task_path(task_id, "state", "live_service_state.json")
-    st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
-    st.pop("accepted_result", None)
-    st["revision"] = int(st.get("revision", 1)) + 1
-    st["revision_fresh_pending"] = True
-    st["revision_reason"] = reason
-    st["revision_prior_result_status"] = res["prior_result_status"]
-    st["revision_prior_result_sha256"] = res["prior_result_sha256"]
-    st["revision_engine_version"] = _git_head(Path(__file__).resolve().parents[2])
-    _write_json(sp, st)
-    _write_json(ev / "revisions" / (
-        f"revision-{st['revision']}_opened.json"), {
-            "task_id": task_id, "revision": st["revision"],
+    orig_state: "bytes | None" = sp.read_bytes() if sp.is_file() else None
+    st_base: dict[str, Any] = {}
+    if sp.is_file():
+        try:
+            st_base = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            st_base = {}
+    st_base.pop("accepted_result", None)
+    st_base["revision"] = int(st_base.get("revision", 1) or 1) + 1
+    sidecar_p = ev / "revisions" / (
+        f"revision-{st_base['revision']}_opened.json")
+    orig_sidecar: "bytes | None" = (sidecar_p.read_bytes()
+                                    if sidecar_p.is_file() else None)
+    st_base["revision_fresh_pending"] = True
+    st_base["revision_reason"] = reason
+    st_base["revision_engine_version"] = _git_head(
+        Path(__file__).resolve().parents[2])
+    out_st: dict[str, Any] = {}
+    written_state: list[bytes | None] = [None]
+    written_sidecar: list[bytes | None] = [None]
+
+    def _on_open(res: Mapping[str, Any]) -> None:
+        st2 = dict(st_base)
+        st2["revision_prior_result_status"] = res["prior_result_status"]
+        st2["revision_prior_result_sha256"] = res["prior_result_sha256"]
+        sidecar_doc = {
+            "task_id": task_id, "revision": st2["revision"],
             "reason": reason,
             "prior_result_status": res["prior_result_status"],
             "prior_result_sha256": res["prior_result_sha256"],
             "archived_result": res["archived_result"],
-            "engine_version": st["revision_engine_version"],
-            "budget_cumulative": {"sessions_used": len(st.get(
-                "sessions", [])), "repairs_used": st.get("repairs_used", 0),
-                "active_seconds": st.get("active_seconds", 0)},
+            "engine_version": st2["revision_engine_version"],
+            "budget_cumulative": {"sessions_used": len(st2.get(
+                "sessions", [])), "repairs_used": st2.get("repairs_used", 0),
+                "active_seconds": st2.get("active_seconds", 0)},
             "frozen_design_reused": store.task_path(
                 task_id, "state", "l3_frozen/freeze.json").is_file(),
             "closed_unstarted_effects": closed_effects,
-            "opened_utc": now_iso()})
-    return {**res, "state_update": st,
+            "opened_utc": now_iso()}
+        state_text = json.dumps(st2, ensure_ascii=False, indent=2,
+                                sort_keys=True) + "\n"
+        sidecar_text = json.dumps(sidecar_doc, ensure_ascii=False, indent=2,
+                                  sort_keys=True) + "\n"
+        # 先写 state，再写 sidecar；DB commit 在回调返回后发生，保证 worker
+        # 第一次看到 queued 时 state/sidecar 均已就绪（§3.2 #1/#7）。
+        written_state[0] = state_text.encode("utf-8")
+        _write_json(sp, st2)
+        written_sidecar[0] = sidecar_text.encode("utf-8")
+        _write_json(ev / "revisions" / (
+            f"revision-{st2['revision']}_opened.json"), sidecar_doc)
+        out_st.update(st2)
+
+    def _restore_if_owned(target: Path, orig: "bytes | None",
+                          written: "bytes | None") -> None:
+        """字节 CAS 回滚：只在文件仍是本调用者写入内容时恢复，避免覆盖胜者。"""
+        if written is None or not target.is_file():
+            return
+        try:
+            current = target.read_bytes()
+        except OSError:
+            return
+        if current != written:
+            return
+        if orig is not None:
+            target.write_bytes(orig)
+        else:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+    try:
+        res = store.open_revision(task_id, reason=reason, on_open=_on_open)
+    except Exception:
+        # 回调内崩溃：按字节 CAS 只恢复本调用者拥有的文件；若其他并发 revision
+        # 已写入胜者内容，保留胜者不动（DB 已回滚、归档已清理）。
+        _restore_if_owned(sp, orig_state, written_state[0])
+        _restore_if_owned(sidecar_p, orig_sidecar, written_sidecar[0])
+        raise
+    return {**res, "state_update": out_st,
             "closed_unstarted_effects": closed_effects}
 
 
@@ -2578,107 +3140,261 @@ def _retry_source_digest(store: TaskStore, source_task_id: str,
     return hashlib.sha256(_canon(doc).encode("utf-8")).hexdigest(), doc
 
 
+def _retry_ledger_usage(store: TaskStore, task_id: str, *,
+                        label: str) -> dict[str, Any]:
+    """W6：从权威 append-only 会话账（只读验链）计算 sessions/active/repairs。"""
+    ledger_p = store.task_path(task_id, "state", "sessions.jsonl")
+    head_p = ledger_p.with_name(ledger_p.name + ".head.json")
+    if not ledger_p.is_file() or not head_p.is_file():
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           f"{label} 缺 append-only 会话账或链头")
+    try:
+        led = SessionLedger(ledger_p, hard_cap_sessions=1_000_000,
+                            read_only=True)
+        rows = led.read()
+    except SessionLedgerError as exc:
+        raise ProductError(
+            "RETRY_SOURCE_BUDGET_UNKNOWN",
+            f"{label} 会话账不可取证：{exc.code}: {exc.detail}") from None
+    starts = [r for r in rows if r.get("kind") == "session_start"]
+    ends = [r for r in rows if r.get("kind") == "session_end"]
+    end_by: dict[str, Mapping[str, Any]] = {}
+    for e in ends:
+        sid = e.get("session_id")
+        if not isinstance(sid, str) or not sid or sid in end_by:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"{label} 会话账 end 行非法/重复")
+        end_by[sid] = e
+    start_ids: set[str] = set()
+    active = 0.0
+    repairs = 0
+    for st in starts:
+        sid = st.get("session_id")
+        if not isinstance(sid, str) or not sid or sid in start_ids:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"{label} 会话账 start 行非法/重复")
+        start_ids.add(sid)
+        en = end_by.get(sid)
+        if en is None:
+            raise ProductError(
+                "RETRY_SOURCE_BUDGET_UNKNOWN",
+                f"{label} 会话 {sid} 未结束，活动时间不确定，拒绝创建")
+        el = en.get("elapsed_s")
+        if el is not None:
+            if isinstance(el, bool) or not isinstance(el, (int, float)) or \
+                    not math.isfinite(float(el)) or float(el) < 0:
+                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                                   f"{label} 会话 {sid} elapsed_s 非法")
+            active += float(el)
+        else:
+            try:
+                sms = _utc_iso_to_ms(st.get("ts_iso"))
+                ems = _utc_iso_to_ms(en.get("ts_iso"))
+            except ValueError:
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 会话 {sid} 时间戳不可取证") from None
+            if ems < sms:
+                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                                   f"{label} 会话 {sid} 时间倒流")
+            active += (ems - sms) / 1000.0
+        if "repair" in st:
+            if not isinstance(st.get("repair"), bool):
+                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                                   f"{label} 会话 {sid} repair 标记非法")
+            if st["repair"]:
+                repairs += 1
+        else:
+            tp = str(st.get("touchpoint") or st.get("task") or "")
+            if tp.startswith("b:solve-"):
+                m = re.match(r"^b:solve-(\d+)$", tp)
+                if not m:
+                    raise ProductError(
+                        "RETRY_SOURCE_BUDGET_UNKNOWN",
+                        f"{label} 会话 {sid} touchpoint 不可判 repairs")
+                if int(m.group(1)) > 1:
+                    repairs += 1
+    extra_ends = set(end_by) - start_ids
+    if extra_ends:
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           f"{label} 会话账存在无 start 的 end 行")
+    return {"sessions": len(starts),
+            "active_seconds": float(active),
+            "repairs": int(repairs)}
+
+
+def _retry_proxy_usage(store: TaskStore, task_id: str, *,
+                       label: str, sessions: int) -> int:
+    """W6：从 append-only 代理日志计数 provider 请求（费用/请求数不确定即拒绝）。"""
+    pdir = store.task_path(
+        task_id, "evidence", "live_sessions/sessions/proxy_logs")
+    files = sorted(pdir.glob("*.jsonl")) if pdir.is_dir() else []
+    if sessions > 0 and not files:
+        raise ProductError(
+            "RETRY_SOURCE_BUDGET_UNKNOWN",
+            f"{label} 有 {sessions} 个会话但缺代理日志，费用/请求数不确定")
+    allow = 0
+    total_records = 0
+    for f in files:
+        try:
+            if f.stat().st_size == 0:
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 代理日志为零字节：{f.name}")
+            text = f.read_text(encoding="utf-8")
+        except ProductError:
+            raise
+        except OSError as exc:
+            raise ProductError(
+                "RETRY_SOURCE_BUDGET_UNKNOWN",
+                f"{label} 代理日志不可读：{type(exc).__name__}") from None
+        for line_no, raw in enumerate(text.splitlines(), start=1):
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 代理日志损坏：{f.name}:{line_no}") from None
+            if not isinstance(rec, Mapping):
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 代理日志结构非法：{f.name}:{line_no}")
+            total_records += 1
+            if rec.get("decision") == "allow":
+                allow += 1
+    if sessions > 0 and total_records == 0:
+        raise ProductError(
+            "RETRY_SOURCE_BUDGET_UNKNOWN",
+            f"{label} 代理日志仅空白/零记录，费用/请求数不确定")
+    return allow
+
+
+def _retry_family(store: TaskStore, source_task_id: str
+                  ) -> "tuple[str, list[str], dict[str, Mapping[str, Any]]]":
+    """W6：找到 revision_of 链的家族根并 BFS 收集全部后代（含同源 sibling）。"""
+    tasks = store.list_tasks()
+    by_id = {str(t["task_id"]): t for t in tasks}
+    if source_task_id not in by_id:
+        raise ProductError("TASK_NOT_FOUND", source_task_id)
+    seen: set[str] = set()
+    root = source_task_id
+    while True:
+        if root in seen:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "revision_of 链成环")
+        seen.add(root)
+        t = by_id.get(root)
+        if t is None:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"revision_of 指向不存在的任务 {root}")
+        parent = t.get("revision_of")
+        if not parent:
+            break
+        if str(parent) not in by_id:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"revision_of 指向不存在的任务 {parent}")
+        root = str(parent)
+    children: dict[str, list[str]] = {}
+    for tid, t in by_id.items():
+        parent = t.get("revision_of")
+        if parent:
+            children.setdefault(str(parent), []).append(tid)
+    family: list[str] = []
+    queue = [root]
+    visited: set[str] = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        family.append(cur)
+        queue.extend(sorted(children.get(cur, [])))
+    if source_task_id not in visited:
+        family.append(source_task_id)
+    return root, sorted(family), by_id
+
+
+def _validate_retry_request_snapshot(store: TaskStore, task_id: str) -> None:
+    rp = store.task_path(task_id, "state", "retry_request.json")
+    if not rp.is_file():
+        return
+    try:
+        req = json.loads(rp.read_text(encoding="utf-8"))
+        inh = req.get("inherited_usage")
+        want = str(req.get("inherited_usage_sha256") or "")
+        if not isinstance(inh, Mapping) or not want:
+            raise ValueError("missing")
+        got = hashlib.sha256(_canon(dict(inh)).encode("utf-8")).hexdigest()
+        if got != want:
+            raise ValueError("digest")
+    except Exception:
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           f"任务 {task_id} retry_request 快照非法/摘要不符") from None
+
+
 def _retry_snapshot_source_usage(store: TaskStore, source_task_id: str,
                                  source_task: Mapping[str, Any]
                                  ) -> dict[str, Any]:
-    sp = store.task_path(source_task_id, "state", "live_service_state.json")
-    if not sp.is_file():
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                           "源任务缺 state/live_service_state.json")
-    try:
-        live = json.loads(sp.read_text(encoding="utf-8"))
-    except Exception:
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN", "源状态 JSON 损坏") from None
-    if not isinstance(live, Mapping) or not isinstance(live.get("sessions"), list):
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN", "源状态 sessions 缺失/非法")
-    try:
-        sessions = len(live["sessions"])
-        active = float(live.get("active_seconds"))
-        repairs = int(live.get("repairs_used", 0))
-        if isinstance(live.get("active_seconds"), bool) or active < 0 or repairs < 0:
-            raise ValueError("negative")
-    except (TypeError, ValueError):
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                           "源状态 active_seconds/repairs_used 缺失/非法") from None
-    inh = live.get("inherited_usage")
-    is_retry = bool(source_task.get("revision_of") or live.get("revision_of"))
-    if inh is not None or is_retry:
-        if not isinstance(inh, Mapping):
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 retry 缺 inherited_usage")
-        reqp = store.task_path(source_task_id, "state", "retry_request.json")
-        if not reqp.is_file():
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 retry 缺 retry_request.json")
-        try:
-            req = json.loads(reqp.read_text(encoding="utf-8"))
-            want = str(req.get("inherited_usage_sha256") or "")
-            got = hashlib.sha256(
-                _canon(dict(inh)).encode("utf-8")).hexdigest()
-            if not want or got != want:
-                raise ValueError("digest")
-            if any(isinstance(inh.get(k), bool) for k in
-                   ("sessions", "active_seconds", "repairs")):
-                raise ValueError("bool")
-            sessions += int(inh["sessions"])
-            active += float(inh["active_seconds"])
-            repairs += int(inh["repairs"])
-            if int(inh["sessions"]) < 0 or float(inh["active_seconds"]) < 0 or int(inh["repairs"]) < 0:
-                raise ValueError("negative")
-        except Exception:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 inherited_usage 非法/摘要不符") from None
-    # 现存 retry 子任务：非终态拒绝；终态子任务自身消耗计入累计账
-    for t in store.list_tasks():
-        if t.get("revision_of") != source_task_id:
-            continue
-        if t["state"] not in ("delivered", "blocked", "cancelled"):
-            raise ProductError("RETRY_ACTIVE_EXISTS",
-                               f"源任务已存在未终态重试 {t['task_id']} ({t['state']})")
-        csp = store.task_path(t["task_id"], "state", "live_service_state.json")
-        if csp.is_file():
-            try:
-                cl = json.loads(csp.read_text(encoding="utf-8"))
-                sessions += len(cl.get("sessions") or [])
-                active += float(cl.get("active_seconds", 0) or 0)
-                repairs += int(cl.get("repairs_used", 0) or 0)
-            except Exception:
-                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                                   f"重试子任务 {t['task_id']} 账不明") from None
-    gateway_calls = 0
-    provider_requests = 0
-    try:
-        gateway_calls = int(live.get("gateway_calls", 0) or 0)
-    except Exception:
-        gateway_calls = 0
-    for sess in live.get("sessions") or []:
-        if isinstance(sess, Mapping):
-            ps = sess.get("proxy_stats") if isinstance(sess.get("proxy_stats"), Mapping) else {}
-            try:
-                provider_requests += int(ps.get("allow", 0) or 0)
-            except Exception:
-                pass
-    if isinstance(inh, Mapping):
-        try:
-            gateway_calls += int(inh.get("gateway_calls", 0) or 0)
-            provider_requests += int(inh.get("provider_http_requests", 0) or 0)
-        except Exception:
-            pass
-    active_ceil = int(math.ceil(float(active)))
-    inherited = {
+    """W6：递归聚合整个 retry 家族的 append-only 账本用量（含后代与 sibling）。"""
+    root_id, family_ids, by_id = _retry_family(store, source_task_id)
+    totals = {"sessions": 0, "active": 0.0, "repairs": 0,
+              "gateway_calls": 0, "provider_requests": 0}
+    for fid in family_ids:
+        t = by_id[fid]
+        if fid != source_task_id and t.get("state") not in (
+                "delivered", "blocked", "cancelled"):
+            raise ProductError(
+                "RETRY_ACTIVE_EXISTS",
+                f"retry 家族存在未终态任务 {fid} ({t.get('state')})")
+        _validate_retry_request_snapshot(store, fid)
+        own = _retry_ledger_usage(store, fid, label=f"家族任务 {fid}")
+        totals["sessions"] += own["sessions"]
+        totals["active"] += own["active_seconds"]
+        totals["repairs"] += own["repairs"]
+        totals["provider_requests"] += _retry_proxy_usage(
+            store, fid, label=f"家族任务 {fid}", sessions=own["sessions"])
+    active_ceil = int(math.ceil(float(totals["active"])))
+    return {
         "schema": "simpraxis.product.inherited_usage.v1",
         "source_task_id": source_task_id,
-        "sessions": int(sessions),
+        "family_root_task_id": root_id,
+        "family_task_ids": sorted(family_ids),
+        "sessions": int(totals["sessions"]),
         "active_seconds": active_ceil,
-        "repairs": int(repairs),
-        "raw_active_seconds": round(float(active), 2),
+        "repairs": int(totals["repairs"]),
+        "raw_active_seconds": round(float(totals["active"]), 2),
         "conservative_rounding": "ceil",
-        "gateway_calls": int(gateway_calls),
+        "gateway_calls": int(totals["gateway_calls"]),
         "gateway_cost": "UNKNOWN",
-        "provider_http_requests": int(provider_requests),
+        "provider_http_requests": int(totals["provider_requests"]),
         "usage_status": "UNKNOWN",
+        "source": "append_only_session_ledger",
     }
-    return inherited
+
+
+class _RetryCreateLock:
+    """W6：token 查找+创建串行化（进程内/跨进程），并发同 token 只建一个子任务。"""
+
+    def __init__(self, store: TaskStore):
+        self.lp = store.root / "state" / "retry_create.lock"
+        self.fd: "int | None" = None
+
+    def __enter__(self) -> "_RetryCreateLock":
+        self.lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.fd = os.open(self.lp, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+        return False
 
 
 def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
@@ -2688,26 +3404,35 @@ def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
     assert_production_config(cfg)
     store = TaskStore(cfg.root)
     rid = _retry_resolve_request_id(request_id)
+    with _RetryCreateLock(store):
+        return _open_linked_retry_locked(cfg, store, source_task_id, rid,
+                                         reason)
+
+
+def _open_linked_retry_locked(cfg: ProductConfig, store: TaskStore,
+                              source_task_id: str, rid: str,
+                              reason: str) -> dict[str, Any]:
     existing = _retry_find_token(store, rid)
     if existing is not None:
         if existing.get("revision_of") != source_task_id:
             raise ProductError("RETRY_TOKEN_CONFLICT",
                                f"retry_request_id={rid!r} 已绑定其它源任务")
-        live = {}
+        inh_existing = None
         try:
-            lp = store.task_path(existing["task_id"], "state",
-                                 "live_service_state.json")
-            if lp.is_file():
-                live = json.loads(lp.read_text(encoding="utf-8"))
+            rp0 = store.task_path(existing["task_id"], "state",
+                                  "retry_request.json")
+            if rp0.is_file():
+                inh_existing = json.loads(rp0.read_text(
+                    encoding="utf-8")).get("inherited_usage")
         except Exception:
-            live = {}
+            inh_existing = None
         return {"status": "retry_existing", "created": False,
                 "task_id": existing["task_id"],
                 "revision_of": existing.get("revision_of"),
                 "retry_request_id": rid,
                 "state": existing["state"],
                 "submission_key": existing["submission_key"],
-                "inherited_usage": live.get("inherited_usage"),
+                "inherited_usage": inh_existing,
                 "retry_request_path": str(store.task_path(
                     existing["task_id"], "state", "retry_request.json"))}
     src = store.get_task(source_task_id)
@@ -2726,17 +3451,24 @@ def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
     except Exception:
         raise ProductError("RETRY_SOURCE_RESULT_MISSING", "源结果不可读") from None
     nowms = int(time.time() * 1000)
-    if src.get("lease_owner") and int(src.get("lease_expires_ms") or 0) > nowms:
+    holdings = store.execution_holdings(source_task_id, now_ms=nowms)
+    if holdings["lease_active"] or holdings["slot_active"]:
         raise ProductError("RETRY_SOURCE_PROCESS_ACTIVE",
-                           "源任务执行租约仍有效，拒绝创建重试")
-    slot = store.global_slot()
-    if isinstance(slot, Mapping) and slot.get("task_id") == source_task_id:
-        raise ProductError("RETRY_SOURCE_PROCESS_ACTIVE",
-                           "源任务仍占用全局执行槽")
-    unresolved = store.unresolved_effects(source_task_id)
+                           "源任务仍有活动 lease/slot，拒绝创建重试")
+    lease_owner = holdings.get("lease_owner")
+    if lease_owner:
+        alive = ProductionWorker._owner_process_alive(lease_owner)
+        if alive is not False:
+            raise ProductError(
+                "RETRY_SOURCE_PROCESS_ACTIVE",
+                f"源任务执行进程未确认已停（owner={lease_owner},"
+                f" alive={alive}），拒绝创建重试")
+    unresolved = holdings["unresolved_effects"]
     if unresolved:
-        raise ProductError("RETRY_SOURCE_EFFECTS_UNRECONCILED",
-                           f"源任务存在未对账副作用 {len(unresolved)} 项")
+        raise ProductError(
+            "RETRY_SOURCE_EFFECTS_UNRECONCILED",
+            f"源任务存在未决副作用 {len(unresolved)} 项（含 "
+            + ",".join(str(e.get("state")) for e in unresolved) + "）")
     source_digest, source_doc = _retry_source_digest(store, source_task_id, src)
     inherited = _retry_snapshot_source_usage(store, source_task_id, src)
     budget = dict(src.get("budget") or cfg.budget_dict)
@@ -2783,6 +3515,25 @@ def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
             "retry_request_id": rid,
             "inherited_usage": inherited,
         })
+    # W6：为新建 retry 子任务建立可信空会话账 genesis（无会话，可被家族
+    # 实时预算与只读验链读取；后续会话由 SessionMeter 追加）。
+    ledger_p = store.task_path(ntid, "state", "sessions.jsonl")
+    if not ledger_p.is_file():
+        ledger_p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ledger_p.write_text("", encoding="utf-8")
+        try:
+            ledger_p.chmod(0o600)
+        except OSError:
+            pass
+        head_p = ledger_p.with_name(ledger_p.name + ".head.json")
+        if not head_p.is_file():
+            head_p.write_text(json.dumps({
+                "count": 0, "head_sha256": "0" * 64}, sort_keys=True) + "\n",
+                encoding="utf-8")
+            try:
+                head_p.chmod(0o600)
+            except OSError:
+                pass
     req_p = store.task_path(ntid, "state", "retry_request.json")
     if not req_p.is_file():
         _write_json(req_p, {

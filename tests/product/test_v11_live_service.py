@@ -440,7 +440,21 @@ def test_multi_candidate_write_refreshes_current_binding(tmp_path,
         cands.append(c)
         decs[c["id"]] = {"operator_open_id": "ou_owner",
                          "callback_id": f"cb-{i}"}
-    res = svc._write_candidates_to_kb(task["task_id"], task, cands, decs)
+    tid_kb = task["task_id"]
+    store.confirm_task(tid_kb)
+    store.queue_task(tid_kb)
+    lease_kb = store.acquire_execution_slot(tid_kb, "kb-owner", 60)
+    assert lease_kb is not None
+    store.fenced_publish(tid_kb, "kb-owner",
+                         int(lease_kb["lease_generation"]),
+                         {"schema": "simpraxis.product.live_result.v1",
+                          "task_id": tid_kb, "status": "accepted"},
+                         "success", release_slot=False)
+    df_kb = store.delivery_fence(tid_kb)
+    assert df_kb is not None
+    res = svc._write_candidates_to_kb(
+        task["task_id"], task, cands, decs,
+        fence=("delivery", "kb-owner", int(df_kb["generation"])))
     versions = [r["version"] for r in res["receipts"]]
     assert versions == ["v0002", "v0003"]
     assert res["current_version_before"] == "v0001"
@@ -477,7 +491,8 @@ def test_budget_closeout_bypasses_expired_lease_and_is_recoverable(tmp_path):
     st = {"sessions": [], "active_seconds": 7200.0, "repairs_used": 2}
     out = svc._deterministic_closeout(
         tid, st, doc, "resource_exhausted",
-        detail={"code": "BUDGET_STOP", "detail": "ACTIVE_TIME_CAP"})
+        detail={"code": "BUDGET_STOP", "detail": "ACTIVE_TIME_CAP"},
+        owner="w", generation=int(leased["lease_generation"]))
     assert out["published"] is True and out["deterministic"] is True
     assert out["state"] == "blocked" and out["result_status"] == "resource_exhausted"
     t = store.get_task(tid)
@@ -485,9 +500,11 @@ def test_budget_closeout_bypasses_expired_lease_and_is_recoverable(tmp_path):
     assert store.read_result(tid)["status"] == "resource_exhausted"
     slot = store.global_slot()
     assert slot["task_id"] is None and slot["owner"] is None
-    ev = store.events(tid)[-1]
-    assert ev["kind"] == "task_closeout_blocked"
-    assert ev["detail"]["deterministic"] is True and ev["detail"]["fenced"] is False
+    evs = [e for e in store.events(tid)
+           if e["kind"] == "task_closeout_blocked"]
+    assert evs
+    ev = evs[-1]
+    assert ev["detail"]["deterministic"] is True and ev["detail"]["fenced"] is True
     # 不覆盖已有 result；写第二遍拒绝
     with pytest.raises(ProductError) as ei:
         svc._deterministic_closeout(tid, st, doc)
@@ -523,11 +540,18 @@ def test_session_timeout_single_margin_and_active_cap(tmp_path, monkeypatch):
             session_id=spec.session_id, task_id=spec.task_id,
             phase=spec.phase, ok=True, rc=0, timed_out=False,
             elapsed_s=float(spec.timeout_s) + 5.0,
-            stdout_path="", stderr_path="", transcript="")
+            stdout_path="", stderr_path="", transcript="",
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True})
     monkeypatch.setattr(LS, "run_live_session", fake_live)
+    store.confirm_task(tid)
+    store.queue_task(tid)
+    lease_v = store.acquire_execution_slot(tid, "v11-session-owner", 60)
+    assert lease_v is not None
     res = svc._run_session(
         tid, st, phase="solve-x", session_id="solve-x", workspace=ws,
-        prompt="p", input_files={}, timeout_s=2700, task=task)
+        prompt="p", input_files={}, timeout_s=2700, task=task,
+        owner="v11-session-owner",
+        generation=int(lease_v["lease_generation"]))
     assert seen["timeout_s"] == 120
     assert res["ok"] is True
     assert st["active_seconds"] <= 200.0

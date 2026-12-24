@@ -156,7 +156,7 @@ def _ok_result(spec, *, ok=True):
         session_id=spec.session_id, task_id=spec.task_id, phase=spec.phase,
         ok=ok, rc=0, timed_out=False, elapsed_s=0.1, stdout_path="",
         stderr_path="", transcript="", watchdog={}, proxy_stats={},
-        cleanup={}, error="")
+        cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True}, error="")
 
 
 def _wire(monkeypatch, session_fn, verifier_fn=None):

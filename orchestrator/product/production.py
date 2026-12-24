@@ -50,18 +50,20 @@ class ProductionWorker:
         self.probe_fn = probe_fn
 
     @staticmethod
-    def _owner_process_alive(owner: Any) -> bool:
-        if not owner or not str(owner).startswith("prod-"):
-            return False
-        parts = str(owner).split("-")
+    def _owner_process_alive(owner: Any) -> "bool | None":
+        """返回 None 表示 owner 类型/格式未知（不得按进程已死处理）。"""
+        if not owner or not isinstance(owner, str) or \
+                not owner.startswith("prod-"):
+            return None
+        parts = owner.split("-")
         if len(parts) < 3:
-            return False
+            return None
         try:
             pid = int(parts[1])
         except ValueError:
-            return False
+            return None
         if pid <= 0:
-            return False
+            return None
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -69,10 +71,11 @@ class ProductionWorker:
         except PermissionError:
             return True
         except OSError:
-            return False
+            return None
         return True
 
-    def _container_running(self, task_id: str) -> bool:
+    def _container_running(self, task_id: str) -> "bool | None":
+        """返回 None 表示 docker 探针失败（状态未知，不得按未运行处理）。"""
         short = task_id.replace("pt-", "")[-8:]
         prefix = f"simpraxis-b-{short}-"
         try:
@@ -80,17 +83,28 @@ class ProductionWorker:
                 ["docker", "ps", "--format", "{{.Names}}"],
                 capture_output=True, text=True, timeout=5)
         except Exception:  # noqa: BLE001
-            return False
+            return None
         if r.returncode != 0:
-            return False
+            return None
         return any(line.startswith(prefix) for line in r.stdout.splitlines())
 
     def _default_probe(self, task: Mapping[str, Any]) -> dict[str, Any]:
         tid = str(task["task_id"])
         alive = self._owner_process_alive(task.get("lease_owner"))
+        if alive is True:
+            container: "bool | None" = False
+            trusted = True
+        elif alive is False:
+            container = self._container_running(tid)
+            trusted = container is not None
+        else:
+            container = None
+            trusted = False
         return {
-            "process_alive": alive,
-            "container_running": False if alive else self._container_running(tid),
+            "process_alive": False if alive is None else bool(alive),
+            "process_alive_known": alive is not None,
+            "container_running": container,
+            "probe_trusted": trusted,
             "result_ready": self.store.task_path(
                 tid, "state", "pending_result.json").is_file(),
             "result_published": self.store.task_path(
@@ -203,6 +217,15 @@ class ProductionWorker:
         """租约过期先查原进程/容器/未决副作用再决定（不盲起第二会话）。"""
         now = now_ms if now_ms is not None else _now_ms()
         out: list[dict[str, Any]] = []
+        # P0：先受代次保护地回收终态任务遗留的过期槽/租约（发布后崩溃恢复）
+        try:
+            for rec in self.store.reclaim_expired_terminal_slots(now_ms=now):
+                out.append({"task_id": rec["task_id"],
+                            "action": "terminal_slot_reclaimed",
+                            "reclaimed": rec})
+        except Exception as exc:  # noqa: BLE001
+            out.append({"action": "terminal_slot_reclaim_error",
+                        "error": f"{type(exc).__name__}: {exc}"})
         seen: set[str] = set()
         for holding in self.store.expired_holdings(now_ms=now):
             tid = holding["task_id"]
@@ -288,18 +311,35 @@ class ProductionWorker:
         for tstate in ("delivered", "blocked"):
             for task in self.store.list_tasks(state=tstate):
                 tid = task["task_id"]
+                fence = None
+                gen = None
                 try:
+                    # W5：housekeeping 终结写入必须先取得持久化 fresh delivery
+                    # generation；取不到（其它持有者/非终态）则阻塞，不改状态/KB。
+                    leased = self.store.acquire_delivery_fence(
+                        tid, self.owner,
+                        int(max(1, int(self.lease_ttl_s))), now_ms=now)
+                    if leased is None:
+                        out["notify"].append({
+                            "task_id": tid, "status": "fenced_out",
+                            "reason": "delivery_fence_busy_or_not_terminal"})
+                        continue
+                    gen = int(leased["lease_generation"])
+                    fence = ("delivery", self.owner, gen)
                     doc = self.store.read_result(tid)
                     if not isinstance(doc, Mapping):
-                        doc = self._ensure_terminal_result(task)
+                        doc = self._ensure_terminal_result(
+                            task, owner=self.owner, generation=gen,
+                            fence_kind="delivery", now_ms=now)
                     svc = self._live_service_for_task(task)
                     # F2：任何终态都必须调用 notify_result（幂等；旧结果沿用旧摘要/不重发）
-                    nres = svc.notify_result(tid)
+                    nres = svc.notify_result(tid, fence=fence)
                     if not nres.get("skipped"):
                         out["notify"].append({"task_id": tid,
                                               "status": nres.get("status")})
                     if (doc.get("signoff") or {}).get("required"):
-                        pres = svc.poll_signoff(tid, timeout_s=0.0)
+                        pres = svc.poll_signoff(tid, timeout_s=0.0,
+                                                fence=fence)
                         out["signoff"].append({"task_id": tid,
                                                "status": pres.get("status")})
                 except ProductError as exc:
@@ -309,9 +349,17 @@ class ProductionWorker:
                     out["notify"].append({
                         "task_id": tid, "status": "error",
                         "error": f"{type(exc).__name__}: {exc}"})
+                finally:
+                    if fence is not None and gen is not None:
+                        self.store.release_delivery_fence(
+                            tid, self.owner, gen, now_ms=now)
         return out
 
-    def _ensure_terminal_result(self, task: Mapping[str, Any]) -> dict[str, Any]:
+    def _ensure_terminal_result(self, task: Mapping[str, Any], *,
+                                owner: str | None = None,
+                                generation: int | None = None,
+                                fence_kind: str = "delivery",
+                                now_ms: int | None = None) -> dict[str, Any]:
         """F2：终态任务缺 result.json 时补写最小结案结果（不覆盖既有结果）。"""
         tid = str(task["task_id"])
         rp = self.store.task_path(tid, "result", "result.json")
@@ -350,7 +398,12 @@ class ProductionWorker:
             "finalized_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         text = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        self.store.write_task_file(tid, "result", "result.json", text)
+        if owner is not None and generation is not None:
+            self.store.write_task_file_fenced(
+                tid, owner, int(generation), "result", "result.json", text,
+                fence_kind=fence_kind, now_ms=now_ms)
+        else:
+            self.store.write_task_file(tid, "result", "result.json", text)
         return doc
 
     def run_prod_tick(self, *, now_ms: int | None = None) -> dict[str, Any]:

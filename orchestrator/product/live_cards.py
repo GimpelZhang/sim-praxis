@@ -10,7 +10,7 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from orchestrator.product.errors import ProductError
 from orchestrator.product.feishu_live import (
@@ -366,8 +366,16 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
                      image_paths: list[tuple[str, Path]],
                      video_path: Path | None = None,
                      cover_path: Path | None = None,
-                     evidence_dir: Path, timeout_wait_s: float = 2.0
+                     evidence_dir: Path, timeout_wait_s: float = 2.0,
+                     fence_check: "Callable[[], None] | None" = None,
+                     evidence_writer: "Callable[[Path, str], None] | None" = None
                      ) -> dict[str, Any]:
+    if fence_check is not None and evidence_writer is None:
+        raise ProductError("FENCED_WRITE_REQUIRED",
+                           "带 fence 的结果卡证据写入必须提供 fenced "
+                           "evidence_writer")
+    if fence_check is not None:
+        fence_check()
     ver = int(task["version"])
     expires = _now_ms() + 24 * 3600 * 1000
     img_keys = []
@@ -465,9 +473,16 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
     out = {"card_sent": sent, "images_uploaded": len(
                [k for _, k in img_keys if k]),
            "video_send": video_res, "expires_at_ms": expires}
-    (evidence_dir / "result_card_sent.json").write_text(
-        json.dumps(out, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
+    card_ev_p = evidence_dir / "result_card_sent.json"
+    card_ev_text = json.dumps(out, ensure_ascii=False, indent=2,
+                              sort_keys=True) + "\n"
+    if evidence_writer is not None:
+        # H2：同一 fencing 事务内校验 generation 后写入，检查-写入无窗口
+        evidence_writer(card_ev_p, card_ev_text)
+    else:
+        if fence_check is not None:
+            fence_check()
+        card_ev_p.write_text(card_ev_text, encoding="utf-8")
     return out
 
 
@@ -525,18 +540,29 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                                 evidence_dir: Path,
                                 timeout_s: int = DEFAULT_WAIT_S,
                                 store: Any | None = None,
-                                channel_dir: Path | None = None
+                                channel_dir: Path | None = None,
+                                fence_check: "Callable[[], None] | None" = None,
+                                evidence_writer: "Callable[[Path, str], None] | None" = None,
+                                effect_confirm: "Callable[[str, Mapping[str, Any]], None] | None" = None
                                 ) -> dict[str, Any]:
     """逐项发签收卡并等回调；已登记卡复用不重发（三态副作用台账幂等）。
 
     ``evidence_dir`` 的 signoff_cards.json 按任务分开；回调通道用共享 channel_dir。
+    带 fence 调用时必须提供 fenced evidence_writer 与 effect_confirm。
     """
+    if fence_check is not None and (evidence_writer is None
+                                    or effect_confirm is None):
+        raise ProductError("FENCED_WRITE_REQUIRED",
+                           "带 fence 的签收写入必须提供 fenced evidence_writer "
+                           "与 effect_confirm")
     gw, cstore = open_card_channel(channel_dir or evidence_dir)
     mapping_path = evidence_dir / "signoff_cards.json"
     mapping: dict[str, Any] = {}
     if mapping_path.is_file():
         mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
     try:
+        if fence_check is not None:
+            fence_check()
         expires = _now_ms() + 24 * 3600 * 1000
         for cand in candidates:
             cid = str(cand["id"])
@@ -564,6 +590,8 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                             "reconcile": [cid], "cards": mapping}
             sent = None
             if action == "proceed":
+                if fence_check is not None:
+                    fence_check()
                 try:
                     sent = gw.send_product_card(
                         card, card_key=f"signoff:{task['task_id']}:{cid}:{dig[:12]}",
@@ -577,19 +605,31 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                                     "error": f"{type(exc).__name__}: {exc}"})
                     raise
                 if store is not None:
-                    store.confirm_effect(
-                        task["task_id"], ekey,
-                        detail={"candidate_id": cid, "card_task_id": ctask,
-                                "sent": sent})
+                    confirm_detail = {
+                        "candidate_id": cid, "card_task_id": ctask,
+                        "sent": sent}
+                    if effect_confirm is not None:
+                        effect_confirm(ekey, confirm_detail)
+                    else:
+                        if fence_check is not None:
+                            fence_check()
+                        store.confirm_effect(
+                            task["task_id"], ekey, detail=confirm_detail)
             mapping[cid] = {
                 "card_task_id": ctask,
                 "candidate_version_digest": dig,
                 "sent": sent if action == "proceed" else
                 {"skipped_by_effect": True},
                 "expires_at_ms": expires}
-            mapping_path.write_text(json.dumps(
-                mapping, ensure_ascii=False, indent=2, sort_keys=True) +
-                "\n", encoding="utf-8")
+            mapping_text = json.dumps(
+                mapping, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            if evidence_writer is not None:
+                # H2：signoff_cards.json 在 fencing 事务内校验后写入
+                evidence_writer(mapping_path, mapping_text)
+            else:
+                if fence_check is not None:
+                    fence_check()
+                mapping_path.write_text(mapping_text, encoding="utf-8")
         deadline = time.time() + max(0.0, float(timeout_s))
         done: dict[str, Any] = {}
         while True:

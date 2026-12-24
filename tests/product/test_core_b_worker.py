@@ -408,12 +408,14 @@ def test_b_worker_prod_cli_once_and_revision_and_no_live_main(
     assert out["status"] == "worker_once" and out["started"] == 1
     assert out["execution_enabled"] is True
     assert store.get_task(tid)["state"] == "delivered"
-    # revision 改走 cli 子命令（live_service 已无 main）
+    # P1：cli revision 已停用，对 delivered 任务 fail-closed 拒绝且不改状态；
+    # 恢复路径改为 cli retry 显式关联新任务（见 W1/W6 回归）。
     assert cli_main(["--config", str(cfgp), "revision", tid,
-                     "--reason", "test-rev"]) == 0
+                     "--reason", "test-rev"]) == 2
     rev = json.loads(capsys.readouterr().out)
-    assert rev["state_update"]["revision"] == 2
-    assert store.get_task(tid)["state"] == "queued"
+    assert rev["error"] == "REVISION_DISABLED_USE_RETRY"
+    assert "cli retry" in rev["detail"]
+    assert store.get_task(tid)["state"] == "delivered"
     cstore.close()
 
 
@@ -650,9 +652,15 @@ def test_b_worker_upgrade_old_sent_result_and_completed_signoff_no_resend(
     assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
     assert not store.task_path(
         tid, "state", "signoff_archives").exists()
-    # 直接调用也不能按新公式重发旧结果卡
+    # 直接调用也不能按新公式重发旧结果卡（需显式 delivery fence）
     svc = worker._live_service_for_task(store.get_task(tid))
-    res = svc.notify_result(tid)
+    leased = store.acquire_delivery_fence(tid, "test-direct-notify", 60)
+    assert leased is not None
+    gen_n = int(leased["lease_generation"])
+    try:
+        res = svc.notify_result(tid, fence=("delivery", "test-direct-notify", gen_n))
+    finally:
+        store.release_delivery_fence(tid, "test-direct-notify", gen_n)
     assert res.get("skipped") is True, res
     assert [c for c in gw.cards if c["card_kind"] == "result_ack"] == []
     cstore.close()

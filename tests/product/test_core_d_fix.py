@@ -145,11 +145,14 @@ def test_f2_terminal_states_all_send_result_card_once(tmp_path, monkeypatch):
     tid_blk, contract_blk = BW._cf_task(store, cfg, "F2 blocked", approve=True,
                                         track=2, toolchain=None)
     svc_blk = LS.LiveProductionService(cfg, contract=contract_blk, evidence_root=ev)
+    lease_blk = store.acquire_execution_slot(tid_blk, "f2-blk-owner", 60)
+    assert lease_blk is not None
     close = svc_blk._deterministic_closeout(
         tid_blk, {"sessions": [], "active_seconds": 12.5, "repairs_used": 0},
         {"schema": "simpraxis.product.live_result.v1", "task_id": tid_blk,
          "status": "resource_exhausted", "detail": "SESSION_CAP"},
-        "resource_exhausted", detail={"code": "BUDGET_STOP", "detail": "SESSION_CAP"})
+        "resource_exhausted", detail={"code": "BUDGET_STOP", "detail": "SESSION_CAP"},
+        owner="f2-blk-owner", generation=int(lease_blk["lease_generation"]))
     assert close["state"] == "blocked"
     assert store.read_result(tid_blk)["status"] == "resource_exhausted"
     worker.run_prod_tick()
