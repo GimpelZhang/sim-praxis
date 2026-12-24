@@ -652,9 +652,15 @@ def test_b_worker_upgrade_old_sent_result_and_completed_signoff_no_resend(
     assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
     assert not store.task_path(
         tid, "state", "signoff_archives").exists()
-    # 直接调用也不能按新公式重发旧结果卡
+    # 直接调用也不能按新公式重发旧结果卡（需显式 delivery fence）
     svc = worker._live_service_for_task(store.get_task(tid))
-    res = svc.notify_result(tid)
+    leased = store.acquire_delivery_fence(tid, "test-direct-notify", 60)
+    assert leased is not None
+    gen_n = int(leased["lease_generation"])
+    try:
+        res = svc.notify_result(tid, fence=("delivery", "test-direct-notify", gen_n))
+    finally:
+        store.release_delivery_fence(tid, "test-direct-notify", gen_n)
     assert res.get("skipped") is True, res
     assert [c for c in gw.cards if c["card_kind"] == "result_ack"] == []
     cstore.close()

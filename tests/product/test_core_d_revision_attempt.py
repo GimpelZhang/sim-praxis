@@ -214,10 +214,13 @@ def test_duplicate_start_same_attempt_still_rejected(tmp_path, monkeypatch):
             cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True})
 
     monkeypatch.setattr(LS, "run_live_session", fake_live)
+    lease_dup = store.acquire_execution_slot(tid, "dup-owner", 60)
+    assert lease_dup is not None
     st = svc._load_state(tid)
     kw = dict(phase="design", session_id="design-r2-1", workspace=ws,
               prompt="same prompt", input_files={}, timeout_s=100,
-              task=task)
+              task=task, owner="dup-owner",
+              generation=int(lease_dup["lease_generation"]))
     svc._run_session(tid, st, **kw)
     with pytest.raises(ProductError) as ei2:
         svc._run_session(tid, st, **kw)

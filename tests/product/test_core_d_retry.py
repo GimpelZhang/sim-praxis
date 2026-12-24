@@ -104,8 +104,12 @@ def _source(tmp_path: Path, monkeypatch, *, terminal: str = "external_blocked",
     else:
         _write_live(store, tid, sessions=sessions, active=active,
                     repairs=repairs, proxy_allow=proxy_allow)
-        store.deterministic_closeout(tid, doc, result_status="resource_exhausted",
-                                     detail={"code": "BUDGET_STOP"})
+        lease_src = store.acquire_execution_slot(tid, "src-owner", 60)
+        assert lease_src is not None
+        store.deterministic_closeout(
+            tid, doc, result_status="resource_exhausted",
+            detail={"code": "BUDGET_STOP"}, owner="src-owner",
+            generation=int(lease_src["lease_generation"]))
     return cfg, store, tid, contract
 
 
@@ -284,34 +288,48 @@ def test_retry_effective_budget_deductions_and_fail_closed(tmp_path):
                                    evidence_root=Path(cfg.root) / "evidence")
     st = json.loads(store.task_path(ntid, "state",
                                     "live_service_state.json").read_text())
-    svc._check_budget(ntid, st)  # 1+0<6, 2407<10800, 0<2
-    st["sessions"] = [{"session_id": f"s{i}"} for i in range(5)]
+    svc._check_budget(ntid, st)  # 家族根 1 会话 / ceil(2406.45)=2407 < 帽
+    # SESSION_CAP：子任务权威账本 5 会话 + 根 1 = 6 >= 6
+    _write_retry_ledger(store, ntid, [
+        {"session_id": f"c-s{i}", "touchpoint": "b:design",
+         "elapsed_s": 0.0, "repair": False} for i in range(5)])
     with pytest.raises(ProductError) as ei:
         svc._check_budget(ntid, st)
     assert ei.value.detail == "SESSION_CAP"
-    st["sessions"] = []
-    st["active_seconds"] = 8393.0
+    # ACTIVE_TIME_CAP：根 2406.45 + 子 8393 = 10799.45 ceil 10800 >= 10800
+    _write_retry_ledger(store, ntid, [{
+        "session_id": "c-a1", "touchpoint": "b:design",
+        "elapsed_s": 8393.0, "repair": False}])
     with pytest.raises(ProductError) as ei2:
         svc._check_budget(ntid, st)
     assert ei2.value.detail == "ACTIVE_TIME_CAP"
-    st["active_seconds"] = 8392.0
+    _write_retry_ledger(store, ntid, [{
+        "session_id": "c-a2", "touchpoint": "b:design",
+        "elapsed_s": 8392.0, "repair": False}])
     svc._check_budget(ntid, st)
-    st["repairs_used"] = 2
+    # REPAIR_ROUND_CAP：子任务账本 2 修复轮 -> 家族 2 >= 2
+    _write_retry_ledger(store, ntid, [
+        {"session_id": "c-r1", "touchpoint": "b:solve-2",
+         "elapsed_s": 1.0, "repair": True},
+        {"session_id": "c-r2", "touchpoint": "b:solve-3",
+         "elapsed_s": 1.0, "repair": True}])
     with pytest.raises(ProductError) as ei3:
         svc._check_budget(ntid, st)
     assert ei3.value.detail == "REPAIR_ROUND_CAP"
-    st["repairs_used"] = 0
-    st["active_seconds"] = 0.0
+    _write_retry_ledger(store, ntid, [])
     assert svc._effective_usage(st, ntid) == (1, 2407.0, 0)
     assert svc._session_timeout_s(2407.0, 2400) == 2400
     assert svc._session_timeout_s(8393.0, 5400) == 2347
-    st["active_seconds"] = 8393.0
+    _write_retry_ledger(store, ntid, [{
+        "session_id": "c-ex1", "touchpoint": "b:design",
+        "elapsed_s": 8393.0, "repair": False}])
     assert svc._budget_exhausted(st, ntid) is True
-    st["active_seconds"] = 0.0
-    st["sessions"] = [{"session_id": f"s{i}"} for i in range(5)]
+    _write_retry_ledger(store, ntid, [
+        {"session_id": f"c-ex{i}", "touchpoint": "b:design",
+         "elapsed_s": 0.0, "repair": False} for i in range(5)])
     assert svc._budget_exhausted(st, ntid) is True
+    _write_retry_ledger(store, ntid, [])
     # 篡改 inherited_usage 摘要 → fail-closed；缺字段 → fail-closed
-    st["sessions"] = []
     tampered = json.loads(json.dumps(st))
     tampered["inherited_usage"]["active_seconds"] = 0
     with pytest.raises(ProductError) as ei4:
@@ -336,7 +354,6 @@ def test_retry_effective_budget_deductions_and_fail_closed(tmp_path):
     with pytest.raises(ProductError) as ei7:
         svc_n._check_budget(norm_tid, norm_st)
     assert ei7.value.detail == "ACTIVE_TIME_CAP"
-
 
 def test_retry_gate1_card_content_binding_and_channel_isolation(
         tmp_path, monkeypatch):
@@ -398,7 +415,10 @@ def test_retry_inherited_repairs_and_negative_repair_cap(tmp_path):
     st = json.loads(store.task_path(out["task_id"], "state",
                                     "live_service_state.json").read_text())
     svc._check_budget(out["task_id"], st)
-    st["repairs_used"] = 1
+    # 子任务自身再消耗 1 个修复轮（记入权威会话账）→ 家族累计 2 >= 帽 2
+    _write_retry_ledger(store, out["task_id"], [{
+        "session_id": "c-rep-1", "touchpoint": "b:solve-2",
+        "elapsed_s": 1.0, "repair": True}])
     with pytest.raises(ProductError) as ei:
         svc._check_budget(out["task_id"], st)
     assert ei.value.detail == "REPAIR_ROUND_CAP"

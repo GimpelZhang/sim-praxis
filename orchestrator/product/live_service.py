@@ -291,18 +291,32 @@ class LiveProductionService:
         _write_json(p, st)
         return st
 
+    @staticmethod
+    def _fence_parts(fence: Any) -> "tuple[str, str, int]":
+        """解析 fence：("run"|"delivery", owner, generation) 或兼容 2 元组=run。"""
+        if isinstance(fence, (tuple, list)):
+            if len(fence) == 3:
+                kind, owner, gen = fence
+                if kind not in ("run", "delivery"):
+                    raise ProductError("FENCED_OUT", f"非法 fence kind：{kind!r}")
+                return str(kind), str(owner), int(gen)
+            if len(fence) == 2:
+                return "run", str(fence[0]), int(fence[1])
+        raise ProductError("FENCED_OUT", f"非法 fence：{fence!r}")
+
     def _save_state(self, tid: str, st: Mapping[str, Any], *,
-                    fence: "tuple[str, int] | None" = None) -> None:
+                    fence: Any = None) -> None:
         fence = fence or self._write_fence
-        if fence:
-            owner, generation = fence
-            text = json.dumps(dict(st), ensure_ascii=False, indent=2,
-                              sort_keys=True) + "\n"
-            self.store.write_task_file_fenced(
-                tid, str(owner), int(generation), "state",
-                "live_service_state.json", text)
-            return
-        _write_json(self._state_path(tid), st)
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT",
+                "_save_state 需要显式 generation fence（禁止无 fence 写 state）")
+        kind, owner, generation = self._fence_parts(fence)
+        text = json.dumps(dict(st), ensure_ascii=False, indent=2,
+                          sort_keys=True) + "\n"
+        self.store.write_task_file_fenced(
+            tid, owner, generation, "state",
+            "live_service_state.json", text, fence_kind=kind)
 
     def _event(self, tid: str, kind: str, detail: Mapping[str, Any]) -> None:
         with self.store._tx() as conn:  # noqa: SLF001
@@ -412,6 +426,23 @@ class LiveProductionService:
         elif is_retry and not tid:
             raise ProductError("BUDGET_STATE_MISSING",
                                "linked retry 预算核验缺 task_id")
+        if is_retry and tid:
+            # W6 实时家族预算：覆盖同源所有后代与 sibling；不从 state 快照
+            # 取数（快照仅校验不可变摘要），缺失/未结账即 fail-closed。
+            try:
+                _root, family_ids, _by_id = _retry_family(self.store, tid)
+                fam_s, fam_a, fam_r = 0, 0.0, 0
+                for fid in family_ids:
+                    own = _retry_ledger_usage(
+                        self.store, fid, label=f"家族任务 {fid}")
+                    fam_s += int(own["sessions"])
+                    fam_a += float(own["active_seconds"])
+                    fam_r += int(own["repairs"])
+            except ProductError as exc:
+                raise ProductError(
+                    "BUDGET_STATE_UNKNOWN",
+                    f"家族预算实时聚合失败：{exc.code}: {exc.detail}") from None
+            return fam_s, float(int(math.ceil(fam_a))), fam_r
         return cur_sessions + ih_s, cur_active + ih_a, cur_repairs + ih_r
 
     def _check_budget(self, tid: str, st: dict[str, Any],
@@ -568,8 +599,11 @@ class LiveProductionService:
             if hb_thread is not None:
                 hb_thread.join(timeout=max(1.0, hb_interval * 2))
         if crashed_exc is not None:
-            meter.finish_session(session_id=session_id, usage=None,
-                                 exit_status="ERROR")
+            # 崩溃路径 state 未写：账本以显式补偿标记结案，保持与 state 可对账
+            meter.finish_session(
+                session_id=session_id, usage=None, exit_status="ERROR",
+                meta={"state_uncommitted": True,
+                      "compensation": "session_crashed_before_state_write"})
             raise crashed_exc
         # W4：仅进程与清理状态可信时才确认副作用；超时/异常/清理不可信保持 unknown。
         if _session_result_trusted(res):
@@ -585,9 +619,27 @@ class LiveProductionService:
                     "error": str(res.error or ""),
                     "cleanup": dict(res.cleanup)
                     if isinstance(res.cleanup, Mapping) else {}})
-        meter.finish_session(session_id=session_id, usage=None,
-                             exit_status="OK" if res.ok else "ERROR",
-                             elapsed_s=res.elapsed_s)
+        fence_ok = True
+        if owner is None or generation is None:
+            fence_ok = False
+        elif hb_lost["lost"]:
+            fence_ok = False
+        else:
+            try:
+                self.store.verify_write_fence(
+                    tid, str(owner), int(generation), fence_kind="run")
+            except ProductError:
+                fence_ok = False
+        if not fence_ok:
+            # 先检查 heartbeat/fence 再写；失权时不得写 state，账本以补偿标记结案
+            meter.finish_session(
+                session_id=session_id, usage=None,
+                exit_status="OK" if res.ok else "ERROR",
+                elapsed_s=res.elapsed_s,
+                meta={"state_uncommitted": True,
+                      "compensation": "fence_lost_before_state_write"})
+            raise ProductError(
+                "FENCED_OUT", "会话期心跳/代次丢失（state 未写入，账本已补偿标记）")
         wd = res.watchdog if isinstance(res.watchdog, Mapping) else {}
         if wd.get("run_watched_rc") is not None:
             health = health_from_watchdog(wd)
@@ -606,9 +658,23 @@ class LiveProductionService:
             "watchdog": res.watchdog, "proxy_stats": res.proxy_stats,
             "cleanup": res.cleanup, "error": res.error, "health": health})
         st["active_seconds"] = round(float(st["active_seconds"]) + res.elapsed_s, 2)
-        self._save_state(tid, st)
-        if hb_lost["lost"]:
-            raise ProductError("FENCED_OUT", "会话期心跳丢失")
+        try:
+            self._save_state(tid, st, fence=("run", str(owner), int(generation)))
+        except ProductError:
+            # 校验后竞争失权：回滚内存 st，账本以补偿标记结案，保持可对账
+            st["sessions"].pop()
+            st["active_seconds"] = round(
+                float(st["active_seconds"]) - res.elapsed_s, 2)
+            meter.finish_session(
+                session_id=session_id, usage=None,
+                exit_status="OK" if res.ok else "ERROR",
+                elapsed_s=res.elapsed_s,
+                meta={"state_uncommitted": True,
+                      "compensation": "fence_lost_rate_race"})
+            raise
+        meter.finish_session(session_id=session_id, usage=None,
+                             exit_status="OK" if res.ok else "ERROR",
+                             elapsed_s=res.elapsed_s)
         return res.to_dict()
 
     # -- L3 design ----------------------------------------------------------
@@ -961,25 +1027,38 @@ class LiveProductionService:
         return staged
 
     # -- result summary / candidates ----------------------------------------
-    def _verify_write_fence(self, tid: str,
-                            fence: "tuple[str, int] | None") -> None:
+    def _verify_write_fence(self, tid: str, fence: Any) -> None:
         if not fence:
-            return
-        owner, generation = fence
-        self.store.verify_fence(
-            tid, str(owner), int(generation),
-            states=("running", "verifying", "delivered"))
+            raise ProductError(
+                "FENCED_OUT", "写入需要有效 generation fence（禁止无 fence 写入）")
+        kind, owner, generation = self._fence_parts(fence)
+        self.store.verify_write_fence(tid, owner, generation,
+                                      fence_kind=kind)
 
     def _write_report(self, tid: str, doc: Mapping[str, Any], *,
                       fence: "tuple[str, int] | None" = None
                       ) -> dict[str, Any]:
         fence = fence or self._write_fence
-        if fence:
-            self._verify_write_fence(tid, fence)
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT", "_write_report 需要有效 generation fence")
+        self._verify_write_fence(tid, fence)
         out = self.store.task_path(tid, "result", "report.html")
+        kind, owner, generation = self._fence_parts(fence)
+
+        def _fenced_file_writer(path: Path, text: str) -> None:
+            name = Path(path).name
+            if name not in ("report.html", "report_external.html"):
+                raise ProductError("BAD_REPORT_FILE", f"非法报告文件名：{name}")
+            # 每个文件写入前都在同一事务内重新校验 generation（无保护窗口）
+            self.store.write_task_file_fenced(
+                tid, owner, generation, "result", name, text, mode=0o600,
+                fence_kind=kind)
+
         try:
             info = RR.write_report(doc, task_dir=self.store.task_dir(tid),
-                                   out_path=out)
+                                   out_path=out,
+                                   file_writer=_fenced_file_writer)
             self._event(tid, "report_generated", {
                 "path": str(out), "result_digest": info.get("result_digest")})
             return info
@@ -987,15 +1066,14 @@ class LiveProductionService:
             raise
         except Exception as exc:  # noqa: BLE001
             err = {"path": str(out), "error": f"{type(exc).__name__}: {exc}"}
-            if fence:
+            try:
                 self.store.write_task_file_fenced(
-                    tid, fence[0], int(fence[1]), "evidence",
-                    "report_error.json",
+                    tid, owner, generation, "evidence", "report_error.json",
                     json.dumps(err, ensure_ascii=False, indent=2,
-                               sort_keys=True) + "\n")
-            else:
-                _write_json(self.store.task_path(tid, "evidence",
-                                                 "report_error.json"), err)
+                               sort_keys=True) + "\n", fence_kind=kind)
+            except ProductError as fence_exc:
+                # 不二次掩盖原异常：记录证据写失败原因后返回原错误
+                err["evidence_write_error"] = fence_exc.code
             self._event(tid, "report_failed", err)
             return {"error": err}
 
@@ -1148,12 +1226,26 @@ class LiveProductionService:
     def _deterministic_closeout(self, tid: str, st: dict[str, Any],
                                 doc: Mapping[str, Any],
                                 status: str = "resource_exhausted",
-                                detail: Mapping[str, Any] | None = None
+                                detail: Mapping[str, Any] | None = None, *,
+                                owner: str | None = None,
+                                generation: int | None = None
                                 ) -> dict[str, Any]:
-        """达帽任务本地确定性结案：不经 fenced publish/不依赖租约。"""
+        """达帽任务本地确定性结案：必须校验当前 owner/generation。"""
         out = self.store.deterministic_closeout(
-            tid, dict(doc), result_status=status, detail=detail)
-        self._save_state(tid, st)
+            tid, dict(doc), result_status=status, detail=detail,
+            owner=owner, generation=generation)
+        ttl = int(max(1, int(self._lease_ttl_s())))
+        leased = self.store.acquire_delivery_fence(tid, self.owner, ttl)
+        if leased is None:
+            raise ProductError(
+                "FENCED_OUT", "确定性结案后无法取得 delivery fence 写 state")
+        dgen = int(leased["lease_generation"])
+        try:
+            self._save_state(tid, st,
+                             fence=("delivery", self.owner, dgen))
+        finally:
+            self.store.release_delivery_fence(tid, self.owner, dgen)
+            self._write_fence = None
         return {"published": True, "deterministic": True,
                 "state": out["state"], "result_status": status}
 
@@ -1202,7 +1294,8 @@ class LiveProductionService:
         try:
             out = self.store.fenced_publish(
                 tid, owner, gen, dict(doc), status, detail=detail,
-                release_slot=not hold_slot)
+                release_slot=not hold_slot,
+                delivery_ttl_s=int(max(1, int(self._lease_ttl_s()))))
         except Exception:
             self.store.mark_effect_unknown(
                 tid, ekey, detail={"stage": "fenced_publish"})
@@ -1211,12 +1304,25 @@ class LiveProductionService:
             "result_status": status, "digest": digest,
             "generation": int(gen)})
         if hold_slot:
-            self._write_fence = (str(owner), int(gen))
+            df = self.store.delivery_fence(tid)
+            if df is None or df.get("owner") != str(owner):
+                raise ProductError("FENCED_OUT",
+                                   "发布后未签发 delivery fence")
+            self._write_fence = ("delivery", str(owner),
+                                 int(df["generation"]))
         return {"published": True, "state": out["state"],
                 "result_status": status, "generation": int(gen)}
 
     def _release_write_fence(self, tid: str, owner: str, gen: int) -> None:
-        """W5：报告/结果卡/签收/KB 写入全部结束后才释放本代次 slot。"""
+        """W5：报告/结果卡/签收/KB 写入全部结束后才释放本代次 slot/fence。"""
+        token = self._write_fence
+        if token:
+            try:
+                kind, fowner, fgen = self._fence_parts(token)
+            except ProductError:
+                kind, fowner, fgen = "", "", 0
+            if kind == "delivery":
+                self.store.release_delivery_fence(tid, fowner, fgen)
         self._write_fence = None
         self.store.release_execution(tid, owner, gen, requeue=False)
 
@@ -1237,15 +1343,37 @@ class LiveProductionService:
                 held = True
                 card_res = self.notify_result(tid)
             except ProductError as exc:
-                self._save_state(tid, st)
+                if exc.code == "FENCED_OUT":
+                    raise
+                save_fence = self._write_fence or (
+                    "run", str(owner), int(gen))
+                self._save_state(tid, st, fence=save_fence)
                 return {"status": "blocked", "code": code, "detail": detail,
                         "publish_error": exc.code}
-            self._save_state(tid, st)
+            post_fence = self._write_fence or (
+                "run", str(owner), int(gen))
+            self._save_state(tid, st, fence=post_fence)
             return {"status": "blocked", "code": code, "detail": detail,
                     "result_card": card_res}
         finally:
             if held:
                 self._release_write_fence(tid, owner, gen)
+
+    def _notify_result_with_delivery_fence(self, task_id: str) -> dict[str, Any]:
+        """确定性结案后（blocked/delivered）签发 fresh delivery fence 再投递卡。"""
+        owner = self.owner
+        ttl = int(max(1, int(self._lease_ttl_s())))
+        leased = self.store.acquire_delivery_fence(task_id, owner, ttl)
+        if leased is None:
+            raise ProductError(
+                "FENCED_OUT",
+                "无法取得 delivery fence（存在活动持有者），拒绝写入结果卡状态")
+        gen = int(leased["lease_generation"])
+        try:
+            return self.notify_result(
+                task_id, fence=("delivery", owner, gen))
+        finally:
+            self.store.release_delivery_fence(task_id, owner, gen)
 
     def _signoff_state_path(self, task_id: str) -> Path:
         return self.store.task_path(task_id, "state", "signoff_state.json")
@@ -1260,11 +1388,12 @@ class LiveProductionService:
                             fence: "tuple[str, int] | None" = None) -> None:
         fence = fence or self._write_fence
         if fence:
+            kind, owner, generation = self._fence_parts(fence)
             text = json.dumps(dict(state), ensure_ascii=False, indent=2,
                               sort_keys=True) + "\n"
             self.store.write_task_file_fenced(
-                task_id, str(fence[0]), int(fence[1]), "state",
-                "signoff_state.json", text)
+                task_id, owner, generation, "state",
+                "signoff_state.json", text, fence_kind=kind)
             return
         _write_json(self._signoff_state_path(task_id), dict(state))
 
@@ -1273,8 +1402,11 @@ class LiveProductionService:
                      fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立签收步骤（非阻塞轮询；不改写已发布结果）。"""
         fence = fence or self._write_fence
-        if fence:
-            self._verify_write_fence(task_id, fence)
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT",
+                "poll_signoff 必须携带有效 generation fence（禁止无 fence 签收写入）")
+        self._verify_write_fence(task_id, fence)
         task = self.store.get_task(task_id)
         if task["state"] != "delivered":
             return {"status": "not_delivered", "task_id": task_id,
@@ -1311,11 +1443,12 @@ class LiveProductionService:
                 "archived_utc": now_iso(), "state": existing,
                 "current_candidate_digests": digests}
             if fence:
+                kind, owner, generation = self._fence_parts(fence)
                 self.store.write_task_file_fenced(
-                    task_id, str(fence[0]), int(fence[1]), "state",
+                    task_id, owner, generation, "state",
                     f"signoff_archives/signoff_state_archive_{n}.json",
                     json.dumps(archive_doc, ensure_ascii=False, indent=2,
-                               sort_keys=True) + "\n")
+                               sort_keys=True) + "\n", fence_kind=kind)
             else:
                 _write_json(arch_dir / f"signoff_state_archive_{n}.json",
                             archive_doc)
@@ -1339,8 +1472,7 @@ class LiveProductionService:
                 evidence_dir=self._task_evidence(task_id),
                 timeout_s=timeout_s, store=self.store,
                 channel_dir=self.channel_dir,
-                fence_check=(lambda: self._verify_write_fence(task_id, fence))
-                if fence else None)
+                fence_check=lambda: self._verify_write_fence(task_id, fence))
             if sg.get("status") == "effect_reconciliation_required":
                 return {"status": "effect_reconciliation_required",
                         "task_id": task_id, "signoff": sg}
@@ -1522,6 +1654,8 @@ class LiveProductionService:
                     raise ProductError("SLOT_BUSY",
                                        "全局活动槽被占或任务不可启动")
                 gen = int(leased["lease_generation"])
+            # 运行期 state 写入使用显式 run generation fence
+            self._write_fence = ("run", str(owner), int(gen))
             # ---- L3 design (independent, before any solve result) ----
             frozen = self.store.task_path(task_id, "state",
                                           "l3_frozen/freeze.json")
@@ -1901,8 +2035,9 @@ class LiveProductionService:
                     out = self._deterministic_closeout(
                         task_id, st, doc, "resource_exhausted",
                         detail={"code": "BUDGET_STOP",
-                                "detail": "budget exhausted at solve closeout"})
-                    card_res = self.notify_result(task_id)
+                                "detail": "budget exhausted at solve closeout"},
+                        owner=owner, generation=gen)
+                    card_res = self._notify_result_with_delivery_fence(task_id)
                     return {**out, "result_card": card_res}
                 held = False
                 try:
@@ -2027,8 +2162,11 @@ class LiveProductionService:
                     "signoff": sg.get("signoff") or sg,
                     "signoff_timeout_s": signoff_timeout_s}
         except ProductError as exc:
-            if exc.code == "BUDGET_STOP" or (
-                    exc.code == "FENCED_OUT" and self._budget_exhausted(st)):
+            if exc.code == "FENCED_OUT":
+                # 已失权旧 worker：不得结案、不得无校验发布/写 state。
+                self._write_fence = None
+                raise
+            if exc.code == "BUDGET_STOP":
                 doc = {"schema": "simpraxis.product.live_result.v1",
                        "task_id": task_id, "engine_version": self.engine_version,
                        "status": "resource_exhausted",
@@ -2040,8 +2178,10 @@ class LiveProductionService:
                 try:
                     out = self._deterministic_closeout(
                         task_id, st, doc, "resource_exhausted",
-                        detail={"code": exc.code, "detail": exc.detail})
-                    return {**out, "result_card": self.notify_result(task_id)}
+                        detail={"code": exc.code, "detail": exc.detail},
+                        owner=owner, generation=gen)
+                    return {**out, "result_card":
+                            self._notify_result_with_delivery_fence(task_id)}
                 except ProductError as close_exc:
                     if close_exc.code in ("ALREADY_BLOCKED", "RESULT_EXISTS"):
                         pass
@@ -2147,8 +2287,10 @@ class LiveProductionService:
                       fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立结果卡投递（失败只补通知，不重跑实验）。"""
         fence = fence or self._write_fence
-        if fence:
-            self._verify_write_fence(task_id, fence)
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT", "notify_result 需要有效 generation fence")
+        self._verify_write_fence(task_id, fence)
         task = self.store.get_task(task_id)
         doc = self.store.read_result(task_id)
         if task["state"] not in ("delivered", "blocked", "cancelled") \
@@ -2178,20 +2320,20 @@ class LiveProductionService:
                                 fence: "tuple[str, int] | None" = None
                                 ) -> dict[str, Any]:
         fence = fence or self._write_fence
-        if fence:
-            self._verify_write_fence(tid, fence)
+        if not fence:
+            raise ProductError(
+                "FENCED_OUT", "_write_candidates_to_kb 需要有效 generation fence")
+        self._verify_write_fence(tid, fence)
+        kind, owner, generation = self._fence_parts(fence)
         ev = self.store.task_path(tid, "evidence", "kb_write")
         ev.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         def _write_ev(rel: str, obj: Any) -> None:
-            if fence:
-                self.store.write_task_file_fenced(
-                    tid, str(fence[0]), int(fence[1]), "evidence",
-                    f"kb_write/{rel}",
-                    json.dumps(obj, ensure_ascii=False, indent=2,
-                               sort_keys=True) + "\n")
-            else:
-                _write_json(ev / rel, obj)
+            self.store.write_task_file_fenced(
+                tid, owner, generation, "evidence",
+                f"kb_write/{rel}",
+                json.dumps(obj, ensure_ascii=False, indent=2,
+                           sort_keys=True) + "\n", fence_kind=kind)
         allow_live = self._live_product_root_allowed()
         prod_root = Path(self.data_product_root)
         version = int(task.get("version", 1))
@@ -2499,8 +2641,14 @@ def collect_unstarted_session_evidence(
     state_sessions = len(st_doc["sessions"])
     starts = [r for r in rows if r.get("kind") == "session_start"]
     ends = [r for r in rows if r.get("kind") == "session_end"]
-    end_ids = {r.get("session_id") for r in ends}
-    open_starts = [s for s in starts if s.get("session_id") not in end_ids]
+    end_by = {str(r.get("session_id")): r for r in ends}
+    open_starts = [s for s in starts
+                   if str(s.get("session_id")) not in end_by]
+    compensated_starts = [
+        s for s in starts
+        if (end_by.get(str(s.get("session_id"))) or {}).get(
+            "state_uncommitted") is True]
+    compensated_n = len(compensated_starts)
     matching_reserved = [s for s in starts
                          if str(s.get("session_id")) == reserved_sid]
     rows_after = 0
@@ -2517,12 +2665,15 @@ def collect_unstarted_session_evidence(
         ts = str(r.get("ts_iso") or "")
         if latest is None or ms > latest[0]:
             latest = (ms, ts)
-    baseline_ok = len(starts) == state_sessions
+    # 与 state 对账：state.sessions 覆盖未补偿 starts；失权/崩溃未写 state 的
+    # 会话在账本 end 行以 state_uncommitted=True 显式补偿，可恢复对账。
+    uncompensated_n = len(starts) - compensated_n
+    baseline_ok = uncompensated_n == state_sessions
     if not baseline_ok:
         raise ProductError(
             "EVIDENCE_INSUFFICIENT",
-            f"基线不一致：ledger starts={len(starts)} state sessions="
-            f"{state_sessions}")
+            f"基线不一致：ledger starts={len(starts)} compensated="
+            f"{compensated_n} state sessions={state_sessions}")
     probe = _default_task_container_probe
     try:
         probe_res = probe(task_id)
@@ -2638,6 +2789,7 @@ def collect_unstarted_session_evidence(
                 "session_start_count": len(starts),
                 "session_end_count": len(ends),
                 "open_session_start_count": len(open_starts),
+                "compensated_state_uncommitted_count": compensated_n,
                 "reserved_session_id": reserved_sid,
                 "reserved_session_id_matches": len(matching_reserved),
                 "rows_at_or_after_reserved": rows_after,
@@ -2766,14 +2918,28 @@ def reconcile_unstarted_session_budget_effects(
 def open_task_revision(cfg: ProductConfig, task_id: str, *,
                        evidence_root: Path | None = None,
                        reason: str) -> dict[str, Any]:
-    """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。
-
-    revision 前只读取证并结案“未启动会话”的 reserved session_budget；
-    若存在启动证据/取证不足则拒绝重开。
-    """
+    """在原 task_id 下重开 revision-2（与 linked retry 共用家族锁/互斥门）。"""
     assert_production_config(cfg)
     store = TaskStore(cfg.root)
+    with _RetryCreateLock(store):
+        return _open_task_revision_locked(
+            cfg, store, task_id, evidence_root=evidence_root, reason=reason)
+
+
+def _open_task_revision_locked(cfg: ProductConfig, store: TaskStore,
+                               task_id: str, *,
+                               evidence_root: Path | None,
+                               reason: str) -> dict[str, Any]:
     task = store.get_task(task_id)
+    # P1：revision 与 linked retry 互斥（家族无 retry 子任务、源非 retry 成员）
+    if task.get("revision_of"):
+        raise ProductError(
+            "REVISION_FAMILY_HAS_RETRY",
+            "源任务本身是 linked retry 子任务，禁止原地 revision")
+    if any(t.get("revision_of") == task_id for t in store.list_tasks()):
+        raise ProductError(
+            "REVISION_FAMILY_HAS_RETRY",
+            "源任务已存在 linked retry 子任务，禁止原地 revision")
     if task["state"] not in ("delivered", "blocked"):
         raise ProductError(
             "BAD_STATE",
@@ -2804,44 +2970,66 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
     st_base["revision_engine_version"] = _git_head(
         Path(__file__).resolve().parents[2])
     out_st: dict[str, Any] = {}
+    written_state: list[bytes | None] = [None]
+    written_sidecar: list[bytes | None] = [None]
 
     def _on_open(res: Mapping[str, Any]) -> None:
         st2 = dict(st_base)
         st2["revision_prior_result_status"] = res["prior_result_status"]
         st2["revision_prior_result_sha256"] = res["prior_result_sha256"]
+        sidecar_doc = {
+            "task_id": task_id, "revision": st2["revision"],
+            "reason": reason,
+            "prior_result_status": res["prior_result_status"],
+            "prior_result_sha256": res["prior_result_sha256"],
+            "archived_result": res["archived_result"],
+            "engine_version": st2["revision_engine_version"],
+            "budget_cumulative": {"sessions_used": len(st2.get(
+                "sessions", [])), "repairs_used": st2.get("repairs_used", 0),
+                "active_seconds": st2.get("active_seconds", 0)},
+            "frozen_design_reused": store.task_path(
+                task_id, "state", "l3_frozen/freeze.json").is_file(),
+            "closed_unstarted_effects": closed_effects,
+            "opened_utc": now_iso()}
+        state_text = json.dumps(st2, ensure_ascii=False, indent=2,
+                                sort_keys=True) + "\n"
+        sidecar_text = json.dumps(sidecar_doc, ensure_ascii=False, indent=2,
+                                  sort_keys=True) + "\n"
         # 先写 state，再写 sidecar；DB commit 在回调返回后发生，保证 worker
         # 第一次看到 queued 时 state/sidecar 均已就绪（§3.2 #1/#7）。
+        written_state[0] = state_text.encode("utf-8")
         _write_json(sp, st2)
+        written_sidecar[0] = sidecar_text.encode("utf-8")
         _write_json(ev / "revisions" / (
-            f"revision-{st2['revision']}_opened.json"), {
-                "task_id": task_id, "revision": st2["revision"],
-                "reason": reason,
-                "prior_result_status": res["prior_result_status"],
-                "prior_result_sha256": res["prior_result_sha256"],
-                "archived_result": res["archived_result"],
-                "engine_version": st2["revision_engine_version"],
-                "budget_cumulative": {"sessions_used": len(st2.get(
-                    "sessions", [])), "repairs_used": st2.get(
-                        "repairs_used", 0),
-                    "active_seconds": st2.get("active_seconds", 0)},
-                "frozen_design_reused": store.task_path(
-                    task_id, "state", "l3_frozen/freeze.json").is_file(),
-                "closed_unstarted_effects": closed_effects,
-                "opened_utc": now_iso()})
+            f"revision-{st2['revision']}_opened.json"), sidecar_doc)
         out_st.update(st2)
+
+    def _restore_if_owned(target: Path, orig: "bytes | None",
+                          written: "bytes | None") -> None:
+        """字节 CAS 回滚：只在文件仍是本调用者写入内容时恢复，避免覆盖胜者。"""
+        if written is None or not target.is_file():
+            return
+        try:
+            current = target.read_bytes()
+        except OSError:
+            return
+        if current != written:
+            return
+        if orig is not None:
+            target.write_bytes(orig)
+        else:
+            try:
+                target.unlink()
+            except OSError:
+                pass
 
     try:
         res = store.open_revision(task_id, reason=reason, on_open=_on_open)
     except Exception:
-        # 回调内崩溃：恢复 state/sidecar 原字节，不留半状态（DB 已回滚、归档已清理）
-        if orig_state is not None:
-            sp.write_bytes(orig_state)
-        elif sp.is_file():
-            sp.unlink()
-        if orig_sidecar is not None:
-            sidecar_p.write_bytes(orig_sidecar)
-        elif sidecar_p.is_file():
-            sidecar_p.unlink()
+        # 回调内崩溃：按字节 CAS 只恢复本调用者拥有的文件；若其他并发 revision
+        # 已写入胜者内容，保留胜者不动（DB 已回滚、归档已清理）。
+        _restore_if_owned(sp, orig_state, written_state[0])
+        _restore_if_owned(sidecar_p, orig_sidecar, written_sidecar[0])
         raise
     return {**res, "state_update": out_st,
             "closed_unstarted_effects": closed_effects}
@@ -3040,79 +3228,96 @@ def _retry_proxy_usage(store: TaskStore, task_id: str, *,
     return allow
 
 
+def _retry_family(store: TaskStore, source_task_id: str
+                  ) -> "tuple[str, list[str], dict[str, Mapping[str, Any]]]":
+    """W6：找到 revision_of 链的家族根并 BFS 收集全部后代（含同源 sibling）。"""
+    tasks = store.list_tasks()
+    by_id = {str(t["task_id"]): t for t in tasks}
+    if source_task_id not in by_id:
+        raise ProductError("TASK_NOT_FOUND", source_task_id)
+    seen: set[str] = set()
+    root = source_task_id
+    while True:
+        if root in seen:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "revision_of 链成环")
+        seen.add(root)
+        t = by_id.get(root)
+        if t is None:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"revision_of 指向不存在的任务 {root}")
+        parent = t.get("revision_of")
+        if not parent:
+            break
+        if str(parent) not in by_id:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"revision_of 指向不存在的任务 {parent}")
+        root = str(parent)
+    children: dict[str, list[str]] = {}
+    for tid, t in by_id.items():
+        parent = t.get("revision_of")
+        if parent:
+            children.setdefault(str(parent), []).append(tid)
+    family: list[str] = []
+    queue = [root]
+    visited: set[str] = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        family.append(cur)
+        queue.extend(sorted(children.get(cur, [])))
+    if source_task_id not in visited:
+        family.append(source_task_id)
+    return root, sorted(family), by_id
+
+
+def _validate_retry_request_snapshot(store: TaskStore, task_id: str) -> None:
+    rp = store.task_path(task_id, "state", "retry_request.json")
+    if not rp.is_file():
+        return
+    try:
+        req = json.loads(rp.read_text(encoding="utf-8"))
+        inh = req.get("inherited_usage")
+        want = str(req.get("inherited_usage_sha256") or "")
+        if not isinstance(inh, Mapping) or not want:
+            raise ValueError("missing")
+        got = hashlib.sha256(_canon(dict(inh)).encode("utf-8")).hexdigest()
+        if got != want:
+            raise ValueError("digest")
+    except Exception:
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           f"任务 {task_id} retry_request 快照非法/摘要不符") from None
+
+
 def _retry_snapshot_source_usage(store: TaskStore, source_task_id: str,
                                  source_task: Mapping[str, Any]
                                  ) -> dict[str, Any]:
+    """W6：递归聚合整个 retry 家族的 append-only 账本用量（含后代与 sibling）。"""
+    root_id, family_ids, by_id = _retry_family(store, source_task_id)
     totals = {"sessions": 0, "active": 0.0, "repairs": 0,
               "gateway_calls": 0, "provider_requests": 0}
-    own = _retry_ledger_usage(store, source_task_id, label="源任务")
-    totals["sessions"] += own["sessions"]
-    totals["active"] += own["active_seconds"]
-    totals["repairs"] += own["repairs"]
-    totals["provider_requests"] += _retry_proxy_usage(
-        store, source_task_id, label="源任务", sessions=own["sessions"])
-    reqp = store.task_path(source_task_id, "state", "retry_request.json")
-    is_retry = bool(source_task.get("revision_of")) or reqp.is_file()
-    if is_retry:
-        if not reqp.is_file():
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 retry 缺 retry_request.json")
-        try:
-            req = json.loads(reqp.read_text(encoding="utf-8"))
-        except Exception:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 retry_request.json 损坏") from None
-        if not isinstance(req, Mapping):
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 retry_request.json 结构非法")
-        inh = req.get("inherited_usage")
-        if not isinstance(inh, Mapping):
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 retry 缺 inherited_usage 快照")
-        want = str(req.get("inherited_usage_sha256") or "")
-        got = hashlib.sha256(
-            _canon(dict(inh)).encode("utf-8")).hexdigest()
-        if not want or got != want:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 inherited_usage 摘要不符")
-        try:
-            if any(isinstance(inh.get(k), bool)
-                   for k in ("sessions", "active_seconds", "repairs",
-                             "gateway_calls", "provider_http_requests")):
-                raise ValueError("bool")
-            ih_s = int(inh["sessions"])
-            ih_a = float(inh["active_seconds"])
-            ih_r = int(inh["repairs"])
-            ih_g = int(inh.get("gateway_calls", 0) or 0)
-            ih_p = int(inh.get("provider_http_requests", 0) or 0)
-            if ih_s < 0 or ih_a < 0 or ih_r < 0 or ih_g < 0 or ih_p < 0:
-                raise ValueError("negative")
-        except (KeyError, TypeError, ValueError):
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 inherited_usage 非法") from None
-        totals["sessions"] += ih_s
-        totals["active"] += ih_a
-        totals["repairs"] += ih_r
-        totals["gateway_calls"] += ih_g
-        totals["provider_requests"] += ih_p
-    # 现存 retry 子任务：非终态拒绝；终态子任务自身账本消耗计入累计账
-    for t in store.list_tasks():
-        if t.get("revision_of") != source_task_id:
-            continue
-        if t["state"] not in ("delivered", "blocked", "cancelled"):
-            raise ProductError("RETRY_ACTIVE_EXISTS",
-                               f"源任务已存在未终态重试 {t['task_id']} ({t['state']})")
-        cid = str(t["task_id"])
-        child = _retry_ledger_usage(store, cid, label=f"重试子任务 {cid}")
-        totals["sessions"] += child["sessions"]
-        totals["active"] += child["active_seconds"]
-        totals["repairs"] += child["repairs"]
+    for fid in family_ids:
+        t = by_id[fid]
+        if fid != source_task_id and t.get("state") not in (
+                "delivered", "blocked", "cancelled"):
+            raise ProductError(
+                "RETRY_ACTIVE_EXISTS",
+                f"retry 家族存在未终态任务 {fid} ({t.get('state')})")
+        _validate_retry_request_snapshot(store, fid)
+        own = _retry_ledger_usage(store, fid, label=f"家族任务 {fid}")
+        totals["sessions"] += own["sessions"]
+        totals["active"] += own["active_seconds"]
+        totals["repairs"] += own["repairs"]
         totals["provider_requests"] += _retry_proxy_usage(
-            store, cid, label=f"重试子任务 {cid}", sessions=child["sessions"])
+            store, fid, label=f"家族任务 {fid}", sessions=own["sessions"])
     active_ceil = int(math.ceil(float(totals["active"])))
     return {
         "schema": "simpraxis.product.inherited_usage.v1",
         "source_task_id": source_task_id,
+        "family_root_task_id": root_id,
+        "family_task_ids": sorted(family_ids),
         "sessions": int(totals["sessions"]),
         "active_seconds": active_ceil,
         "repairs": int(totals["repairs"]),
@@ -3124,6 +3329,7 @@ def _retry_snapshot_source_usage(store: TaskStore, source_task_id: str,
         "usage_status": "UNKNOWN",
         "source": "append_only_session_ledger",
     }
+
 
 class _RetryCreateLock:
     """W6：token 查找+创建串行化（进程内/跨进程），并发同 token 只建一个子任务。"""
@@ -3266,6 +3472,25 @@ def _open_linked_retry_locked(cfg: ProductConfig, store: TaskStore,
             "retry_request_id": rid,
             "inherited_usage": inherited,
         })
+    # W6：为新建 retry 子任务建立可信空会话账 genesis（无会话，可被家族
+    # 实时预算与只读验链读取；后续会话由 SessionMeter 追加）。
+    ledger_p = store.task_path(ntid, "state", "sessions.jsonl")
+    if not ledger_p.is_file():
+        ledger_p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ledger_p.write_text("", encoding="utf-8")
+        try:
+            ledger_p.chmod(0o600)
+        except OSError:
+            pass
+        head_p = ledger_p.with_name(ledger_p.name + ".head.json")
+        if not head_p.is_file():
+            head_p.write_text(json.dumps({
+                "count": 0, "head_sha256": "0" * 64}, sort_keys=True) + "\n",
+                encoding="utf-8")
+            try:
+                head_p.chmod(0o600)
+            except OSError:
+                pass
     req_p = store.task_path(ntid, "state", "retry_request.json")
     if not req_p.is_file():
         _write_json(req_p, {

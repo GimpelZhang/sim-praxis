@@ -120,6 +120,18 @@ def _click_signoff(cstore, cfg, card, cb_id):
     assert out["ok"], out
 
 
+def _poll_fenced(svc, store, tid, **kw):
+    """测试专用：签发 fresh delivery fence 后调用 poll_signoff，结束后释放。"""
+    owner = "test-delivery-fence"
+    leased = store.acquire_delivery_fence(tid, owner, 60)
+    assert leased is not None, "test delivery fence acquisition failed"
+    gen = int(leased["lease_generation"])
+    try:
+        return svc.poll_signoff(tid, fence=("delivery", owner, gen), **kw)
+    finally:
+        store.release_delivery_fence(tid, owner, gen)
+
+
 def _revision_signoff_flow(tmp_path, monkeypatch, *, complete_v1):
     from tests.product import test_core_c_protocol as PC
     monkeypatch.setattr(LS.LiveProductionService, "notify_result",
@@ -166,7 +178,7 @@ def _revision_signoff_flow(tmp_path, monkeypatch, *, complete_v1):
     versions_dir = tmp_path / "data" / "product" / "versions"
     if complete_v1:
         _click_signoff(cstore, cfg, card_v1, "click-v1")
-        r1 = svc.poll_signoff(tid, timeout_s=0)
+        r1 = _poll_fenced(svc, store, tid, timeout_s=0)
         assert r1["status"] == "accepted_signoff_done", r1
         assert sorted(p.name for p in versions_dir.iterdir()) == \
             ["v0001", "v0002"]
@@ -200,12 +212,12 @@ def _revision_signoff_flow(tmp_path, monkeypatch, *, complete_v1):
     # 旧 v1 卡点击（无论已记录还是新到）对 v2 无效
     if not complete_v1:
         _click_signoff(cstore, cfg, card_v1, "late-v1-click")
-    r_old = svc2.poll_signoff(tid, timeout_s=0)
+    r_old = _poll_fenced(svc2, store, tid, timeout_s=0)
     assert r_old["status"] == "waiting_signoff_callback", r_old
     assert sorted(p.name for p in versions_dir.iterdir()) == version_names
     # v2 点击写入一次；旧版本字节不动
     _click_signoff(cstore, cfg, card_v2, "click-v2")
-    r2 = svc2.poll_signoff(tid, timeout_s=0)
+    r2 = _poll_fenced(svc2, store, tid, timeout_s=0)
     assert r2["status"] == "accepted_signoff_done", r2
     assert "error" not in r2["kb_write"], r2["kb_write"]
     new_names = sorted(p.name for p in versions_dir.iterdir())
@@ -213,7 +225,7 @@ def _revision_signoff_flow(tmp_path, monkeypatch, *, complete_v1):
     for name, raw in snap.items():
         assert (versions_dir / name).read_bytes() == raw
     # 重复轮询不重写
-    r3 = svc2.poll_signoff(tid, timeout_s=0)
+    r3 = _poll_fenced(svc2, store, tid, timeout_s=0)
     assert r3["status"] == "signoff_completed" and r3["already"] is True
     assert sorted(p.name for p in versions_dir.iterdir()) == new_names
 
@@ -629,7 +641,7 @@ def test_c_backup_reuse_verified_restorable_from_receipt_only(
     assert svc.run(tid)["status"] == "accepted_signoff_pending"
     card = [c for c in gw.cards if c["card_kind"] == "t6_item"][-1]
     _click_signoff(cstore, cfg, card, "click-c1")
-    assert svc.poll_signoff(tid, timeout_s=0)["status"] == \
+    assert _poll_fenced(svc, store, tid, timeout_s=0)["status"] == \
         "accepted_signoff_done"
     brp = (store.task_path(tid, "evidence", "kb_write")
            / "backup_receipt.json")
@@ -642,6 +654,17 @@ def test_c_backup_reuse_verified_restorable_from_receipt_only(
                 "entry": None, "files": [],
                 "candidate_version_digest": dig}
 
+    def _fenced_kb(cands, dec):
+        leased = store.acquire_delivery_fence(tid, "test-kb-fence", 60)
+        assert leased is not None
+        gen = int(leased["lease_generation"])
+        try:
+            return svc._write_candidates_to_kb(
+                tid, task, cands, dec,
+                fence=("delivery", "test-kb-fence", gen))
+        finally:
+            store.release_delivery_fence(tid, "test-kb-fence", gen)
+
     def _write(cid, dig, cb):
         br = json.loads(brp.read_text(encoding="utf-8"))
         br["verified_restorable"] = False
@@ -649,7 +672,7 @@ def test_c_backup_reuse_verified_restorable_from_receipt_only(
         dec = {cid: {"approved": True,
                      "operator_open_id": cfg.human_approver_id,
                      "callback_id": cb}}
-        return svc._write_candidates_to_kb(tid, task, [_cand(cid, dig)], dec)
+        return _fenced_kb([_cand(cid, dig)], dec)
 
     r_false = _write("C2", "b" * 64, "cb-c2")
     assert r_false["backup"]["reused"] is True
@@ -658,8 +681,7 @@ def test_c_backup_reuse_verified_restorable_from_receipt_only(
     brp.unlink()
     dec = {"C3": {"approved": True, "operator_open_id": cfg.human_approver_id,
                   "callback_id": "cb-c3"}}
-    r_missing = svc._write_candidates_to_kb(
-        tid, task, [_cand("C3", "c" * 64)], dec)
+    r_missing = _fenced_kb([_cand("C3", "c" * 64)], dec)
     assert r_missing["backup"]["reused"] is True
     assert r_missing["backup"]["verified_restorable"] is False
     # 回执字面为真才写 true
@@ -668,8 +690,7 @@ def test_c_backup_reuse_verified_restorable_from_receipt_only(
     brp.write_text(json.dumps(br, ensure_ascii=False), encoding="utf-8")
     dec = {"C4": {"approved": True, "operator_open_id": cfg.human_approver_id,
                   "callback_id": "cb-c4"}}
-    r_true = svc._write_candidates_to_kb(
-        tid, task, [_cand("C4", "d" * 64)], dec)
+    r_true = _fenced_kb([_cand("C4", "d" * 64)], dec)
     assert r_true["backup"]["reused"] is True
     assert r_true["backup"]["verified_restorable"] is True
 
@@ -715,7 +736,7 @@ def test_c_signoff_write_failure_retryable_without_resend(
 
     monkeypatch.setattr(svc, "_write_candidates_to_kb", flaky)
     cards0 = len(gw.cards)
-    r1 = svc.poll_signoff(tid, timeout_s=0)
+    r1 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert r1["status"] == "write_failed", r1
     assert r1["error"]["code"] == "TRANSIENT_WRITE"
     assert r1["attempts"] == 1
@@ -727,7 +748,7 @@ def test_c_signoff_write_failure_retryable_without_resend(
     assert len(gw.cards) == cards0
     versions_dir = tmp_path / "data" / "product" / "versions"
     assert sorted(p.name for p in versions_dir.iterdir()) == ["v0001"]
-    r2 = svc.poll_signoff(tid, timeout_s=0)
+    r2 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert r2["status"] == "write_failed", r2
     assert r2["error"]["code"] == "TRANSIENT_WRITE" and r2["attempts"] == 2
     assert len(gw.cards) == cards0
@@ -735,7 +756,7 @@ def test_c_signoff_write_failure_retryable_without_resend(
     evs = [e for e in store.events(tid)
            if e["kind"] == "signoff_write_failed"]
     assert len(evs) == 1, evs
-    r3 = svc.poll_signoff(tid, timeout_s=0)
+    r3 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert r3["status"] == "accepted_signoff_done", r3
     assert "error" not in r3["kb_write"]
     assert len(gw.cards) == cards0
@@ -744,7 +765,7 @@ def test_c_signoff_write_failure_retryable_without_resend(
     st3 = json.loads(store.task_path(
         tid, "state", "signoff_state.json").read_text(encoding="utf-8"))
     assert st3["status"] == "completed"
-    assert svc.poll_signoff(tid, timeout_s=0)["already"] is True
+    assert _poll_fenced(svc, store, tid, timeout_s=0)["already"] is True
 
 
 def test_c_signoff_verify_failure_effect_unknown_and_reconcile(
@@ -766,7 +787,7 @@ def test_c_signoff_verify_failure_effect_unknown_and_reconcile(
     monkeypatch.setattr(LS, "read_only_inventory", fake_inv)
     cards0 = len(gw.cards)
     versions_dir = tmp_path / "data" / "product" / "versions"
-    r1 = svc.poll_signoff(tid, timeout_s=0)
+    r1 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert r1["status"] == "write_failed", r1
     assert r1["error"]["code"] == "LIVE_WRITE_VERIFY_FAILED"
     kws = [e for e in store.list_effects(tid)
@@ -775,7 +796,7 @@ def test_c_signoff_verify_failure_effect_unknown_and_reconcile(
     assert sorted(p.name for p in versions_dir.iterdir()) == \
         ["v0001", "v0002"]
     monkeypatch.setattr(LS, "read_only_inventory", orig_inv)
-    r2 = svc.poll_signoff(tid, timeout_s=0)
+    r2 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert r2["status"] == "effect_reconciliation_required", r2
     assert r2["error"]["code"] == "EFFECT_RECONCILIATION_REQUIRED"
     assert sorted(p.name for p in versions_dir.iterdir()) == \
@@ -809,7 +830,7 @@ def test_c_signoff_partial_success_retry_no_duplicate_write(
     monkeypatch.setattr(LC, "open_card_channel", lambda d: (gw, cstore))
     svc = LS.LiveProductionService(
         cfg, contract={"signoff_required": True, "task_id": tid})
-    p0 = svc.poll_signoff(tid, timeout_s=0)
+    p0 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert p0["status"] == "waiting_signoff_callback", p0
     cards = [c for c in gw.cards if c["card_kind"] == "t6_item"]
     assert len(cards) == 2
@@ -828,7 +849,7 @@ def test_c_signoff_partial_success_retry_no_duplicate_write(
     monkeypatch.setattr(LS.ProductionWriterAdapter, "deliver",
                         deliver_second_fails)
     versions_dir = tmp_path / "data" / "product" / "versions"
-    r1 = svc.poll_signoff(tid, timeout_s=0)
+    r1 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert r1["status"] == "write_failed", r1
     assert r1["error"]["code"] == "DELIVER_SECOND_FAIL"
     assert sorted(p.name for p in versions_dir.iterdir()) == \
@@ -838,7 +859,7 @@ def test_c_signoff_partial_success_retry_no_duplicate_write(
     assert kw == {"confirmed", "unknown"}, kw
     # 恢复写入器后重试：已成功的 C1 只 skip 不重写；C2 unknown 必须对账
     monkeypatch.setattr(LS.ProductionWriterAdapter, "deliver", orig_deliver)
-    r2 = svc.poll_signoff(tid, timeout_s=0)
+    r2 = _poll_fenced(svc, store, tid, timeout_s=0)
     assert r2["status"] == "effect_reconciliation_required", r2
     assert r2["error"]["code"] == "EFFECT_RECONCILIATION_REQUIRED"
     assert sorted(p.name for p in versions_dir.iterdir()) == \

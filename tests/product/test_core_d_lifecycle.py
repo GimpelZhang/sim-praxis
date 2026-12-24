@@ -59,8 +59,11 @@ def test_w1_cli_revision_refuses_delivered_and_blocked_without_mutation(
     store.queue_task(tid_blk)
     doc = {"schema": "simpraxis.product.live_result.v1",
            "task_id": tid_blk, "status": "blocked", "detail": "budget"}
-    store.deterministic_closeout(tid_blk, doc,
-                                 result_status="resource_exhausted")
+    lease_blk = store.acquire_execution_slot(tid_blk, "w1-owner", 60)
+    assert lease_blk is not None
+    store.deterministic_closeout(
+        tid_blk, doc, result_status="resource_exhausted",
+        owner="w1-owner", generation=int(lease_blk["lease_generation"]))
     before_task = store.get_task(tid_blk)
     rc2, out2 = _cli_revision(tmp_path, cfg, capsys, tid_blk)
     assert rc2 == 2 and out2["error"] == "REVISION_DISABLED_USE_RETRY"
@@ -116,10 +119,13 @@ def test_w2_session_start_cas_reserved_to_starting_before_ledger_and_launch(
                      "container_absent_after": True}, error="")
 
     monkeypatch.setattr(LS, "run_live_session", fake_live)
+    lease_cas = store.acquire_execution_slot(tid, "cas-owner", 60)
+    assert lease_cas is not None
     st = svc._load_state(tid)
     svc._run_session(tid, st, phase="design", session_id="design-1",
                      workspace=ws, prompt="p", input_files={},
-                     timeout_s=100, task=task)
+                     timeout_s=100, task=task, owner="cas-owner",
+                     generation=int(lease_cas["lease_generation"]))
     assert seen["effect_states"] == ["starting"]
     assert seen["ledger_started"] == ["design-1"]
     effs = [e for e in store.list_effects(tid)
@@ -736,10 +742,14 @@ def test_w4_run_session_timeout_error_or_untrusted_keeps_unknown(
         return _fake_live_result(spec, **over)
 
     monkeypatch.setattr(LS, "run_live_session", fake_live)
+    lease_w4 = store.acquire_execution_slot(tid, "w4-owner", 60)
+    assert lease_w4 is not None
+    gen_w4 = int(lease_w4["lease_generation"])
     st = svc._load_state(tid)
     svc._run_session(tid, st, phase="solve-1", session_id="solve-1",
                      workspace=ws, prompt="p", input_files={},
-                     timeout_s=100, task=task)
+                     timeout_s=100, task=task, owner="w4-owner",
+                     generation=gen_w4)
     effs = _session_budget_effects(store, tid)
     assert len(effs) == 1 and effs[0]["state"] == "unknown", (over, effs)
     # 账已记录 start/end（finish 仍执行），但副作用保持 unknown
@@ -763,11 +773,15 @@ def test_w4_run_session_exception_marks_unknown_and_trusted_confirms(
         raise RuntimeError("crashed")
 
     monkeypatch.setattr(LS, "run_live_session", boom)
+    lease_ex = store.acquire_execution_slot(tid, "w4-ex-owner", 60)
+    assert lease_ex is not None
+    gen_ex = int(lease_ex["lease_generation"])
     st = svc._load_state(tid)
     with pytest.raises(RuntimeError):
         svc._run_session(tid, st, phase="solve-1", session_id="solve-1",
                          workspace=ws, prompt="p", input_files={},
-                         timeout_s=100, task=task)
+                         timeout_s=100, task=task, owner="w4-ex-owner",
+                         generation=gen_ex)
     effs = _session_budget_effects(store, tid)
     assert len(effs) == 1 and effs[0]["state"] == "unknown"
 
@@ -780,10 +794,13 @@ def test_w4_run_session_exception_marks_unknown_and_trusted_confirms(
     ws2 = tmp_path / "ws2"; ws2.mkdir()
     monkeypatch.setattr(LS, "run_live_session",
                         lambda spec: _fake_live_result(spec))
+    lease_tr = store2.acquire_execution_slot(tid2, "w4-tr-owner", 60)
+    assert lease_tr is not None
     st2 = svc2._load_state(tid2)
     svc2._run_session(tid2, st2, phase="design", session_id="design-1",
                       workspace=ws2, prompt="p", input_files={},
-                      timeout_s=100, task=task2)
+                      timeout_s=100, task=task2, owner="w4-tr-owner",
+                      generation=int(lease_tr["lease_generation"]))
     effs2 = _session_budget_effects(store2, tid2)
     assert len(effs2) == 1 and effs2[0]["state"] == "confirmed"
 
@@ -950,9 +967,16 @@ def test_w5_fenced_publish_holds_slot_until_explicit_release(tmp_path):
     assert cur["lease_owner"] == "old-owner"
     gs = store.global_slot()
     assert gs["task_id"] == tid and gs["owner"] == "old-owner"
-    # 旧代次在持有期间可写；释放后槽清空
-    store.write_task_file_fenced(tid, "old-owner", gen, "state",
-                                 "probe.json", "{}\n")
+    # 终结态写入使用 delivery fence（运行代次 fence 被拒）；释放后槽清空
+    df = store.delivery_fence(tid)
+    assert df is not None and df["owner"] == "old-owner"
+    with pytest.raises(ProductError) as ei_runf:
+        store.write_task_file_fenced(tid, "old-owner", gen, "state",
+                                     "probe.json", "{}\n")
+    assert ei_runf.value.code == "FENCED_OUT"
+    store.write_task_file_fenced(tid, "old-owner", int(df["generation"]),
+                                 "state", "probe.json", "{}\n",
+                                 fence_kind="delivery")
     store.release_execution(tid, "old-owner", gen, requeue=False)
     gs2 = store.global_slot()
     assert gs2["task_id"] is None and gs2["owner"] is None
@@ -1001,12 +1025,20 @@ def test_w5_stale_worker_terminal_writes_rejected_new_state_preserved(
     out = svc_old._publish(tid, "old-owner", old_gen, doc, "success",
                            hold_slot=True)
     assert out["published"] is True
-    # 旧代次在未释放时仍可写自己的状态/报告
-    svc_old._save_state(tid, {"marker": "old"}, fence=("old-owner", old_gen))
+    # 运行代次 fence 不得用于终态写入；发布后必须使用 delivery fence
+    with pytest.raises(ProductError) as ei_run:
+        svc_old._save_state(tid, {"marker": "run-fence-late"},
+                            fence=("old-owner", old_gen))
+    assert ei_run.value.code == "FENCED_OUT"
+    df_old = store.delivery_fence(tid)
+    assert df_old is not None and df_old["owner"] == "old-owner"
+    delivery_old = ("delivery", "old-owner", int(df_old["generation"]))
+    svc_old._save_state(tid, {"marker": "old"}, fence=delivery_old)
     svc_old._write_report(tid, doc)
     assert store.global_slot()["task_id"] == tid
     svc_old._release_write_fence(tid, "old-owner", old_gen)
     assert store.global_slot()["task_id"] is None
+    assert store.delivery_fence(tid) is None
 
     # 新代次接管：revision 重开后取得新 generation 并写入新状态/报告
     rev = LS.open_task_revision(cfg, tid, reason="new-gen")
@@ -1032,12 +1064,11 @@ def test_w5_stale_worker_terminal_writes_rejected_new_state_preserved(
     assert ei.value.code == "FENCED_OUT"
     assert new_state_path.read_bytes() == new_state_bytes
     with pytest.raises(ProductError) as ei2:
-        svc_old._write_report(tid, doc, fence=("old-owner", old_gen))
+        svc_old._write_report(tid, doc, fence=delivery_old)
     assert ei2.value.code == "FENCED_OUT"
     assert report_path.read_bytes() == report_before
     with pytest.raises(ProductError) as ei3:
-        svc_old.poll_signoff(tid, timeout_s=0,
-                             fence=("old-owner", old_gen))
+        svc_old.poll_signoff(tid, timeout_s=0, fence=delivery_old)
     assert ei3.value.code == "FENCED_OUT"
     with pytest.raises(ProductError) as ei4:
         store.write_task_file_fenced(tid, "old-owner", old_gen,
@@ -1045,7 +1076,7 @@ def test_w5_stale_worker_terminal_writes_rejected_new_state_preserved(
     assert ei4.value.code == "FENCED_OUT"
     assert not store.task_path(tid, "evidence", "late.json").exists()
     with pytest.raises(ProductError) as ei5:
-        svc_old.notify_result(tid, fence=("old-owner", old_gen))
+        svc_old.notify_result(tid, fence=delivery_old)
     assert ei5.value.code == "FENCED_OUT"
     assert new_state_path.read_bytes() == new_state_bytes
     with pytest.raises(ProductError) as ei6:
@@ -1053,7 +1084,7 @@ def test_w5_stale_worker_terminal_writes_rejected_new_state_preserved(
             tid, store.get_task(tid),
             [{"id": "C1", "candidate_version_digest": "d" * 64}],
             {"C1": {"approved": True, "operator_open_id": "human:owner",
-                    "callback_id": "cb"}}, fence=("old-owner", old_gen))
+                    "callback_id": "cb"}}, fence=delivery_old)
     assert ei6.value.code == "FENCED_OUT"
     assert new_state_path.read_bytes() == new_state_bytes
 
@@ -1429,3 +1460,864 @@ def test_regression_08_revision_refuses_lease_only_and_slot_only(tmp_path):
         LS.open_task_revision(cfg, tid2, reason="slot-only")
     assert ei2.value.code == "REVISION_SOURCE_ACTIVE"
     assert store.get_task(tid2)["state"] == "delivered"
+
+
+# ------------------------------ W5 housekeeping 与并发 revision 复审修复 ------------------------------
+def test_w5_housekeeping_requires_fresh_fence_and_blocks_without(
+        tmp_path, monkeypatch):
+    from tests.product import test_core_b_reliability as BR
+    from orchestrator.product.production import ProductionWorker
+    cfg, store, tid, cand, ev, gw, cstore, svc = BR._signoff_setup(
+        tmp_path, monkeypatch)
+    cfg.extra.update({
+        "platforms": {"mujoco": {
+            "image": "synthetic:1", "design_timeout_s": 600,
+            "solve_timeout_s": 600, "gate1_timeout_s": 10,
+            "signoff_timeout_s": 10}},
+        "executor": {"kind": "container", "image": "synthetic:1"}})
+    import orchestrator.product.contract_form as CF
+    monkeypatch.setattr(CF, "verify_task_contract",
+                        lambda st, c, t: BR.CONTRACT)
+    out = svc.run(tid)
+    assert out["status"] == "accepted_signoff_pending", out
+    # 1) 无有效 fencing：其它持有者占着 delivery fence → housekeeping 阻塞，
+    #    状态与 KB 均不变
+    other = store.acquire_delivery_fence(tid, "other-holder", 60)
+    assert other is not None
+    gen_other = int(other["lease_generation"])
+    signoff_path = store.task_path(tid, "state", "signoff_state.json")
+    signoff_before = signoff_path.read_bytes()
+    state_before = store.task_path(tid, "state",
+                                   "live_service_state.json").read_bytes()
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    versions_before = sorted(p.name for p in versions_dir.iterdir())
+    # 直接无 fence poll_signoff 也必须拒绝且不写
+    with pytest.raises(ProductError) as ei0:
+        svc.poll_signoff(tid, timeout_s=0)
+    assert ei0.value.code == "FENCED_OUT"
+    assert signoff_path.read_bytes() == signoff_before
+    # 注册签收回调；若 housekeeping 错误地在无 fence 下继续，会写库/改状态
+    BR._register_signoff_callbacks(gw, cstore, cfg, cand, "approve_kb_item",
+                                    "cb-house-no-fence")
+    worker = ProductionWorker(cfg, store=store, owner="worker-house-fence")
+    tick_blocked = worker.service_housekeeping()
+    blocked = [x for x in tick_blocked["notify"]
+               if x.get("task_id") == tid]
+    assert blocked and blocked[0].get("status") == "fenced_out", tick_blocked
+    assert tick_blocked["signoff"] == []
+    assert signoff_path.read_bytes() == signoff_before
+    assert store.task_path(tid, "state",
+                           "live_service_state.json").read_bytes() == state_before
+    assert sorted(p.name for p in versions_dir.iterdir()) == versions_before
+    df_other = store.delivery_fence(tid)
+    assert df_other is not None and df_other["owner"] == "other-holder"
+    assert int(df_other["generation"]) == gen_other
+    store.release_delivery_fence(tid, "other-holder", gen_other)
+
+    # 2) 释放后 housekeeping 取得 fresh delivery generation → 写入成功且释放
+    tick_ok = worker.service_housekeeping()
+    assert any(x.get("task_id") == tid and
+               x.get("status") == "accepted_signoff_done"
+               for x in tick_ok["signoff"]), tick_ok
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    st1 = json.loads(signoff_path.read_text(encoding="utf-8"))
+    assert st1["status"] == "completed"
+    cur = store.get_task(tid)
+    assert cur["lease_owner"] is None
+    assert store.delivery_fence(tid) is None
+    evs = [e for e in store.events(tid)
+           if e["kind"] == "delivery_fence_acquired"]
+    assert len(evs) >= 2
+    assert any(int(e["detail"].get("generation") or 0) > gen_other
+               for e in evs)
+    assert any(e["kind"] == "delivery_fence_released"
+               for e in store.events(tid))
+    cstore.close()
+
+
+def test_w5_signoff_card_always_receives_fence_check(tmp_path, monkeypatch):
+    from tests.product import test_core_b_reliability as BR
+    from orchestrator.product.production import ProductionWorker
+    cfg, store, tid, cand, ev, gw, cstore, svc = BR._signoff_setup(
+        tmp_path, monkeypatch)
+    cfg.extra.update({
+        "platforms": {"mujoco": {
+            "image": "synthetic:1", "design_timeout_s": 600,
+            "solve_timeout_s": 600, "gate1_timeout_s": 10,
+            "signoff_timeout_s": 10}},
+        "executor": {"kind": "container", "image": "synthetic:1"}})
+    import orchestrator.product.contract_form as CF
+    monkeypatch.setattr(CF, "verify_task_contract",
+                        lambda st, c, t: BR.CONTRACT)
+    out = svc.run(tid)
+    assert out["status"] == "accepted_signoff_pending", out
+    seen = {}
+
+    def spy_send_signoff(**kw):
+        fc = kw.get("fence_check")
+        seen["fence_check"] = fc
+        assert callable(fc)
+        fc()  # 持有效 fence 时签收卡 fence_check 必须通过
+        seen["active_ok"] = True
+        return {"status": "waiting_signoff_callback",
+                "decisions": {}, "cards": {}}
+
+    monkeypatch.setattr(LS, "send_signoff_cards_and_wait", spy_send_signoff)
+    worker = ProductionWorker(cfg, store=store, owner="worker-card-fence")
+    tick = worker.service_housekeeping()
+    assert seen.get("active_ok") is True
+    assert callable(seen.get("fence_check"))
+    assert any(x.get("task_id") == tid for x in tick["signoff"])
+    # 写入结束后 fence 释放；同一 fence_check 复用时必须 FENCED_OUT（代次绑定）
+    with pytest.raises(ProductError) as ei:
+        seen["fence_check"]()
+    assert ei.value.code == "FENCED_OUT"
+    assert store.get_task(tid)["lease_owner"] is None
+    cstore.close()
+
+
+def test_regression_concurrent_revision_rollback_preserves_winner(
+        tmp_path, monkeypatch):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "R 并发 revision 回滚 CAS")
+    RV._write_state(store, tid, [], active=10.0)
+    RV._deliver_blocked(store, tid)
+    td = store.task_dir(tid)
+    state_path = td / "state" / "live_service_state.json"
+    sidecar_path = td / "evidence" / "revisions" / "revision-2_opened.json"
+    sidecar_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    orig_state = state_path.read_bytes()
+    winner_state = json.dumps({
+        "schema": "simpraxis.product.live_service_state.v1",
+        "task_id": tid, "revision": 2, "revision_fresh_pending": True,
+        "revision_reason": "winner-caller", "winner": True,
+        "sessions": [], "solve_attempts": 0, "repairs_used": 0,
+        "active_seconds": 10.0, "start_task_bytes": 0},
+        ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    winner_state_b = winner_state.encode("utf-8")
+    winner_sidecar_b = (json.dumps({
+        "task_id": tid, "revision": 2, "reason": "winner-caller",
+        "winner": True}, ensure_ascii=False, indent=2, sort_keys=True) +
+        "\n").encode("utf-8")
+    real_write_json = LS._write_json
+    injected = {"done": False}
+
+    def crash_after_winner_overwrote(p, obj):
+        if Path(p) == state_path and not injected["done"]:
+            injected["done"] = True
+            # 本调用者先写入自己的 state；随后并发胜者覆盖 state+sidecar
+            real_write_json(p, obj)
+            state_path.write_bytes(winner_state_b)
+            sidecar_path.write_bytes(winner_sidecar_b)
+            raise RuntimeError("loser crash after winner wrote")
+        return real_write_json(p, obj)
+
+    monkeypatch.setattr(LS, "_write_json", crash_after_winner_overwrote)
+    with pytest.raises(RuntimeError) as ei:
+        LS.open_task_revision(cfg, tid, reason="loser-caller")
+    assert "loser crash" in str(ei.value)
+    # 回滚按字节 CAS 只恢复自己的内容 → 胜者文件必须原样保留、不得被 orig 覆盖
+    assert state_path.read_bytes() == winner_state_b
+    assert state_path.read_bytes() != orig_state
+    assert sidecar_path.read_bytes() == winner_sidecar_b
+    # DB 已回滚保持 delivered；本次新建归档已清理
+    assert store.get_task(tid)["state"] == "delivered"
+    assert not (td / "result" / "revisions" / "r1_result.json").exists()
+
+
+# ------------------------------ W5 _write_report / _run_session state fencing ------------------------------
+def test_w5_write_report_per_file_fence_rejects_second_file_after_takeover(
+        tmp_path, monkeypatch):
+    import time
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W5 报告逐文件 fencing")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="old-owner")
+    slot = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen_old = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "old", "media": [],
+           "candidates": [], "qualification": "q"}
+    out = svc._publish(tid, "old-owner", gen_old, doc, "success",
+                       hold_slot=True)
+    assert out["published"] is True
+    ext_path = store.task_path(tid, "result", "report_external.html")
+    ext_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ext_path.write_bytes(b"OLD-SECOND-FILE\n")
+    ext_before = ext_path.read_bytes()
+    orig_write = svc.store.write_task_file_fenced
+    calls = {"n": 0}
+
+    def wrapped(task_id, owner, generation, area, rel, data, **kw):
+        res = orig_write(task_id, owner, generation, area, rel, data, **kw)
+        if rel == "report.html" and calls["n"] == 0:
+            calls["n"] += 1
+            # 第二个文件写入前代次被替换
+            now = int(time.time() * 1000)
+            gen_new = int(generation) + 1
+            with store._tx() as conn:  # noqa: SLF001
+                conn.execute(
+                    "UPDATE tasks SET lease_owner=?, lease_generation=?,"
+                    " lease_expires_ms=? WHERE task_id=?",
+                    ("new-owner", gen_new, now + 60_000, tid))
+                conn.execute(
+                    "UPDATE global_slot SET owner=?, generation=?,"
+                    " expires_ms=? WHERE slot_id=1",
+                    ("new-owner", gen_new, now + 60_000))
+        return res
+
+    monkeypatch.setattr(svc.store, "write_task_file_fenced", wrapped)
+    with pytest.raises(ProductError) as ei:
+        svc._write_report(tid, doc)
+    assert ei.value.code == "FENCED_OUT"
+    assert ext_path.read_bytes() == ext_before
+    assert calls["n"] == 1
+
+
+def test_w5_run_session_state_fenced_rejects_taken_over_lease(
+        tmp_path, monkeypatch):
+    from orchestrator.product.live_session import LiveSessionResult
+    import time
+    cfg = RV._cfg(tmp_path)
+    cfg.extra["lease_ttl_s"] = 0.05
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W5 会话 state fencing")
+    task = store.get_task(tid)
+    leased = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen_old = int(leased["lease_generation"])
+    svc_old = LS.LiveProductionService(cfg, contract=contract,
+                                       owner="old-owner")
+    svc_new = LS.LiveProductionService(cfg, contract=contract,
+                                       owner="new-owner")
+    ws = tmp_path / "ws"; ws.mkdir()
+    state_path = store.task_path(tid, "state", "live_service_state.json")
+    seen = {}
+
+    def fake_live(spec):
+        now = int(time.time() * 1000)
+        gen_new = gen_old + 1
+        with store._tx() as conn:  # noqa: SLF001
+            conn.execute(
+                "UPDATE tasks SET lease_owner=?, lease_generation=?,"
+                " lease_expires_ms=?, state='running' WHERE task_id=?",
+                ("new-owner", gen_new, now + 60_000, tid))
+            conn.execute(
+                "UPDATE global_slot SET owner=?, generation=?, expires_ms=?"
+                " WHERE slot_id=1", ("new-owner", gen_new, now + 60_000))
+        svc_new._save_state(
+            tid, {"schema": "simpraxis.product.live_service_state.v1",
+                  "task_id": tid, "marker": "new-generation",
+                  "sessions": [], "active_seconds": 0.0, "repairs_used": 0},
+            fence=("new-owner", gen_new))
+        seen["new_state"] = state_path.read_bytes()
+        # 让旧心跳线程至少一次续约失败（hb_lost），但 state 不得被旧代写入
+        time.sleep(0.15)
+        return LiveSessionResult(
+            session_id=spec.session_id, task_id=spec.task_id,
+            phase=spec.phase, ok=True, rc=0, timed_out=False,
+            elapsed_s=0.2, stdout_path="", stderr_path="",
+            transcript="ok",
+            cleanup={"container_down": True, "proxy_stopped": True,
+                     "container_absent_after": True}, error="")
+
+    monkeypatch.setattr(LS, "run_live_session", fake_live)
+    st = svc_old._load_state(tid)
+    with pytest.raises(ProductError) as ei:
+        svc_old._run_session(tid, st, phase="solve-1",
+                             session_id="solve-1", workspace=ws,
+                             prompt="p", input_files={}, timeout_s=100,
+                             task=task, owner="old-owner",
+                             generation=gen_old)
+    assert ei.value.code == "FENCED_OUT"
+    assert state_path.read_bytes() == seen["new_state"]
+    assert json.loads(state_path.read_text())["marker"] == "new-generation"
+
+
+def test_w5_housekeeping_waits_for_active_run_slot(tmp_path, monkeypatch):
+    from tests.product import test_core_b_reliability as BR
+    from orchestrator.product.production import ProductionWorker
+    import time
+    cfg, store, tid, cand, ev, gw, cstore, svc = BR._signoff_setup(
+        tmp_path, monkeypatch)
+    cfg.extra.update({
+        "platforms": {"mujoco": {
+            "image": "synthetic:1", "design_timeout_s": 600,
+            "solve_timeout_s": 600, "gate1_timeout_s": 10,
+            "signoff_timeout_s": 10}},
+        "executor": {"kind": "container", "image": "synthetic:1"}})
+    import orchestrator.product.contract_form as CF
+    monkeypatch.setattr(CF, "verify_task_contract",
+                        lambda st, c, t: BR.CONTRACT)
+    out = svc.run(tid)
+    assert out["status"] == "accepted_signoff_pending", out
+    BR._register_signoff_callbacks(gw, cstore, cfg, cand, "approve_kb_item",
+                                    "cb-slot-active")
+    # 模拟同任务仍有活动 run holder（hold_slot=True）：task lease + global_slot
+    # 仍属于 run 代次
+    now = int(time.time() * 1000)
+    cur = store.get_task(tid)
+    run_gen = int(cur["lease_generation"] or 0) + 1
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE tasks SET lease_owner=?, lease_generation=?,"
+            " lease_expires_ms=? WHERE task_id=?",
+            ("run-holder", run_gen, now + 60_000, tid))
+        conn.execute(
+            "INSERT INTO global_slot(slot_id, task_id, owner, generation,"
+            " acquired_ms, expires_ms, heartbeat_ms, progress_ms)"
+            " VALUES(1,?,?,?,?,?,?,NULL) ON CONFLICT(slot_id) DO UPDATE SET"
+            " task_id=excluded.task_id, owner=excluded.owner,"
+            " generation=excluded.generation, acquired_ms=excluded.acquired_ms,"
+            " expires_ms=excluded.expires_ms, heartbeat_ms=excluded.heartbeat_ms",
+            (tid, "run-holder", run_gen, now, now + 60_000, now))
+    signoff_path = store.task_path(tid, "state", "signoff_state.json")
+    signoff_before = signoff_path.read_bytes()
+    versions_dir = tmp_path / "data" / "product" / "versions"
+    versions_before = sorted(p.name for p in versions_dir.iterdir())
+    assert store.acquire_delivery_fence(tid, "worker-x", 60) is None
+    worker = ProductionWorker(cfg, store=store, owner="worker-slot-wait")
+    tick = worker.service_housekeeping()
+    blocked = [x for x in tick["notify"] if x.get("task_id") == tid]
+    assert blocked and blocked[0].get("status") == "fenced_out", tick
+    assert tick["signoff"] == []
+    assert signoff_path.read_bytes() == signoff_before
+    assert sorted(p.name for p in versions_dir.iterdir()) == versions_before
+    assert store.get_task(tid)["lease_owner"] == "run-holder"
+    # run holder 释放后 housekeeping 取 fresh generation 完成签收
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE tasks SET lease_owner=NULL, lease_expires_ms=NULL"
+            " WHERE task_id=?", (tid,))
+        conn.execute(
+            "UPDATE global_slot SET task_id=NULL, owner=NULL,"
+            " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
+            " WHERE slot_id=1")
+    tick2 = worker.service_housekeeping()
+    assert any(x.get("task_id") == tid and
+               x.get("status") == "accepted_signoff_done"
+               for x in tick2["signoff"]), tick2
+    assert sorted(p.name for p in versions_dir.iterdir()) == \
+        ["v0001", "v0002"]
+    assert store.get_task(tid)["lease_owner"] is None
+    cstore.close()
+
+
+# ------------------------------ W6 家族递归预算 ------------------------------
+def test_w6_retry_family_recursive_lineage_budget(tmp_path):
+    from orchestrator.product.production import ProductionWorker  # noqa: F401
+    cfg, store, root_tid = _retry_source(tmp_path, "lineage")
+    # Root A own: sessions=1 active=2406.45 provider=25 (fixture)
+    b_out = LS.open_linked_retry(cfg, root_tid, request_id="tok-lin-b")
+    b_tid = b_out["task_id"]
+    assert b_out["inherited_usage"]["sessions"] == 1
+    _write_retry_ledger(store, b_tid, [{
+        "session_id": "b-1", "touchpoint": "b:design", "elapsed_s": 100.0,
+        "repair": False}])
+    _write_retry_proxy(store, b_tid, 1)
+    # 使 B 终态（blocked + result），以便从 B 开 grandchild C
+    from orchestrator.product import contract_form as CF
+    assert CF.write_task_contract(store, cfg, b_tid)["status"] == "ok"
+    store.confirm_task(b_tid)
+    store.queue_task(b_tid)
+    lease_b = store.acquire_execution_slot(b_tid, "lineage-owner", 60)
+    assert lease_b is not None
+    store.deterministic_closeout(
+        b_tid, {"schema": "simpraxis.product.live_result.v1",
+                "task_id": b_tid, "status": "blocked",
+                "detail": "lineage"}, result_status="resource_exhausted",
+        owner="lineage-owner",
+        generation=int(lease_b["lease_generation"]))
+    c_out = LS.open_linked_retry(cfg, b_tid, request_id="tok-lin-c")
+    c_tid = c_out["task_id"]
+    inh_c = c_out["inherited_usage"]
+    assert inh_c["sessions"] == 2
+    assert inh_c["active_seconds"] == 2507  # ceil(2406.45 + 100)
+    assert inh_c["family_root_task_id"] == root_tid
+    assert set(inh_c["family_task_ids"]) == {root_tid, b_tid}
+    _write_retry_ledger(store, c_tid, [{
+        "session_id": "c-1", "touchpoint": "b:design", "elapsed_s": 50.0,
+        "repair": False}])
+    _write_retry_proxy(store, c_tid, 1)
+    # C 未终态时，同源 sibling/后续 token 必须拒绝
+    with pytest.raises(ProductError) as ei_active:
+        LS.open_linked_retry(cfg, root_tid, request_id="tok-lin-busy")
+    assert ei_active.value.code == "RETRY_ACTIVE_EXISTS"
+    # 使 C 终态后从 A 再开 retry：必须递归计入 grandchild C 自耗 W
+    store.confirm_task(c_tid)
+    store.queue_task(c_tid)
+    lease_c = store.acquire_execution_slot(c_tid, "lineage-owner", 60)
+    assert lease_c is not None
+    store.deterministic_closeout(
+        c_tid, {"schema": "simpraxis.product.live_result.v1",
+                "task_id": c_tid, "status": "blocked",
+                "detail": "lineage"}, result_status="resource_exhausted",
+        owner="lineage-owner",
+        generation=int(lease_c["lease_generation"]))
+    d_out = LS.open_linked_retry(cfg, root_tid, request_id="tok-lin-d")
+    inh_d = d_out["inherited_usage"]
+    assert inh_d["family_root_task_id"] == root_tid
+    assert set(inh_d["family_task_ids"]) == {root_tid, b_tid, c_tid}
+    assert inh_d["sessions"] == 3
+    assert inh_d["raw_active_seconds"] == 2556.45
+    assert inh_d["active_seconds"] == 2557  # ceil(2406.45 + 100 + 50)
+    assert inh_d["provider_http_requests"] == 27
+
+
+# ------------------------------ 复审补强：fence 类型/closeout/家族实时预算 ------------------------------
+def test_w5_delivery_and_run_fences_are_distinct(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W5 fence 类型区分")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="run-owner")
+    slot = store.acquire_execution_slot(tid, "run-owner", 60)
+    gen_run = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "a", "media": [],
+           "candidates": [], "qualification": "q"}
+    svc._publish(tid, "run-owner", gen_run, doc, "success", hold_slot=True)
+    assert svc._write_fence and svc._write_fence[0] == "delivery"
+    df = store.delivery_fence(tid)
+    assert df is not None and df["owner"] == "run-owner"
+    run_token = ("run-owner", gen_run)
+    delivery_token = ("delivery", "run-owner", int(df["generation"]))
+    # 运行代次 fence（即使 owner/gen 与 run lease 完全一致且在 TTL 内）
+    # 不得用于任何终态写入路径
+    with pytest.raises(ProductError) as e1:
+        svc._save_state(tid, {"x": 1}, fence=run_token)
+    assert e1.value.code == "FENCED_OUT"
+    with pytest.raises(ProductError) as e2:
+        svc._write_report(tid, doc, fence=run_token)
+    assert e2.value.code == "FENCED_OUT"
+    with pytest.raises(ProductError) as e3:
+        svc.notify_result(tid, fence=run_token)
+    assert e3.value.code == "FENCED_OUT"
+    with pytest.raises(ProductError) as e4:
+        store.write_task_file_fenced(tid, "run-owner", gen_run,
+                                     "state", "x.json", "{}\n")
+    assert e4.value.code == "FENCED_OUT"
+    # delivery fence 可用于终态写入
+    svc._save_state(tid, {"x": 2}, fence=delivery_token)
+    store.write_task_file_fenced(
+        tid, "run-owner", int(df["generation"]), "state", "x.json", "{}\n",
+        fence_kind="delivery")
+
+
+def test_w5_deterministic_closeout_requires_valid_owner_generation(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W5 closeout 校验")
+    store.queue_task(tid)
+    leased = store.acquire_execution_slot(tid, "closeout-owner", 60)
+    gen = int(leased["lease_generation"])
+    svc = LS.LiveProductionService(cfg, contract=contract,
+                                   owner="closeout-owner")
+    st = svc._load_state(tid)
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "resource_exhausted", "detail": "cap"}
+    # 错误 owner/gen 拒绝且不清槽、不写结果
+    with pytest.raises(ProductError) as ei:
+        svc._deterministic_closeout(tid, st, doc, "resource_exhausted",
+                                    owner="wrong-owner", generation=gen)
+    assert ei.value.code == "FENCED_OUT"
+    with pytest.raises(ProductError) as ei2:
+        store.deterministic_closeout(tid, doc, owner="closeout-owner",
+                                     generation=gen + 99)
+    assert ei2.value.code == "FENCED_OUT"
+    cur = store.get_task(tid)
+    assert cur["state"] == "running" and cur["lease_owner"] == "closeout-owner"
+    assert store.global_slot()["task_id"] == tid
+    assert store.read_result(tid) is None
+    # 正确 owner/gen 成功并清自己的槽
+    out = svc._deterministic_closeout(tid, st, doc, "resource_exhausted",
+                                      owner="closeout-owner", generation=gen)
+    assert out["state"] == "blocked"
+    assert store.global_slot()["task_id"] is None
+    ev = [e for e in store.events(tid)
+          if e["kind"] == "task_closeout_blocked"][-1]
+    assert ev["detail"]["fenced"] is True
+    assert ev["detail"]["owner"] == "closeout-owner"
+    assert ev["detail"]["generation"] == gen
+
+    # 槽被其它持有者占用时，closeout 只清自己持有的槽（不清他方）
+    tid2, contract2 = RV._approved_task(store, cfg, "W5 closeout 槽归属")
+    store.queue_task(tid2)
+    leased2 = store.acquire_execution_slot(tid2, "owner-A", 60)
+    gen2 = int(leased2["lease_generation"])
+    import time
+    now = int(time.time() * 1000)
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE global_slot SET owner=?, generation=?, expires_ms=?"
+            " WHERE slot_id=1", ("other-owner", gen2 + 7, now + 60_000))
+    store.deterministic_closeout(
+        tid2, {"schema": "simpraxis.product.live_result.v1",
+               "task_id": tid2, "status": "resource_exhausted"},
+        owner="owner-A", generation=gen2)
+    slot_now = store.global_slot()
+    assert slot_now["task_id"] == tid2
+    assert slot_now["owner"] == "other-owner"
+    assert int(slot_now["generation"]) == gen2 + 7
+
+
+def test_w5_run_fenced_out_does_not_closeout(tmp_path, monkeypatch):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W5 FENCED_OUT 不结案")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="run-owner")
+    slot = store.acquire_execution_slot(tid, "run-owner", 60)
+    gen = int(slot["lease_generation"])
+
+    def boom(*a, **k):
+        raise ProductError("FENCED_OUT", "lease lost")
+
+    monkeypatch.setattr(svc, "_check_budget", boom)
+    monkeypatch.setattr(svc, "_budget_exhausted", lambda *a, **k: True)
+    with pytest.raises(ProductError) as ei:
+        svc.run(tid, preclaimed_owner="run-owner",
+                preclaimed_generation=gen)
+    assert ei.value.code == "FENCED_OUT"
+    assert store.get_task(tid)["state"] == "running"
+    assert store.read_result(tid) is None
+    assert store.global_slot()["task_id"] == tid
+
+
+def test_w6_effective_budget_family_live_view_includes_new_child(tmp_path):
+    from orchestrator.product import contract_form as CF
+    cfg, store, root_tid = _retry_source(tmp_path, "effview")
+    b_out = LS.open_linked_retry(cfg, root_tid, request_id="tok-eff-b")
+    b_tid = b_out["task_id"]
+    st_b = json.loads(store.task_path(
+        b_tid, "state", "live_service_state.json").read_text())
+    _write_retry_ledger(store, b_tid, [{
+        "session_id": "b-1", "touchpoint": "b:design",
+        "elapsed_s": 100.0, "repair": False}])
+    _write_retry_proxy(store, b_tid, 1)
+    # 使 B 终态以允许从 A 开新 child D
+    assert CF.write_task_contract(store, cfg, b_tid)["status"] == "ok"
+    store.confirm_task(b_tid)
+    store.queue_task(b_tid)
+    lease_b = store.acquire_execution_slot(b_tid, "eff-owner", 60)
+    assert lease_b is not None
+    store.deterministic_closeout(
+        b_tid, {"schema": "simpraxis.product.live_result.v1",
+                "task_id": b_tid, "status": "blocked", "detail": "eff"},
+        result_status="resource_exhausted", owner="eff-owner",
+        generation=int(lease_b["lease_generation"]))
+    # 此前 B 的预算视图 = A+B = 2 会话 / ceil(2406.45+100)=2507
+    svc = LS.LiveProductionService(cfg, contract={"title": "eff-budget"})
+    assert svc._effective_usage(st_b, b_tid) == (2, 2507.0, 0)
+    # A 再开新 child D，D 消耗 W=50s（记入权威账本）
+    d_out = LS.open_linked_retry(cfg, root_tid, request_id="tok-eff-d")
+    d_tid = d_out["task_id"]
+    assert d_out["inherited_usage"]["sessions"] == 2
+    _write_retry_ledger(store, d_tid, [{
+        "session_id": "d-1", "touchpoint": "b:design",
+        "elapsed_s": 50.0, "repair": False}])
+    _write_retry_proxy(store, d_tid, 1)
+    # B 的预算视图实时纳入家族新消耗 D：A+B+D = 3 会话 / ceil(2556.45)=2557
+    assert svc._effective_usage(st_b, b_tid) == (3, 2557.0, 0)
+    # 同样反映到上限检查（B 视图）
+    st_b2 = json.loads(json.dumps(st_b))
+    st_b2["sessions"] = []
+    st_b2["active_seconds"] = 0.0
+    assert svc._effective_usage(st_b2, b_tid)[0] == 3
+
+
+# ------------------------------ P0/P1/P2 复审修复回归 ------------------------------
+def test_p0_terminal_slot_reclaimed_after_publish_crash(tmp_path):
+    import time
+    from orchestrator.product.production import ProductionWorker
+    cfg = RV._cfg(tmp_path)
+    cfg.extra["lease_ttl_s"] = 0.05
+    store = TaskStore(cfg.root)
+    tid_a, contract_a = RV._approved_task(store, cfg, "P0 发布后崩溃")
+    svc_old = LS.LiveProductionService(cfg, contract=contract_a,
+                                       owner="old-pub-owner")
+    slot = store.acquire_execution_slot(tid_a, "old-pub-owner", 0.05)
+    gen_old = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid_a,
+           "status": "accepted", "answer": "a", "media": [],
+           "candidates": [], "qualification": "q"}
+    svc_old._publish(tid_a, "old-pub-owner", gen_old, doc, "success",
+                     hold_slot=True)
+    df_old = store.delivery_fence(tid_a)
+    assert df_old is not None
+    old_token = ("delivery", "old-pub-owner", int(df_old["generation"]))
+    # 模拟进程在发布后、release_execution 前崩溃：不释放；到期后由恢复路径回收
+    future = int(time.time() * 1000) + 200
+    worker = ProductionWorker(cfg, store=store, owner="recover-worker")
+    recs = worker.reconcile_stale(now_ms=future)
+    assert any(r.get("action") == "terminal_slot_reclaimed" and
+               r.get("task_id") == tid_a for r in recs), recs
+    cur = store.get_task(tid_a)
+    assert cur["state"] == "delivered" and cur["lease_owner"] is None
+    slot_now = store.global_slot()
+    assert slot_now["task_id"] is None and slot_now["owner"] is None
+    assert store.delivery_fence(tid_a) is None
+    assert any(e["kind"] == "terminal_slot_reclaimed"
+               for e in store.events(tid_a))
+    # 旧持有者不能再写入
+    with pytest.raises(ProductError) as ei:
+        svc_old._save_state(tid_a, {"late": True}, fence=old_token)
+    assert ei.value.code == "FENCED_OUT"
+    with pytest.raises(ProductError) as ei2:
+        store.write_task_file_fenced(
+            tid_a, "old-pub-owner", int(df_old["generation"]), "state",
+            "late.json", "{}\n", fence_kind="delivery")
+    assert ei2.value.code == "FENCED_OUT"
+    # 新任务可正常取得全局槽
+    tid_b, _ = RV._approved_task(store, cfg, "P0 新任务接管")
+    now_ms = int(time.time() * 1000)
+    leased_b = store.acquire_execution_slot(tid_b, "new-worker", 60,
+                                            now_ms=now_ms)
+    assert leased_b is not None
+    assert leased_b["state"] == "running"
+    assert store.global_slot()["task_id"] == tid_b
+
+
+def test_p1_publish_error_propagates_fenced_out_without_state_write(
+        tmp_path, monkeypatch):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "P1 publish_error 失权")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="old-owner")
+    slot = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen = int(slot["lease_generation"])
+    state_path = store.task_path(tid, "state", "live_service_state.json")
+    svc._load_state(tid)
+    before = state_path.read_bytes()
+
+    def fake_publish(*a, **k):
+        raise ProductError("FENCED_OUT", "lease lost")
+
+    monkeypatch.setattr(svc, "_publish", fake_publish)
+    with pytest.raises(ProductError) as ei:
+        svc._publish_error(tid, "old-owner", gen, {}, "DESIGN_SESSION_FAILED",
+                           "timeout")
+    assert ei.value.code == "FENCED_OUT"
+    assert state_path.read_bytes() == before
+    cur = store.get_task(tid)
+    assert cur["state"] == "running" and cur["lease_owner"] == "old-owner"
+    assert store.read_result(tid) is None
+
+
+def test_p1_revision_and_linked_retry_family_mutex(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    cfg, store, root_tid = _retry_source(tmp_path, "mutex")
+    rev_before = store.get_task(root_tid)
+    child = LS.open_linked_retry(cfg, root_tid, request_id="tok-mutex-child")
+    c_tid = child["task_id"]
+    # 已创建 retry 子任务后，源任务不得被 revision 原地重开
+    with pytest.raises(ProductError) as ei:
+        LS.open_task_revision(cfg, root_tid, reason="rev-after-retry")
+    assert ei.value.code == "REVISION_FAMILY_HAS_RETRY"
+    assert store.get_task(root_tid)["state"] == rev_before["state"]
+    assert not store.task_path(
+        root_tid, "evidence",
+        "revisions/revision-2_opened.json").is_file()
+    # retry 子任务本身同样禁止 revision
+    with pytest.raises(ProductError) as ei2:
+        LS.open_task_revision(cfg, c_tid, reason="rev-of-retry")
+    assert ei2.value.code == "REVISION_FAMILY_HAS_RETRY"
+
+    # 并发 revision vs retry：同一家族锁串行化，二者不能同时成功
+    cfg2, store2, src2 = _retry_source(tmp_path, "mutexconc")
+    barrier = threading.Barrier(2)
+
+    def do_revision():
+        barrier.wait(timeout=10)
+        try:
+            LS.open_task_revision(cfg2, src2, reason="conc-rev")
+            return "revision"
+        except ProductError as exc:
+            return f"error:{exc.code}"
+
+    def do_retry():
+        barrier.wait(timeout=10)
+        try:
+            LS.open_linked_retry(cfg2, src2, request_id="tok-conc-mutex")
+            return "retry"
+        except ProductError as exc:
+            return f"error:{exc.code}"
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fr = ex.submit(do_revision)
+        ft = ex.submit(do_retry)
+        rr, rt = fr.result(timeout=20), ft.result(timeout=20)
+    winners = [x for x in (rr, rt) if x in ("revision", "retry")]
+    assert len(winners) == 1, (rr, rt)
+    kids = [t for t in store2.list_tasks() if t.get("revision_of") == src2]
+    if winners[0] == "retry":
+        assert rr.startswith("error:REVISION_FAMILY_HAS_RETRY")
+        assert len(kids) == 1 and store2.get_task(src2)["state"] == "delivered"
+    else:
+        assert rt in ("error:RETRY_SOURCE_NOT_TERMINAL",
+                      "error:RETRY_ACTIVE_EXISTS"), rt
+        assert kids == [] and store2.get_task(src2)["state"] == "queued"
+
+
+def test_p2_run_session_compensates_ledger_when_fenced_out(tmp_path, monkeypatch):
+    """失权/崩溃时 state 不写，但账本以 state_uncommitted 补偿标记结案。"""
+    from orchestrator.product.live_session import LiveSessionResult
+    from orchestrator.rsi_bridge.session_ledger import SessionLedger
+    import time
+    cfg = RV._cfg(tmp_path)
+    cfg.extra["lease_ttl_s"] = 0.05
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "P2 账本补偿")
+    task = store.get_task(tid)
+    leased = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen_old = int(leased["lease_generation"])
+    svc_old = LS.LiveProductionService(cfg, contract=contract,
+                                       owner="old-owner")
+    svc_new = LS.LiveProductionService(cfg, contract=contract,
+                                       owner="new-owner")
+    ws = tmp_path / "ws"; ws.mkdir()
+    state_path = store.task_path(tid, "state", "live_service_state.json")
+    seen = {}
+
+    def fake_live(spec):
+        now = int(time.time() * 1000)
+        gen_new = gen_old + 1
+        with store._tx() as conn:  # noqa: SLF001
+            conn.execute(
+                "UPDATE tasks SET lease_owner=?, lease_generation=?,"
+                " lease_expires_ms=?, state='running' WHERE task_id=?",
+                ("new-owner", gen_new, now + 60_000, tid))
+            conn.execute(
+                "UPDATE global_slot SET owner=?, generation=?, expires_ms=?"
+                " WHERE slot_id=1", ("new-owner", gen_new, now + 60_000))
+        svc_new._save_state(
+            tid, {"schema": "simpraxis.product.live_service_state.v1",
+                  "task_id": tid, "marker": "new-generation",
+                  "sessions": [], "active_seconds": 0.0, "repairs_used": 0},
+            fence=("new-owner", gen_new))
+        seen["new_state"] = state_path.read_bytes()
+        time.sleep(0.15)
+        return LiveSessionResult(
+            session_id=spec.session_id, task_id=spec.task_id,
+            phase=spec.phase, ok=True, rc=0, timed_out=False,
+            elapsed_s=0.2, stdout_path="", stderr_path="",
+            transcript="ok",
+            cleanup={"container_down": True, "proxy_stopped": True,
+                     "container_absent_after": True}, error="")
+
+    monkeypatch.setattr(LS, "run_live_session", fake_live)
+    st = svc_old._load_state(tid)
+    with pytest.raises(ProductError) as ei:
+        svc_old._run_session(tid, st, phase="solve-1",
+                             session_id="solve-1", workspace=ws,
+                             prompt="p", input_files={}, timeout_s=100,
+                             task=task, owner="old-owner",
+                             generation=gen_old)
+    assert ei.value.code == "FENCED_OUT"
+    assert state_path.read_bytes() == seen["new_state"]
+    led = SessionLedger(store.task_path(tid, "state", "sessions.jsonl"),
+                        hard_cap_sessions=6, read_only=True)
+    starts = led.started()
+    ends = led.finished()
+    assert len(starts) == 1 and len(ends) == 1
+    assert ends[0].get("state_uncommitted") is True
+    assert ends[0].get("compensation") == "fence_lost_before_state_write"
+    new_state = json.loads(state_path.read_text())
+    comp_n = sum(1 for e in ends if e.get("state_uncommitted") is True)
+    assert len(starts) == len(new_state.get("sessions") or []) + comp_n
+
+
+def test_p2_notify_cancelled_delivery_fence_consistent(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "P2 cancelled fence")
+    store.cancel_task(tid, "test cancel")
+    # 运行代次 fence 不能写 cancelled 终态
+    with pytest.raises(ProductError) as ei:
+        store.write_task_file_fenced(tid, "run-owner", 1, "state", "x.json",
+                                     "{}\n")
+    assert ei.value.code == "FENCED_OUT"
+    leased = store.acquire_delivery_fence(tid, "cancel-owner", 60)
+    assert leased is not None
+    gen = int(leased["lease_generation"])
+    store.write_task_file_fenced(
+        tid, "cancel-owner", gen, "state", "x.json", "{}\n",
+        fence_kind="delivery")
+    assert store.release_delivery_fence(tid, "cancel-owner", gen) is True
+
+
+def test_p2_write_report_error_does_not_mask_original_exception(
+        tmp_path, monkeypatch):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "P2 report 异常不掩盖")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="old-owner")
+    slot = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "a", "media": [],
+           "candidates": [], "qualification": "q"}
+    svc._publish(tid, "old-owner", gen, doc, "success", hold_slot=True)
+
+    def boom_report(*a, **k):
+        raise ValueError("render boom")
+
+    orig_w = svc.store.write_task_file_fenced
+
+    def failing_evidence(task_id, owner, generation, area, rel, data, **kw):
+        if rel == "report_error.json":
+            raise ProductError("FENCED_OUT", "fence gone")
+        return orig_w(task_id, owner, generation, area, rel, data, **kw)
+
+    monkeypatch.setattr(LS.RR, "write_report", boom_report)
+    monkeypatch.setattr(svc.store, "write_task_file_fenced",
+                        failing_evidence)
+    out = svc._write_report(tid, doc)
+    assert "error" in out
+    assert "ValueError: render boom" in out["error"]["error"]
+    assert out["error"].get("evidence_write_error") == "FENCED_OUT"
+
+
+def test_p2_save_state_requires_explicit_fence(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "P2 strict state fence")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="owner-x")
+    state_path = store.task_path(tid, "state", "live_service_state.json")
+    before = state_path.read_bytes() if state_path.is_file() else None
+    with pytest.raises(ProductError) as ei:
+        svc._save_state(tid, {"x": 1})
+    assert ei.value.code == "FENCED_OUT"
+    after = state_path.read_bytes() if state_path.is_file() else None
+    assert after == before
+
+
+def test_w3_collector_accounts_compensated_state_uncommitted_baseline(
+        tmp_path, monkeypatch):
+    from orchestrator.product.session_meter import SessionMeter
+    import time
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 补偿账本基线")
+    m = SessionMeter(store.task_path(tid, "state", "sessions.jsonl"),
+                     hard_cap_sessions=6)
+    m.start_session(session_id="orphan-fenced", model="mock",
+                    touchpoint="b:solve-1")
+    m.finish_session(session_id="orphan-fenced", usage=None,
+                     exit_status="OK", elapsed_s=1.0,
+                     meta={"state_uncommitted": True,
+                           "compensation": "fence_lost_before_state_write"})
+    _write_live_state(store, tid, [])  # state 未记录该失权会话
+    _write_proxy_fixture(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
+    future_ms = int(time.time() * 1000) + 3600_000
+    ekey = _seed_reserved(store, tid, "design-new", reserved_ms=future_ms)
+    ev = LS.collect_unstarted_session_evidence(
+        store, tid, store.effect(tid, ekey))
+    assert ev["verdict"] == "no_session_started"
+    led_detail = ev["details"]["session_ledger"]
+    assert led_detail["session_start_count"] == 1
+    assert led_detail["state_sessions_count"] == 0
+    assert led_detail["compensated_state_uncommitted_count"] == 1
+    assert led_detail["baseline_ok"] is True
+    out = LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
+    assert out["state"] == "aborted_before_start"
