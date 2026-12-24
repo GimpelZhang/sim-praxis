@@ -490,6 +490,10 @@ class LiveProductionService:
         if eff["action"] == "reconcile":
             raise ProductError("EFFECT_RECONCILIATION_REQUIRED",
                                f"会话副作用未决（{eff['state']}），停在待对账")
+        # W2：reserved→starting 的 CAS 必须在写会话账与启动之前成功；
+        # CAS 失败即中止，不写 start、不启动容器。
+        self.store.begin_effect(tid, eff_key, detail={
+            "session_id": session_id, "phase": phase})
         inherited_sessions = max(0, eff_sessions - len(st.get("sessions") or []))
         meter = SessionMeter(self.store.task_path(tid, "state",
                                                   "sessions.jsonl"),

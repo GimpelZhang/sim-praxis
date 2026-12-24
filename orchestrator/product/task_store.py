@@ -1170,9 +1170,12 @@ class TaskStore:
             out.append(d)
         return out
 
+    #: W2/W6 统一判定：未决副作用（含启动中 starting）不得结算/重开/重试。
+    EFFECT_UNRESOLVED_STATES = ("reserved", "unknown", "starting")
+
     def unresolved_effects(self, task_id: str) -> list[dict[str, Any]]:
         return [e for e in self.list_effects(task_id)
-                if e["state"] in ("reserved", "unknown")]
+                if e["state"] in self.EFFECT_UNRESOLVED_STATES]
 
     def reserve_effect(self, task_id: str, effect_key: str, kind: str, *,
                        payload: Mapping[str, Any] | None = None,
@@ -1211,11 +1214,55 @@ class TaskStore:
         return {"action": "proceed", "state": "reserved",
                 "effect_key": effect_key}
 
+    def begin_effect(self, task_id: str, effect_key: str, *,
+                     detail: Mapping[str, Any] | None = None,
+                     now_ms: int | None = None) -> dict[str, Any]:
+        """W2 CAS：仅把 reserved 副作用原子转为 starting，成功后才允许启动。"""
+        self._require_task_id(task_id)
+        now = now_ms if now_ms is not None else _now_ms()
+        conflict_state: str | None = None
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT state FROM side_effects WHERE task_id=? AND"
+                " effect_key=?", (task_id, effect_key)).fetchone()
+            if row is None:
+                raise ProductError("EFFECT_NOT_RESERVED", effect_key)
+            cur = str(row["state"])
+            if cur != "reserved":
+                conflict_state = cur
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "begin",
+                    "from_state": cur, "to_state": "starting",
+                    "reason": "EFFECT_STATE_CONFLICT"}, now)
+            else:
+                cur_upd = conn.execute(
+                    "UPDATE side_effects SET state='starting', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?"
+                    " AND state='reserved'",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+                if cur_upd.rowcount != 1:
+                    conflict_state = "changed"
+                    self._event(conn, task_id, "effect_transition_rejected", {
+                        "effect_key": effect_key, "attempt": "begin",
+                        "from_state": cur, "to_state": "starting",
+                        "reason": "EFFECT_STATE_CONFLICT"}, now)
+                else:
+                    self._event(conn, task_id, "effect_starting", {
+                        "effect_key": effect_key, "from_state": "reserved",
+                        "to_state": "starting"}, now)
+        if conflict_state is not None:
+            raise ProductError(
+                "EFFECT_STATE_CONFLICT",
+                f"仅 reserved 可转 starting，当前 {conflict_state}")
+        return {"state": "starting", "effect_key": effect_key}
+
     def confirm_effect(self, task_id: str, effect_key: str, *,
                        detail: Mapping[str, Any] | None = None,
                        now_ms: int | None = None) -> dict[str, Any]:
         self._require_task_id(task_id)
         now = now_ms if now_ms is not None else _now_ms()
+        terminal_state: str | None = None
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
@@ -1224,11 +1271,22 @@ class TaskStore:
                 raise ProductError("EFFECT_NOT_RESERVED", effect_key)
             if row["state"] == "confirmed":
                 return {"state": "confirmed", "already": True}
-            conn.execute(
-                "UPDATE side_effects SET state='confirmed', detail_json=?,"
-                " updated_ms=? WHERE task_id=? AND effect_key=?",
-                (json.dumps(dict(detail or {}), ensure_ascii=False,
-                            sort_keys=True), now, task_id, effect_key))
+            if row["state"] in ("aborted_before_start",):
+                terminal_state = str(row["state"])
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "confirm",
+                    "from_state": terminal_state, "to_state": "confirmed",
+                    "reason": "EFFECT_TERMINAL"}, now)
+            else:
+                conn.execute(
+                    "UPDATE side_effects SET state='confirmed', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+        if terminal_state is not None:
+            raise ProductError(
+                "EFFECT_TERMINAL",
+                f"副作用已是终态 {terminal_state}，拒绝 confirm")
         return {"state": "confirmed", "already": False}
 
     def mark_effect_unknown(self, task_id: str, effect_key: str, *,
@@ -1236,6 +1294,7 @@ class TaskStore:
                             now_ms: int | None = None) -> dict[str, Any]:
         self._require_task_id(task_id)
         now = now_ms if now_ms is not None else _now_ms()
+        terminal_state: str | None = None
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT state FROM side_effects WHERE task_id=? AND"
@@ -1244,11 +1303,22 @@ class TaskStore:
                 raise ProductError("EFFECT_NOT_RESERVED", effect_key)
             if row["state"] == "confirmed":
                 raise ProductError("EFFECT_ALREADY_CONFIRMED", effect_key)
-            conn.execute(
-                "UPDATE side_effects SET state='unknown', detail_json=?,"
-                " updated_ms=? WHERE task_id=? AND effect_key=?",
-                (json.dumps(dict(detail or {}), ensure_ascii=False,
-                            sort_keys=True), now, task_id, effect_key))
+            if row["state"] in ("aborted_before_start",):
+                terminal_state = str(row["state"])
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "unknown",
+                    "from_state": terminal_state, "to_state": "unknown",
+                    "reason": "EFFECT_TERMINAL"}, now)
+            else:
+                conn.execute(
+                    "UPDATE side_effects SET state='unknown', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+        if terminal_state is not None:
+            raise ProductError(
+                "EFFECT_TERMINAL",
+                f"副作用已是终态 {terminal_state}，拒绝 unknown")
         return {"state": "unknown"}
 
     def mark_effect_aborted_before_start(
@@ -1274,6 +1344,8 @@ class TaskStore:
             raise ProductError("EVIDENCE_INSUFFICIENT",
                                "证据未证明“未启动会话”，拒绝结案")
         now = now_ms if now_ms is not None else _now_ms()
+        bad_state: str | None = None
+        detail: dict[str, Any] = {}
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
@@ -1285,32 +1357,49 @@ class TaskStore:
                     "EFFECT_KIND_INVALID",
                     f"仅 session_budget 可结案，当前 {row['kind']}")
             if row["state"] != "reserved":
-                raise ProductError(
-                    "EFFECT_STATE_INVALID",
-                    "仅 reserved 可结案为 aborted_before_start，当前 "
-                    f"{row['state']}")
-            try:
-                detail = json.loads(row["detail_json"] or "{}")
-            except ValueError:
-                detail = {"raw_detail": row["detail_json"]}
-            if not isinstance(detail, dict):
-                detail = {"original_detail": detail}
-            detail["closure"] = {
-                "state": "aborted_before_start",
-                "from_state": "reserved",
-                "reason": "no_session_started_evidence",
-                "evidence": dict(evidence),
-                "closed_ms": now,
-            }
-            conn.execute(
-                "UPDATE side_effects SET state='aborted_before_start',"
-                " detail_json=?, updated_ms=? WHERE task_id=? AND effect_key=?",
-                (json.dumps(detail, ensure_ascii=False, sort_keys=True),
-                 now, task_id, effect_key))
-            self._event(conn, task_id, "effect_aborted_before_start", {
-                "effect_key": effect_key, "kind": row["kind"],
-                "from_state": "reserved",
-                "to_state": "aborted_before_start",
-                "evidence": dict(evidence)}, now)
+                bad_state = str(row["state"])
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "abort",
+                    "from_state": bad_state,
+                    "to_state": "aborted_before_start",
+                    "reason": "EFFECT_STATE_INVALID"}, now)
+            else:
+                try:
+                    detail = json.loads(row["detail_json"] or "{}")
+                except ValueError:
+                    detail = {"raw_detail": row["detail_json"]}
+                if not isinstance(detail, dict):
+                    detail = {"original_detail": detail}
+                detail["closure"] = {
+                    "state": "aborted_before_start",
+                    "from_state": "reserved",
+                    "reason": "no_session_started_evidence",
+                    "evidence": dict(evidence),
+                    "closed_ms": now,
+                }
+                cur_upd = conn.execute(
+                    "UPDATE side_effects SET state='aborted_before_start',"
+                    " detail_json=?, updated_ms=? WHERE task_id=?"
+                    " AND effect_key=? AND state='reserved'",
+                    (json.dumps(detail, ensure_ascii=False, sort_keys=True),
+                     now, task_id, effect_key))
+                if cur_upd.rowcount != 1:
+                    bad_state = "changed"
+                    self._event(conn, task_id, "effect_transition_rejected", {
+                        "effect_key": effect_key, "attempt": "abort",
+                        "from_state": "reserved",
+                        "to_state": "aborted_before_start",
+                        "reason": "EFFECT_STATE_INVALID"}, now)
+                else:
+                    self._event(conn, task_id, "effect_aborted_before_start", {
+                        "effect_key": effect_key, "kind": row["kind"],
+                        "from_state": "reserved",
+                        "to_state": "aborted_before_start",
+                        "evidence": dict(evidence)}, now)
+        if bad_state is not None:
+            raise ProductError(
+                "EFFECT_STATE_INVALID",
+                "仅 reserved 可结案为 aborted_before_start，当前 "
+                f"{bad_state}")
         return {"state": "aborted_before_start", "effect_key": effect_key,
                 "detail": detail}
