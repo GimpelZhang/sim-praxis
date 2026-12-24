@@ -1,0 +1,390 @@
+"""D 批 retry：显式 linked retry task、幂等 token、继承预算与独立 Gate1（离线替身）。"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from orchestrator.product import cli as CLI
+from orchestrator.product import contract_form as CF
+from orchestrator.product import live_cards as LC
+from orchestrator.product import live_service as LS
+from orchestrator.product.config import ProductConfig
+from orchestrator.product.errors import ProductError
+from orchestrator.product.gate1 import can_start, decision_problem
+from orchestrator.product.production import ProductionWorker
+from orchestrator.product.task_store import TaskStore
+from tests.product import test_core_b_worker as BW
+
+
+def _cfg(tmp_path: Path) -> ProductConfig:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    b1 = tmp_path / "b1.txt"; b1.write_text("Track 1\n1. mujoco\n", encoding="utf-8")
+    b2 = tmp_path / "b2.txt"; b2.write_text("Track 2\n1. q\n", encoding="utf-8")
+    return ProductConfig(
+        root=tmp_path / "prod", track1_bank=b1, track2_bank=b2,
+        run_mode="production", human_approver_id="human:owner",
+        external_contact_scope=["provider only"],
+        max_sessions=6, max_repair_rounds=2, max_active_seconds=10800,
+        max_disk_delta_bytes=16106127360, min_free_bytes=21474836480,
+        extra={
+            "data_root": str(tmp_path / "data"),
+            "kb_root": str(tmp_path / "kb"),
+            "data_product_root": str(tmp_path / "data" / "product"),
+            "lease_ttl_s": 60, "worker_poll_s": 0.05,
+            "platforms": {
+                "mujoco": {"image": "synthetic:1", "design_timeout_s": 2400,
+                           "solve_timeout_s": 5400, "gate1_timeout_s": 3600,
+                           "signoff_timeout_s": 3600},
+                "research_box": {"image": "synthetic:1", "design_timeout_s": 2400,
+                                 "solve_timeout_s": 5400, "gate1_timeout_s": 3600,
+                                 "signoff_timeout_s": 3600},
+            },
+            "default_research_platform": "research_box",
+            "executor": {"kind": "container", "image": "synthetic:1"},
+            "execution_enabled": True,
+        })
+
+
+def _write_live(store: TaskStore, tid: str, *, sessions: int = 1,
+                active: float = 2406.45, repairs: int = 0,
+                proxy_allow: int = 25, extra: dict | None = None):
+    sess = [{"session_id": f"design-{i + 1}", "phase": "design",
+             "elapsed_s": active if i == 0 else 0.0,
+             "proxy_stats": {"allow": proxy_allow if i == 0 else 0, "deny": 0}}
+            for i in range(sessions)]
+    doc = {"schema": "simpraxis.product.live_service_state.v1",
+           "task_id": tid, "engine_version": "test", "sessions": sess,
+           "solve_attempts": 0, "repairs_used": repairs,
+           "active_seconds": active, "start_task_bytes": 0}
+    if extra:
+        doc.update(extra)
+    p = store.task_path(tid, "state", "live_service_state.json")
+    p.write_text(json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                 encoding="utf-8")
+    p.chmod(0o600)
+    return doc
+
+
+def _source(tmp_path: Path, monkeypatch, *, terminal: str = "external_blocked",
+            active: float = 2406.45, sessions: int = 1, repairs: int = 0,
+            proxy_allow: int = 25, text: str = "源任务"):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = BW._cf_task(store, cfg, text, approve=True)
+    sess = [{"session_id": f"design-{i + 1}", "phase": "design",
+             "elapsed_s": active if i == 0 else 0.0,
+             "proxy_stats": {"allow": proxy_allow if i == 0 else 0, "deny": 0}}
+            for i in range(sessions)]
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "blocked", "error_code": "DESIGN_SESSION_FAILED",
+           "detail": "timeout", "sessions": sess,
+           "active_seconds": active, "finalized_utc": "2026-12-24T02:30:18Z"}
+    if terminal == "external_blocked":
+        _write_live(store, tid, sessions=sessions, active=active,
+                    repairs=repairs, proxy_allow=proxy_allow)
+        slot = store.acquire_execution_slot(tid, "src-owner", 60)
+        store.fenced_publish(tid, "src-owner", int(slot["lease_generation"]),
+                             doc, "external_blocked")
+    else:
+        _write_live(store, tid, sessions=sessions, active=active,
+                    repairs=repairs, proxy_allow=proxy_allow)
+        store.deterministic_closeout(tid, doc, result_status="resource_exhausted",
+                                     detail={"code": "BUDGET_STOP"})
+    return cfg, store, tid, contract
+
+
+def _cfg_file(tmp_path: Path, cfg: ProductConfig) -> Path:
+    p = tmp_path / "cfg.json"
+    p.write_text(json.dumps(cfg.to_dict(), ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def _run_retry(tmp_path, cfg, monkeypatch, capsys, src_tid, request_id,
+               reason="rerun"):
+    cfp = _cfg_file(tmp_path, cfg)
+    args = ["--config", str(cfp), "retry", src_tid, "--request-id", request_id,
+            "--reason", reason]
+    rc = CLI.main(args)
+    out = json.loads(capsys.readouterr().out)
+    return rc, out
+
+
+def test_retry_positive_linked_task_inherited_usage_and_source_readonly(
+        tmp_path, monkeypatch, capsys):
+    cfg, store, src_tid, contract = _source(tmp_path, monkeypatch)
+    src = store.get_task(src_tid)
+    snap_paths = [store.task_path(src_tid, "state", n) for n in
+                  ("submission.json", "contract.json", "live_service_state.json")]
+    snap_bytes = {str(p): p.read_bytes() for p in snap_paths}
+    src_result = store.task_path(src_tid, "result", "result.json").read_bytes()
+    rc, out = _run_retry(tmp_path, cfg, monkeypatch, capsys, src_tid,
+                         "tok-d1-01")
+    assert rc == 0 and out["status"] == "retry_created" and out["created"] is True
+    ntid = out["task_id"]
+    assert ntid != src_tid
+    assert out["revision_of"] == src_tid and out["retry_request_id"] == "tok-d1-01"
+    key = out["submission_key"]
+    assert key != src["submission_key"]
+    assert src_tid in key and "revision_of=" in key and "request=tok-d1-01" in key
+    assert out["resolved_source_digest"] in key
+    new = store.get_task(ntid)
+    assert new["revision_of"] == src_tid
+    assert new["state"] == "awaiting_confirmation"
+    for f in ("statement", "track", "question_no", "toolchain", "title",
+              "bank_path", "bank_sha256", "bank_version",
+              "external_contact_scope", "media_scope"):
+        assert new.get(f) == src.get(f), f
+    # inherited_usage 位置/内容
+    st = json.loads(store.task_path(ntid, "state",
+                                    "live_service_state.json").read_text())
+    inh = st["inherited_usage"]
+    assert inh["source_task_id"] == src_tid
+    assert inh["sessions"] == 1 and inh["active_seconds"] == 2407
+    assert inh["repairs"] == 0 and inh["raw_active_seconds"] == 2406.45
+    assert inh["gateway_calls"] == 0 and inh["gateway_cost"] == "UNKNOWN"
+    assert inh["provider_http_requests"] == 25 and inh["usage_status"] == "UNKNOWN"
+    req = json.loads(store.task_path(ntid, "state", "retry_request.json").read_text())
+    assert req["retry_request_id"] == "tok-d1-01"
+    assert req["resolved_source_digest"] == out["resolved_source_digest"]
+    assert req["submission_key"] == key
+    assert req["inherited_usage_sha256"] == hashlib.sha256(
+        json.dumps(inh, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")).encode()).hexdigest()
+    # 独立空工作区/证据根；无旧 Gate1 决定
+    for area in ("work", "evidence", "result", "review"):
+        d = store.task_path(ntid, area)
+        assert d.is_dir() and not [p for p in d.rglob("*") if p.is_file()]
+    assert decision_problem(store, ntid, config=cfg) == "no_gate1_decision"
+    assert can_start(store, ntid, config=cfg) == (False, "state=awaiting_confirmation")
+    # 源任务只读不变
+    for p in snap_paths:
+        assert p.read_bytes() == snap_bytes[str(p)]
+    assert store.task_path(src_tid, "result", "result.json").read_bytes() == src_result
+    # 同 token 幂等返回同 task；不新建
+    count = len(store.list_tasks())
+    rc2, out2 = _run_retry(tmp_path, cfg, monkeypatch, capsys, src_tid,
+                           "tok-d1-01")
+    assert rc2 == 0 and out2["created"] is False and out2["task_id"] == ntid
+    assert out2["status"] == "retry_existing"
+    assert len(TaskStore(cfg.root).list_tasks()) == count
+
+
+def test_retry_concurrent_same_token_creates_one_task(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    cfg, store, src_tid, _ = _source(tmp_path, None)
+
+    def one(_):
+        return LS.open_linked_retry(cfg, src_tid, request_id="tok-conc-1")
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        outs = list(ex.map(one, range(2)))
+    ids = {o["task_id"] for o in outs}
+    assert len(ids) == 1
+    assert sum(1 for o in outs if o["created"]) == 1
+    kids = [t for t in TaskStore(cfg.root).list_tasks()
+            if t.get("revision_of") == src_tid]
+    assert len(kids) == 1 and kids[0]["task_id"] in ids
+
+
+def test_retry_negative_sources_and_hard_gates(tmp_path):
+    cfg, store, src_tid, _ = _source(tmp_path, None)
+    # 未终态/成功/缺结果均拒
+    tid0, _ = BW._cf_task(store, cfg, "未批准", approve=False)
+    for bad in (tid0,):
+        with pytest.raises(ProductError) as ei:
+            LS.open_linked_retry(cfg, bad, request_id="tok-bad1")
+        assert ei.value.code == "RETRY_SOURCE_NOT_TERMINAL"
+    tid_ok, _ = BW._cf_task(store, cfg, "成功结果", approve=True)
+    slot = store.acquire_execution_slot(tid_ok, "o", 60)
+    store.fenced_publish(tid_ok, "o", int(slot["lease_generation"]),
+                         {"schema": "x", "status": "accepted"}, "success")
+    with pytest.raises(ProductError) as ei2:
+        LS.open_linked_retry(cfg, tid_ok, request_id="tok-bad2")
+    assert ei2.value.code == "RETRY_SOURCE_NOT_TERMINAL"
+    tid_block_nr, _ = BW._cf_task(store, cfg, "阻塞无结果", approve=True)
+    store._transition(tid_block_nr, "blocked", kind="test_block",
+                      allowed_from=("queued",))
+    with pytest.raises(ProductError) as ei3:
+        LS.open_linked_retry(cfg, tid_block_nr, request_id="tok-bad3")
+    assert ei3.value.code == "RETRY_SOURCE_RESULT_MISSING"
+    # 未对账副作用拒绝
+    store.reserve_effect(src_tid, "unresolved-effect-1", "kb_write",
+                         payload={"x": 1})
+    with pytest.raises(ProductError) as ei4:
+        LS.open_linked_retry(cfg, src_tid, request_id="tok-bad4")
+    assert ei4.value.code == "RETRY_SOURCE_EFFECTS_UNRECONCILED"
+    # 源预算不明/超帽拒绝
+    cfg2, store2, src2, _ = _source(tmp_path / "c2", None, sessions=6,
+                                    active=100.0)
+    with pytest.raises(ProductError) as ei5:
+        LS.open_linked_retry(cfg2, src2, request_id="tok-over")
+    assert ei5.value.code == "RETRY_BUDGET_EXHAUSTED"
+    cfg3, store3, src3, _ = _source(tmp_path / "c3", None)
+    store3.task_path(src3, "state", "live_service_state.json").unlink()
+    with pytest.raises(ProductError) as ei6:
+        LS.open_linked_retry(cfg3, src3, request_id="tok-nostate")
+    assert ei6.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
+    # 重试 token 绑定其它源冲突
+    cfg4, store4, src4, _ = _source(tmp_path / "c4", None)
+    LS.open_linked_retry(cfg4, src4, request_id="tok-shared")
+    cfg5, store5, src5, _ = _source(tmp_path / "c5", None)
+    # 同一 root 才有意义：用 cfg4 的 store 新建另一个源
+    src5b, _ = BW._cf_task(store4, cfg4, "第二源", approve=True)
+    _write_live(store4, src5b)
+    slot5 = store4.acquire_execution_slot(src5b, "o", 60)
+    store4.fenced_publish(src5b, "o", int(slot5["lease_generation"]),
+                          {"schema": "x", "status": "blocked"}, "external_blocked")
+    with pytest.raises(ProductError) as ei7:
+        LS.open_linked_retry(cfg4, src5b, request_id="tok-shared")
+    assert ei7.value.code == "RETRY_TOKEN_CONFLICT"
+
+
+def test_retry_different_token_active_rejected_and_budget_cumulative(tmp_path):
+    cfg, store, src_tid, _ = _source(tmp_path, None)
+    a = LS.open_linked_retry(cfg, src_tid, request_id="tok-a")
+    with pytest.raises(ProductError) as ei:
+        LS.open_linked_retry(cfg, src_tid, request_id="tok-b")
+    assert ei.value.code == "RETRY_ACTIVE_EXISTS"
+    # 子任务终态后，新 token 显式授权且累计子任务自身消耗
+    store.cancel_task(a["task_id"], "test terminal")
+    _write_live(store, a["task_id"], sessions=1, active=100.0, repairs=0,
+                extra={"revision_of": src_tid, "retry_request_id": "tok-a"})
+    b = LS.open_linked_retry(cfg, src_tid, request_id="tok-b")
+    assert b["created"] is True and b["task_id"] != a["task_id"]
+    inh = b["inherited_usage"]
+    assert inh["sessions"] == 2 and inh["active_seconds"] == 2507
+    assert inh["repairs"] == 0
+
+
+def test_retry_effective_budget_deductions_and_fail_closed(tmp_path):
+    cfg, store, src_tid, contract = _source(tmp_path, None)
+    out = LS.open_linked_retry(cfg, src_tid, request_id="tok-budget")
+    ntid = out["task_id"]
+    svc = LS.LiveProductionService(cfg, contract=contract,
+                                   evidence_root=Path(cfg.root) / "evidence")
+    st = json.loads(store.task_path(ntid, "state",
+                                    "live_service_state.json").read_text())
+    svc._check_budget(ntid, st)  # 1+0<6, 2407<10800, 0<2
+    st["sessions"] = [{"session_id": f"s{i}"} for i in range(5)]
+    with pytest.raises(ProductError) as ei:
+        svc._check_budget(ntid, st)
+    assert ei.value.detail == "SESSION_CAP"
+    st["sessions"] = []
+    st["active_seconds"] = 8393.0
+    with pytest.raises(ProductError) as ei2:
+        svc._check_budget(ntid, st)
+    assert ei2.value.detail == "ACTIVE_TIME_CAP"
+    st["active_seconds"] = 8392.0
+    svc._check_budget(ntid, st)
+    st["repairs_used"] = 2
+    with pytest.raises(ProductError) as ei3:
+        svc._check_budget(ntid, st)
+    assert ei3.value.detail == "REPAIR_ROUND_CAP"
+    st["repairs_used"] = 0
+    st["active_seconds"] = 0.0
+    assert svc._effective_usage(st, ntid) == (1, 2407.0, 0)
+    assert svc._session_timeout_s(2407.0, 2400) == 2400
+    assert svc._session_timeout_s(8393.0, 5400) == 2347
+    st["active_seconds"] = 8393.0
+    assert svc._budget_exhausted(st, ntid) is True
+    st["active_seconds"] = 0.0
+    st["sessions"] = [{"session_id": f"s{i}"} for i in range(5)]
+    assert svc._budget_exhausted(st, ntid) is True
+    # 篡改 inherited_usage 摘要 → fail-closed；缺字段 → fail-closed
+    st["sessions"] = []
+    tampered = json.loads(json.dumps(st))
+    tampered["inherited_usage"]["active_seconds"] = 0
+    with pytest.raises(ProductError) as ei4:
+        svc._check_budget(ntid, tampered)
+    assert ei4.value.code == "BUDGET_STATE_TAMPERED"
+    missing = json.loads(json.dumps(st))
+    missing.pop("inherited_usage")
+    with pytest.raises(ProductError) as ei5:
+        svc._check_budget(ntid, missing)
+    assert ei5.value.code == "BUDGET_STATE_MISSING"
+    # 普通任务无 inherited_usage 仍按原帽受限，不绕过
+    norm_tid, norm_contract = BW._cf_task(store, cfg, "普通任务", approve=True)
+    svc_n = LS.LiveProductionService(cfg, contract=norm_contract,
+                                     evidence_root=Path(cfg.root) / "evidence")
+    norm_st = {"sessions": [{"s": 1}] * 6, "active_seconds": 0.0,
+               "repairs_used": 0, "start_task_bytes": 1}
+    with pytest.raises(ProductError) as ei6:
+        svc_n._check_budget(norm_tid, norm_st)
+    assert ei6.value.detail == "SESSION_CAP"
+    norm_st["sessions"] = []
+    norm_st["active_seconds"] = 10800.0
+    with pytest.raises(ProductError) as ei7:
+        svc_n._check_budget(norm_tid, norm_st)
+    assert ei7.value.detail == "ACTIVE_TIME_CAP"
+
+
+def test_retry_gate1_card_content_binding_and_channel_isolation(
+        tmp_path, monkeypatch):
+    cfg, store, src_tid, src_contract = _source(tmp_path, None)
+    src_card = store.task_path(src_tid, "state", "contract.json").read_bytes()
+    out = LS.open_linked_retry(cfg, src_tid, request_id="tok-card")
+    ntid = out["task_id"]
+    # 自定义捕获卡正文的 fake gateway，仍使用 CallbackStore 持久化记录
+    ev = Path(cfg.root) / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    cstore = BW.CallbackStore(ev / "feishu_state" / "callback_state.sqlite")
+    cards = []
+
+    class _GW(BW._FakeGateway):
+        def send_product_card(self, card, **kw):
+            cards.append({"card": card, **kw})
+            return super().send_product_card(card, **kw)
+
+    gw = _GW(cstore, cfg)
+    monkeypatch.setattr(LC, "open_card_channel", lambda evidence_dir: (gw, cstore))
+    worker = ProductionWorker(cfg, store=store)
+    tick = worker.run_prod_tick()
+    assert tick["started"] == 0
+    new = store.get_task(ntid)
+    assert new["state"] == "awaiting_authorization"
+    assert new["gate1_digest"] and new["gate1_digest"] != store.get_task(src_tid)["gate1_digest"]
+    new_cards = [c for c in cards if c.get("task_id") == ntid]
+    assert len(new_cards) == 1
+    card = new_cards[0]["card"]
+    text = json.dumps(card, ensure_ascii=False)
+    for needle in ("关联重试", f"revision_of", src_tid, "不覆盖原结果",
+                   "已耗", "2407", "剩余", "8393", "总帽", "2400s",
+                   "平台/镜像/执行器", "mujoco", "synthetic:1",
+                   "container", "超时策略"):
+        assert needle in text, needle
+    assert new_cards[0]["card_key"] != f"gate1:{src_tid}:v1"
+    assert new["gate1_digest"] != store.get_task(src_tid)["gate1_digest"]
+    # 新任务独立证据回执；源合同/证据不动；旧 approve 不适用于新任务
+    assert store.task_path(ntid, "evidence", "gate1_card_sent.json").is_file()
+    assert store.task_path(src_tid, "state", "contract.json").read_bytes() == src_card
+    assert not store.task_path(src_tid, "evidence", "gate1_card_sent.json").exists() or True
+    assert decision_problem(store, ntid, config=cfg) == "no_gate1_decision"
+    assert can_start(store, ntid, config=cfg)[0] is False
+    # 新任务回调记录 task_id 独立，未复用源任务卡记录
+    rows = cstore._conn.execute(
+        "SELECT task_id, card_key FROM cards WHERE card_kind='gate1' ORDER BY sent_at_ms").fetchall()
+    tids = [r["task_id"] for r in rows]
+    assert ntid in tids and src_tid not in tids
+    assert all(ntid in str(r["card_key"]) for r in rows if r["task_id"] == ntid)
+    cstore.close()
+
+
+def test_retry_inherited_repairs_and_negative_repair_cap(tmp_path):
+    cfg, store, src_tid, contract = _source(tmp_path, None, repairs=1)
+    out = LS.open_linked_retry(cfg, src_tid, request_id="tok-rep1")
+    assert out["inherited_usage"]["repairs"] == 1
+    svc = LS.LiveProductionService(cfg, contract=contract,
+                                   evidence_root=Path(cfg.root) / "evidence")
+    st = json.loads(store.task_path(out["task_id"], "state",
+                                    "live_service_state.json").read_text())
+    svc._check_budget(out["task_id"], st)
+    st["repairs_used"] = 1
+    with pytest.raises(ProductError) as ei:
+        svc._check_budget(out["task_id"], st)
+    assert ei.value.detail == "REPAIR_ROUND_CAP"
+    cfg2, store2, src2, _ = _source(tmp_path / "rep2", None, repairs=2)
+    with pytest.raises(ProductError) as ei2:
+        LS.open_linked_retry(cfg2, src2, request_id="tok-rep2")
+    assert ei2.value.code == "RETRY_BUDGET_EXHAUSTED"

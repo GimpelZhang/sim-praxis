@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -335,6 +336,65 @@ class LiveProductionService:
                 pass
         return total
 
+    def _effective_usage(self, st: Mapping[str, Any], tid: str | None = None
+                         ) -> "tuple[int, float, int]":
+        """F-retry：自身计数 + immutable inherited_usage；普通任务无继承按 0。"""
+        cur_sessions = len(st.get("sessions") or [])
+        try:
+            cur_active = float(st.get("active_seconds", 0) or 0)
+            cur_repairs = int(st.get("repairs_used", 0) or 0)
+        except (TypeError, ValueError):
+            raise ProductError("BUDGET_STATE_INVALID", "状态预算字段非法") from None
+        is_retry = bool(st.get("revision_of") or st.get("retry_request_id"))
+        if tid:
+            try:
+                t = self.store.get_task(tid)
+                is_retry = is_retry or bool(t.get("revision_of"))
+            except ProductError:
+                pass
+        inh = st.get("inherited_usage")
+        if inh is None:
+            if is_retry:
+                raise ProductError("BUDGET_STATE_MISSING",
+                                   "linked retry 缺 inherited_usage（fail-closed）")
+            return cur_sessions, cur_active, cur_repairs
+        if not isinstance(inh, Mapping):
+            raise ProductError("BUDGET_STATE_INVALID", "inherited_usage 非对象")
+        try:
+            if any(isinstance(inh.get(k), bool) for k in
+                   ("sessions", "active_seconds", "repairs")):
+                raise ValueError("bool")
+            ih_s = int(inh["sessions"])
+            ih_a = float(inh["active_seconds"])
+            ih_r = int(inh["repairs"])
+            if ih_s < 0 or ih_a < 0 or ih_r < 0:
+                raise ValueError("negative")
+        except (KeyError, TypeError, ValueError):
+            raise ProductError("BUDGET_STATE_INVALID",
+                               "inherited_usage 必须含非负 sessions/active_seconds/repairs") from None
+        if is_retry and tid:
+            reqp = self.store.task_path(tid, "state", "retry_request.json")
+            if not reqp.is_file():
+                raise ProductError("BUDGET_STATE_MISSING",
+                                   "linked retry 缺 state/retry_request.json")
+            try:
+                req = json.loads(reqp.read_text(encoding="utf-8"))
+                want = str(req.get("inherited_usage_sha256") or "")
+                got = hashlib.sha256(
+                    _canon(dict(inh)).encode("utf-8")).hexdigest()
+                if not want or got != want:
+                    raise ProductError("BUDGET_STATE_TAMPERED",
+                                       "inherited_usage 与持久快照摘要不符")
+            except ProductError:
+                raise
+            except Exception:
+                raise ProductError("BUDGET_STATE_INVALID",
+                                   "retry_request.json 损坏") from None
+        elif is_retry and not tid:
+            raise ProductError("BUDGET_STATE_MISSING",
+                               "linked retry 预算核验缺 task_id")
+        return cur_sessions + ih_s, cur_active + ih_a, cur_repairs + ih_r
+
     def _check_budget(self, tid: str, st: dict[str, Any],
                       *, extra_active_s: float = 0.0,
                       check_repair: bool = True) -> None:
@@ -346,11 +406,12 @@ class LiveProductionService:
         delta = max(0, self._task_bytes(tid) - st["start_task_bytes"])
         if delta >= self.cfg.max_disk_delta_bytes:
             raise ProductError("BUDGET_STOP", f"DISK_DELTA_CAP {delta}")
-        if st["active_seconds"] + extra_active_s >= self.cfg.max_active_seconds:
+        sessions_used, active_used, repairs_used = self._effective_usage(st, tid)
+        if active_used + extra_active_s >= self.cfg.max_active_seconds:
             raise ProductError("BUDGET_STOP", "ACTIVE_TIME_CAP")
-        if len(st["sessions"]) >= self.cfg.max_sessions:
+        if sessions_used >= self.cfg.max_sessions:
             raise ProductError("BUDGET_STOP", "SESSION_CAP")
-        if check_repair and st["repairs_used"] >= self.cfg.max_repair_rounds:
+        if check_repair and repairs_used >= self.cfg.max_repair_rounds:
             raise ProductError("BUDGET_STOP", "REPAIR_ROUND_CAP")
 
     def _platform_profile_path(self) -> str | None:
@@ -383,10 +444,11 @@ class LiveProductionService:
                 return val
         return int(default)
 
-    def _budget_exhausted(self, st: Mapping[str, Any]) -> bool:
-        return (float(st.get("active_seconds", 0)) >= float(
-                    self.cfg.max_active_seconds) or
-                len(st.get("sessions") or []) >= int(self.cfg.max_sessions))
+    def _budget_exhausted(self, st: Mapping[str, Any],
+                          tid: str | None = None) -> bool:
+        sessions_used, active_used, _ = self._effective_usage(st, tid)
+        return (active_used >= float(self.cfg.max_active_seconds) or
+                sessions_used >= int(self.cfg.max_sessions))
 
     def _session_timeout_s(self, active_seconds: float,
                            requested_timeout_s: int) -> int:
@@ -405,8 +467,8 @@ class LiveProductionService:
                      generation: int | None = None
                      ) -> dict[str, Any]:
         self._check_budget(tid, st, check_repair=False)
-        timeout_s = self._session_timeout_s(
-            float(st.get("active_seconds", 0)), int(timeout_s))
+        eff_sessions, eff_active, _ = self._effective_usage(st, tid)
+        timeout_s = self._session_timeout_s(eff_active, int(timeout_s))
         model = os.environ.get("ANTHROPIC_MODEL", "") or "UNKNOWN"
         session_digest = _sha_text(
             prompt + json.dumps(dict(input_files), ensure_ascii=False,
@@ -423,9 +485,11 @@ class LiveProductionService:
         if eff["action"] == "reconcile":
             raise ProductError("EFFECT_RECONCILIATION_REQUIRED",
                                f"会话副作用未决（{eff['state']}），停在待对账")
+        inherited_sessions = max(0, eff_sessions - len(st.get("sessions") or []))
         meter = SessionMeter(self.store.task_path(tid, "state",
                                                   "sessions.jsonl"),
-                             hard_cap_sessions=self.cfg.max_sessions)
+                             hard_cap_sessions=max(
+                                 1, int(self.cfg.max_sessions) - inherited_sessions))
         try:
             meter.start_session(session_id=session_id, model=model,
                                 touchpoint=f"b:{phase}")
@@ -1479,7 +1543,7 @@ class LiveProductionService:
                                           f"solve-{attempt_no}")
                 fresh_revision = bool(st.get("revision_fresh_pending"))
                 if attempt_no > 1 and not fresh_revision:
-                    if int(st.get("repairs_used", 0)) >= \
+                    if self._effective_usage(st, task_id)[2] >= \
                             self.cfg.max_repair_rounds:
                         raise ProductError("BUDGET_STOP", "REPAIR_ROUND_CAP")
                     prev = self.store.task_path(task_id, "work",
@@ -1542,7 +1606,7 @@ class LiveProductionService:
                 if not sres["ok"]:
                     public_feedback = ["上一轮会话未正常完成（rc=%s, timeout=%s）"
                                        % (sres.get("rc"), sres.get("timed_out"))]
-                    if int(st.get("repairs_used", 0)) >= self.cfg.max_repair_rounds:
+                    if self._effective_usage(st, task_id)[2] >= self.cfg.max_repair_rounds:
                         break
                     # 真实故障后再查一次 KB（按症状/版本；至多一次）
                     if not any(r.get("phase") == "after_error"
@@ -1700,7 +1764,7 @@ class LiveProductionService:
                     break
             # ---- If not accepted: publish honest failure + result card ----
             if not accepted:
-                exhausted = self._budget_exhausted(st)
+                exhausted = self._budget_exhausted(st, task_id)
                 doc = {
                     "schema": "simpraxis.product.live_result.v1",
                     "task_id": task_id, "engine_version": self.engine_version,
@@ -2189,3 +2253,295 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
                 task_id, "state", "l3_frozen/freeze.json").is_file(),
             "opened_utc": now_iso()})
     return {**res, "state_update": st}
+
+
+# -- F-retry: linked retry child task ---------------------------------------
+def _retry_resolve_request_id(request_id: "str | None") -> str:
+    if request_id is None or str(request_id).strip() == "":
+        return uuid.uuid4().hex
+    rid = str(request_id).strip()
+    if len(rid) > 128 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", rid):
+        raise ProductError("RETRY_BAD_REQUEST_ID",
+                           "retry_request_id 须为 1..128 位安全字符")
+    return rid
+
+
+def _retry_find_token(store: TaskStore, request_id: str) -> "dict[str, Any] | None":
+    for t in store.list_tasks():
+        env = t.get("environment") or {}
+        if isinstance(env, str):
+            try:
+                env = json.loads(env)
+            except Exception:
+                env = {}
+        if isinstance(env, Mapping) and env.get("retry_request_id") == request_id:
+            return t
+        try:
+            rp = store.task_path(t["task_id"], "state", "retry_request.json")
+            if rp.is_file():
+                d = json.loads(rp.read_text(encoding="utf-8"))
+                if d.get("retry_request_id") == request_id:
+                    return t
+        except Exception:
+            continue
+    return None
+
+
+def _retry_source_digest(store: TaskStore, source_task_id: str,
+                         source_task: Mapping[str, Any]
+                         ) -> "tuple[str, dict[str, Any]]":
+    env = source_task.get("environment") or {}
+    if isinstance(env, str):
+        try:
+            env = json.loads(env)
+        except Exception:
+            env = {}
+    if not isinstance(env, Mapping):
+        env = {}
+    contract_sha = str(env.get("contract_sha256") or "")
+    cp = store.task_path(source_task_id, "state", "contract.json")
+    if not contract_sha and cp.is_file():
+        contract_sha = sha256_file(cp)
+    if not contract_sha:
+        raise ProductError("RETRY_SOURCE_CONTRACT_UNKNOWN",
+                           "源任务缺 contract_sha256/contract.json")
+    doc = {
+        "schema": "simpraxis.product.retry_source_digest.v1",
+        "source_task_id": source_task_id,
+        "source_contract_sha256": contract_sha,
+        "platform_resolution": env.get("platform_resolution"),
+        "image": env.get("image"),
+        "platform_profile": env.get("platform_profile"),
+        "timeouts": env.get("timeouts"),
+    }
+    return hashlib.sha256(_canon(doc).encode("utf-8")).hexdigest(), doc
+
+
+def _retry_snapshot_source_usage(store: TaskStore, source_task_id: str,
+                                 source_task: Mapping[str, Any]
+                                 ) -> dict[str, Any]:
+    sp = store.task_path(source_task_id, "state", "live_service_state.json")
+    if not sp.is_file():
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           "源任务缺 state/live_service_state.json")
+    try:
+        live = json.loads(sp.read_text(encoding="utf-8"))
+    except Exception:
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN", "源状态 JSON 损坏") from None
+    if not isinstance(live, Mapping) or not isinstance(live.get("sessions"), list):
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN", "源状态 sessions 缺失/非法")
+    try:
+        sessions = len(live["sessions"])
+        active = float(live.get("active_seconds"))
+        repairs = int(live.get("repairs_used", 0))
+        if isinstance(live.get("active_seconds"), bool) or active < 0 or repairs < 0:
+            raise ValueError("negative")
+    except (TypeError, ValueError):
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           "源状态 active_seconds/repairs_used 缺失/非法") from None
+    inh = live.get("inherited_usage")
+    is_retry = bool(source_task.get("revision_of") or live.get("revision_of"))
+    if inh is not None or is_retry:
+        if not isinstance(inh, Mapping):
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "源 retry 缺 inherited_usage")
+        reqp = store.task_path(source_task_id, "state", "retry_request.json")
+        if not reqp.is_file():
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "源 retry 缺 retry_request.json")
+        try:
+            req = json.loads(reqp.read_text(encoding="utf-8"))
+            want = str(req.get("inherited_usage_sha256") or "")
+            got = hashlib.sha256(
+                _canon(dict(inh)).encode("utf-8")).hexdigest()
+            if not want or got != want:
+                raise ValueError("digest")
+            if any(isinstance(inh.get(k), bool) for k in
+                   ("sessions", "active_seconds", "repairs")):
+                raise ValueError("bool")
+            sessions += int(inh["sessions"])
+            active += float(inh["active_seconds"])
+            repairs += int(inh["repairs"])
+            if int(inh["sessions"]) < 0 or float(inh["active_seconds"]) < 0 or int(inh["repairs"]) < 0:
+                raise ValueError("negative")
+        except Exception:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "源 inherited_usage 非法/摘要不符") from None
+    # 现存 retry 子任务：非终态拒绝；终态子任务自身消耗计入累计账
+    for t in store.list_tasks():
+        if t.get("revision_of") != source_task_id:
+            continue
+        if t["state"] not in ("delivered", "blocked", "cancelled"):
+            raise ProductError("RETRY_ACTIVE_EXISTS",
+                               f"源任务已存在未终态重试 {t['task_id']} ({t['state']})")
+        csp = store.task_path(t["task_id"], "state", "live_service_state.json")
+        if csp.is_file():
+            try:
+                cl = json.loads(csp.read_text(encoding="utf-8"))
+                sessions += len(cl.get("sessions") or [])
+                active += float(cl.get("active_seconds", 0) or 0)
+                repairs += int(cl.get("repairs_used", 0) or 0)
+            except Exception:
+                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                                   f"重试子任务 {t['task_id']} 账不明") from None
+    gateway_calls = 0
+    provider_requests = 0
+    try:
+        gateway_calls = int(live.get("gateway_calls", 0) or 0)
+    except Exception:
+        gateway_calls = 0
+    for sess in live.get("sessions") or []:
+        if isinstance(sess, Mapping):
+            ps = sess.get("proxy_stats") if isinstance(sess.get("proxy_stats"), Mapping) else {}
+            try:
+                provider_requests += int(ps.get("allow", 0) or 0)
+            except Exception:
+                pass
+    if isinstance(inh, Mapping):
+        try:
+            gateway_calls += int(inh.get("gateway_calls", 0) or 0)
+            provider_requests += int(inh.get("provider_http_requests", 0) or 0)
+        except Exception:
+            pass
+    active_ceil = int(math.ceil(float(active)))
+    inherited = {
+        "schema": "simpraxis.product.inherited_usage.v1",
+        "source_task_id": source_task_id,
+        "sessions": int(sessions),
+        "active_seconds": active_ceil,
+        "repairs": int(repairs),
+        "raw_active_seconds": round(float(active), 2),
+        "conservative_rounding": "ceil",
+        "gateway_calls": int(gateway_calls),
+        "gateway_cost": "UNKNOWN",
+        "provider_http_requests": int(provider_requests),
+        "usage_status": "UNKNOWN",
+    }
+    return inherited
+
+
+def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
+                      request_id: "str | None" = None,
+                      reason: str = "linked-retry") -> dict[str, Any]:
+    """F-retry：显式 linked retry child task（幂等 token；不改源任务）。"""
+    assert_production_config(cfg)
+    store = TaskStore(cfg.root)
+    rid = _retry_resolve_request_id(request_id)
+    existing = _retry_find_token(store, rid)
+    if existing is not None:
+        if existing.get("revision_of") != source_task_id:
+            raise ProductError("RETRY_TOKEN_CONFLICT",
+                               f"retry_request_id={rid!r} 已绑定其它源任务")
+        live = {}
+        try:
+            lp = store.task_path(existing["task_id"], "state",
+                                 "live_service_state.json")
+            if lp.is_file():
+                live = json.loads(lp.read_text(encoding="utf-8"))
+        except Exception:
+            live = {}
+        return {"status": "retry_existing", "created": False,
+                "task_id": existing["task_id"],
+                "revision_of": existing.get("revision_of"),
+                "retry_request_id": rid,
+                "state": existing["state"],
+                "submission_key": existing["submission_key"],
+                "inherited_usage": live.get("inherited_usage"),
+                "retry_request_path": str(store.task_path(
+                    existing["task_id"], "state", "retry_request.json"))}
+    src = store.get_task(source_task_id)
+    sstate = src.get("state")
+    srs = src.get("result_status")
+    if not (sstate == "blocked" or (sstate == "delivered" and srs == "external_blocked")):
+        raise ProductError("RETRY_SOURCE_NOT_TERMINAL",
+                           f"源任务须 blocked 或 delivered/external_blocked，当前 state={sstate} result_status={srs}")
+    rp = store.task_path(source_task_id, "result", "result.json")
+    if not rp.is_file():
+        raise ProductError("RETRY_SOURCE_RESULT_MISSING", "源任务缺 result.json")
+    try:
+        rdoc = store.read_result(source_task_id)
+        if not isinstance(rdoc, Mapping):
+            raise ValueError
+    except Exception:
+        raise ProductError("RETRY_SOURCE_RESULT_MISSING", "源结果不可读") from None
+    nowms = int(time.time() * 1000)
+    if src.get("lease_owner") and int(src.get("lease_expires_ms") or 0) > nowms:
+        raise ProductError("RETRY_SOURCE_PROCESS_ACTIVE",
+                           "源任务执行租约仍有效，拒绝创建重试")
+    slot = store.global_slot()
+    if isinstance(slot, Mapping) and slot.get("task_id") == source_task_id:
+        raise ProductError("RETRY_SOURCE_PROCESS_ACTIVE",
+                           "源任务仍占用全局执行槽")
+    unresolved = store.unresolved_effects(source_task_id)
+    if unresolved:
+        raise ProductError("RETRY_SOURCE_EFFECTS_UNRECONCILED",
+                           f"源任务存在未对账副作用 {len(unresolved)} 项")
+    source_digest, source_doc = _retry_source_digest(store, source_task_id, src)
+    inherited = _retry_snapshot_source_usage(store, source_task_id, src)
+    budget = dict(src.get("budget") or cfg.budget_dict)
+    max_s = int(budget.get("max_sessions", cfg.max_sessions))
+    max_a = int(budget.get("max_active_seconds", cfg.max_active_seconds))
+    max_r = int(budget.get("max_repair_rounds", cfg.max_repair_rounds))
+    if inherited["sessions"] >= max_s or inherited["active_seconds"] >= max_a             or inherited["repairs"] >= max_r:
+        raise ProductError("RETRY_BUDGET_EXHAUSTED",
+                           f"累计已耗超出原帽：sessions={inherited['sessions']}/{max_s} "
+                           f"active={inherited['active_seconds']}/{max_a} repairs={inherited['repairs']}/{max_r}")
+    submission_key = (
+        f"retry:{source_task_id}:revision_of={source_task_id}:"
+        f"src={source_digest}:request={rid}")
+    new_env = {
+        "mode": "production", "run_mode": "production", "containers": 1,
+        "revision_of": source_task_id,
+        "retry_request_id": rid,
+        "resolved_source_digest": source_digest,
+    }
+    task, created = store.create_task(
+        submission_key=submission_key,
+        statement=str(src.get("statement") or ""),
+        track=src.get("track"), question_no=src.get("question_no"),
+        toolchain=src.get("toolchain"), title=str(src.get("title") or ""),
+        bank_path=str(src.get("bank_path") or ""),
+        bank_sha256=str(src.get("bank_sha256") or ""),
+        bank_version=str(src.get("bank_version") or ""),
+        question_snapshot=src.get("question_snapshot"),
+        budget=budget, environment=new_env,
+        external_contact_scope=list(src.get("external_contact_scope") or []),
+        media_scope=list(src.get("media_scope") or []),
+        revision_of=source_task_id)
+    ntid = task["task_id"]
+    state_p = store.task_path(ntid, "state", "live_service_state.json")
+    if not state_p.is_file():
+        _write_json(state_p, {
+            "schema": "simpraxis.product.live_service_state.v1",
+            "task_id": ntid,
+            "engine_version": _git_head(Path(__file__).resolve().parents[2]),
+            "sessions": [], "solve_attempts": 0, "repairs_used": 0,
+            "active_seconds": 0.0, "start_task_bytes": 0,
+            "created_utc": now_iso(),
+            "revision_of": source_task_id,
+            "retry_request_id": rid,
+            "inherited_usage": inherited,
+        })
+    req_p = store.task_path(ntid, "state", "retry_request.json")
+    if not req_p.is_file():
+        _write_json(req_p, {
+            "schema": "simpraxis.product.retry_request.v1",
+            "source_task_id": source_task_id,
+            "retry_request_id": rid,
+            "submission_key": submission_key,
+            "resolved_source_digest": source_digest,
+            "resolved_source": source_doc,
+            "inherited_usage_sha256": hashlib.sha256(
+                _canon(inherited).encode("utf-8")).hexdigest(),
+            "inherited_usage": inherited,
+            "reason": str(reason or ""),
+            "created_utc": now_iso(),
+        })
+    fresh = store.get_task(ntid)
+    return {"status": "retry_created" if created else "retry_existing",
+            "created": bool(created), "task_id": ntid,
+            "revision_of": source_task_id, "retry_request_id": rid,
+            "state": fresh["state"], "submission_key": submission_key,
+            "resolved_source_digest": source_digest,
+            "inherited_usage": inherited,
+            "retry_request_path": str(req_p)}

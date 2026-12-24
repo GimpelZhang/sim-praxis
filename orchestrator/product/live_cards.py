@@ -7,6 +7,7 @@ Approval）；卡片只含任务结果/候选，不含 /mnt 本地路径伪装�
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -106,7 +107,8 @@ def close_card_channels() -> None:
 def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
                      checklist: list[str], contract: Mapping[str, Any],
                      cfg: Any, expires_at_ms: int,
-                     callback_prefix: str) -> dict[str, Any]:
+                     callback_prefix: str,
+                     inherited_usage: "Mapping[str, Any] | None" = None) -> dict[str, Any]:
     ver = int(task["version"])
     base = {"product": PRODUCT_MARKER, "card_kind": "gate1",
             "task_id": task["task_id"], "card_version": ver,
@@ -135,9 +137,54 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
             platform_note = (
                 f"**实际平台/来源**：``{pres.get('key')}`` ← ``{src}``"
                 + (f"（工单工具链：``{tc}``）" if tc else "") + "\n\n")
+    extra = getattr(cfg, "extra", None)
+    ex = extra.get("executor") if isinstance(extra, Mapping) else None
+    executor = ex if isinstance(ex, Mapping) else {}
+    platform_line = ""
+    if pres.get("key"):
+        platform_line = (
+            f"**平台/镜像/执行器**：平台 ``{pres.get('key')}``"
+            f"（来源 ``{pres.get('source') or ''}``）；镜像 ``{env.get('image', '')}``；"
+            f"执行器 ``{executor.get('kind', '')}``/``{executor.get('image', '')}``"
+            + (f"；平台清单 ``{env.get('platform_profile')}``"
+               if env.get("platform_profile") else "") + "\n\n")
+    revision_of = str(task.get("revision_of") or "")
+    retry_note = ""
+    retry_budget_note = ""
+    if revision_of:
+        inh = inherited_usage if isinstance(inherited_usage, Mapping) \
+            else task.get("inherited_usage")
+        if not isinstance(inh, Mapping):
+            inh = {}
+        try:
+            su = int(inh.get("sessions", 0) or 0)
+            au = float(inh.get("active_seconds", 0) or 0)
+            ru = int(inh.get("repairs", 0) or 0)
+        except (TypeError, ValueError):
+            su, au, ru = 0, 0.0, 0
+        ms = int(budget.get("max_sessions", cfg.max_sessions))
+        ma = int(budget.get("max_active_seconds", cfg.max_active_seconds))
+        mr = int(budget.get("max_repair_rounds", cfg.max_repair_rounds))
+        au_ceil = int(math.ceil(au))
+
+        def _n(x: Any) -> str:
+            f = float(x)
+            return str(int(f)) if f.is_integer() else str(x)
+
+        retry_note = (
+            f"**关联重试**：revision_of=``{revision_of}``；本单为新 linked attempt，"
+            "**不覆盖原结果**（原结果与旧批准仅作审计源，不适用于本单）。\n\n")
+        retry_budget_note = (
+            f"**预算对账（重试累计）**：已耗（继承源 ``{revision_of}``）：会话 {su} / "
+            f"活动 {_n(au)}s / 修复 {ru}；剩余：会话 {max(0, ms - su)} / "
+            f"活动 {max(0, ma - au_ceil)}s / 修复 {max(0, mr - ru)}；总帽：{ms} 会话 / "
+            f"{mr} 修复轮 / {ma}s / 磁盘增量 "
+            f"{budget.get('max_disk_delta_bytes', cfg.max_disk_delta_bytes)} B / "
+            f"最低空闲 {budget.get('min_free_bytes', cfg.min_free_bytes)} B\n\n")
     md = (
         f"**用户原话**：{task['statement']}\n\n"
-        f"**任务号**：`{task['task_id']}`　**轨道**：track_{task.get('track')}\n\n"
+        f"**任务号**：`{task['task_id']}`　**轨道**：track_{task.get('track')}\n\n" +
+        retry_note +
         f"**验收目标/清单（冻结绑定）**：\n" +
         "\n".join(f"- {x}" for x in checklist) +
         f"\n\n**验收等级**：{contract.get('acceptance_level', 'L3')} 候选"
@@ -148,7 +195,7 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         f"Gate1 {timeouts.get('gate1_timeout_s', 3600)}s / "
         f"签收 {timeouts.get('signoff_timeout_s', 3600)}s"
         "（单会话实际超时=min(策略值, 剩余活动额度-60s)）\n\n" +
-        platform_note + goal_note +
+        platform_note + platform_line + retry_budget_note + goal_note +
         f"**预算硬帽**：{budget.get('max_sessions', cfg.max_sessions)} fresh 会话"
         f"（含 L3 设计会话）/ {budget.get('max_repair_rounds', cfg.max_repair_rounds)} 修复轮"
         f" / {budget.get('max_active_seconds', cfg.max_active_seconds)} 秒活动时间"
@@ -216,10 +263,19 @@ def send_gate1_and_wait(*, cfg: Any, store: Any, task_id: str,
                 "effect": eff}
     gw, cstore = open_card_channel(channel_dir or evidence_dir)
     expires = _now_ms() + 24 * 3600 * 1000
+    inherited_usage = None
+    try:
+        lp = store.task_path(task_id, "state", "live_service_state.json")
+        if lp.is_file():
+            inherited_usage = json.loads(
+                lp.read_text(encoding="utf-8")).get("inherited_usage")
+    except Exception:
+        inherited_usage = None
     card = build_gate1_card(
         task=task, bound_digest=bound_digest, checklist=list(checklist),
         contract=contract, cfg=cfg, expires_at_ms=expires,
-        callback_prefix=f"gate1-{task_id}-v{task['version']}")
+        callback_prefix=f"gate1-{task_id}-v{task['version']}",
+        inherited_usage=inherited_usage)
     sent = None
     try:
         prev_card = cstore.card(task_id, "gate1")
