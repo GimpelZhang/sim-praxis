@@ -81,9 +81,14 @@ _SECRET_PATTERNS = (
 
 
 def sanitize_runtime_env(extra: "Mapping[str, Any] | None" = None,
-                         host_env: "Mapping[str, str] | None" = None
-                         ) -> dict[str, str]:
-    """H3：最小显式环境（仅白名单键），剥离全部凭据/代理/云 env。"""
+                         host_env: "Mapping[str, str] | None" = None,
+                         *, trusted: bool = False) -> dict[str, str]:
+    """H3：最小显式环境（仅白名单键），剥离全部凭据/代理/云 env。
+
+    H2：recipe env 不得注入 PIP_*/PROVISIONING_* 等镜像/来源重定向键
+    （PIP_CONFIG_FILE/PIP_FIND_LINKS/PIP_TRUSTED_HOST 等一律拒绝），只允许
+    适配器内部 trusted 注入。
+    """
     src = os.environ if host_env is None else host_env
     env: dict[str, str] = {}
     for k in SAFE_RUNTIME_ENV_KEYS:
@@ -91,14 +96,41 @@ def sanitize_runtime_env(extra: "Mapping[str, Any] | None" = None,
             env[k] = str(src[k])
     for k, v in dict(extra or {}).items():
         ks = str(k)
-        if ks in SAFE_RUNTIME_ENV_KEYS or ks in (
-                "SIMPRAXIS_APT_MIRROR", "SIMPRAXIS_USE_PROXY") or \
-                ks.startswith(("PIP_", "PROVISIONING_")):
+        if ks.startswith(("PIP_", "PROVISIONING_", "APT_")) and not trusted:
+            raise ProductError(
+                "PROVISIONING_ENV_FORBIDDEN",
+                f"recipe env 不得设置包源/预置重定向键：{ks}")
+        if ks in SAFE_RUNTIME_ENV_KEYS or \
+                (trusted and (ks in ("SIMPRAXIS_APT_MIRROR",
+                                     "SIMPRAXIS_USE_PROXY", "APT_CONFIG")
+                              or ks.startswith(("PIP_", "PROVISIONING_")))):
             env[ks] = str(v)
     env["SIMPRAXIS_USE_PROXY"] = "0"
     env["MUJOCO_GL"] = "egl"
     env["PYOPENGL_PLATFORM"] = "egl"
     return env
+
+
+def _check_batch_budget(envelope: ProvisioningEnvelope,
+                        items: "Iterable[Mapping[str, Any]]",
+                        free_bytes: "int | None" = None) -> tuple[int, int]:
+    total = 0
+    for i, a in enumerate(items or ()):
+        b = a.get("bytes") if isinstance(a, Mapping) else None
+        if isinstance(b, bool) or not isinstance(b, int) or b <= 0:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"资产 {i} 缺显式正 bytes")
+        total += b
+    if total > envelope.max_batch_download_bytes:
+        raise ProductError("PROVISIONING_BATCH_CAP_EXCEEDED",
+                           f"已批准资产声明总量 {total} B 超过单批上限 "
+                           f"{envelope.max_batch_download_bytes} B")
+    free = envelope._free_bytes(free_bytes)
+    if free - total < envelope.min_free_bytes:
+        raise ProductError("PROVISIONING_DISK_FLOOR",
+                           f"预计剩余 {free - total} B 低于磁盘底线 "
+                           f"{envelope.min_free_bytes} B（当前 {free} B）")
+    return total, free
 
 
 def redact_runtime_output(text: str) -> str:
@@ -720,12 +752,13 @@ def _default_image_inspect(name: str) -> "str | None":
     try:
         r = subprocess.run(
             ["docker", "image", "inspect", "--format", "{{.Id}}", name],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True, timeout=10,
+            env=sanitize_runtime_env())
     except Exception:  # noqa: BLE001
         return None
     if r.returncode != 0:
         return None
-    return (r.stdout or "").strip() or None
+    return redact_runtime_output((r.stdout or "").strip()) or None
 
 
 def _default_image_pull(image: str, item: Mapping[str, Any]) -> Any:
@@ -774,21 +807,73 @@ def _validate_command_urls(commands: Any, envelope: "ProvisioningEnvelope | None
     for cmd in (commands or []):
         text = str(cmd)
         low = text.lower()
-        for m in re.finditer(r"https?://[^\s'\"]+", text):
-            u = urlsplit(m.group(0))
-            host = (u.hostname or "").lower()
-            is_pkg = any(x in low for x in ("pip", "apt", "uv ", "conda"))
-            if is_pkg and host not in envelope.allowed_mirror_hosts:
-                raise ProductError(
-                    "PROVISIONING_MIRROR_DENIED",
-                    f"安装命令使用未授权包镜像源 {host!r}（仅允许 "
-                    f"{list(envelope.allowed_mirror_hosts)}）")
-            if host not in envelope.allowed_mirror_hosts and \
-                    host not in envelope.allowed_hosts:
-                raise ProductError(
-                    "PROVISIONING_SOURCE_DENIED",
-                    f"命令包含信封外 URL 主机：{host!r}")
-
+        words = [w.strip("'\"") for w in text.split()]
+        is_pkg = any(x in low for x in ("pip", "apt", "uv ", "conda",
+                                         "pip3"))
+        hosts: list[str] = []
+        for w in words:
+            ww = w.strip("'\"")
+            if ww.startswith(("http://", "https://")):
+                hosts.append((urlsplit(ww).hostname or "").lower())
+            elif ww.startswith("git@"):
+                hosts.append(ww.split("@", 1)[1].split(":", 1)[0].lower())
+            elif "://" in ww:
+                hosts.append((urlsplit(ww).hostname or "").lower())
+        # 无 scheme 的常见下载/克隆命令：curl/wget/git clone 后的 host 参数
+        base_cmds = [str(w).split("/")[-1] for w in words if w]
+        for idx, w in enumerate(words):
+            ww = str(w)
+            if ww in ("curl", "wget"):
+                for nxt in words[idx + 1:]:
+                    if str(nxt).startswith("-"):
+                        continue
+                    cand = str(nxt).split("://")[-1].split("/")[0]
+                    if "." in cand or cand == "localhost":
+                        hosts.append(cand.split(":")[0].lower())
+                    break
+            if ww == "git" and idx + 1 < len(words) and words[idx + 1] == "clone":
+                for nxt in words[idx + 2:]:
+                    s2 = str(nxt)
+                    if s2.startswith("-"):
+                        continue
+                    if s2.startswith("git@"):
+                        hosts.append(s2.split("@", 1)[1].split(":", 1)[0].lower())
+                    else:
+                        cand = s2.split("://")[-1].split("/")[0]
+                        if "." in cand:
+                            hosts.append(cand.lower())
+                    break
+        # 包管理器参数里的 host（--find-links / --index-url / -i 等）
+        if is_pkg:
+            for idx, w in enumerate(words):
+                ww = str(w)
+                if ww in ("--index-url", "--extra-index-url", "--find-links",
+                          "-i", "-f", "--trusted-host") and idx + 1 < len(words):
+                    val = str(words[idx + 1])
+                    if "://" in val:
+                        hosts.append((urlsplit(val).hostname or "").lower())
+                    elif "." in val:
+                        hosts.append(val.split("/")[0].lower())
+                for tok in (ww,):
+                    for pat in re.findall(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", tok):
+                        if pat.lower() in ("pypi.org",):
+                            continue
+                        hosts.append(pat.lower())
+        for host in hosts:
+            if not host:
+                continue
+            if is_pkg:
+                if host not in envelope.allowed_mirror_hosts:
+                    raise ProductError(
+                        "PROVISIONING_MIRROR_DENIED",
+                        f"安装/探针命令使用未授权包镜像源 {host!r}"
+                        f"（仅允许 {list(envelope.allowed_mirror_hosts)}）")
+            else:
+                if host not in envelope.allowed_hosts and \
+                        host not in envelope.allowed_mirror_hosts:
+                    raise ProductError(
+                        "PROVISIONING_SOURCE_DENIED",
+                        f"命令访问信封外主机：{host!r}")
 
 def _asset_env_key(name: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9]+", "_", str(name)).upper().strip("_")
@@ -864,13 +949,14 @@ def _verify_fetched_asset(envelope: ProvisioningEnvelope,
 
 def _run_recipe_commands(commands: Any, *, kind: str,
                          extra_env: "Mapping[str, str] | None" = None,
-                         envelope: "ProvisioningEnvelope | None" = None
+                         envelope: "ProvisioningEnvelope | None" = None,
+                         trusted_env: bool = False
                          ) -> Any:
     if not isinstance(commands, list) or not commands:
         raise ProductError("PROVISIONING_ADAPTER_MISSING",
                            f"{kind} 适配器缺可执行命令配置")
     _validate_command_urls(commands, envelope)
-    env = sanitize_runtime_env(extra_env)
+    env = sanitize_runtime_env(extra_env, trusted=trusted_env)
     out_lines: list[str] = []
     for cmd in commands:
         r = subprocess.run(
@@ -902,19 +988,16 @@ def default_provisioning_hooks() -> dict[str, Any]:
             raise ProductError("PROVISIONING_ADAPTER_MISSING",
                                "默认安装适配器需要 envelope 上下文")
         fetcher = info.get("fetcher") or _default_fetch
-        extra_env = sanitize_runtime_env(info.get("env")
-                                         if isinstance(info.get("env"), Mapping)
-                                         else None)
+        extra_env = sanitize_runtime_env(
+            info.get("env") if isinstance(info.get("env"), Mapping) else None)
         mirrors = list(info.get("mirrors") or envelope.allowed_mirror_hosts)
         for m in mirrors:
             envelope.check_package_mirror(str(m))
         mirror_host = _parse_source_host(mirrors[0]) if mirrors else \
             envelope.allowed_mirror_hosts[0]
         _validate_command_urls(info.get("install_commands"), envelope)
-        extra_env["PIP_INDEX_URL"] = f"https://{mirror_host}/simple"
-        extra_env["PIP_EXTRA_INDEX_URL"] = f"https://{mirror_host}/simple"
-        extra_env["SIMPRAXIS_APT_MIRROR"] = f"https://{mirror_host}"
-        assets_out: list[dict[str, Any]] = []
+        # H1：在任何 fetch/命令前做已批准资产总量 cap + 磁盘底线核算
+        all_declared: list[dict[str, Any]] = []
         sel = info.get("selection") if isinstance(info.get("selection"), Mapping) else None
         if sel is not None:
             url = str(sel.get("artifact_url") or sel.get("url") or "").strip()
@@ -924,13 +1007,51 @@ def default_provisioning_hooks() -> dict[str, Any]:
                     "PROVISIONING_SELECTION_UNVERIFIABLE",
                     "默认适配器不支持无可校验 artifact_url/bytes/sha256 的选定栈；"
                     "fail-closed，需显式 install_fn 或补充可校验制品字段")
-            asset = {"name": sel.get("name"), "source": url,
-                     "bytes": sel.get("bytes"), "sha256": sha,
-                     "license": sel.get("license"),
-                     "version": sel.get("version"),
-                     "dest_rel": sel.get("dest_rel") or str(sel.get("name")),
-                     "license_approved_by_user":
-                         sel.get("license_approved_by_user")}
+            all_declared.append({
+                "name": sel.get("name"), "source": url,
+                "bytes": sel.get("bytes"), "sha256": sha,
+                "license": sel.get("license"),
+                "version": sel.get("version"),
+                "dest_rel": sel.get("dest_rel") or str(sel.get("name")),
+                "license_approved_by_user":
+                    sel.get("license_approved_by_user")})
+        for a in info.get("assets") or []:
+            if isinstance(a, Mapping):
+                ar = dict(a)
+                if "url" not in ar and "source" in ar:
+                    ar["url"] = ar["source"]
+                all_declared.append(ar)
+        if all_declared:
+            _check_batch_budget(envelope, all_declared,
+                                info.get("free_bytes"))
+        # 受控 pip/apt 配置：只指向已授权清华/USTC 镜像
+        conf_dir = envelope.download_root / ".provisioning_conf"
+        conf_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        pip_conf = conf_dir / "pip.conf"
+        apt_conf = conf_dir / "apt.conf"
+        pip_conf.write_text(
+            "[global]\nindex-url = https://%s/simple\n" % mirror_host,
+            encoding="utf-8")
+        apt_conf.write_text(
+            'Dir::Etc::sourcelist "%s/apt.sources.list";\n'
+            'Dir::Etc::sourceparts "-";\n' % conf_dir,
+            encoding="utf-8")
+        (conf_dir / "apt.sources.list").write_text(
+            f"deb https://{mirror_host}/ubuntu noble main\n",
+            encoding="utf-8")
+        for p in (pip_conf, apt_conf, conf_dir / "apt.sources.list"):
+            try:
+                p.chmod(0o600)
+            except OSError:
+                pass
+        extra_env["PIP_INDEX_URL"] = f"https://{mirror_host}/simple"
+        extra_env["PIP_EXTRA_INDEX_URL"] = f"https://{mirror_host}/simple"
+        extra_env["PIP_CONFIG_FILE"] = str(pip_conf)
+        extra_env["APT_CONFIG"] = str(apt_conf)
+        extra_env["SIMPRAXIS_APT_MIRROR"] = f"https://{mirror_host}"
+        assets_out: list[dict[str, Any]] = []
+        if sel is not None:
+            asset = all_declared[0]
             assets_out.append(_verify_fetched_asset(envelope, asset, fetcher))
             for k, ev in (("PROVISIONING_SELECTION_NAME", sel.get("name")),
                           ("PROVISIONING_SELECTION_SOURCE", sel.get("source")),
@@ -941,23 +1062,15 @@ def default_provisioning_hooks() -> dict[str, Any]:
                            assets_out[-1]["dest"])):
                 if ev is not None:
                     extra_env[k] = str(ev)
-        for a in info.get("assets") or []:
-            if not isinstance(a, Mapping):
-                continue
-            ar = dict(a)
-            if "url" not in ar and "source" in ar:
-                ar["url"] = ar["source"]
-            # install_probe 资产以版本/摘要/许可校验后 fetch
-            if ar.get("bytes") in (None, 0):
-                raise ProductError("PROVISIONING_PLAN_INVALID",
-                                   f"资产 {ar.get('name')!r} 缺显式 bytes")
+        for ar in all_declared[1 if sel is not None else 0:]:
             assets_out.append(_verify_fetched_asset(envelope, ar, fetcher))
             extra_env[_asset_env_key(str(ar.get("name") or "asset"))] = \
                 assets_out[-1]["dest"]
         cmds = info.get("install_commands")
         if cmds:
             res = _run_recipe_commands(cmds, kind="install",
-                                       extra_env=extra_env, envelope=envelope)
+                                       extra_env=extra_env, envelope=envelope,
+                                       trusted_env=True)
             res["assets"] = assets_out
             return res
         return {"commands": [], "stdout_tail": "", "assets": assets_out}
@@ -968,7 +1081,17 @@ def default_provisioning_hooks() -> dict[str, Any]:
         if envelope is None:
             raise ProductError("PROVISIONING_ADAPTER_MISSING",
                                "默认探针适配器需要 envelope 上下文")
-        extra_env = sanitize_runtime_env()
+        extra_env = sanitize_runtime_env(
+            info.get("env") if isinstance(info.get("env"), Mapping) else None)
+        mirrors = list(info.get("mirrors") or envelope.allowed_mirror_hosts)
+        mirror_host = _parse_source_host(mirrors[0]) if mirrors else \
+            envelope.allowed_mirror_hosts[0]
+        extra_env["PIP_INDEX_URL"] = f"https://{mirror_host}/simple"
+        extra_env["PIP_CONFIG_FILE"] = str(
+            envelope.download_root / ".provisioning_conf" / "pip.conf")
+        extra_env["APT_CONFIG"] = str(
+            envelope.download_root / ".provisioning_conf" / "apt.conf")
+        extra_env["SIMPRAXIS_APT_MIRROR"] = f"https://{mirror_host}"
         sel = info.get("selection") if isinstance(info.get("selection"), Mapping) else None
         if sel is not None:
             for k, ev in (("PROVISIONING_SELECTION_NAME", sel.get("name")),
@@ -978,12 +1101,22 @@ def default_provisioning_hooks() -> dict[str, Any]:
                           ("PROVISIONING_SELECTION_LICENSE", sel.get("license"))):
                 if ev is not None:
                     extra_env[k] = str(ev)
+            if sel.get("artifact_url"):
+                dr = str(sel.get("dest_rel") or sel.get("name"))
+                extra_env["PROVISIONING_SELECTION_ASSET"] = str(
+                    (envelope.download_root / dr).resolve(strict=False))
+        for a in info.get("assets") or []:
+            if isinstance(a, Mapping):
+                dr = str(a.get("dest_rel") or a.get("name") or "asset")
+                extra_env[_asset_env_key(str(a.get("name") or "asset"))] = \
+                    str((envelope.download_root / dr).resolve(strict=False))
+        _validate_command_urls(info.get("probe_commands"), envelope)
         cmds = info.get("probe_commands")
         if not cmds:
             raise ProductError("PROVISIONING_ADAPTER_MISSING",
                                "默认探针适配器需 probe_commands 或显式 probe_fn")
         res = _run_recipe_commands(cmds, kind="probe", extra_env=extra_env,
-                                   envelope=envelope)
+                                   envelope=envelope, trusted_env=True)
         tail = str(res.get("stdout_tail") or "").strip().splitlines()
         out: dict[str, Any] = {}
         if tail:
@@ -1141,7 +1274,11 @@ def build_authorization_envelope(cfg: Any,
     if isinstance(stack_probe, Mapping):
         stack_probe = _norm_recipe(stack_probe, "stack_probe")
         total += sum(int(a["bytes"]) for a in stack_probe.get("assets") or [])
-    img_plan_total = int(image_plan["bytes"]) if image_plan else 0
+    if total > env.max_batch_download_bytes:
+        raise ProductError(
+            "PROVISIONING_BATCH_CAP_EXCEEDED",
+            f"授权信封全部资产声明总量 {total} B 超过单批上限 "
+            f"{env.max_batch_download_bytes} B")
     return {
         "schema": "simpraxis.product.provisioning_authorization.v1",
         "allowed_sources": [dict(r) for r in env.source_rules],
@@ -1396,16 +1533,17 @@ def run_install_and_probe(envelope: ProvisioningEnvelope,
         if recipe.get(argv_key):
             ProvisioningEnvelope.guard_build_argv(recipe.get(argv_key))
     req0 = recipe.get("minimal_step") if isinstance(recipe.get("minimal_step"), Mapping) else {}
-    envelope.check_disk_floor(free_bytes)
+    _check_batch_budget(envelope, assets, free_bytes)
+    flow_env = sanitize_runtime_env(
+        recipe.get("env") if isinstance(recipe.get("env"), Mapping) else None)
     try:
         install_res = install_fn({
-            "assets": assets, "mirrors": list(mirrors),
-            "env": sanitize_runtime_env(
-                recipe.get("env") if isinstance(recipe.get("env"), Mapping) else None),
+            "assets": assets, "mirrors": list(mirrors), "env": flow_env,
             "install_commands": recipe.get("install_commands"),
-            "envelope": envelope, "fetcher": fetcher})
+            "envelope": envelope, "fetcher": fetcher,
+            "free_bytes": free_bytes})
         probe_res = probe_fn({
-            "assets": assets,
+            "assets": assets, "env": flow_env, "mirrors": list(mirrors),
             "imports": list(recipe.get("imports") or []),
             "probe_commands": recipe.get("probe_commands"),
             "minimal_step": dict(req0) if isinstance(req0, Mapping) else {},
@@ -1468,15 +1606,31 @@ def install_selected_stack(envelope: ProvisioningEnvelope,
             "PROVISIONING_ADAPTER_MISSING",
             "选定开源栈需要安装/探针但未配置适配器；阻塞")
     envelope.check_source(str(selection.get("source") or ""))
-    envelope.check_disk_floor(free_bytes)
     req = requirements if isinstance(requirements, Mapping) else {}
+    stack_assets = [dict(a) for a in (req.get("assets") or [])
+                    if isinstance(a, Mapping)]
+    for sa in stack_assets:
+        envelope.check_source(str(sa.get("source") or sa.get("url") or ""))
+    declared: list[dict[str, Any]] = []
+    if selection.get("artifact_url"):
+        declared.append({"bytes": selection.get("bytes")})
+    declared.extend(stack_assets)
+    if declared:
+        _check_batch_budget(envelope, declared, free_bytes)
+    else:
+        envelope.check_disk_floor(free_bytes)
+    flow_env = sanitize_runtime_env(
+        req.get("env") if isinstance(req.get("env"), Mapping) else None)
     try:
         install_res = install_fn({
             "selection": dict(selection), "envelope": envelope,
-            "fetcher": fetcher, "env": sanitize_runtime_env(),
-            "install_commands": req.get("install_commands")})
+            "fetcher": fetcher, "env": flow_env,
+            "assets": stack_assets,
+            "install_commands": req.get("install_commands"),
+            "free_bytes": free_bytes})
         probe_res = probe_fn({
             "selection": dict(selection), "requirements": dict(req),
+            "assets": stack_assets, "env": flow_env,
             "probe_commands": req.get("probe_commands"),
             "envelope": envelope})
     except ProductError:

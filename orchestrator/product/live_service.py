@@ -738,6 +738,19 @@ class LiveProductionService:
         profile = env_cfg.get("platform_profile") or None
         plan_items = approved.get("download_plan") or None
         image = str(approved.get("image") or "")
+        # H1：任何 fetch/命令前核对全部已批准资产声明总量 cap 与磁盘底线
+        all_assets: list[dict[str, Any]] = []
+        for a in approved.get("download_plan") or []:
+            all_assets.append(a)
+        if isinstance(approved.get("image_plan"), Mapping):
+            all_assets.append(approved["image_plan"])
+        for key in ("install_probe", "stack_probe"):
+            rec = approved.get(key)
+            if isinstance(rec, Mapping):
+                all_assets.extend(a for a in (rec.get("assets") or [])
+                                  if isinstance(a, Mapping))
+        if all_assets:
+            PR._check_batch_budget(env, all_assets, free_bytes)
         # H1：先全量校验并明确执行 approved download_plan（已有匹配复用）
         dl_receipt = PR.execute_approved_download_plan(
             env, approved, fetcher=hooks.get("fetcher"),
