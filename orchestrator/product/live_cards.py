@@ -225,6 +225,21 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         ma = int(budget.get("max_active_seconds", cfg.max_active_seconds))
         mr = int(budget.get("max_repair_rounds", cfg.max_repair_rounds))
         au_ceil = int(math.ceil(au))
+        try:
+            rs = max(0, int(inh.get("conservative_reserved_sessions", 0) or 0))
+            ra = max(0, int(inh.get("conservative_reserved_seconds", 0) or 0))
+        except (TypeError, ValueError):
+            rs, ra = 0, 0
+        eff_run = max(0, ma - ra)
+        cons_s = su + rs
+        cons_a = au_ceil + ra
+        rem_s = max(0, ms - cons_s)
+        rem_a = max(0, ma - cons_a)
+        rem_r = max(0, mr - ru)
+        policy_txt = str(budget.get("retry_stop_policy") or "")
+        stop_line = (
+            f"- 停止条件：{policy_txt}；达到保守总帽/会话帽/修复帽任一即停\n"
+            if policy_txt else "")
 
         def _n(x: Any) -> str:
             f = float(x)
@@ -234,12 +249,19 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
             f"**关联重试**：revision_of=``{revision_of}``；本单为新 linked attempt，"
             "**不覆盖原结果**（原结果与旧批准仅作审计源，不适用于本单）。\n\n")
         retry_budget_note = (
-            f"**预算对账（重试累计）**：已耗（继承源 ``{revision_of}``）：会话 {su} / "
-            f"活动 {_n(au)}s / 修复 {ru}；剩余：会话 {max(0, ms - su)} / "
-            f"活动 {max(0, ma - au_ceil)}s / 修复 {max(0, mr - ru)}；总帽：{ms} 会话 / "
-            f"{mr} 修复轮 / {ma}s / 磁盘增量 "
+            f"**预算对账（重试累计）**：\n"
+            f"- 保守总帽：{ma}s 活动时间 / {ms} 会话 / {mr} 修复轮 / 磁盘增量 "
             f"{budget.get('max_disk_delta_bytes', cfg.max_disk_delta_bytes)} B / "
-            f"最低空闲 {budget.get('min_free_bytes', cfg.min_free_bytes)} B\n\n")
+            f"最低空闲 {budget.get('min_free_bytes', cfg.min_free_bytes)} B\n"
+            f"- 有效运行帽：{eff_run}s（= 保守总帽 {ma}s − 争议 reserve {ra}s）\n"
+            f"- 账本继承（权威 append-only 账本，源 ``{revision_of}``）："
+            f"{_n(au_ceil)}s / {su} 会话 / {ru} 修复\n"
+            f"- 争议 reserve（保守不可回退）：{ra}s / {rs} 会话\n"
+            f"- 保守已耗：{cons_a}s / {cons_s} 会话 / {ru} 修复\n"
+            f"- 剩余：{rem_a}s / {rem_s} 会话 / {rem_r} 修复\n"
+            f"- 会话：总帽 {ms}，已耗 {cons_s}，余 {rem_s}；"
+            f"修复：总帽 {mr}，已耗 {ru}，余 {rem_r}\n"
+            + stop_line + "\n")
     md = (
         f"**用户原话**：{task['statement']}\n\n"
         f"**任务号**：`{task['task_id']}`　**轨道**：track_{task.get('track')}\n\n" +

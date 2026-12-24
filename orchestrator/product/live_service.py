@@ -381,10 +381,11 @@ class LiveProductionService:
         except (TypeError, ValueError):
             raise ProductError("BUDGET_STATE_INVALID", "状态预算字段非法") from None
         is_retry = bool(st.get("revision_of") or st.get("retry_request_id"))
+        task_row = None
         if tid:
             try:
-                t = self.store.get_task(tid)
-                is_retry = is_retry or bool(t.get("revision_of"))
+                task_row = self.store.get_task(tid)
+                is_retry = is_retry or bool(task_row.get("revision_of"))
             except ProductError:
                 pass
         inh = st.get("inherited_usage")
@@ -429,8 +430,30 @@ class LiveProductionService:
             raise ProductError("BUDGET_STATE_MISSING",
                                "linked retry 预算核验缺 task_id")
         if is_retry and tid:
+            # 保守 reserve（争议 reserved effect）：必须显式入不可变快照且与
+            # Gate1 绑定 budget 一致；缺失/篡改一律拒绝启动（fail-closed）。
+            rs, ra = _parse_conservative_reserve(
+                inh, require=True, missing_code="BUDGET_STATE_MISSING")
+            b = dict((task_row or {}).get("budget") or {})
+            for key, expect in (
+                    (_RESERVE_SESSIONS_KEY, rs),
+                    (_RESERVE_SECONDS_KEY, ra)):
+                got = b.get(key)
+                if isinstance(got, bool) or not isinstance(got, int) \
+                        or got != expect:
+                    raise ProductError(
+                        "BUDGET_STATE_TAMPERED",
+                        f"task budget 与 inherited_usage reserve 不一致：{key}")
+            for key, expect in (
+                    (_LEDGER_INHERITED_SESSIONS_KEY, ih_s),
+                    (_LEDGER_INHERITED_ACTIVE_KEY, int(math.ceil(ih_a)))):
+                if key in b and b.get(key) != expect:
+                    raise ProductError(
+                        "BUDGET_STATE_TAMPERED",
+                        f"task budget 与 inherited_usage 账本继承不一致：{key}")
             # W6 实时家族预算：覆盖同源所有后代与 sibling；不从 state 快照
             # 取数（快照仅校验不可变摘要），缺失/未结账即 fail-closed。
+            # 保守 reserve 不可释放/回退，直接计入有效用量（会话+时间双计）。
             try:
                 _root, family_ids, _by_id = _retry_family(self.store, tid)
                 fam_s, fam_a, fam_r = 0, 0.0, 0
@@ -444,7 +467,7 @@ class LiveProductionService:
                 raise ProductError(
                     "BUDGET_STATE_UNKNOWN",
                     f"家族预算实时聚合失败：{exc.code}: {exc.detail}") from None
-            return fam_s, float(int(math.ceil(fam_a))), fam_r
+            return (fam_s + rs, float(int(math.ceil(fam_a)) + ra), fam_r)
         return cur_sessions + ih_s, cur_active + ih_a, cur_repairs + ih_r
 
     def _check_budget(self, tid: str, st: dict[str, Any],
@@ -3528,6 +3551,62 @@ def _validate_retry_request_snapshot(store: TaskStore, task_id: str) -> None:
                            f"任务 {task_id} retry_request 快照非法/摘要不符") from None
 
 
+_RESERVE_SESSIONS_KEY = "conservative_reserved_sessions"
+_RESERVE_SECONDS_KEY = "conservative_reserved_seconds"
+_LEDGER_INHERITED_SESSIONS_KEY = "ledger_inherited_sessions"
+_LEDGER_INHERITED_ACTIVE_KEY = "ledger_inherited_active_seconds"
+_RETRY_STOP_POLICY = "最多设计+求解+一次修复，到帽即停，不再扩额"
+
+
+def _parse_conservative_reserve(inh: Any, *, require: bool,
+                                missing_code: str = "BUDGET_STATE_MISSING"
+                                ) -> "tuple[int, int]":
+    if not isinstance(inh, Mapping):
+        raise ProductError("BUDGET_STATE_INVALID",
+                           "inherited_usage 非对象")
+    if _RESERVE_SESSIONS_KEY not in inh or _RESERVE_SECONDS_KEY not in inh:
+        if require:
+            raise ProductError(
+                missing_code,
+                "inherited_usage 缺保守 reserve 字段（fail-closed）")
+        return 0, 0
+    s = inh.get(_RESERVE_SESSIONS_KEY)
+    a = inh.get(_RESERVE_SECONDS_KEY)
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0
+           for v in (s, a)):
+        raise ProductError(
+            "BUDGET_STATE_INVALID",
+            "inherited_usage conservative_reserved_sessions/seconds "
+            "必须为非负整数")
+    return int(s), int(a)
+
+
+def _retry_family_reserve(store: TaskStore, family_ids: list[str]
+                          ) -> "tuple[int, int]":
+    """家族已有不可变 reserve 取最大值延续（不重复叠加、不可回退释放）。"""
+    rs, ra = 0, 0
+    for fid in family_ids:
+        rp = store.task_path(fid, "state", "retry_request.json")
+        if not rp.is_file():
+            continue
+        try:
+            req = json.loads(rp.read_text(encoding="utf-8"))
+        except Exception:
+            raise ProductError(
+                "RETRY_SOURCE_BUDGET_UNKNOWN",
+                f"家族任务 {fid} retry_request 快照损坏") from None
+        inh = req.get("inherited_usage")
+        try:
+            s, a = _parse_conservative_reserve(inh, require=False)
+        except ProductError as exc:
+            raise ProductError(
+                "RETRY_SOURCE_BUDGET_UNKNOWN",
+                f"家族任务 {fid} reserve 字段非法：{exc.detail}") from None
+        rs = max(rs, s)
+        ra = max(ra, a)
+    return rs, ra
+
+
 def _retry_snapshot_source_usage(store: TaskStore, source_task_id: str,
                                  source_task: Mapping[str, Any]
                                  ) -> dict[str, Any]:
@@ -3665,14 +3744,34 @@ def _open_linked_retry_locked(cfg: ProductConfig, store: TaskStore,
             + ",".join(str(e.get("state")) for e in unresolved) + "）")
     source_digest, source_doc = _retry_source_digest(store, source_task_id, src)
     inherited = _retry_snapshot_source_usage(store, source_task_id, src)
-    budget = dict(src.get("budget") or cfg.budget_dict)
+    # 保守 reserve：配置新值 + 家族既有值取最大（不可回退释放、不重复叠加），
+    # 只注入新 linked retry 的不可变快照与 Gate1 绑定 budget；旧任务/旧记录不动。
+    fam_rs, fam_ra = _retry_family_reserve(
+        store, list(inherited.get("family_task_ids") or []))
+    rs = max(int(cfg.conservative_reserved_sessions), fam_rs)
+    ra = max(int(cfg.conservative_reserved_seconds), fam_ra)
+    inherited[_RESERVE_SESSIONS_KEY] = rs
+    inherited[_RESERVE_SECONDS_KEY] = ra
+    # 显式新配置入口：配置了保守 reserve 时，新 linked retry 使用当前
+    # cfg.budget_dict（含扩额后的帽），不再沿用源任务旧 budget；未配置 reserve
+    # 的普通重试仍保持原有继承语义。新帽须经新 Gate1 批准。
+    budget = dict(cfg.budget_dict if (rs or ra) else
+                  (src.get("budget") or cfg.budget_dict))
+    budget[_RESERVE_SESSIONS_KEY] = rs
+    budget[_RESERVE_SECONDS_KEY] = ra
+    budget[_LEDGER_INHERITED_SESSIONS_KEY] = int(inherited["sessions"])
+    budget[_LEDGER_INHERITED_ACTIVE_KEY] = int(inherited["active_seconds"])
+    if rs or ra:
+        budget["retry_stop_policy"] = _RETRY_STOP_POLICY
     max_s = int(budget.get("max_sessions", cfg.max_sessions))
     max_a = int(budget.get("max_active_seconds", cfg.max_active_seconds))
     max_r = int(budget.get("max_repair_rounds", cfg.max_repair_rounds))
-    if inherited["sessions"] >= max_s or inherited["active_seconds"] >= max_a             or inherited["repairs"] >= max_r:
+    cons_s = int(inherited["sessions"]) + rs
+    cons_a = int(inherited["active_seconds"]) + ra
+    if cons_s >= max_s or cons_a >= max_a or inherited["repairs"] >= max_r:
         raise ProductError("RETRY_BUDGET_EXHAUSTED",
-                           f"累计已耗超出原帽：sessions={inherited['sessions']}/{max_s} "
-                           f"active={inherited['active_seconds']}/{max_a} repairs={inherited['repairs']}/{max_r}")
+                           f"保守累计已耗超出总帽：sessions={cons_s}/{max_s} "
+                           f"active={cons_a}/{max_a} repairs={inherited['repairs']}/{max_r}")
     submission_key = (
         f"retry:{source_task_id}:revision_of={source_task_id}:"
         f"src={source_digest}:request={rid}")

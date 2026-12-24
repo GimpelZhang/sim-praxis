@@ -38,6 +38,10 @@ class ProductConfig:
     max_sessions: int = 6
     max_repair_rounds: int = 2
     max_active_seconds: int = 5400
+    # D 重跑受控扩额：争议 reserved effect 的保守不可回退 reserve（只注入新建
+    # linked retry 快照与预算，不改变旧任务/旧记录；默认 0）。
+    conservative_reserved_sessions: int = 0
+    conservative_reserved_seconds: int = 0
     max_disk_delta_bytes: int = 5 * 1024 ** 3
     min_free_bytes: int = 20 * 1024 ** 3
     external_contact_scope: list[str] = field(default_factory=list)
@@ -66,6 +70,10 @@ class ProductConfig:
             max_sessions=int(d.get("max_sessions", 6)),
             max_repair_rounds=int(d.get("max_repair_rounds", 2)),
             max_active_seconds=int(d.get("max_active_seconds", 5400)),
+            conservative_reserved_sessions=int(d.get(
+                "conservative_reserved_sessions", 0)),
+            conservative_reserved_seconds=int(d.get(
+                "conservative_reserved_seconds", 0)),
             max_disk_delta_bytes=int(d.get("max_disk_delta_bytes",
                                           5 * 1024 ** 3)),
             min_free_bytes=int(d.get("min_free_bytes", 20 * 1024 ** 3)),
@@ -125,6 +133,12 @@ class ProductConfig:
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
                 raise ProductError("CONFIG_BUDGET_INVALID",
                                    f"{name} 必须为正整数，收到 {val!r}")
+        for name in ("conservative_reserved_sessions",
+                     "conservative_reserved_seconds"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ProductError("CONFIG_BUDGET_INVALID",
+                                   f"{name} 必须为非负整数，收到 {val!r}")
         from orchestrator.product.provisioning import \
             validate_provisioning_config
         validate_provisioning_config(root, self.provisioning)
