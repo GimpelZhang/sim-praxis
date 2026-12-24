@@ -408,12 +408,14 @@ def test_b_worker_prod_cli_once_and_revision_and_no_live_main(
     assert out["status"] == "worker_once" and out["started"] == 1
     assert out["execution_enabled"] is True
     assert store.get_task(tid)["state"] == "delivered"
-    # revision 改走 cli 子命令（live_service 已无 main）
+    # P1：cli revision 已停用，对 delivered 任务 fail-closed 拒绝且不改状态；
+    # 恢复路径改为 cli retry 显式关联新任务（见 W1/W6 回归）。
     assert cli_main(["--config", str(cfgp), "revision", tid,
-                     "--reason", "test-rev"]) == 0
+                     "--reason", "test-rev"]) == 2
     rev = json.loads(capsys.readouterr().out)
-    assert rev["state_update"]["revision"] == 2
-    assert store.get_task(tid)["state"] == "queued"
+    assert rev["error"] == "REVISION_DISABLED_USE_RETRY"
+    assert "cli retry" in rev["detail"]
+    assert store.get_task(tid)["state"] == "delivered"
     cstore.close()
 
 

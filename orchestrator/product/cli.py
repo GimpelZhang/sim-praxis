@@ -187,13 +187,15 @@ def main(argv: "list[str] | None" = None) -> int:
                     **worker.run_once()})
             return 0
         if ns.cmd == "revision":
-            from orchestrator.product.live_service import open_task_revision
-            ev = Path(ns.evidence_root) if ns.evidence_root else None
-            out = open_task_revision(
-                cfg, ns.task_id, evidence_root=ev,
-                reason=ns.reason or "revision-2")
-            _print(out)
-            return 0
+            # P1：停用原地重开（revision）作为恢复路径，一律 fail-closed 拒绝；
+            # 只读校验任务存在，不触碰任务态/结果/副作用。替代路径 cli retry。
+            store = _store(cfg)
+            task = store.get_task(ns.task_id)
+            raise ProductError(
+                "REVISION_DISABLED_USE_RETRY",
+                f"原地重开（revision）已停用（task state={task.get('state')},"
+                f" result_status={task.get('result_status')}）；"
+                f"请使用 cli retry {ns.task_id} 创建显式关联的新任务")
         if ns.cmd == "retry":
             from orchestrator.product.live_service import open_linked_retry
             out = open_linked_retry(
