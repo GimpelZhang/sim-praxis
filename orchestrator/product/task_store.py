@@ -1250,3 +1250,67 @@ class TaskStore:
                 (json.dumps(dict(detail or {}), ensure_ascii=False,
                             sort_keys=True), now, task_id, effect_key))
         return {"state": "unknown"}
+
+    def mark_effect_aborted_before_start(
+            self, task_id: str, effect_key: str, *,
+            evidence: Mapping[str, Any], now_ms: int | None = None
+    ) -> dict[str, Any]:
+        """把 reserved 的 session_budget 结案为 aborted_before_start。
+
+        仅在调用方已证明“未启动会话”时允许（evidence 须为 no_session_started 且
+        三个 absent 标志均为 True）；保留原 effect 行/payload/detail，只在 detail
+        追加 closure 证据并记录事件，不删除、不手改原记录。
+        """
+        self._require_task_id(task_id)
+        if not effect_key:
+            raise ProductError("BAD_EFFECT", "effect_key 非空")
+        if not isinstance(evidence, Mapping) or not evidence:
+            raise ProductError("EVIDENCE_REQUIRED",
+                               "aborted_before_start 必须附未启动证据")
+        if (evidence.get("verdict") != "no_session_started"
+                or evidence.get("session_start_absent") is not True
+                or evidence.get("container_absent") is not True
+                or evidence.get("proxy_absent") is not True):
+            raise ProductError("EVIDENCE_INSUFFICIENT",
+                               "证据未证明“未启动会话”，拒绝结案")
+        now = now_ms if now_ms is not None else _now_ms()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
+                (task_id, effect_key)).fetchone()
+            if row is None:
+                raise ProductError("EFFECT_NOT_FOUND", effect_key)
+            if row["kind"] != "session_budget":
+                raise ProductError(
+                    "EFFECT_KIND_INVALID",
+                    f"仅 session_budget 可结案，当前 {row['kind']}")
+            if row["state"] != "reserved":
+                raise ProductError(
+                    "EFFECT_STATE_INVALID",
+                    "仅 reserved 可结案为 aborted_before_start，当前 "
+                    f"{row['state']}")
+            try:
+                detail = json.loads(row["detail_json"] or "{}")
+            except ValueError:
+                detail = {"raw_detail": row["detail_json"]}
+            if not isinstance(detail, dict):
+                detail = {"original_detail": detail}
+            detail["closure"] = {
+                "state": "aborted_before_start",
+                "from_state": "reserved",
+                "reason": "no_session_started_evidence",
+                "evidence": dict(evidence),
+                "closed_ms": now,
+            }
+            conn.execute(
+                "UPDATE side_effects SET state='aborted_before_start',"
+                " detail_json=?, updated_ms=? WHERE task_id=? AND effect_key=?",
+                (json.dumps(detail, ensure_ascii=False, sort_keys=True),
+                 now, task_id, effect_key))
+            self._event(conn, task_id, "effect_aborted_before_start", {
+                "effect_key": effect_key, "kind": row["kind"],
+                "from_state": "reserved",
+                "to_state": "aborted_before_start",
+                "evidence": dict(evidence)}, now)
+        return {"state": "aborted_before_start", "effect_key": effect_key,
+                "detail": detail}
