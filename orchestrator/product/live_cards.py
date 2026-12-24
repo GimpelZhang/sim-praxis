@@ -123,10 +123,18 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
                      f"（关键词命中：{list(contract.get('proof_goal_hits') or [])}）"
                      "\n\n")
     platform_note = ""
-    if pres.get("source") == "default_research_platform":
-        platform_note = (
-            f"**平台来源**：default_research_platform=``{pres.get('key')}``"
-            "（工单未写明可识别工具链，按显式配置默认研究平台）\n\n")
+    if pres.get("key"):
+        src = str(pres.get("source") or "")
+        if src == "default_research_platform":
+            platform_note = (
+                f"**实际平台/来源**：``{pres.get('key')}`` ← "
+                "``default_research_platform``（工单未写工具链，按显式配置默认平台；"
+                "请确认平台选择后再批准）\n\n")
+        else:
+            tc = str(pres.get("toolchain") or "")
+            platform_note = (
+                f"**实际平台/来源**：``{pres.get('key')}`` ← ``{src}``"
+                + (f"（工单工具链：``{tc}``）" if tc else "") + "\n\n")
     md = (
         f"**用户原话**：{task['statement']}\n\n"
         f"**任务号**：`{task['task_id']}`　**轨道**：track_{task.get('track')}\n\n"
