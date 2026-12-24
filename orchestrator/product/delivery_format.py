@@ -116,7 +116,8 @@ SUMMARY_FIELDS = [
 ]
 EXTRA_FIELD_FIELDS = [
     _f("path", "string", nonempty=True, desc="点号字段路径"),
-    _f("type", "string", enum=EXTRA_FIELD_TYPES, desc="字段类型"),
+    _f("type", "string", enum=EXTRA_FIELD_TYPES,
+       desc="字段类型（仅限下列枚举，不得自造泛型或路径子类型）"),
     _f("unit", "string", required=False, nullable=True, desc="单位或 null"),
     _f("required", "boolean", desc="是否必需"),
     _f("example", "any", desc="示例值（生成接口样例用）"),
@@ -125,7 +126,8 @@ EXTRA_FIELD_FIELDS = [
     _f("denominator", "string", required=False, desc="可选分母说明"),
 ]
 PLAN_CELL_FIELDS = [
-    _f("key", "object", scalar_map=True, desc="条件键值"),
+    _f("key", "object", scalar_map=True,
+       desc="条件键值（扁平标量映射，键为字符串，值为 bool/string/integer/number）"),
     _f("n_main", "integer", min=1, desc="主回合数"),
 ]
 PLAN_REQ_FIELDS = [
@@ -135,13 +137,14 @@ PLAN_REQ_FIELDS = [
     _f("tolerance", "any", required=False, desc="可选容差"),
 ]
 EPISODE_PLAN_FIELDS = [
-    _f("no_episodes", "boolean", desc="是否无回合概念"),
+    _f("no_episodes", "boolean",
+       desc="是否无回合概念（必填；有回合任务须 false，无回合任务 true 并给 reason）"),
     _f("reason", "string", required=False, nonempty=True,
        desc="no_episodes=true 时必填原因"),
     _f("conditions", "array", required=False, item=PLAN_CELL_FIELDS,
-       desc="各条件格 n_main"),
+       desc="各条件格 n_main（有回合任务须非空）"),
     _f("required_measurements", "array", required=False, item=PLAN_REQ_FIELDS,
-       desc="必需测量 name+unit"),
+       desc="必需测量 name+unit（有回合任务须非空）"),
 ]
 BASELINE_FIELDS = [
     _f("comparison", "object", required=False, fields=COMPARISON_FIELDS,
@@ -269,11 +272,16 @@ def _validate_fields(obj, fields, base, issues):
 def _type_desc(spec):
     t = spec["type"]
     if isinstance(spec.get("item"), list):
-        t += " of {" + ",".join(f["name"] for f in spec["item"]) + "}"
+        t += " of {" + ", ".join(
+            f"{f['name']}: {_type_desc(f)}" for f in spec["item"]) + "}"
     elif isinstance(spec.get("item"), Mapping):
         t += "[" + _type_desc(spec["item"]) + "]"
     elif spec.get("enum"):
         t += "(" + "|".join(spec["enum"]) + ")"
+    if spec.get("scalar_map"):
+        t += " [扁平标量对象]"
+    if spec.get("min") is not None:
+        t += f" >= {spec['min']}"
     if not spec["required"]:
         t += " 可选"
     return t
@@ -283,8 +291,6 @@ def _fields_text(fields, indent="  "):
     out = []
     for f in fields:
         extra = (" " + f["desc"]) if f.get("desc") else ""
-        if f.get("scalar_map"):
-            extra += " [扁平标量对象]"
         if f.get("rel_path"):
             extra += " [相对 /work]"
         out.append(f"{indent}- `{f['name']}`: {_type_desc(f)}{extra}")
@@ -663,6 +669,19 @@ def _format_tables_text():
 {_fields_text(EPISODE_PLAN_FIELDS)}
 `extra_fields` 数组项：
 {_fields_text(EXTRA_FIELD_FIELDS)}"""
+
+
+def render_design_contract_text():
+    """设计会话的 public_contract 字段规范；与校验器同读 canonical 字段表。"""
+    return f"""【交付格式与接口要求（由 delivery_format 字段表生成，唯一规范）
+public_contract 必须声明 `episode_plan`、`extra_fields` 与 `claim_baseline`；字段名/类型/形状/枚举/必填性以本段为准，勿自造字段或类型：
+`episode_plan`（设计声明并冻结）：
+{_fields_text(EPISODE_PLAN_FIELDS)}
+`extra_fields` 数组项：
+{_fields_text(EXTRA_FIELD_FIELDS)}
+`claim_baseline`（设计声明）：
+{_fields_text(BASELINE_FIELDS)}
+允许的 `extra_fields[].type` 枚举：{"|".join(EXTRA_FIELD_TYPES)}"""
 
 
 def render_solve_format_text():
