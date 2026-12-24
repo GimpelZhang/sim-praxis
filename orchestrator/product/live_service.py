@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -480,7 +481,8 @@ class LiveProductionService:
                      input_files: Mapping[str, str],
                      timeout_s: int, task: Mapping[str, Any],
                      owner: str | None = None,
-                     generation: int | None = None
+                     generation: int | None = None,
+                     repair: bool = False
                      ) -> dict[str, Any]:
         self._check_budget(tid, st, check_repair=False)
         eff_sessions, eff_active, _ = self._effective_usage(st, tid)
@@ -512,8 +514,10 @@ class LiveProductionService:
                              hard_cap_sessions=max(
                                  1, int(self.cfg.max_sessions) - inherited_sessions))
         try:
-            meter.start_session(session_id=session_id, model=model,
-                                touchpoint=f"b:{phase}")
+            meter.start_session(
+                session_id=session_id, model=model,
+                touchpoint=f"b:{phase}",
+                meta={"repair": bool(repair), "phase": phase})
         except ProductError as exc:
             raise ProductError("BUDGET_STOP", exc.code) from None
         hb_stop = None
@@ -579,7 +583,8 @@ class LiveProductionService:
                     "cleanup": dict(res.cleanup)
                     if isinstance(res.cleanup, Mapping) else {}})
         meter.finish_session(session_id=session_id, usage=None,
-                             exit_status="OK" if res.ok else "ERROR")
+                             exit_status="OK" if res.ok else "ERROR",
+                             elapsed_s=res.elapsed_s)
         wd = res.watchdog if isinstance(res.watchdog, Mapping) else {}
         if wd.get("run_watched_rc") is not None:
             health = health_from_watchdog(wd)
@@ -1706,7 +1711,8 @@ class LiveProductionService:
                     session_id=solve_sid, workspace=ws,
                     prompt=prompt, input_files=inputs,
                     timeout_s=solve_timeout_s, task=task,
-                    owner=owner, generation=gen)
+                    owner=owner, generation=gen,
+                    repair=bool(attempt_no > 1 and not fresh_revision))
                 st["solve_attempts"] = attempt_no
                 self._save_state(task_id, st)
                 if not sres["ok"]:
@@ -2826,107 +2832,237 @@ def _retry_source_digest(store: TaskStore, source_task_id: str,
     return hashlib.sha256(_canon(doc).encode("utf-8")).hexdigest(), doc
 
 
+def _retry_ledger_usage(store: TaskStore, task_id: str, *,
+                        label: str) -> dict[str, Any]:
+    """W6：从权威 append-only 会话账（只读验链）计算 sessions/active/repairs。"""
+    ledger_p = store.task_path(task_id, "state", "sessions.jsonl")
+    head_p = ledger_p.with_name(ledger_p.name + ".head.json")
+    if not ledger_p.is_file() or not head_p.is_file():
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           f"{label} 缺 append-only 会话账或链头")
+    try:
+        led = SessionLedger(ledger_p, hard_cap_sessions=1_000_000,
+                            read_only=True)
+        rows = led.read()
+    except SessionLedgerError as exc:
+        raise ProductError(
+            "RETRY_SOURCE_BUDGET_UNKNOWN",
+            f"{label} 会话账不可取证：{exc.code}: {exc.detail}") from None
+    starts = [r for r in rows if r.get("kind") == "session_start"]
+    ends = [r for r in rows if r.get("kind") == "session_end"]
+    end_by: dict[str, Mapping[str, Any]] = {}
+    for e in ends:
+        sid = e.get("session_id")
+        if not isinstance(sid, str) or not sid or sid in end_by:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"{label} 会话账 end 行非法/重复")
+        end_by[sid] = e
+    start_ids: set[str] = set()
+    active = 0.0
+    repairs = 0
+    for st in starts:
+        sid = st.get("session_id")
+        if not isinstance(sid, str) or not sid or sid in start_ids:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               f"{label} 会话账 start 行非法/重复")
+        start_ids.add(sid)
+        en = end_by.get(sid)
+        if en is None:
+            raise ProductError(
+                "RETRY_SOURCE_BUDGET_UNKNOWN",
+                f"{label} 会话 {sid} 未结束，活动时间不确定，拒绝创建")
+        el = en.get("elapsed_s")
+        if el is not None:
+            if isinstance(el, bool) or not isinstance(el, (int, float)) or \
+                    not math.isfinite(float(el)) or float(el) < 0:
+                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                                   f"{label} 会话 {sid} elapsed_s 非法")
+            active += float(el)
+        else:
+            try:
+                sms = _utc_iso_to_ms(st.get("ts_iso"))
+                ems = _utc_iso_to_ms(en.get("ts_iso"))
+            except ValueError:
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 会话 {sid} 时间戳不可取证") from None
+            if ems < sms:
+                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                                   f"{label} 会话 {sid} 时间倒流")
+            active += (ems - sms) / 1000.0
+        if "repair" in st:
+            if not isinstance(st.get("repair"), bool):
+                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                                   f"{label} 会话 {sid} repair 标记非法")
+            if st["repair"]:
+                repairs += 1
+        else:
+            tp = str(st.get("touchpoint") or st.get("task") or "")
+            if tp.startswith("b:solve-"):
+                m = re.match(r"^b:solve-(\d+)$", tp)
+                if not m:
+                    raise ProductError(
+                        "RETRY_SOURCE_BUDGET_UNKNOWN",
+                        f"{label} 会话 {sid} touchpoint 不可判 repairs")
+                if int(m.group(1)) > 1:
+                    repairs += 1
+    extra_ends = set(end_by) - start_ids
+    if extra_ends:
+        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                           f"{label} 会话账存在无 start 的 end 行")
+    return {"sessions": len(starts),
+            "active_seconds": float(active),
+            "repairs": int(repairs)}
+
+
+def _retry_proxy_usage(store: TaskStore, task_id: str, *,
+                       label: str, sessions: int) -> int:
+    """W6：从 append-only 代理日志计数 provider 请求（费用/请求数不确定即拒绝）。"""
+    pdir = store.task_path(
+        task_id, "evidence", "live_sessions/sessions/proxy_logs")
+    files = sorted(pdir.glob("*.jsonl")) if pdir.is_dir() else []
+    if sessions > 0 and not files:
+        raise ProductError(
+            "RETRY_SOURCE_BUDGET_UNKNOWN",
+            f"{label} 有 {sessions} 个会话但缺代理日志，费用/请求数不确定")
+    allow = 0
+    for f in files:
+        try:
+            if f.stat().st_size == 0:
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 代理日志为零字节：{f.name}")
+            text = f.read_text(encoding="utf-8")
+        except ProductError:
+            raise
+        except OSError as exc:
+            raise ProductError(
+                "RETRY_SOURCE_BUDGET_UNKNOWN",
+                f"{label} 代理日志不可读：{type(exc).__name__}") from None
+        for line_no, raw in enumerate(text.splitlines(), start=1):
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 代理日志损坏：{f.name}:{line_no}") from None
+            if not isinstance(rec, Mapping):
+                raise ProductError(
+                    "RETRY_SOURCE_BUDGET_UNKNOWN",
+                    f"{label} 代理日志结构非法：{f.name}:{line_no}")
+            if rec.get("decision") == "allow":
+                allow += 1
+    return allow
+
+
 def _retry_snapshot_source_usage(store: TaskStore, source_task_id: str,
                                  source_task: Mapping[str, Any]
                                  ) -> dict[str, Any]:
-    sp = store.task_path(source_task_id, "state", "live_service_state.json")
-    if not sp.is_file():
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                           "源任务缺 state/live_service_state.json")
-    try:
-        live = json.loads(sp.read_text(encoding="utf-8"))
-    except Exception:
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN", "源状态 JSON 损坏") from None
-    if not isinstance(live, Mapping) or not isinstance(live.get("sessions"), list):
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN", "源状态 sessions 缺失/非法")
-    try:
-        sessions = len(live["sessions"])
-        active = float(live.get("active_seconds"))
-        repairs = int(live.get("repairs_used", 0))
-        if isinstance(live.get("active_seconds"), bool) or active < 0 or repairs < 0:
-            raise ValueError("negative")
-    except (TypeError, ValueError):
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                           "源状态 active_seconds/repairs_used 缺失/非法") from None
-    inh = live.get("inherited_usage")
-    is_retry = bool(source_task.get("revision_of") or live.get("revision_of"))
-    if inh is not None or is_retry:
-        if not isinstance(inh, Mapping):
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 retry 缺 inherited_usage")
-        reqp = store.task_path(source_task_id, "state", "retry_request.json")
+    totals = {"sessions": 0, "active": 0.0, "repairs": 0,
+              "gateway_calls": 0, "provider_requests": 0}
+    own = _retry_ledger_usage(store, source_task_id, label="源任务")
+    totals["sessions"] += own["sessions"]
+    totals["active"] += own["active_seconds"]
+    totals["repairs"] += own["repairs"]
+    totals["provider_requests"] += _retry_proxy_usage(
+        store, source_task_id, label="源任务", sessions=own["sessions"])
+    reqp = store.task_path(source_task_id, "state", "retry_request.json")
+    is_retry = bool(source_task.get("revision_of")) or reqp.is_file()
+    if is_retry:
         if not reqp.is_file():
             raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
                                "源 retry 缺 retry_request.json")
         try:
             req = json.loads(reqp.read_text(encoding="utf-8"))
-            want = str(req.get("inherited_usage_sha256") or "")
-            got = hashlib.sha256(
-                _canon(dict(inh)).encode("utf-8")).hexdigest()
-            if not want or got != want:
-                raise ValueError("digest")
-            if any(isinstance(inh.get(k), bool) for k in
-                   ("sessions", "active_seconds", "repairs")):
-                raise ValueError("bool")
-            sessions += int(inh["sessions"])
-            active += float(inh["active_seconds"])
-            repairs += int(inh["repairs"])
-            if int(inh["sessions"]) < 0 or float(inh["active_seconds"]) < 0 or int(inh["repairs"]) < 0:
-                raise ValueError("negative")
         except Exception:
             raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "源 inherited_usage 非法/摘要不符") from None
-    # 现存 retry 子任务：非终态拒绝；终态子任务自身消耗计入累计账
+                               "源 retry_request.json 损坏") from None
+        if not isinstance(req, Mapping):
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "源 retry_request.json 结构非法")
+        inh = req.get("inherited_usage")
+        if not isinstance(inh, Mapping):
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "源 retry 缺 inherited_usage 快照")
+        want = str(req.get("inherited_usage_sha256") or "")
+        got = hashlib.sha256(
+            _canon(dict(inh)).encode("utf-8")).hexdigest()
+        if not want or got != want:
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "源 inherited_usage 摘要不符")
+        try:
+            if any(isinstance(inh.get(k), bool)
+                   for k in ("sessions", "active_seconds", "repairs",
+                             "gateway_calls", "provider_http_requests")):
+                raise ValueError("bool")
+            ih_s = int(inh["sessions"])
+            ih_a = float(inh["active_seconds"])
+            ih_r = int(inh["repairs"])
+            ih_g = int(inh.get("gateway_calls", 0) or 0)
+            ih_p = int(inh.get("provider_http_requests", 0) or 0)
+            if ih_s < 0 or ih_a < 0 or ih_r < 0 or ih_g < 0 or ih_p < 0:
+                raise ValueError("negative")
+        except (KeyError, TypeError, ValueError):
+            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
+                               "源 inherited_usage 非法") from None
+        totals["sessions"] += ih_s
+        totals["active"] += ih_a
+        totals["repairs"] += ih_r
+        totals["gateway_calls"] += ih_g
+        totals["provider_requests"] += ih_p
+    # 现存 retry 子任务：非终态拒绝；终态子任务自身账本消耗计入累计账
     for t in store.list_tasks():
         if t.get("revision_of") != source_task_id:
             continue
         if t["state"] not in ("delivered", "blocked", "cancelled"):
             raise ProductError("RETRY_ACTIVE_EXISTS",
                                f"源任务已存在未终态重试 {t['task_id']} ({t['state']})")
-        csp = store.task_path(t["task_id"], "state", "live_service_state.json")
-        if csp.is_file():
-            try:
-                cl = json.loads(csp.read_text(encoding="utf-8"))
-                sessions += len(cl.get("sessions") or [])
-                active += float(cl.get("active_seconds", 0) or 0)
-                repairs += int(cl.get("repairs_used", 0) or 0)
-            except Exception:
-                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                                   f"重试子任务 {t['task_id']} 账不明") from None
-    gateway_calls = 0
-    provider_requests = 0
-    try:
-        gateway_calls = int(live.get("gateway_calls", 0) or 0)
-    except Exception:
-        gateway_calls = 0
-    for sess in live.get("sessions") or []:
-        if isinstance(sess, Mapping):
-            ps = sess.get("proxy_stats") if isinstance(sess.get("proxy_stats"), Mapping) else {}
-            try:
-                provider_requests += int(ps.get("allow", 0) or 0)
-            except Exception:
-                pass
-    if isinstance(inh, Mapping):
-        try:
-            gateway_calls += int(inh.get("gateway_calls", 0) or 0)
-            provider_requests += int(inh.get("provider_http_requests", 0) or 0)
-        except Exception:
-            pass
-    active_ceil = int(math.ceil(float(active)))
-    inherited = {
+        cid = str(t["task_id"])
+        child = _retry_ledger_usage(store, cid, label=f"重试子任务 {cid}")
+        totals["sessions"] += child["sessions"]
+        totals["active"] += child["active_seconds"]
+        totals["repairs"] += child["repairs"]
+        totals["provider_requests"] += _retry_proxy_usage(
+            store, cid, label=f"重试子任务 {cid}", sessions=child["sessions"])
+    active_ceil = int(math.ceil(float(totals["active"])))
+    return {
         "schema": "simpraxis.product.inherited_usage.v1",
         "source_task_id": source_task_id,
-        "sessions": int(sessions),
+        "sessions": int(totals["sessions"]),
         "active_seconds": active_ceil,
-        "repairs": int(repairs),
-        "raw_active_seconds": round(float(active), 2),
+        "repairs": int(totals["repairs"]),
+        "raw_active_seconds": round(float(totals["active"]), 2),
         "conservative_rounding": "ceil",
-        "gateway_calls": int(gateway_calls),
+        "gateway_calls": int(totals["gateway_calls"]),
         "gateway_cost": "UNKNOWN",
-        "provider_http_requests": int(provider_requests),
+        "provider_http_requests": int(totals["provider_requests"]),
         "usage_status": "UNKNOWN",
+        "source": "append_only_session_ledger",
     }
-    return inherited
+
+class _RetryCreateLock:
+    """W6：token 查找+创建串行化（进程内/跨进程），并发同 token 只建一个子任务。"""
+
+    def __init__(self, store: TaskStore):
+        self.lp = store.root / "state" / "retry_create.lock"
+        self.fd: "int | None" = None
+
+    def __enter__(self) -> "_RetryCreateLock":
+        self.lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.fd = os.open(self.lp, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+        return False
 
 
 def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
@@ -2936,26 +3072,35 @@ def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
     assert_production_config(cfg)
     store = TaskStore(cfg.root)
     rid = _retry_resolve_request_id(request_id)
+    with _RetryCreateLock(store):
+        return _open_linked_retry_locked(cfg, store, source_task_id, rid,
+                                         reason)
+
+
+def _open_linked_retry_locked(cfg: ProductConfig, store: TaskStore,
+                              source_task_id: str, rid: str,
+                              reason: str) -> dict[str, Any]:
     existing = _retry_find_token(store, rid)
     if existing is not None:
         if existing.get("revision_of") != source_task_id:
             raise ProductError("RETRY_TOKEN_CONFLICT",
                                f"retry_request_id={rid!r} 已绑定其它源任务")
-        live = {}
+        inh_existing = None
         try:
-            lp = store.task_path(existing["task_id"], "state",
-                                 "live_service_state.json")
-            if lp.is_file():
-                live = json.loads(lp.read_text(encoding="utf-8"))
+            rp0 = store.task_path(existing["task_id"], "state",
+                                  "retry_request.json")
+            if rp0.is_file():
+                inh_existing = json.loads(rp0.read_text(
+                    encoding="utf-8")).get("inherited_usage")
         except Exception:
-            live = {}
+            inh_existing = None
         return {"status": "retry_existing", "created": False,
                 "task_id": existing["task_id"],
                 "revision_of": existing.get("revision_of"),
                 "retry_request_id": rid,
                 "state": existing["state"],
                 "submission_key": existing["submission_key"],
-                "inherited_usage": live.get("inherited_usage"),
+                "inherited_usage": inh_existing,
                 "retry_request_path": str(store.task_path(
                     existing["task_id"], "state", "retry_request.json"))}
     src = store.get_task(source_task_id)
@@ -2974,17 +3119,24 @@ def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
     except Exception:
         raise ProductError("RETRY_SOURCE_RESULT_MISSING", "源结果不可读") from None
     nowms = int(time.time() * 1000)
-    if src.get("lease_owner") and int(src.get("lease_expires_ms") or 0) > nowms:
+    holdings = store.execution_holdings(source_task_id, now_ms=nowms)
+    if holdings["lease_active"] or holdings["slot_active"]:
         raise ProductError("RETRY_SOURCE_PROCESS_ACTIVE",
-                           "源任务执行租约仍有效，拒绝创建重试")
-    slot = store.global_slot()
-    if isinstance(slot, Mapping) and slot.get("task_id") == source_task_id:
-        raise ProductError("RETRY_SOURCE_PROCESS_ACTIVE",
-                           "源任务仍占用全局执行槽")
-    unresolved = store.unresolved_effects(source_task_id)
+                           "源任务仍有活动 lease/slot，拒绝创建重试")
+    lease_owner = holdings.get("lease_owner")
+    if lease_owner:
+        alive = ProductionWorker._owner_process_alive(lease_owner)
+        if alive is not False:
+            raise ProductError(
+                "RETRY_SOURCE_PROCESS_ACTIVE",
+                f"源任务执行进程未确认已停（owner={lease_owner},"
+                f" alive={alive}），拒绝创建重试")
+    unresolved = holdings["unresolved_effects"]
     if unresolved:
-        raise ProductError("RETRY_SOURCE_EFFECTS_UNRECONCILED",
-                           f"源任务存在未对账副作用 {len(unresolved)} 项")
+        raise ProductError(
+            "RETRY_SOURCE_EFFECTS_UNRECONCILED",
+            f"源任务存在未决副作用 {len(unresolved)} 项（含 "
+            + ",".join(str(e.get("state")) for e in unresolved) + "）")
     source_digest, source_doc = _retry_source_digest(store, source_task_id, src)
     inherited = _retry_snapshot_source_usage(store, source_task_id, src)
     budget = dict(src.get("budget") or cfg.budget_dict)

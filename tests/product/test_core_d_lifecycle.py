@@ -834,3 +834,230 @@ def test_w5_stale_worker_terminal_writes_rejected_new_state_preserved(
         svc_old.notify_result(tid, fence=("old-owner", old_gen))
     assert ei5.value.code == "FENCED_OUT"
     assert new_state_path.read_bytes() == new_state_bytes
+
+
+# ------------------------------ W6 linked retry 门槛 ------------------------------
+def _write_retry_ledger(store: TaskStore, tid: str, sessions: list[dict],
+                        *, write_head: bool = True):
+    from orchestrator.rsi_bridge.session_ledger import (
+        SESSION_SCHEMA, ZERO_HASH, _row_hash)
+    rows = []
+    prev = ZERO_HASH
+    seq = 1
+    for s in sessions:
+        sid = s.get("session_id", "design-1")
+        tp = s.get("touchpoint", "b:design")
+        start = {"schema": SESSION_SCHEMA, "schema_version": 1, "seq": seq,
+                 "kind": "session_start", "session_id": sid, "model": "mock",
+                 "task": tp, "touchpoint": tp, "prev_sha256": prev,
+                 "ts_iso": s.get("start_iso", "2026-12-24T01:00:00Z")}
+        if "repair" in s:
+            start["repair"] = bool(s["repair"])
+        rows.append(start); prev = _row_hash(start); seq += 1
+        end = {"schema": SESSION_SCHEMA, "schema_version": 1, "seq": seq,
+               "kind": "session_end", "session_id": sid,
+               "usage": {"status": "UNKNOWN"},
+               "exit_status": s.get("exit_status", "OK"),
+               "prev_sha256": prev,
+               "ts_iso": s.get("end_iso", "2026-12-24T02:00:00Z")}
+        if s.get("elapsed_s") is not None:
+            end["elapsed_s"] = float(s["elapsed_s"])
+        rows.append(end); prev = _row_hash(end); seq += 1
+    p = store.task_path(tid, "state", "sessions.jsonl")
+    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    p.write_text("".join(
+        json.dumps(r, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")) + "\n" for r in rows),
+        encoding="utf-8")
+    p.chmod(0o600)
+    if write_head:
+        hp = p.with_name(p.name + ".head.json")
+        hp.write_text(json.dumps({
+            "count": len(rows),
+            "head_sha256": _row_hash(rows[-1]) if rows else ZERO_HASH
+        }, sort_keys=True) + "\n", encoding="utf-8")
+        hp.chmod(0o600)
+
+
+def _write_retry_proxy(store: TaskStore, tid: str, n_allow: int = 25):
+    pdir = store.task_path(tid, "evidence",
+                           "live_sessions/sessions/proxy_logs")
+    pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pf = pdir / "proxy_logs_auth_proxy.jsonl"
+    pf.write_text("".join(json.dumps({
+        "decision": "allow", "method": "POST", "path": "/v1/messages",
+        "status": 200, "ts_utc": "2026-12-24T02:00:00Z"}) + "\n"
+        for _ in range(n_allow)), encoding="utf-8")
+
+
+def _retry_source(tmp_path: Path, name: str, *,
+                  sessions: list[dict] | None = None,
+                  make_ledger: bool = True, write_head: bool = True,
+                  proxy_n: int = 25, state_sessions: list[dict] | None = None,
+                  state_active: float = 0.0, state_repairs: int = 0):
+    cfg = RV._cfg(tmp_path / name)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, f"W6 source {name}")
+    if sessions is None:
+        sessions = [{"session_id": "design-1", "elapsed_s": 2406.45,
+                     "repair": False, "touchpoint": "b:design"}]
+    if make_ledger:
+        _write_retry_ledger(store, tid, sessions, write_head=write_head)
+    if proxy_n > 0:
+        _write_retry_proxy(store, tid, proxy_n)
+    RV._write_state(store, tid,
+                    state_sessions if state_sessions is not None
+                    else [{"session_id": s.get("session_id", "design-1")}
+                          for s in sessions],
+                    active=state_active)
+    if state_repairs:
+        p = store.task_path(tid, "state", "live_service_state.json")
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["repairs_used"] = state_repairs
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=2, sort_keys=True)
+                     + "\n", encoding="utf-8")
+    RV._deliver_blocked(store, tid)
+    return cfg, store, tid
+
+
+def test_w6_retry_inherited_usage_reads_append_only_ledger_not_state(tmp_path):
+    # state 被篡改为 0 会话/0 活动：仍必须从 append-only 会话账读取真实用量
+    cfg, store, src = _retry_source(
+        tmp_path, "ledger", state_sessions=[], state_active=0.0,
+        state_repairs=0)
+    out = LS.open_linked_retry(cfg, src, request_id="tok-w6-ledger")
+    inh = out["inherited_usage"]
+    assert inh["sessions"] == 1
+    assert inh["active_seconds"] == 2407
+    assert inh["raw_active_seconds"] == 2406.45
+    assert inh["repairs"] == 0
+    assert inh["provider_http_requests"] == 25
+    assert inh["gateway_cost"] == "UNKNOWN"
+    assert inh["usage_status"] == "UNKNOWN"
+
+    # 源 live state 缺失：不读 state 也可创建（只用账本与权威快照）
+    cfg2, store2, src2 = _retry_source(tmp_path, "nostate")
+    store2.task_path(src2, "state", "live_service_state.json").unlink()
+    out2 = LS.open_linked_retry(cfg2, src2, request_id="tok-w6-nostate")
+    assert out2["created"] is True and out2["inherited_usage"]["sessions"] == 1
+
+    # 账本缺失 / 缺链头 / 开放会话 / 零字节代理日志 → 账目不确定拒绝创建
+    cfg3, store3, src3 = _retry_source(tmp_path, "noledger", make_ledger=False)
+    with pytest.raises(ProductError) as ei:
+        LS.open_linked_retry(cfg3, src3, request_id="tok-w6-noledger")
+    assert ei.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
+
+    cfg4, store4, src4 = _retry_source(tmp_path, "nohead", write_head=False)
+    with pytest.raises(ProductError) as ei2:
+        LS.open_linked_retry(cfg4, src4, request_id="tok-w6-nohead")
+    assert ei2.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
+
+    cfg5, store5, src5 = _retry_source(tmp_path, "open", sessions=[])
+    # 只有 start 无 end 的开放会话
+    _write_retry_ledger(store5, src5, [{
+        "session_id": "design-open", "touchpoint": "b:design"}])
+    # 手工删掉 session_end 行并重算链头，模拟开放会话账
+    p5 = store5.task_path(src5, "state", "sessions.jsonl")
+    lines = p5.read_text(encoding="utf-8").splitlines()
+    from orchestrator.rsi_bridge.session_ledger import ZERO_HASH, _row_hash
+    row0 = json.loads(lines[0])
+    p5.write_text(json.dumps(row0, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":")) + "\n", encoding="utf-8")
+    hp5 = p5.with_name(p5.name + ".head.json")
+    hp5.write_text(json.dumps({"count": 1, "head_sha256": _row_hash(row0)},
+                              sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ProductError) as ei3:
+        LS.open_linked_retry(cfg5, src5, request_id="tok-w6-open")
+    assert ei3.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
+
+    cfg6, store6, src6 = _retry_source(tmp_path, "zeroproxy", proxy_n=0)
+    pf = store6.task_path(src6, "evidence",
+                          "live_sessions/sessions/proxy_logs")
+    pf.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (pf / "proxy_logs_auth_proxy.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ProductError) as ei4:
+        LS.open_linked_retry(cfg6, src6, request_id="tok-w6-zeroproxy")
+    assert ei4.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
+
+
+def test_w6_retry_rejects_unknown_starting_and_active_holdings(tmp_path):
+    import time
+    # unknown 副作用
+    cfg, store, src = _retry_source(tmp_path, "unknown")
+    k = TaskStore.effect_key(src, 1, "session-design", "u" * 64)
+    store.reserve_effect(src, k, "session_budget",
+                         payload={"session_id": "design-u", "phase": "design"})
+    store.mark_effect_unknown(src, k, detail={"lost": True})
+    with pytest.raises(ProductError) as ei:
+        LS.open_linked_retry(cfg, src, request_id="tok-w6-unknown")
+    assert ei.value.code == "RETRY_SOURCE_EFFECTS_UNRECONCILED"
+
+    # starting 副作用
+    cfg2, store2, src2 = _retry_source(tmp_path, "starting")
+    k2 = TaskStore.effect_key(src2, 1, "session-design", "s" * 64)
+    store2.reserve_effect(src2, k2, "session_budget",
+                          payload={"session_id": "design-s",
+                                   "phase": "design"})
+    store2.begin_effect(src2, k2)
+    with pytest.raises(ProductError) as ei2:
+        LS.open_linked_retry(cfg2, src2, request_id="tok-w6-starting")
+    assert ei2.value.code == "RETRY_SOURCE_EFFECTS_UNRECONCILED"
+
+    # 活动 lease
+    cfg3, store3, src3 = _retry_source(tmp_path, "lease")
+    nowms = int(time.time() * 1000)
+    with store3._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE tasks SET lease_owner=?, lease_expires_ms=?"
+            " WHERE task_id=?",
+            ("prod-99999999-live", nowms + 600_000, src3))
+    with pytest.raises(ProductError) as ei3:
+        LS.open_linked_retry(cfg3, src3, request_id="tok-w6-lease")
+    assert ei3.value.code == "RETRY_SOURCE_PROCESS_ACTIVE"
+
+    # 活动 slot（源仍占全局执行槽）
+    cfg4, store4, src4 = _retry_source(tmp_path, "slot")
+    with store4._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "INSERT INTO global_slot(slot_id, task_id, owner, generation,"
+            " acquired_ms, expires_ms, heartbeat_ms, progress_ms)"
+            " VALUES(1,?,?,?,?,?,?,NULL) ON CONFLICT(slot_id) DO UPDATE SET"
+            " task_id=excluded.task_id, owner=excluded.owner,"
+            " generation=excluded.generation, acquired_ms=excluded.acquired_ms,"
+            " expires_ms=excluded.expires_ms, heartbeat_ms=excluded.heartbeat_ms",
+            (src4, "prod-99999999-live", 1, nowms, nowms + 600_000, nowms))
+    with pytest.raises(ProductError) as ei4:
+        LS.open_linked_retry(cfg4, src4, request_id="tok-w6-slot")
+    assert ei4.value.code == "RETRY_SOURCE_PROCESS_ACTIVE"
+
+
+def test_w6_retry_token_idempotent_timeout_concurrent_and_active_guard(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    cfg, store, src = _retry_source(tmp_path, "tok")
+    first = LS.open_linked_retry(cfg, src, request_id="tok-w6-same")
+    assert first["created"] is True
+    again = LS.open_linked_retry(cfg, src, request_id="tok-w6-same")
+    assert again["created"] is False and again["task_id"] == first["task_id"]
+    assert again["status"] == "retry_existing"
+    kids = [t for t in store.list_tasks() if t.get("revision_of") == src]
+    assert len(kids) == 1
+    # 不同 token 在存在未终态重试时拒绝
+    with pytest.raises(ProductError) as ei:
+        LS.open_linked_retry(cfg, src, request_id="tok-w6-other")
+    assert ei.value.code == "RETRY_ACTIVE_EXISTS"
+
+    # 并发相同 token 只产生一个子任务（屏障同时发起）
+    cfg2, store2, src2 = _retry_source(tmp_path, "conc")
+    barrier = threading.Barrier(8)
+
+    def one(i):
+        barrier.wait(timeout=10)
+        return LS.open_linked_retry(cfg2, src2, request_id="tok-w6-conc")
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        outs = list(ex.map(one, range(8)))
+    ids = {o["task_id"] for o in outs}
+    assert len(ids) == 1
+    assert sum(1 for o in outs if o["created"]) == 1
+    kids2 = [t for t in store2.list_tasks() if t.get("revision_of") == src2]
+    assert len(kids2) == 1 and kids2[0]["task_id"] in ids

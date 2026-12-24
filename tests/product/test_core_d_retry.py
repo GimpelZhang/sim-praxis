@@ -17,6 +17,8 @@ from orchestrator.product.gate1 import can_start, decision_problem
 from orchestrator.product.production import ProductionWorker
 from orchestrator.product.task_store import TaskStore
 from tests.product import test_core_b_worker as BW
+from tests.product.test_core_d_lifecycle import (
+    _write_retry_ledger, _write_retry_proxy)
 
 
 def _cfg(tmp_path: Path) -> ProductConfig:
@@ -82,6 +84,17 @@ def _source(tmp_path: Path, monkeypatch, *, terminal: str = "external_blocked",
            "status": "blocked", "error_code": "DESIGN_SESSION_FAILED",
            "detail": "timeout", "sessions": sess,
            "active_seconds": active, "finalized_utc": "2026-12-24T02:30:18Z"}
+    n_sessions = max(sessions, repairs) if repairs > 0 else sessions
+    rows = []
+    for i in range(n_sessions):
+        is_rep = i < repairs if repairs > 0 else False
+        rows.append({"session_id": f"s{i + 1}",
+                     "touchpoint": "b:solve-2" if is_rep else "b:design",
+                     "elapsed_s": (active / n_sessions) if n_sessions else 0.0,
+                     "repair": bool(is_rep)})
+    _write_retry_ledger(store, tid, rows)
+    if proxy_allow > 0:
+        _write_retry_proxy(store, tid, proxy_allow)
     if terminal == "external_blocked":
         _write_live(store, tid, sessions=sessions, active=active,
                     repairs=repairs, proxy_allow=proxy_allow)
@@ -117,7 +130,8 @@ def test_retry_positive_linked_task_inherited_usage_and_source_readonly(
     cfg, store, src_tid, contract = _source(tmp_path, monkeypatch)
     src = store.get_task(src_tid)
     snap_paths = [store.task_path(src_tid, "state", n) for n in
-                  ("submission.json", "contract.json", "live_service_state.json")]
+                  ("submission.json", "contract.json", "live_service_state.json",
+                   "sessions.jsonl", "sessions.jsonl.head.json")]
     snap_bytes = {str(p): p.read_bytes() for p in snap_paths}
     src_result = store.task_path(src_tid, "result", "result.json").read_bytes()
     rc, out = _run_retry(tmp_path, cfg, monkeypatch, capsys, src_tid,
@@ -222,7 +236,7 @@ def test_retry_negative_sources_and_hard_gates(tmp_path):
         LS.open_linked_retry(cfg2, src2, request_id="tok-over")
     assert ei5.value.code == "RETRY_BUDGET_EXHAUSTED"
     cfg3, store3, src3, _ = _source(tmp_path / "c3", None)
-    store3.task_path(src3, "state", "live_service_state.json").unlink()
+    store3.task_path(src3, "state", "sessions.jsonl").unlink()
     with pytest.raises(ProductError) as ei6:
         LS.open_linked_retry(cfg3, src3, request_id="tok-nostate")
     assert ei6.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
@@ -249,6 +263,10 @@ def test_retry_different_token_active_rejected_and_budget_cumulative(tmp_path):
     assert ei.value.code == "RETRY_ACTIVE_EXISTS"
     # 子任务终态后，新 token 显式授权且累计子任务自身消耗
     store.cancel_task(a["task_id"], "test terminal")
+    _write_retry_ledger(store, a["task_id"], [{
+        "session_id": "s1", "touchpoint": "b:design", "elapsed_s": 100.0,
+        "repair": False}])
+    _write_retry_proxy(store, a["task_id"], 1)
     _write_live(store, a["task_id"], sessions=1, active=100.0, repairs=0,
                 extra={"revision_of": src_tid, "retry_request_id": "tok-a"})
     b = LS.open_linked_retry(cfg, src_tid, request_id="tok-b")

@@ -255,8 +255,27 @@ class SessionLedger:
         return full
 
     # -- 对外 API --------------------------------------------------------
+    _RESERVED_ROW_KEYS = ("schema", "schema_version", "seq", "kind",
+                          "session_id", "prev_sha256", "ts_iso",
+                          "usage", "exit_status", "elapsed_s")
+
+    @classmethod
+    def _meta_fields(cls, meta: "Mapping[str, Any] | None"
+                     ) -> dict[str, Any]:
+        if meta is None:
+            return {}
+        if not isinstance(meta, Mapping):
+            raise SessionLedgerError("BAD_META", "meta 必须为对象")
+        out: dict[str, Any] = {}
+        for k, v in meta.items():
+            if not isinstance(k, str) or not k or k in cls._RESERVED_ROW_KEYS:
+                raise SessionLedgerError("BAD_META", f"保留/非法键：{k!r}")
+            out[k] = v
+        return out
+
     def start(self, *, session_id: str, model: str, task: str,
-              touchpoint: str = "") -> dict[str, Any]:
+              touchpoint: str = "",
+              meta: "Mapping[str, Any] | None" = None) -> dict[str, Any]:
         if not session_id or not model:
             raise SessionLedgerError("FIELD_EMPTY",
                                      "session_id/model 不能为空")
@@ -270,10 +289,12 @@ class SessionLedger:
                 "SESSION_CAP", f"会话数 {started} >= 硬帽 {self.hard_cap_sessions}")
         return self._append({"kind": "session_start", "session_id": session_id,
                              "model": model, "task": task,
-                             "touchpoint": touchpoint})
+                             "touchpoint": touchpoint,
+                             **self._meta_fields(meta)})
 
     def finish(self, *, session_id: str, usage: "Mapping[str, Any] | None",
-               exit_status: str) -> dict[str, Any]:
+               exit_status: str, elapsed_s: "float | None" = None,
+               meta: "Mapping[str, Any] | None" = None) -> dict[str, Any]:
         started = [r for r in self._rows
                    if r.get("kind") == "session_start"
                    and r.get("session_id") == session_id]
@@ -289,8 +310,18 @@ class SessionLedger:
         else:
             usage_doc = dict(usage)
             usage_doc.setdefault("status", "REPORTED")
+        extra: dict[str, Any] = {}
+        if elapsed_s is not None:
+            if isinstance(elapsed_s, bool) or \
+                    not isinstance(elapsed_s, (int, float)) or \
+                    float(elapsed_s) < 0:
+                raise SessionLedgerError("BAD_ELAPSED",
+                                         f"elapsed_s 非法：{elapsed_s!r}")
+            extra["elapsed_s"] = round(float(elapsed_s), 3)
         return self._append({"kind": "session_end", "session_id": session_id,
-                             "usage": usage_doc, "exit_status": str(exit_status)})
+                             "usage": usage_doc,
+                             "exit_status": str(exit_status),
+                             **extra, **self._meta_fields(meta)})
 
     # -- 汇总 ------------------------------------------------------------
     def read(self) -> list[dict[str, Any]]:
