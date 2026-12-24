@@ -804,76 +804,117 @@ def _validate_command_urls(commands: Any, envelope: "ProvisioningEnvelope | None
                            ) -> None:
     if envelope is None:
         return
+    SHELL_META = set("$;|&><`\n\r()\\")
     for cmd in (commands or []):
         text = str(cmd)
-        low = text.lower()
+        if any(ch in text for ch in SHELL_META):
+            raise ProductError(
+                "PROVISIONING_COMMAND_DENIED",
+                "默认适配器不接受 shell 元字符/变量拼接命令（仅受控 argv）")
         words = [w.strip("'\"") for w in text.split()]
-        is_pkg = any(x in low for x in ("pip", "apt", "uv ", "conda",
-                                         "pip3"))
-        hosts: list[str] = []
-        for w in words:
-            ww = w.strip("'\"")
-            if ww.startswith(("http://", "https://")):
-                hosts.append((urlsplit(ww).hostname or "").lower())
-            elif ww.startswith("git@"):
-                hosts.append(ww.split("@", 1)[1].split(":", 1)[0].lower())
-            elif "://" in ww:
-                hosts.append((urlsplit(ww).hostname or "").lower())
-        # 无 scheme 的常见下载/克隆命令：curl/wget/git clone 后的 host 参数
-        base_cmds = [str(w).split("/")[-1] for w in words if w]
-        for idx, w in enumerate(words):
-            ww = str(w)
-            if ww in ("curl", "wget"):
-                for nxt in words[idx + 1:]:
-                    if str(nxt).startswith("-"):
-                        continue
-                    cand = str(nxt).split("://")[-1].split("/")[0]
-                    if "." in cand or cand == "localhost":
-                        hosts.append(cand.split(":")[0].lower())
-                    break
-            if ww == "git" and idx + 1 < len(words) and words[idx + 1] == "clone":
-                for nxt in words[idx + 2:]:
-                    s2 = str(nxt)
-                    if s2.startswith("-"):
-                        continue
-                    if s2.startswith("git@"):
-                        hosts.append(s2.split("@", 1)[1].split(":", 1)[0].lower())
-                    else:
-                        cand = s2.split("://")[-1].split("/")[0]
-                        if "." in cand:
-                            hosts.append(cand.lower())
-                    break
-        # 包管理器参数里的 host（--find-links / --index-url / -i 等）
+        if not words:
+            continue
+        low = text.lower()
+        base = words[0].split("/")[-1]
+        is_pkg = base in ("pip", "pip3", "apt", "apt-get", "uv", "conda") or \
+            any(x in low for x in ("pip ", "apt ", "apt-get "))
+        checks: list[str] = []
+
+        def _from_url_like(w: str) -> None:
+            if w.startswith(("http://", "https://")):
+                checks.append(w)
+            elif w.startswith("git@"):
+                rest = w.split("@", 1)[1]
+                host, _, path = rest.partition(":")
+                checks.append(f"https://{host}/{path.lstrip('/')}")
+
+        for i, w in enumerate(words):
+            _from_url_like(w)
+            if base in ("echo", "python", "python3", "bash", "sh"):
+                # 参数里若含 URL/裸 host 仍需按信封校验
+                if "://" in w or w.startswith("git@"):
+                    checks.append(w if "://" in w else
+                                  "https://" + w.split("@", 1)[1].replace(":", "/"))
+        if base in ("curl", "wget"):
+            # 解析选项及其参数，定位 URL；无 scheme 的 host/path 也校验
+            opt_with_arg = {"-o", "-O", "--output", "-H", "--header", "-d",
+                            "--data", "-X", "--request", "--url", "-u",
+                            "--user", "-A", "--user-agent", "--connect-timeout",
+                            "-m", "--max-time", "--retry", "--proxy", "-x"}
+            urls: list[str] = []
+            j = 1
+            while j < len(words):
+                w = words[j]
+                if w in opt_with_arg and j + 1 < len(words):
+                    j += 2
+                    continue
+                if w.startswith("--url="):
+                    urls.append(w.split("=", 1)[1])
+                    j += 1
+                    continue
+                if w == "--url" and j + 1 < len(words):
+                    urls.append(words[j + 1])
+                    j += 2
+                    continue
+                if w.startswith("-"):
+                    j += 1
+                    continue
+                urls.append(w)
+                j += 1
+            if not urls:
+                raise ProductError("PROVISIONING_SOURCE_DENIED",
+                                   "curl/wget 命令未提供可校验 URL")
+            for u in urls:
+                if "://" in u:
+                    checks.append(u)
+                elif "." in u or u == "localhost":
+                    checks.append("https://" + u.lstrip("/"))
+                else:
+                    # 裸 token 可能是变量/路径，保守拒绝无法校验目标
+                    raise ProductError(
+                        "PROVISIONING_SOURCE_DENIED",
+                        f"curl/wget 目标不可静态校验：{u!r}")
+        if base == "git" and "clone" in words:
+            idx = words.index("clone")
+            for w in words[idx + 1:]:
+                if str(w).startswith("-"):
+                    continue
+                if "://" in str(w) or str(w).startswith("git@"):
+                    checks.append(str(w) if "://" in str(w) else
+                                  "https://" + str(w).split("@", 1)[1].replace(":", "/"))
+                else:
+                    checks.append("https://" + str(w).lstrip("/"))
+                break
         if is_pkg:
-            for idx, w in enumerate(words):
-                ww = str(w)
-                if ww in ("--index-url", "--extra-index-url", "--find-links",
-                          "-i", "-f", "--trusted-host") and idx + 1 < len(words):
-                    val = str(words[idx + 1])
+            for i, w in enumerate(words):
+                if w in ("--index-url", "--extra-index-url", "--find-links",
+                         "-i", "-f", "--trusted-host", "-o", "--option") and \
+                        i + 1 < len(words):
+                    val = words[i + 1]
                     if "://" in val:
-                        hosts.append((urlsplit(val).hostname or "").lower())
+                        checks.append(val)
                     elif "." in val:
-                        hosts.append(val.split("/")[0].lower())
-                for tok in (ww,):
-                    for pat in re.findall(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", tok):
-                        if pat.lower() in ("pypi.org",):
-                            continue
-                        hosts.append(pat.lower())
-        for host in hosts:
-            if not host:
+                        checks.append("https://" + val)
+            for tok in words:
+                for pat in re.findall(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", tok):
+                    if "://" not in tok and pat.lower() != "pypi.org":
+                        checks.append("https://" + pat)
+        for item in checks:
+            if "://" not in item:
                 continue
-            if is_pkg:
+            host = (urlsplit(item).hostname or "").lower()
+            if is_pkg and base in ("pip", "pip3", "uv", "conda", "apt",
+                                   "apt-get"):
                 if host not in envelope.allowed_mirror_hosts:
                     raise ProductError(
                         "PROVISIONING_MIRROR_DENIED",
-                        f"安装/探针命令使用未授权包镜像源 {host!r}"
+                        f"包管理器命令使用未授权镜像源 {host!r}"
                         f"（仅允许 {list(envelope.allowed_mirror_hosts)}）")
-            else:
-                if host not in envelope.allowed_hosts and \
-                        host not in envelope.allowed_mirror_hosts:
-                    raise ProductError(
-                        "PROVISIONING_SOURCE_DENIED",
-                        f"命令访问信封外主机：{host!r}")
+                continue
+            # 全信封校验：含 path_prefix 规则（前缀外/无路径拒绝）
+            envelope.check_source(item)
+
+
 
 def _asset_env_key(name: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9]+", "_", str(name)).upper().strip("_")
@@ -957,11 +998,21 @@ def _run_recipe_commands(commands: Any, *, kind: str,
                            f"{kind} 适配器缺可执行命令配置")
     _validate_command_urls(commands, envelope)
     env = sanitize_runtime_env(extra_env, trusted=trusted_env)
+    allowed_bins = {"pip", "pip3", "python", "python3", "apt", "apt-get",
+                    "echo", "true"}
     out_lines: list[str] = []
     for cmd in commands:
-        r = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-c", str(cmd)],
-            capture_output=True, text=True, timeout=1800, env=env)
+        text = str(cmd)
+        words = [w.strip("'\"") for w in text.split()]
+        if not words:
+            continue
+        base = words[0].split("/")[-1]
+        if base not in allowed_bins:
+            raise ProductError(
+                "PROVISIONING_COMMAND_DENIED",
+                f"默认适配器仅允许受控 argv 白名单命令，拒绝 {base!r}")
+        r = subprocess.run(words, capture_output=True, text=True,
+                           timeout=1800, env=env)
         out_lines.append(redact_runtime_output(r.stdout or ""))
         if r.returncode != 0:
             raise ProductError(
@@ -1279,6 +1330,10 @@ def build_authorization_envelope(cfg: Any,
             "PROVISIONING_BATCH_CAP_EXCEEDED",
             f"授权信封全部资产声明总量 {total} B 超过单批上限 "
             f"{env.max_batch_download_bytes} B")
+    if image and not image_digest and isinstance(image_plan, Mapping):
+        image_digest = str(image_plan.get("sha256") or "")
+    image_tag_policy = "digest_pinned" if image_digest else (
+        "tag_only" if image else "none")
     return {
         "schema": "simpraxis.product.provisioning_authorization.v1",
         "allowed_sources": [dict(r) for r in env.source_rules],
@@ -1292,6 +1347,7 @@ def build_authorization_envelope(cfg: Any,
         "download_plan": plan_items,
         "image": image,
         "image_digest": image_digest,
+        "image_tag_policy": image_tag_policy,
         "image_plan": image_plan,
         "install_probe": dict(install_probe) if isinstance(install_probe, Mapping) else None,
         "stack_probe": dict(stack_probe) if isinstance(stack_probe, Mapping) else None,
@@ -1334,6 +1390,7 @@ def envelope_from_authorized(approved: Mapping[str, Any], cfg: Any
 
 def ensure_image_ready(envelope: ProvisioningEnvelope, image: str, *,
                        expected_digest: "str | None" = None,
+                       tag_only_allowed: bool = False,
                        inspect_fn: "Callable[[str], Any] | None" = None,
                        pull_fn: "Callable[[str, Mapping[str, Any]], Any] | None" = None,
                        plan_item: "Mapping[str, Any] | None" = None,
@@ -1358,22 +1415,36 @@ def ensure_image_ready(envelope: ProvisioningEnvelope, image: str, *,
         return str(d or "").strip().lower().removeprefix("sha256:")
 
     got = _inspect(image)
+    plan_sha = ""
+    if isinstance(plan_item, Mapping):
+        plan_sha = str(plan_item.get("sha256") or "").strip()
+    want_digest = expected_digest or plan_sha or None
     if got is not None:
-        if expected_digest and _norm_digest(got) != _norm_digest(expected_digest):
+        if not want_digest and not tag_only_allowed:
+            envelope._audit({"action": "image_ensure", "image": image,
+                             "status": "digest_required", "actual": got})
+            raise ProductError(
+                "PROVISIONING_IMAGE_DIGEST_REQUIRED",
+                f"镜像 {image!r} 缺批准摘要（image_digest/image_plan.sha256）"
+                "且未授权仅 tag 复用；fail-closed")
+        if want_digest and _norm_digest(got) != _norm_digest(want_digest):
             envelope._audit({"action": "image_ensure", "image": image,
                              "status": "digest_mismatch",
-                             "expected": expected_digest, "actual": got})
+                             "expected": want_digest, "actual": got})
             raise ProductError(
                 "PROVISIONING_IMAGE_DIGEST_MISMATCH",
                 f"已存在镜像 {image!r} 摘要 {got!r} 与要求 "
-                f"{expected_digest!r} 不符；拒绝复用/不继续下载")
+                f"{want_digest!r} 不符；拒绝复用/不继续下载")
         receipt = {"schema": RECEIPT_SCHEMA, "status": "reused",
                    "auto_approved": True, "downloaded": False,
                    "image": image, "digest": got,
+                   "digest_policy": ("digest_pinned" if want_digest
+                                     else "tag_only"),
                    "items": [{"name": image, "digest": got,
                               "reused": True}]}
         envelope._audit({"action": "image_ensure", "image": image,
-                         "status": "reused", "digest": got})
+                         "status": "reused", "digest": got,
+                         "digest_policy": receipt["digest_policy"]})
         return {"status": "reused", "downloaded": False, "image": image,
                 "digest": got, "receipt": receipt}
     # 缺件：先做磁盘/授权检查，再允许下载

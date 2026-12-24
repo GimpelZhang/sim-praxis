@@ -765,7 +765,9 @@ class LiveProductionService:
         img_res = None
         if image:
             img_res = PR.ensure_image_ready(
-                env, image, expected_digest=approved.get("image_digest") or None,
+                env, image,
+                expected_digest=approved.get("image_digest") or None,
+                tag_only_allowed=(approved.get("image_tag_policy") == "tag_only"),
                 inspect_fn=hooks.get("inspect_fn"),
                 pull_fn=hooks.get("pull_fn"),
                 plan_item=approved.get("image_plan"), free_bytes=free_bytes)

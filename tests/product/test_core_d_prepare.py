@@ -1079,7 +1079,7 @@ def test_h2_h3_default_hooks_assets_selection_env_mirrors_secrets(
                     "version": "1.2.3", "sha256": sha, "license": "mit",
                     "bytes": len(payload), "dest_rel": "pkg.tar.gz"}],
         "mirrors": ["https://pypi.tuna.tsinghua.edu.cn/simple"],
-        "install_commands": ["pip install --index-url $PIP_INDEX_URL example"],
+        "install_commands": ["pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple example"],
         "probe_commands": ["python probe.py --probe"],
         "minimal_step": {"steps": 2, "sensor": True, "headless_egl": True},
     }
@@ -1095,8 +1095,9 @@ def test_h2_h3_default_hooks_assets_selection_env_mirrors_secrets(
     assert len(sub_calls) == 2
     for call in sub_calls:
         argv = call["argv"]
-        assert argv[0] == "bash" and "--noprofile" in argv and "--norc" in argv
-        assert "-l" not in argv
+        assert argv[0].split("/")[-1] in ("pip", "pip3", "python", "python3",
+                                          "apt", "apt-get", "echo")
+        assert "bash" not in argv and "-l" not in argv and "-c" not in argv
         e = call["env"]
         assert "ANTHROPIC_API_KEY" not in e and "GITHUB_TOKEN" not in e
         assert "AWS_SECRET_ACCESS_KEY" not in e
@@ -1165,9 +1166,7 @@ def test_h2_h3_default_hooks_assets_selection_env_mirrors_secrets(
     r_sel = PR.install_selected_stack(
         env_sel, rec, install_fn=hooks["install_fn"], probe_fn=hooks["probe_fn"],
         requirements={"steps": 2, "sensor": True, "headless_egl": True,
-                      "install_commands": [
-                          "echo $PROVISIONING_SELECTION_COMMIT "
-                          "$PROVISIONING_SELECTION_SOURCE"],
+                      "install_commands": ["echo selection"],
                       "probe_commands": ["python probe.py --probe"]},
         fetcher=fake_fetch, free_bytes=50 * GIB)
     assert r_sel["status"] == "stack_installed_and_probed"
@@ -1288,7 +1287,7 @@ def test_phase3_review_budget_stack_probe_env_apt_mirror_and_bare_hosts(
                     "sha256": sha, "license": "mit", "bytes": len(payload),
                     "dest_rel": "pkg.bin"}],
         "env": {"PYTHONPATH": "/opt/custom-python"},
-        "install_commands": ["pip install --index-url $PIP_INDEX_URL x"],
+        "install_commands": ["pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple x"],
         "probe_commands": ["python probe.py --probe"],
         "minimal_step": {"steps": 2, "sensor": True, "headless_egl": True},
     }
@@ -1362,7 +1361,7 @@ def test_phase3_review_budget_stack_probe_env_apt_mirror_and_bare_hosts(
                        "url": "https://github.com/allowed-org/extra.tgz",
                        "bytes": 30, "sha256": extra_sha, "license": "mit",
                        "version": "1", "dest_rel": "extra.tgz"}],
-           "install_commands": ["echo $PROVISIONING_SELECTION_COMMIT"],
+           "install_commands": ["echo selection"],
            "probe_commands": ["python probe.py --probe"]}
     out2 = PR.install_selected_stack(
         env_sp, rec, install_fn=hooks["install_fn"], probe_fn=hooks["probe_fn"],
@@ -1397,3 +1396,76 @@ def test_phase3_review_budget_stack_probe_env_apt_mirror_and_bare_hosts(
             free_bytes=50 * GIB)
     assert eid2.value.code == "PROVISIONING_BATCH_CAP_EXCEEDED"
     assert fetched == []
+
+
+def test_h2_image_plan_sha_enforced_and_tag_policy(tmp_path):
+    # image_digest 缺省、image_plan.sha256 有值：期望摘要取 plan sha
+    env = PR.ProvisioningEnvelope(tmp_path / "img",
+                                  allowed_sources=["hf-mirror"])
+    plan = {"name": "img.tar", "url": "https://hf-mirror.com/img.tar",
+            "bytes": 10, "license": "apache-2.0", "sha256": "e" * 64,
+            "dest_rel": "img.tar"}
+    with pytest.raises(ProductError) as eim:
+        PR.ensure_image_ready(
+            env, "fixture/img:1", expected_digest=None,
+            inspect_fn=lambda _i: {"present": True,
+                                   "digest": "sha256:" + "a" * 64},
+            plan_item=plan)
+    assert eim.value.code == "PROVISIONING_IMAGE_DIGEST_MISMATCH"
+    out = PR.ensure_image_ready(
+        env, "fixture/img:1", expected_digest=None,
+        inspect_fn=lambda _i: {"present": True,
+                               "digest": "sha256:" + "e" * 64},
+        plan_item=plan)
+    assert out["status"] == "reused" and out["downloaded"] is False
+    assert out["receipt"]["digest_policy"] == "digest_pinned"
+    # 无任何摘要且未授权 tag_only → fail-closed
+    with pytest.raises(ProductError) as ein:
+        PR.ensure_image_ready(
+            env, "fixture/img:2",
+            inspect_fn=lambda _i: {"present": True,
+                                   "digest": "sha256:" + "b" * 64})
+    assert ein.value.code == "PROVISIONING_IMAGE_DIGEST_REQUIRED"
+    # contract build：image_plan.sha 进入 image_digest / 策略并进卡
+    cfg = _cfg(tmp_path / "cfg", provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg.extra["platforms"]["mujoco"].update({
+        "image": "fixture/img:1", "image_plan": plan})
+    c = CF.build_contract(_task(cfg), cfg)
+    assert c["status"] == "ok"
+    penv = c["contract"]["environment"]["provisioning_envelope"]
+    assert penv["image_digest"] == "e" * 64
+    assert penv["image_tag_policy"] == "digest_pinned"
+    card = LC.build_gate1_card(
+        task=_task(cfg), bound_digest="b" * 64,
+        checklist=c["contract"]["checklist"], contract=c["contract"], cfg=cfg,
+        expires_at_ms=10 ** 15, callback_prefix="gate1-img")
+    txt = json.dumps(card, ensure_ascii=False)
+    assert "摘要策略" in txt and "digest_pinned" in txt
+    # H1 路径前缀：前缀外/无路径/裸 host 拒绝；前缀内通过
+    envp = PR.ProvisioningEnvelope(
+        tmp_path / "pfx", allowed_sources=[
+            "hf-mirror", "https://github.com/allowed-org"])
+    for bad, code in [
+            ("git clone git@github.com:evil-org/repo",
+             "PROVISIONING_SOURCE_DENIED"),
+            ("git clone https://github.com/evil-org/repo",
+             "PROVISIONING_SOURCE_DENIED"),
+            ("curl https://github.com/evil-org/repo/file",
+             "PROVISIONING_SOURCE_DENIED"),
+            ("curl -o out evil.example/file", "PROVISIONING_SOURCE_DENIED"),
+            ("h=evil.example; curl $h", "PROVISIONING_COMMAND_DENIED"),
+            ("curl github.com", "PROVISIONING_SOURCE_DENIED")]:
+        with pytest.raises(ProductError) as eic:
+            PR._validate_command_urls([bad], envp)
+        assert eic.value.code == code, (bad, eic.value.code)
+    # 前缀内 URL 通过
+    PR._validate_command_urls(
+        ["git clone https://github.com/allowed-org/repo"], envp)
+    PR._validate_command_urls(
+        ["curl -o out https://github.com/allowed-org/repo/f.tar"], envp)
+    # 默认适配器不执行非白名单/含 shell 元字符命令
+    with pytest.raises(ProductError) as eid:
+        PR._run_recipe_commands(["bash --noprofile --norc -c true"],
+                                kind="install", envelope=envp)
+    assert eid.value.code in ("PROVISIONING_COMMAND_DENIED",
+                              "PROVISIONING_SOURCE_DENIED")

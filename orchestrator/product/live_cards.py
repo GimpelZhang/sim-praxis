@@ -168,7 +168,8 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         def _j(x):
             return json.dumps(x, ensure_ascii=False, sort_keys=True)
         img_line = (f"- 镜像：`{penv.get('image', '')}`；批准摘要："
-                    f"`{penv.get('image_digest', '')}`\n")
+                    f"`{penv.get('image_digest', '')}`；摘要策略："
+                    f"`{penv.get('image_tag_policy', '')}`（tag_only 时绑定受控 tag 并记录实际 digest）\n")
         img_plan = penv.get("image_plan")
         ip_line = (("- 镜像下载计划：url=`%s`；bytes=%s；sha256=`%s`；"
                     "license=`%s`；dest=`%s`\n" % (
