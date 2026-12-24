@@ -426,3 +426,218 @@ def test_retry_inherited_repairs_and_negative_repair_cap(tmp_path):
     with pytest.raises(ProductError) as ei2:
         LS.open_linked_retry(cfg2, src2, request_id="tok-rep2")
     assert ei2.value.code == "RETRY_BUDGET_EXHAUSTED"
+
+
+# ----------------------------- D 重跑受控扩额 reserve -----------------------------
+def _topup_cfg(cfg: ProductConfig, *, max_active: int = 21600,
+               reserve_sessions: int = 1,
+               reserve_seconds: int = 2400) -> ProductConfig:
+    d = cfg.to_dict()
+    d["max_active_seconds"] = max_active
+    d["conservative_reserved_sessions"] = reserve_sessions
+    d["conservative_reserved_seconds"] = reserve_seconds
+    c = ProductConfig.from_dict(d)
+    c.validate()
+    return c
+
+
+def _freeze(x) -> str:
+    return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _snapshot_task(store: TaskStore, tid: str) -> dict:
+    files = {}
+    for rel in ("state/submission.json", "state/contract.json",
+                "state/live_service_state.json", "state/sessions.jsonl",
+                "state/sessions.jsonl.head.json", "result/result.json"):
+        p = store.task_path(tid, *rel.split("/"))
+        if p.is_file():
+            files[rel] = p.read_bytes()
+    return {"task": store.get_task(tid), "files": files,
+            "events": store.events(tid),
+            "effects": sorted(store.list_effects(tid),
+                              key=lambda e: str(e.get("effect_key")))}
+
+
+def _family_root_child(tmp_path):
+    cfg, store, src_tid, src_contract = _source(tmp_path, None)
+    out = LS.open_linked_retry(cfg, src_tid, request_id="tok-fam-1")
+    child = out["task_id"]
+    _write_retry_ledger(store, child, [{
+        "session_id": "design-1", "touchpoint": "b:design",
+        "elapsed_s": 2017.88, "repair": False}])
+    _write_retry_proxy(store, child, 60)
+    _write_live(store, child, sessions=1, active=2017.88, proxy_allow=60,
+                extra={"revision_of": src_tid, "retry_request_id": "tok-fam-1",
+                       "inherited_usage": out["inherited_usage"]})
+    assert CF.write_task_contract(store, cfg, child)["status"] == "ok"
+    store.confirm_task(child)
+    store.queue_task(child)
+    lease = store.acquire_execution_slot(child, "child-owner", 60)
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": child,
+           "status": "blocked", "error_code": "DESIGN_INVALID",
+           "detail": "contract", "finalized_utc": "2026-12-24T06:11:39Z"}
+    store.deterministic_closeout(
+        child, doc, owner="child-owner",
+        generation=int(lease["lease_generation"]),
+        result_status="external_blocked")
+    return cfg, store, src_tid, child, src_contract
+
+
+def test_retry_conservative_reserve_topup_four_places_and_old_unchanged(
+        tmp_path):
+    cfg, store, src_tid, child, src_contract = _family_root_child(tmp_path)
+    before = {tid: _snapshot_task(store, tid) for tid in (src_tid, child)}
+    cfg2 = _topup_cfg(cfg)
+    out = LS.open_linked_retry(cfg2, child, request_id="tok-topup-q1")
+    ntid = out["task_id"]
+    # 旧任务 task row / contract / result / effects / 事件 / 文件字节全部不变
+    for tid in (src_tid, child):
+        assert _freeze(_snapshot_task(store, tid)) == _freeze(before[tid])
+    inh = out["inherited_usage"]
+    assert inh["sessions"] == 2 and inh["active_seconds"] == 4425
+    assert inh["raw_active_seconds"] == 4424.33 and inh["repairs"] == 0
+    assert inh["provider_http_requests"] == 85
+    assert inh["conservative_reserved_sessions"] == 1
+    assert inh["conservative_reserved_seconds"] == 2400
+    new = store.get_task(ntid)
+    assert new["state"] == "awaiting_confirmation"
+    b = new["budget"]
+    assert b["max_sessions"] == 6 and b["max_repair_rounds"] == 2
+    assert b["max_active_seconds"] == 21600
+    assert b["conservative_reserved_sessions"] == 1
+    assert b["conservative_reserved_seconds"] == 2400
+    assert b["ledger_inherited_sessions"] == 2
+    assert b["ledger_inherited_active_seconds"] == 4425
+    assert b["retry_stop_policy"] == "最多设计+求解+一次修复，到帽即停，不再扩额"
+    st = json.loads(store.task_path(ntid, "state",
+                                    "live_service_state.json").read_text())
+    assert st["inherited_usage"] == inh
+    req = json.loads(store.task_path(ntid, "state",
+                                     "retry_request.json").read_text())
+    assert req["inherited_usage"] == inh
+    assert req["inherited_usage_sha256"] == hashlib.sha256(
+        json.dumps(inh, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")).encode()).hexdigest()
+    svc = LS.LiveProductionService(
+        cfg2, contract=src_contract,
+        evidence_root=Path(cfg2.root) / "evidence")
+    # reserve 同时计入会话数与活动时间：2+1 会话 / ceil(4424.33)+2400=6825s
+    assert svc._effective_usage(st, ntid) == (3, 6825.0, 0)
+    svc._check_budget(ntid, st)
+    assert svc._budget_exhausted(st, ntid) is False
+    assert svc._session_timeout_s(6825.0, 2400) == 2400
+    assert svc._session_timeout_s(14625.0, 5400) == 5400
+    assert svc._session_timeout_s(20025.0, 5400) == 1515
+    # 时间帽：留出 reserve 后的有效帽 19200s；家族账本到 19200s 即停
+    _write_retry_ledger(store, ntid, [{
+        "session_id": "big", "touchpoint": "b:design",
+        "elapsed_s": 14775.0, "repair": False}])
+    assert svc._effective_usage(st, ntid) == (4, 21600.0, 0)
+    with pytest.raises(ProductError) as ei:
+        svc._check_budget(ntid, st)
+    assert ei.value.detail == "ACTIVE_TIME_CAP"
+    # 会话帽：设计 2400 + 求解 5400 + 一次修复 5400 后 6/6 会话即停
+    _write_retry_ledger(store, ntid, [
+        {"session_id": "d", "touchpoint": "b:design",
+         "elapsed_s": 2400.0, "repair": False},
+        {"session_id": "s", "touchpoint": "b:solve-1",
+         "elapsed_s": 5400.0, "repair": False},
+        {"session_id": "r", "touchpoint": "b:solve-2",
+         "elapsed_s": 5400.0, "repair": True}])
+    assert svc._effective_usage(st, ntid) == (6, 20025.0, 1)
+    with pytest.raises(ProductError) as ei2:
+        svc._check_budget(ntid, st)
+    assert ei2.value.detail == "SESSION_CAP"
+
+
+def test_retry_topup_gate1_binding_card_and_digest_change(tmp_path):
+    from orchestrator.product.gate1 import (create_gate1_request,
+                                            current_binding)
+    cfg, store, src_tid, child, _ = _family_root_child(tmp_path)
+    cfg2 = _topup_cfg(cfg)
+    out = LS.open_linked_retry(cfg2, child, request_id="tok-topup-card")
+    ntid = out["task_id"]
+    inh = out["inherited_usage"]
+    res = CF.write_task_contract(store, cfg2, ntid)
+    assert res["status"] == "ok"
+    contract = res["contract"]
+    store.confirm_task(ntid)
+    req = create_gate1_request(
+        store, ntid, checklist=list(contract["checklist"]),
+        environment=dict(contract["environment"]),
+        external_contact_scope=list(contract["external_contact_scope"]),
+        media_scope=list(contract["media_scope"]))
+    task = store.get_task(ntid)
+    assert task["gate1_digest"] == req.bound_digest
+    card = LC.build_gate1_card(
+        task=task, bound_digest=req.bound_digest,
+        checklist=list(contract["checklist"]), contract=contract, cfg=cfg2,
+        expires_at_ms=1798179099919, callback_prefix=f"gate1-{ntid}-v1",
+        inherited_usage=inh)
+    text = json.dumps(card, ensure_ascii=False)
+    for needle in (
+            "21600s 活动时间", "有效运行帽：19200s",
+            "4425s / 2 会话", "2400s / 1 会话", "6825s / 3 会话",
+            "14775s / 3 会话 / 2 修复",
+            "会话：总帽 6，已耗 3，余 3；修复：总帽 2，已耗 0，余 2",
+            "最多设计+求解+一次修复，到帽即停，不再扩额",
+            req.bound_digest):
+        assert needle in text, needle
+    d0 = current_binding(store, ntid)
+    assert d0 == req.bound_digest
+    b = dict(task["budget"])
+    b["max_active_seconds"] = 21601
+    store.update_fields(ntid, budget_json=b)
+    d1 = current_binding(store, ntid)
+    assert d1 != d0
+    b2 = dict(store.get_task(ntid)["budget"])
+    b2["conservative_reserved_seconds"] = 2401
+    store.update_fields(ntid, budget_json=b2)
+    assert current_binding(store, ntid) != d1
+
+
+def test_retry_topup_reserve_fail_closed_missing_or_tampered(tmp_path):
+    cfg, store, src_tid, contract = _source(tmp_path, None)
+    cfg2 = _topup_cfg(cfg)
+    out = LS.open_linked_retry(cfg2, src_tid, request_id="tok-topup-fc")
+    ntid = out["task_id"]
+    svc = LS.LiveProductionService(
+        cfg2, contract=contract,
+        evidence_root=Path(cfg2.root) / "evidence")
+    st = json.loads(store.task_path(ntid, "state",
+                                    "live_service_state.json").read_text())
+    req_p = store.task_path(ntid, "state", "retry_request.json")
+    req_orig = req_p.read_bytes()
+    svc._check_budget(ntid, st)
+    # 篡改快照 reserve 字段（摘要不符）→ fail-closed
+    bad = json.loads(json.dumps(st))
+    bad["inherited_usage"]["conservative_reserved_seconds"] = 0
+    with pytest.raises(ProductError) as ei:
+        svc._check_budget(ntid, bad)
+    assert ei.value.code == "BUDGET_STATE_TAMPERED"
+    # 删除 reserve 字段并重算快照摘要 → 缺失仍 fail-closed
+    st2 = json.loads(json.dumps(st))
+    inh = dict(st2["inherited_usage"])
+    inh.pop("conservative_reserved_sessions")
+    inh.pop("conservative_reserved_seconds")
+    st2["inherited_usage"] = inh
+    req = json.loads(req_orig.decode("utf-8"))
+    req["inherited_usage"] = inh
+    req["inherited_usage_sha256"] = hashlib.sha256(
+        json.dumps(inh, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")).encode()).hexdigest()
+    req_p.write_text(json.dumps(req, ensure_ascii=False, sort_keys=True,
+                                indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ProductError) as ei2:
+        svc._check_budget(ntid, st2)
+    assert ei2.value.code == "BUDGET_STATE_MISSING"
+    # 恢复快照，改 task budget reserve 与快照不一致 → fail-closed
+    req_p.write_bytes(req_orig)
+    t = store.get_task(ntid)
+    b = dict(t["budget"])
+    b["conservative_reserved_seconds"] = 2399
+    store.update_fields(ntid, budget_json=b)
+    with pytest.raises(ProductError) as ei3:
+        svc._check_budget(ntid, st)
+    assert ei3.value.code == "BUDGET_STATE_TAMPERED"
