@@ -1093,12 +1093,14 @@ class LiveProductionService:
         try:
             self._publish(tid, owner, gen, doc, "external_blocked",
                           detail={"code": code})
+            card_res = self.notify_result(tid)
         except ProductError as exc:
             self._save_state(tid, st)
             return {"status": "blocked", "code": code, "detail": detail,
                     "publish_error": exc.code}
         self._save_state(tid, st)
-        return {"status": "blocked", "code": code, "detail": detail}
+        return {"status": "blocked", "code": code, "detail": detail,
+                "result_card": card_res}
 
     def _signoff_state_path(self, task_id: str) -> Path:
         return self.store.task_path(task_id, "state", "signoff_state.json")
@@ -1721,10 +1723,7 @@ class LiveProductionService:
                         task_id, st, doc, "resource_exhausted",
                         detail={"code": "BUDGET_STOP",
                                 "detail": "budget exhausted at solve closeout"})
-                    card_res = self._deliver_result_card(
-                        task_id, task, doc, [], None, None,
-                        self._task_evidence(task_id),
-                        channel_dir=self.channel_dir)
+                    card_res = self.notify_result(task_id)
                     return {**out, "result_card": card_res}
                 out = self._publish(task_id, owner, gen, doc, "negative",
                                     detail={"code": "L3_NOT_ACCEPTED"})
@@ -1840,9 +1839,10 @@ class LiveProductionService:
                        "solve_attempts": st.get("solve_attempts", 0),
                        "finalized_utc": now_iso()}
                 try:
-                    return self._deterministic_closeout(
+                    out = self._deterministic_closeout(
                         task_id, st, doc, "resource_exhausted",
                         detail={"code": exc.code, "detail": exc.detail})
+                    return {**out, "result_card": self.notify_result(task_id)}
                 except ProductError as close_exc:
                     if close_exc.code in ("ALREADY_BLOCKED", "RESULT_EXISTS"):
                         pass
@@ -1938,7 +1938,8 @@ class LiveProductionService:
         """发布后独立结果卡投递（失败只补通知，不重跑实验）。"""
         task = self.store.get_task(task_id)
         doc = self.store.read_result(task_id)
-        if task["state"] != "delivered" or not isinstance(doc, Mapping):
+        if task["state"] not in ("delivered", "blocked", "cancelled") \
+                or not isinstance(doc, Mapping):
             return {"status": "not_delivered", "task_id": task_id,
                     "state": task["state"]}
         img_media = [m for m in doc.get("media") or []

@@ -58,9 +58,13 @@ def resolve_platform(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
     toolchain = str(task.get("toolchain") or "").strip()
     if toolchain:
         hit = _find_platform(platforms, toolchain)
-        if hit is not None:
-            return {"status": "ok", "key": hit[0], "entry": hit[1],
-                    "source": "toolchain", "toolchain": toolchain}
+        if hit is None:
+            return _needs(task.get("track"), toolchain, [
+                f"工具链 {toolchain!r} 未在 extra.platforms 中配置："
+                "不猜平台，也不回退 default_research_platform；"
+                "请配置该平台或改用已支持的平台。"])
+        return {"status": "ok", "key": hit[0], "entry": hit[1],
+                "source": "toolchain", "toolchain": toolchain}
     dkey = str(extra.get("default_research_platform") or "").strip()
     if dkey:
         hit = _find_platform(platforms, dkey)

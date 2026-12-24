@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.product.config import ProductConfig
-from orchestrator.product.delivery_format import DELIVERY_FORMAT_VERSION
 from orchestrator.product.errors import ProductError
 from orchestrator.product.execution_health import assess_takeover_decision
 from orchestrator.product.gate1 import can_start
@@ -286,44 +285,73 @@ class ProductionWorker:
                     out["gate1"].append({
                         "task_id": tid, "status": "error",
                         "error": f"{type(exc).__name__}: {exc}"})
-        for task in self.store.list_tasks(state="delivered"):
-            tid = task["task_id"]
-            try:
-                doc = self.store.read_result(tid) or {}
-                lsp = self.store.task_path(tid, "state",
-                                           "live_service_state.json")
-                lsd = json.loads(lsp.read_text(encoding="utf-8")) \
-                    if lsp.is_file() else {}
-                status = (lsd.get("result_card_sent") or {}).get("status")
-                need_notify = (
-                    doc.get("delivery_format_version")
-                    == DELIVERY_FORMAT_VERSION) or status in (
-                        "failed", "unknown", "reconcile_required")
-                svc = self._live_service_for_task(task)
-                if need_notify:
+        for tstate in ("delivered", "blocked"):
+            for task in self.store.list_tasks(state=tstate):
+                tid = task["task_id"]
+                try:
+                    doc = self.store.read_result(tid)
+                    if not isinstance(doc, Mapping):
+                        doc = self._ensure_terminal_result(task)
+                    svc = self._live_service_for_task(task)
+                    # F2：任何终态都必须调用 notify_result（幂等；旧结果沿用旧摘要/不重发）
                     nres = svc.notify_result(tid)
                     if not nres.get("skipped"):
                         out["notify"].append({"task_id": tid,
                                               "status": nres.get("status")})
-                if (doc.get("signoff") or {}).get("required"):
-                    pres = svc.poll_signoff(tid, timeout_s=0.0)
-                    out["signoff"].append({"task_id": tid,
-                                           "status": pres.get("status")})
-            except ProductError as exc:
-                out["notify"].append({"task_id": tid, "status": "error",
-                                      "code": exc.code, "detail": exc.detail})
-            except Exception as exc:  # noqa: BLE001
-                out["notify"].append({
-                    "task_id": tid, "status": "error",
-                    "error": f"{type(exc).__name__}: {exc}"})
-            except ProductError as exc:
-                out["signoff"].append({"task_id": tid, "status": "error",
-                                       "code": exc.code, "detail": exc.detail})
-            except Exception as exc:  # noqa: BLE001
-                out["signoff"].append({
-                    "task_id": tid, "status": "error",
-                    "error": f"{type(exc).__name__}: {exc}"})
+                    if (doc.get("signoff") or {}).get("required"):
+                        pres = svc.poll_signoff(tid, timeout_s=0.0)
+                        out["signoff"].append({"task_id": tid,
+                                               "status": pres.get("status")})
+                except ProductError as exc:
+                    out["notify"].append({"task_id": tid, "status": "error",
+                                          "code": exc.code, "detail": exc.detail})
+                except Exception as exc:  # noqa: BLE001
+                    out["notify"].append({
+                        "task_id": tid, "status": "error",
+                        "error": f"{type(exc).__name__}: {exc}"})
         return out
+
+    def _ensure_terminal_result(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """F2：终态任务缺 result.json 时补写最小结案结果（不覆盖既有结果）。"""
+        tid = str(task["task_id"])
+        rp = self.store.task_path(tid, "result", "result.json")
+        if rp.is_file():
+            doc = self.store.read_result(tid)
+            if isinstance(doc, Mapping):
+                return dict(doc)
+        live = {}
+        lsp = self.store.task_path(tid, "state", "live_service_state.json")
+        if lsp.is_file():
+            try:
+                live = json.loads(lsp.read_text(encoding="utf-8"))
+            except Exception:
+                live = {}
+        code = "TERMINAL_BLOCKED" if task.get("state") == "blocked" else "TERMINAL_NO_RESULT"
+        detail = str(task.get("result_status") or task.get("state") or "")
+        for ev in reversed(self.store.events(tid)):
+            d = ev.get("detail") or {}
+            if isinstance(d, Mapping) and d.get("code"):
+                code = str(d.get("code"))
+                detail = str(d.get("detail") or d.get("reason") or detail)
+                break
+        doc = {
+            "schema": "simpraxis.product.live_result.v1",
+            "task_id": tid,
+            "engine_version": str(live.get("engine_version") or ""),
+            "status": "blocked" if task.get("state") == "blocked"
+            else str(task.get("result_status") or task.get("state") or "failed"),
+            "result_status": task.get("result_status"),
+            "error_code": code,
+            "detail": detail,
+            "sessions": list(live.get("sessions") or []),
+            "active_seconds": float(live.get("active_seconds", 0) or 0),
+            "repairs_used": int(live.get("repairs_used", 0) or 0),
+            "solve_attempts": int(live.get("solve_attempts", 0) or 0),
+            "finalized_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        text = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        self.store.write_task_file(tid, "result", "result.json", text)
+        return doc
 
     def run_prod_tick(self, *, now_ms: int | None = None) -> dict[str, Any]:
         """一个 worker-prod tick：先 reconcile，再非阻塞值班，再最多执行一单。"""
