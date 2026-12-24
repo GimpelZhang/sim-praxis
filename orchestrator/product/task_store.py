@@ -1638,6 +1638,44 @@ class TaskStore:
                 f"副作用已是终态 {terminal_state}，拒绝 confirm")
         return {"state": "confirmed", "already": False}
 
+    def confirm_effect_fenced(self, task_id: str, effect_key: str,
+                              owner: str, generation: int, *,
+                              fence_kind: str = "delivery",
+                              detail: Mapping[str, Any] | None = None,
+                              now_ms: int | None = None) -> dict[str, Any]:
+        """H2：在同一 fencing 事务内校验 generation 并确认副作用。"""
+        self._require_task_id(task_id)
+        now = now_ms if now_ms is not None else _now_ms()
+        terminal_state: str | None = None
+        with self._tx() as conn:
+            self.verify_write_fence(task_id, owner, generation,
+                                    fence_kind=fence_kind, now_ms=now,
+                                    conn=conn)
+            row = conn.execute(
+                "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
+                (task_id, effect_key)).fetchone()
+            if row is None:
+                raise ProductError("EFFECT_NOT_RESERVED", effect_key)
+            if row["state"] == "confirmed":
+                return {"state": "confirmed", "already": True}
+            if row["state"] == "aborted_before_start":
+                terminal_state = str(row["state"])
+                self._event(conn, task_id, "effect_transition_rejected", {
+                    "effect_key": effect_key, "attempt": "confirm",
+                    "from_state": terminal_state, "to_state": "confirmed",
+                    "reason": "EFFECT_TERMINAL"}, now)
+            else:
+                conn.execute(
+                    "UPDATE side_effects SET state='confirmed', detail_json=?,"
+                    " updated_ms=? WHERE task_id=? AND effect_key=?",
+                    (json.dumps(dict(detail or {}), ensure_ascii=False,
+                                sort_keys=True), now, task_id, effect_key))
+        if terminal_state is not None:
+            raise ProductError(
+                "EFFECT_TERMINAL",
+                f"副作用已是终态 {terminal_state}，拒绝 confirm")
+        return {"state": "confirmed", "already": False}
+
     def mark_effect_unknown(self, task_id: str, effect_key: str, *,
                             detail: Mapping[str, Any] | None = None,
                             now_ms: int | None = None) -> dict[str, Any]:

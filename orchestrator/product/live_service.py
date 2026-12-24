@@ -1467,12 +1467,32 @@ class LiveProductionService:
             if not candidates:
                 return {"status": "signoff_pending", "task_id": task_id,
                         "pending": [], "decisions": {}}
+            kind, fowner, fgen = self._fence_parts(fence)
+            ev_dir = self._task_evidence(task_id)
+
+            def _signoff_ev_writer(path: Path, text: str) -> None:
+                name = Path(path).name
+                if name != "signoff_cards.json":
+                    raise ProductError("BAD_EVIDENCE_FILE",
+                                       f"非法签收证据文件名：{name}")
+                self.store.write_task_file_fenced(
+                    task_id, fowner, fgen, "evidence", name, text,
+                    mode=0o600, fence_kind=kind)
+
+            def _signoff_effect_confirm(ekey: str,
+                                        detail: Mapping[str, Any]) -> None:
+                self.store.confirm_effect_fenced(
+                    task_id, ekey, fowner, fgen, fence_kind=kind,
+                    detail=detail)
+
             sg = send_signoff_cards_and_wait(
                 task=task, candidates=candidates,
-                evidence_dir=self._task_evidence(task_id),
+                evidence_dir=ev_dir,
                 timeout_s=timeout_s, store=self.store,
                 channel_dir=self.channel_dir,
-                fence_check=lambda: self._verify_write_fence(task_id, fence))
+                fence_check=lambda: self._verify_write_fence(task_id, fence),
+                evidence_writer=_signoff_ev_writer,
+                effect_confirm=_signoff_effect_confirm)
             if sg.get("status") == "effect_reconciliation_required":
                 return {"status": "effect_reconciliation_required",
                         "task_id": task_id, "signoff": sg}
@@ -2245,6 +2265,20 @@ class LiveProductionService:
                         "reconcile_required": True,
                         "effect_state": existing["state"],
                         "effect_key": ekey}
+        ev_writer = None
+        if fence:
+            fkind, fowner, fgen = self._fence_parts(fence)
+
+            def _result_ev_writer(path: Path, text: str) -> None:
+                name = Path(path).name
+                if name != "result_card_sent.json":
+                    raise ProductError("BAD_EVIDENCE_FILE",
+                                       f"非法结果卡证据文件名：{name}")
+                self.store.write_task_file_fenced(
+                    tid, fowner, fgen, "evidence", name, text,
+                    mode=0o600, fence_kind=fkind)
+
+            ev_writer = _result_ev_writer
         try:
             from orchestrator.product.live_cards import open_card_channel
             gw, cstore = open_card_channel(channel_dir or evidence_dir)
@@ -2253,7 +2287,8 @@ class LiveProductionService:
                 image_paths=image_paths, video_path=video_path,
                 cover_path=cover_path, evidence_dir=evidence_dir,
                 fence_check=(lambda: self._verify_write_fence(tid, fence))
-                if fence else None)
+                if fence else None,
+                evidence_writer=ev_writer)
         except ProductError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -2276,11 +2311,15 @@ class LiveProductionService:
                                    "error": err, "result": out})
             return out
         out = {**res, "status": "sent", "attempt": attempt}
+        confirm_detail = {"outcome": "sent", "attempt": attempt,
+                          "result": out}
         if fence:
-            self._verify_write_fence(tid, fence)
-        self.store.confirm_effect(
-            tid, ekey, detail={"outcome": "sent", "attempt": attempt,
-                               "result": out})
+            fkind, fowner, fgen = self._fence_parts(fence)
+            self.store.confirm_effect_fenced(
+                tid, ekey, fowner, fgen, fence_kind=fkind,
+                detail=confirm_detail)
+        else:
+            self.store.confirm_effect(tid, ekey, detail=confirm_detail)
         return out
 
     def notify_result(self, task_id: str, *,
@@ -2508,9 +2547,13 @@ class LiveProductionService:
                                        "candidate_id": c["id"]})
                 raise
             if fence:
-                self._verify_write_fence(tid, fence)
-            self.store.confirm_effect(tid, ekey, detail={
-                "candidate_id": c["id"], "receipt": rec})
+                kind_c, owner_c, gen_c = self._fence_parts(fence)
+                self.store.confirm_effect_fenced(
+                    tid, ekey, owner_c, gen_c, fence_kind=kind_c,
+                    detail={"candidate_id": c["id"], "receipt": rec})
+            else:
+                self.store.confirm_effect(tid, ekey, detail={
+                    "candidate_id": c["id"], "receipt": rec})
         _write_ev("receipts.json", receipts)
         if inv_after is None:
             inv_after, current_after = _verify(set())

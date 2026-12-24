@@ -2321,3 +2321,184 @@ def test_w3_collector_accounts_compensated_state_uncommitted_baseline(
     assert led_detail["baseline_ok"] is True
     out = LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     assert out["state"] == "aborted_before_start"
+
+
+# ------------------------------ H1/H2 复审修复回归 ------------------------------
+def test_h1_cli_report_uses_delivery_fence_and_rejects_stale(
+        tmp_path, capsys):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    cfgp = tmp_path / "cfg.json"
+    cfgp.write_text(json.dumps(cfg.to_dict(), ensure_ascii=False),
+                    encoding="utf-8")
+    # 1) 无竞争正常路径：CLI report 取得 delivery fence 生成报告
+    tid, _ = RV._approved_task(store, cfg, "H1 report 正常")
+    slot = store.acquire_execution_slot(tid, "pub-owner", 60)
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "ans", "media": [],
+           "candidates": [], "qualification": "q"}
+    store.fenced_publish(tid, "pub-owner", int(slot["lease_generation"]),
+                         doc, "success")
+    rc = CLI.main(["--config", str(cfgp), "report", tid])
+    out = capsys.readouterr().out
+    assert rc == 0 and "结论：" in out
+    rp = store.task_path(tid, "result", "report.html")
+    ep = store.task_path(tid, "result", "report_external.html")
+    assert rp.is_file() and ep.is_file()
+    # 2) 任务已 revision（新代次 queued）后旧 CLI report 被拒且文件不变
+    tid2, _ = RV._approved_task(store, cfg, "H1 report stale")
+    slot2 = store.acquire_execution_slot(tid2, "pub-owner2", 60)
+    doc2 = dict(doc, task_id=tid2, answer="old")
+    store.fenced_publish(tid2, "pub-owner2", int(slot2["lease_generation"]),
+                         doc2, "success")
+    LS.open_task_revision(cfg, tid2, reason="new-gen")
+    rc2 = CLI.main(["--config", str(cfgp), "report", tid2])
+    out2 = json.loads(capsys.readouterr().out)
+    assert rc2 == 2 and out2["error"] == "FENCED_OUT"
+    assert not store.task_path(tid2, "result", "report.html").exists()
+    assert not store.task_path(tid2, "result",
+                               "report_external.html").exists()
+    # 3) 新代次仍持有活动槽/租约时旧 CLI report 被拒，旧文件不动
+    tid3, _ = RV._approved_task(store, cfg, "H1 report active holder")
+    slot3 = store.acquire_execution_slot(tid3, "holder-owner", 60)
+    doc3 = dict(doc, task_id=tid3, answer="held")
+    store.fenced_publish(tid3, "holder-owner",
+                         int(slot3["lease_generation"]), doc3, "success",
+                         release_slot=False)
+    old_ext = store.task_path(tid3, "result", "report_external.html")
+    old_ext.write_bytes(b"OLD-EXT-FILE\n")
+    rc3 = CLI.main(["--config", str(cfgp), "report", tid3])
+    out3 = json.loads(capsys.readouterr().out)
+    assert rc3 == 2 and out3["error"] == "FENCED_OUT"
+    assert not store.task_path(tid3, "result", "report.html").exists()
+    assert old_ext.read_bytes() == b"OLD-EXT-FILE\n"
+
+
+def test_h2_result_card_evidence_fenced_no_write_after_takeover(
+        tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator.product import live_cards as LC
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "H2 结果卡证据 fencing")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="old-owner")
+    slot = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen_old = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "ans", "media": [],
+           "candidates": [], "qualification": "q"}
+    svc._publish(tid, "old-owner", gen_old, doc, "success", hold_slot=True)
+    old_token = svc._write_fence
+    assert old_token and old_token[0] == "delivery"
+    ev_dir = svc._task_evidence(tid)
+    new_ev_bytes = b'{"new_generation": true}\n'
+    taken = {"done": False}
+
+    def send_product_card(card, **kw):
+        if not taken["done"]:
+            taken["done"] = True
+            # fence_check 已通过；发送卡后、证据写入前发生 takeover/失权
+            store.release_execution(tid, "old-owner", gen_old,
+                                    requeue=False)
+            leased_new = store.acquire_delivery_fence(
+                tid, "new-gen-owner", 60)
+            assert leased_new is not None
+            store.write_task_file_fenced(
+                tid, "new-gen-owner",
+                int(leased_new["lease_generation"]), "evidence",
+                "result_card_sent.json", new_ev_bytes.decode(),
+                mode=0o600, fence_kind="delivery")
+        return {"message_id": "m", "chat_id": "c", "schema": "2.0"}
+
+    gw = SimpleNamespace(send_product_card=send_product_card,
+                         upload_image_file=lambda p: "k",
+                         send_video_native=lambda *a, **k: {"ok": True},
+                         stop_ws=lambda: None, close=lambda: None)
+    monkeypatch.setattr(LC, "open_card_channel",
+                        lambda _ev: (gw, SimpleNamespace()))
+    task = store.get_task(tid)
+    with pytest.raises(ProductError) as ei:
+        svc._deliver_result_card(tid, task, doc, [], None, None, ev_dir,
+                                 fence=old_token)
+    assert ei.value.code == "FENCED_OUT"
+    assert (ev_dir / "result_card_sent.json").read_bytes() == new_ev_bytes
+    effs = [e for e in store.list_effects(tid)
+            if e["kind"] == "result_card"]
+    assert effs and all(e["state"] != "confirmed" for e in effs)
+    # confirm_effect_fenced 在失权后同样拒绝且不覆盖 effect
+    with pytest.raises(ProductError) as eic:
+        store.confirm_effect_fenced(
+            tid, effs[0]["effect_key"], str(old_token[1]),
+            int(old_token[2]), fence_kind="delivery", detail={"late": True})
+    assert eic.value.code == "FENCED_OUT"
+    assert store.effect(tid, effs[0]["effect_key"])["state"] != "confirmed"
+
+
+def test_h2_signoff_cards_evidence_fenced_no_write_after_takeover(
+        tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator.product import live_cards as LC
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "H2 签收证据 fencing")
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="old-owner")
+    slot = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen_old = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "ans", "media": [],
+           "candidates": [], "qualification": "q"}
+    svc._publish(tid, "old-owner", gen_old, doc, "success", hold_slot=True)
+    old_token = svc._write_fence
+    assert old_token and old_token[0] == "delivery"
+    ev_dir = svc._task_evidence(tid)
+    cand = {"id": "C1", "candidate_version_digest": "d" * 64}
+    new_mapping = b'{"C1": {"new_generation": true}}\n'
+    taken = {"done": False}
+
+    def send_product_card(card, **kw):
+        return {"message_id": "m", "chat_id": "c", "schema": "2.0"}
+
+    gw = SimpleNamespace(send_product_card=send_product_card,
+                         upload_image_file=lambda p: "k",
+                         send_video_native=lambda *a, **k: {"ok": True},
+                         stop_ws=lambda: None, close=lambda: None)
+    monkeypatch.setattr(LC, "open_card_channel",
+                        lambda _ev: (gw, SimpleNamespace()))
+    kind, fowner, fgen = svc._fence_parts(old_token)
+
+    def fence_check():
+        svc._verify_write_fence(tid, old_token)
+
+    def evidence_writer(path, text):
+        name = Path(path).name
+        assert name == "signoff_cards.json"
+        store.write_task_file_fenced(
+            tid, fowner, fgen, "evidence", name, text, mode=0o600,
+            fence_kind=kind)
+
+    def effect_confirm(ekey, detail):
+        # 旧 fence 有效时确认成功；随后（映射写入前）新代次接管并写新文件
+        store.confirm_effect_fenced(tid, ekey, fowner, fgen,
+                                    fence_kind=kind, detail=detail)
+        if not taken["done"]:
+            taken["done"] = True
+            store.release_execution(tid, "old-owner", gen_old,
+                                    requeue=False)
+            leased_new = store.acquire_delivery_fence(tid, "new-gen-owner",
+                                                      60)
+            assert leased_new is not None
+            store.write_task_file_fenced(
+                tid, "new-gen-owner",
+                int(leased_new["lease_generation"]), "evidence",
+                "signoff_cards.json", new_mapping.decode(), mode=0o600,
+                fence_kind="delivery")
+
+    task = store.get_task(tid)
+    with pytest.raises(ProductError) as ei:
+        LC.send_signoff_cards_and_wait(
+            task=task, candidates=[cand], evidence_dir=ev_dir,
+            timeout_s=0, store=store, channel_dir=ev_dir,
+            fence_check=fence_check, evidence_writer=evidence_writer,
+            effect_confirm=effect_confirm)
+    assert ei.value.code == "FENCED_OUT"
+    assert (ev_dir / "signoff_cards.json").read_bytes() == new_mapping
