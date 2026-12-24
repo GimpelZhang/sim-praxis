@@ -148,6 +148,65 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
             f"执行器 ``{executor.get('kind', '')}``/``{executor.get('image', '')}``"
             + (f"；平台清单 ``{env.get('platform_profile')}``"
                if env.get("platform_profile") else "") + "\n\n")
+    prov_note = ""
+    penv = env.get("provisioning_envelope") if isinstance(env, Mapping) else None
+    if isinstance(penv, Mapping):
+        srcs = penv.get("allowed_sources") or []
+        src_txt = "; ".join(
+            f"{r.get('host', '')}{r.get('path_prefix') or ''}"
+            for r in srcs if isinstance(r, Mapping)) or "（无）"
+        disk = penv.get("disk_budget") if isinstance(
+            penv.get("disk_budget"), Mapping) else {}
+        asset_lines = []
+        for a in penv.get("assets") or []:
+            if not isinstance(a, Mapping):
+                continue
+            asset_lines.append(
+                f"  - `{a.get('name', '')}`：version=`{a.get('version', '')}`；"
+                f"sha256=`{a.get('sha256', '')}`；url=`{a.get('url', '')}`；"
+                f"bytes={a.get('bytes', 0)}；license=`{a.get('license', '')}`")
+        def _j(x):
+            return json.dumps(x, ensure_ascii=False, sort_keys=True)
+        img_line = (f"- 镜像：`{penv.get('image', '')}`；批准摘要："
+                    f"`{penv.get('image_digest', '')}`；摘要策略："
+                    f"`{penv.get('image_tag_policy', '')}`（tag_only 时绑定受控 tag 并记录实际 digest）\n")
+        img_plan = penv.get("image_plan")
+        ip_line = (("- 镜像下载计划：url=`%s`；bytes=%s；sha256=`%s`；"
+                    "license=`%s`；dest=`%s`\n" % (
+                        img_plan.get("url", ""), img_plan.get("bytes"),
+                        img_plan.get("sha256", ""), img_plan.get("license", ""),
+                        img_plan.get("dest_rel", "")))
+                   if isinstance(img_plan, Mapping) else
+                   "- 镜像下载计划：无\n")
+        probe_lines = []
+        for label in ("install_probe", "stack_probe"):
+            rec = penv.get(label)
+            if isinstance(rec, Mapping):
+                probe_lines.append(f"- {label}：`{_j(rec)}`\n")
+            else:
+                probe_lines.append(f"- {label}：无\n")
+        lic_appr = penv.get("license_approvals") or {}
+        cleanup_lines = (
+            f"- 清理路径（先 ls 后删，仅自有根内）：{list(penv.get('cleanup_paths') or [])}\n"
+            f"- 清理根（cleanup_roots）：{list(penv.get('cleanup_roots') or [])}\n")
+        prov_note = (
+            "**预置授权信封（用户批准即授权该信封全部字段；信封外获取/执行一律拒绝并停止）**：\n"
+            f"- 下载来源（主机+路径前缀白名单）：{src_txt}\n"
+            f"{img_line}{ip_line}"
+            f"- 估计大小（含顶层资产/镜像计划/recipe 资产）："
+            f"{penv.get('estimated_download_bytes', 0)} B\n"
+            f"- 磁盘预算：单批上限 {disk.get('max_batch_download_bytes')} B / "
+            f"最低空闲 {disk.get('min_free_bytes')} B\n"
+            f"- 安装位置：`{penv.get('install_root', '')}`\n"
+            f"- 最长耗时：{penv.get('max_install_seconds')} s\n"
+            + ("- 资产与摘要/版本要求：\n" + "\n".join(asset_lines) + "\n"
+               if asset_lines else "- 资产与摘要/版本要求：无\n") +
+            "".join(probe_lines) +
+            f"- 受限许可逐次批准记录（license_approvals）：`{_j(lic_appr)}`\n"
+            f"- 开放许可：{', '.join(penv.get('open_licenses') or [])}；"
+            "受限/未知许可须用户逐次批准\n"
+            f"- 授权包镜像源：{', '.join(penv.get('allowed_mirror_hosts') or [])}\n"
+            f"{cleanup_lines}\n")
     revision_of = str(task.get("revision_of") or "")
     retry_note = ""
     retry_budget_note = ""
@@ -195,7 +254,7 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         f"Gate1 {timeouts.get('gate1_timeout_s', 3600)}s / "
         f"签收 {timeouts.get('signoff_timeout_s', 3600)}s"
         "（单会话实际超时=min(策略值, 剩余活动额度-60s)）\n\n" +
-        platform_note + platform_line + retry_budget_note + goal_note +
+        platform_note + platform_line + prov_note + retry_budget_note + goal_note +
         f"**预算硬帽**：{budget.get('max_sessions', cfg.max_sessions)} fresh 会话"
         f"（含 L3 设计会话）/ {budget.get('max_repair_rounds', cfg.max_repair_rounds)} 修复轮"
         f" / {budget.get('max_active_seconds', cfg.max_active_seconds)} 秒活动时间"

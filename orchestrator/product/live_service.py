@@ -228,11 +228,13 @@ class LiveProductionService:
                  evidence_root: Path | None = None,
                  feishu_dir: Path | None = None,
                  owner: str | None = None,
-                 probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None):
+                 probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None,
+                 provisioning_hooks: "Mapping[str, Any] | None" = None):
         assert_production_config(cfg)
         self.cfg = cfg
         self.owner = owner or f"prod-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.probe_fn = probe_fn
+        self.provisioning_hooks = dict(provisioning_hooks or {})
         self.repo = Path(__file__).resolve().parents[2]
         extra = dict(getattr(cfg, "extra", {}) or {})
         # 数据根由配置 extra 给出；缺省值等于现行常量（旧配置行为不变）
@@ -678,6 +680,193 @@ class LiveProductionService:
         return res.to_dict()
 
     # -- L3 design ----------------------------------------------------------
+    def _approved_provisioning_envelope(self, task: Mapping[str, Any]
+                                        ) -> "tuple[dict[str, Any], Any]":
+        """H1：从 Gate1 绑定 contract 快照取授权信封，并校验与当前 cfg/契约一致。"""
+        import orchestrator.product.provisioning as PR
+        from orchestrator.product import contract_form as CF
+        env_cfg = self.contract.get("environment") or {}
+        approved = env_cfg.get("provisioning_envelope") \
+            if isinstance(env_cfg, Mapping) else None
+        if not isinstance(approved, Mapping):
+            raise ProductError("PROVISIONING_ENVELOPE_MISSING",
+                               "contract.environment 缺 provisioning_envelope")
+        fresh = CF.build_contract(task, self.cfg)
+        if fresh.get("status") != "ok":
+            raise ProductError(
+                "CONTRACT_CHANGED",
+                "契约当前无法重建/配置漂移："
+                + "; ".join(fresh.get("clarifications") or []))
+        fresh_env = fresh["contract"]["environment"].get(
+            "provisioning_envelope")
+        if fresh_env != dict(approved):
+            raise ProductError(
+                "CONTRACT_CHANGED",
+                "contract 预置授权信封与当前配置/重建契约不一致（漂移或篡改）；"
+                "须重新 Gate1，拒绝任何下载/安装")
+        stored_p = self.store.task_path(str(task["task_id"]), "state",
+                                        "contract.json")
+        if stored_p.is_file():
+            try:
+                stored = json.loads(stored_p.read_text(encoding="utf-8"))
+                se = (stored.get("environment") or {}).get(
+                    "provisioning_envelope")
+                if se != dict(approved):
+                    raise ProductError(
+                        "CONTRACT_CHANGED",
+                        "contract.json 预置信封与运行快照不一致；拒绝继续")
+            except ProductError:
+                raise
+            except Exception:
+                raise ProductError("CONTRACT_CHANGED",
+                                   "contract.json 不可读") from None
+        env = PR.envelope_from_authorized(approved, self.cfg)
+        return dict(approved), env
+
+    def _provisioning_preflight(self, tid: str, task: Mapping[str, Any],
+                                st: dict[str, Any], owner: str,
+                                gen: int) -> dict[str, Any]:
+        """H1/H2：设计会话前按 Gate1 绑定信封执行准备/探针/清理（失败阻塞）。"""
+        import orchestrator.product.provisioning as PR
+        approved, env = self._approved_provisioning_envelope(task)
+        env_cfg = self.contract.get("environment") or {}
+        env_cfg = env_cfg if isinstance(env_cfg, Mapping) else {}
+        hooks = self.provisioning_hooks
+        free_bytes = hooks.get("free_bytes")
+        # 磁盘底线先于任何获取/安装；记录 receipt
+        disk_free = env.check_disk_floor(free_bytes)
+        profile = env_cfg.get("platform_profile") or None
+        plan_items = approved.get("download_plan") or None
+        image = str(approved.get("image") or "")
+        # H1：任何 fetch/命令前核对全部已批准资产声明总量 cap 与磁盘底线
+        all_assets: list[dict[str, Any]] = []
+        for a in approved.get("download_plan") or []:
+            all_assets.append(a)
+        if isinstance(approved.get("image_plan"), Mapping):
+            all_assets.append(approved["image_plan"])
+        for key in ("install_probe", "stack_probe"):
+            rec = approved.get(key)
+            if isinstance(rec, Mapping):
+                all_assets.extend(a for a in (rec.get("assets") or [])
+                                  if isinstance(a, Mapping))
+        if all_assets:
+            PR._check_batch_budget(env, all_assets, free_bytes)
+        # H1：先全量校验并明确执行 approved download_plan（已有匹配复用）
+        dl_receipt = PR.execute_approved_download_plan(
+            env, approved, fetcher=hooks.get("fetcher"),
+            free_bytes=free_bytes)
+        out = PR.ensure_platform_ready(
+            env, profile, plan_items=None,
+            fetcher=hooks.get("fetcher"),
+            writable_root=(self.store.task_path(tid, "work",
+                                                 "platform_runtime")
+                           if profile else None),
+            expected_image=image or None, free_bytes=free_bytes)
+        img_res = None
+        if image:
+            img_res = PR.ensure_image_ready(
+                env, image,
+                expected_digest=approved.get("image_digest") or None,
+                tag_only_allowed=(approved.get("image_tag_policy") == "tag_only"),
+                inspect_fn=hooks.get("inspect_fn"),
+                pull_fn=hooks.get("pull_fn"),
+                plan_item=approved.get("image_plan"), free_bytes=free_bytes)
+        probe_receipt = None
+        recipe = approved.get("install_probe")
+        if recipe is not None:
+            if hooks.get("install_fn") is None or hooks.get("probe_fn") is None:
+                raise ProductError(
+                    "PROVISIONING_ADAPTER_MISSING",
+                    "contract 要求 install_probe 但未配置安装/探针适配器；阻塞")
+            probe_receipt = PR.run_install_and_probe(
+                env, recipe, install_fn=hooks["install_fn"],
+                probe_fn=hooks["probe_fn"], free_bytes=free_bytes,
+                user_license_approvals=approved.get("license_approvals"),
+                fetcher=hooks.get("fetcher"))
+        cleanup_receipt = None
+        cpaths = approved.get("cleanup_paths") or []
+        if cpaths:
+            cleanup_receipt = env.cleanup_task_paths(cpaths, apply=True)
+        receipt = {
+            "schema": "simpraxis.product.provisioning_preflight.v1",
+            "envelope": approved, "download_plan": dl_receipt,
+            "platform": out, "image": img_res,
+            "install_probe": probe_receipt, "cleanup": cleanup_receipt,
+            "disk_floor": {"free_bytes": disk_free,
+                           "min_free_bytes": env.min_free_bytes},
+        }
+        st["provisioning_receipt"] = receipt
+        self._save_state(tid, st, fence=("run", str(owner), int(gen)))
+        self.store.write_task_file_fenced(
+            tid, str(owner), int(gen), "evidence",
+            "provisioning_receipt.json",
+            json.dumps(receipt, ensure_ascii=False, indent=2,
+                       sort_keys=True) + "\n", mode=0o600, fence_kind="run")
+        self._event(tid, "provisioning_preflight_ok", {
+            "platform_status": out.get("status"),
+            "provisioned": bool(out.get("provisioned")),
+            "image_status": (img_res or {}).get("status"),
+            "probe_status": (probe_receipt or {}).get("status"),
+            "cleanup_applied": bool((cleanup_receipt or {}).get("applied"))})
+        return receipt
+
+    def _validate_design_stack_selection(self, tid: str, dout: Path,
+                                         st: dict[str, Any], owner: str,
+                                         gen: int) -> "dict[str, Any] | None":
+        """A5：校验设计产物开源栈选择并按信封实际安装/探针，回执供求解使用。"""
+        sp = dout / "stack_selection.json"
+        if not sp.is_file():
+            return None
+        import orchestrator.product.provisioning as PR
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise ProductError("STACK_SELECTION_INVALID",
+                               f"stack_selection.json 不可解析：{exc}") from None
+        task = self.store.get_task(tid)
+        approved, env = self._approved_provisioning_envelope(task)
+        rec = PR.validate_stack_selection(
+            env, raw,
+            user_license_approvals=approved.get("license_approvals"))
+        hooks = self.provisioning_hooks
+        req = approved.get("stack_probe") or {"steps": 1, "sensor": False,
+                                              "headless_egl": False}
+        inst_receipt = PR.install_selected_stack(
+            env, rec, install_fn=hooks.get("install_fn"),
+            probe_fn=hooks.get("probe_fn"), requirements=req,
+            free_bytes=hooks.get("free_bytes"),
+            fetcher=hooks.get("fetcher"))
+        evp = self.store.task_path(tid, "evidence", "stack_selection.json")
+        self.store.write_task_file_fenced(
+            tid, str(owner), int(gen), "evidence", "stack_selection.json",
+            json.dumps(rec, ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n", mode=0o600, fence_kind="run")
+        self.store.write_task_file_fenced(
+            tid, str(owner), int(gen), "evidence",
+            "stack_install_receipt.json",
+            json.dumps(inst_receipt, ensure_ascii=False, indent=2,
+                       sort_keys=True) + "\n", mode=0o600, fence_kind="run")
+        st["stack_selection"] = rec
+        st["stack_install_receipt"] = inst_receipt
+        self._save_state(tid, st, fence=("run", str(owner), int(gen)))
+        self._event(tid, "stack_selection_recorded", {
+            k: rec[k] for k in ("name", "source", "commit", "version",
+                                "license")})
+        self._event(tid, "stack_install_probed", {
+            "name": rec["name"], "status": inst_receipt.get("status")})
+        return rec
+
+    @staticmethod
+    def _stack_solve_inputs(st: Mapping[str, Any]) -> dict[str, str]:
+        """A5：把校验通过的选择与安装/探针回执作为只读输入提供给求解会话。"""
+        rec = st.get("stack_selection")
+        rcpt = st.get("stack_install_receipt")
+        if not isinstance(rec, Mapping) or not isinstance(rcpt, Mapping):
+            return {}
+        return {"STACK_SELECTION.json": json.dumps(
+            {"selection": dict(rec), "install_receipt": dict(rcpt)},
+            ensure_ascii=False, indent=2, sort_keys=True)}
+
     def _design_schema_checks(self, tid: str, dout: Path,
                               ) -> tuple[dict[str, Any], dict[str, Any]]:
         plan_p = dout / "acceptance_design.json"
@@ -1698,6 +1887,7 @@ class LiveProductionService:
 
             if freeze is None:
                 self._check_budget(task_id, st)
+                self._provisioning_preflight(task_id, task, st, owner, gen)
                 # 设计会话也可见经 KB 授权路径检索的资产摘要（不读 A 单工作区/结果）
                 kb = _startup_lookup()
                 kb_stage_dir = self.store.task_path(
@@ -1740,6 +1930,8 @@ class LiveProductionService:
                 dout = ws / "design_out"
                 try:
                     plan, _meta = self._design_schema_checks(task_id, dout)
+                    self._validate_design_stack_selection(
+                        task_id, dout, st, owner, gen)
                     freeze = self._freeze_design(task_id, st, dout, plan)
                 except ProductError as exc:
                     st["design_failed"] = {"code": exc.code,
@@ -1835,6 +2027,7 @@ class LiveProductionService:
                         ensure_ascii=False, indent=2, sort_keys=True),
                     "selfcheck.py": Path(DF.__file__).read_text(
                         encoding="utf-8")}
+                inputs.update(self._stack_solve_inputs(st))
                 if public_feedback:
                     inputs["PREVIOUS_FEEDBACK.md"] = (
                         "# 公开失败反馈（上轮验收；不含隐测）\n\n" +
@@ -2124,6 +2317,7 @@ class LiveProductionService:
                 "result_workspace": str(ws),
                 "delivery_format_version": DF.DELIVERY_FORMAT_VERSION,
                 "claims": qres["claims"],
+                "stack_selection": st.get("stack_selection"),
                 "finalized_utc": now_iso()}
             signoff_required = bool(self.contract.get("signoff_required"))
             if not signoff_required:

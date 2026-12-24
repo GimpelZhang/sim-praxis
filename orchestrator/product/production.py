@@ -35,7 +35,8 @@ class ProductionWorker:
     def __init__(self, config: ProductConfig, *,
                  owner: str | None = None, lease_ttl_s: float | None = None,
                  probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None,
-                 store: TaskStore | None = None):
+                 store: TaskStore | None = None,
+                 provisioning_hooks: "Mapping[str, Any] | None" = None):
         assert_production_config(config)
         self.config = config
         claim_root_mode(config.root, "production")
@@ -48,6 +49,10 @@ class ProductionWorker:
                 not isinstance(val, bool) and val > 0 else 120
         self.lease_ttl_s = lease_ttl_s
         self.probe_fn = probe_fn
+        if provisioning_hooks is None:
+            from orchestrator.product import provisioning as PR
+            provisioning_hooks = PR.default_provisioning_hooks()
+        self.provisioning_hooks = dict(provisioning_hooks)
 
     @staticmethod
     def _owner_process_alive(owner: Any) -> "bool | None":
@@ -261,7 +266,8 @@ class ProductionWorker:
         return LiveProductionService(
             self.config, contract=contract,
             evidence_root=self._channel_dir(), owner=self.owner,
-            probe_fn=self.probe_fn)
+            probe_fn=self.probe_fn,
+            provisioning_hooks=self.provisioning_hooks)
 
     def service_housekeeping(self, *, now_ms: int | None = None
                              ) -> dict[str, Any]:

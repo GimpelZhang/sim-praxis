@@ -153,6 +153,14 @@ def render_report(doc: Mapping[str, Any], report: Any, *,
                 "不作为正面证据</div>")
     ev_parts.append("</section>")
     parts.append("".join(ev_parts))
+    sel = doc.get("stack_selection")
+    if isinstance(sel, Mapping):
+        parts.append(
+            "<section class=\"card\"><h2>开源被测栈选择</h2>"
+            f"<p>名称：{_esc(sel.get('name', ''))}；来源：{_esc(sel.get('source', ''))}；"
+            f"提交：{_esc(sel.get('commit', ''))}；版本：{_esc(sel.get('version', ''))}；"
+            f"许可证：{_esc(sel.get('license', ''))}；理由：{_esc(sel.get('reason', ''))}</p>"
+            "</section>")
     cand_checks = check_candidates(doc, report)
     if cand_checks:
         rows = []

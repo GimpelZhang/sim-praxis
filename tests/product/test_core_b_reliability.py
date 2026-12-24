@@ -44,6 +44,10 @@ def _cfg(tmp_path: Path, *, extra=None, max_repair_rounds=1) -> ProductConfig:
         "data_root": str(tmp_path / "data"),
         "kb_root": str(tmp_path / "kb"),
         "data_product_root": str(tmp_path / "data" / "product"),
+        "platforms": {"mujoco": {
+            "image": "synthetic:1",
+            "design_timeout_s": 600, "solve_timeout_s": 600,
+            "gate1_timeout_s": 10, "signoff_timeout_s": 10}},
     }
     base_extra.update(extra or {})
     return ProductConfig(
@@ -86,9 +90,17 @@ def _new_task(store: TaskStore, cfg: ProductConfig, text: str, *,
 
 
 def _service(cfg: ProductConfig, *, contract=None, owner=None, probe_fn=None):
+    c = dict(contract or CONTRACT)
+    env = dict(c.get("environment") or {})
+    if "provisioning_envelope" not in env:
+        from orchestrator.product.provisioning import (
+            build_authorization_envelope)
+        entry = ((cfg.extra or {}).get("platforms") or {}).get("mujoco") \
+            or {"image": env.get("image") or "synthetic:1"}
+        env["provisioning_envelope"] = build_authorization_envelope(cfg, entry)
+        c["environment"] = env
     return LS.LiveProductionService(
-        cfg, contract=dict(contract or CONTRACT), owner=owner,
-        probe_fn=probe_fn)
+        cfg, contract=c, owner=owner, probe_fn=probe_fn)
 
 
 class _FakeGateway:
