@@ -265,3 +265,209 @@ def test_w2_abort_and_start_concurrent_barrier_single_winner(tmp_path):
         assert final_state == ("aborted_before_start" if wins[0] == "abort"
                                else "starting")
     store.close()
+
+
+# ------------------------------ W3 可信证据与只读取证 ------------------------------
+def _write_live_state(store: TaskStore, tid: str, sessions: list[dict]):
+    p = store.task_path(tid, "state", "live_service_state.json")
+    p.write_text(json.dumps({
+        "schema": "simpraxis.product.live_service_state.v1",
+        "task_id": tid, "engine_version": "test", "sessions": sessions,
+        "solve_attempts": 0, "repairs_used": 0, "active_seconds": 0.0,
+        "start_task_bytes": 0}, ensure_ascii=False, indent=2,
+        sort_keys=True) + "\n", encoding="utf-8")
+    p.chmod(0o600)
+
+
+def _write_empty_trusted_ledger(store: TaskStore, tid: str):
+    p = store.task_path(tid, "state", "sessions.jsonl")
+    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    p.write_text("", encoding="utf-8")
+    p.chmod(0o600)
+    hp = p.with_name(p.name + ".head.json")
+    hp.write_text(json.dumps({"count": 0, "head_sha256": "0" * 64}) + "\n",
+                  encoding="utf-8")
+    hp.chmod(0o600)
+
+
+def _seed_reserved(store: TaskStore, tid: str, sid: str = "design-new",
+                   reserved_ms: int = 1000):
+    dig = hashlib.sha256(f"{sid}:{reserved_ms}".encode()).hexdigest()
+    ekey = TaskStore.effect_key(tid, 1, "session-design", dig)
+    store.reserve_effect(tid, ekey, "session_budget",
+                         payload={"session_id": sid, "phase": "design"},
+                         now_ms=reserved_ms)
+    return ekey
+
+
+def test_w3_evidence_fail_closed_missing_ledger_head_state(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 缺件 fail-closed")
+
+    # 缺账（无 ledger 无 head）
+    e1 = _seed_reserved(store, tid, "design-e1")
+    with pytest.raises(ProductError) as ei:
+        LS.reconcile_unstarted_session_budget_effect(
+            store, tid, e1, container_probe=lambda _: [])
+    assert ei.value.code == "EVIDENCE_INSUFFICIENT"
+
+    # 有 ledger 但缺 head
+    p = store.task_path(tid, "state", "sessions.jsonl")
+    p.write_text("", encoding="utf-8")
+    _write_live_state(store, tid, [])
+    with pytest.raises(ProductError) as ei2:
+        LS.reconcile_unstarted_session_budget_effect(
+            store, tid, e1, container_probe=lambda _: [])
+    assert ei2.value.code == "EVIDENCE_INSUFFICIENT"
+    assert not p.with_name(p.name + ".head.json").exists()
+
+    # 有 ledger+head 但缺 live state
+    _write_empty_trusted_ledger(store, tid)
+    store.task_path(tid, "state", "live_service_state.json").unlink()
+    with pytest.raises(ProductError) as ei3:
+        LS.reconcile_unstarted_session_budget_effect(
+            store, tid, e1, container_probe=lambda _: [])
+    assert ei3.value.code == "EVIDENCE_INSUFFICIENT"
+    assert store.effect(tid, e1)["state"] == "reserved"
+
+
+def test_w3_evidence_fail_closed_zero_byte_proxy_and_malformed_probe(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 零字节代理与畸形探针")
+    _write_live_state(store, tid, [])
+    _write_empty_trusted_ledger(store, tid)
+    ekey = _seed_reserved(store, tid, "design-z")
+
+    # 零字节代理日志 → 证据不足（不得算 absent）
+    pdir = store.task_path(tid, "evidence",
+                           "live_sessions/sessions/proxy_logs")
+    pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pf = pdir / "design-z.jsonl"
+    pf.write_text("", encoding="utf-8")
+    with pytest.raises(ProductError) as ei:
+        LS.reconcile_unstarted_session_budget_effect(
+            store, tid, ekey, container_probe=lambda _: [])
+    assert ei.value.code == "EVIDENCE_INSUFFICIENT"
+    assert store.effect(tid, ekey)["state"] == "reserved"
+    pf.unlink()
+
+    # 畸形 probe：dict 缺 matching/names、非法类型、None 均证据不足
+    for bad in ({"other": []}, {"matching": "not-a-list"},
+                {"names": 123}, "container-name", None, True, 42):
+        with pytest.raises(ProductError) as eim:
+            LS.reconcile_unstarted_session_budget_effect(
+                store, tid, ekey, container_probe=lambda _t, b=bad: b)
+        assert eim.value.code == "EVIDENCE_INSUFFICIENT", (bad, eim.value.code)
+        assert store.effect(tid, ekey)["state"] == "reserved"
+
+    # 结构正确的 matching/names 视为 absent；正向结案
+    out = LS.reconcile_unstarted_session_budget_effect(
+        store, tid, ekey, container_probe=lambda _t: {"matching": []})
+    assert out["state"] == "aborted_before_start"
+    e2 = _seed_reserved(store, tid, "design-z2")
+    out2 = LS.reconcile_unstarted_session_budget_effect(
+        store, tid, e2, container_probe=lambda _t: {"names": []})
+    assert out2["state"] == "aborted_before_start"
+
+
+def test_w3_evidence_session_id_exact_full_history_match(tmp_path):
+    from orchestrator.product.session_meter import SessionMeter
+    import time
+
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 session_id 全史精确匹配")
+    # 先有历史会话 design-1（时间早于保留时刻），state 同步计数
+    m = SessionMeter(store.task_path(tid, "state", "sessions.jsonl"),
+                     hard_cap_sessions=6)
+    m.start_session(session_id="design-1", model="mock", touchpoint="b:design")
+    m.finish_session(session_id="design-1", usage=None, exit_status="OK")
+    _write_live_state(store, tid, [{"session_id": "design-1"}])
+    future_ms = int(time.time() * 1000) + 3600_000
+    # 保留的 session_id 与历史行相同（即使时间戳早于保留时刻）→ 启动证据存在
+    ekey = _seed_reserved(store, tid, "design-1", reserved_ms=future_ms)
+    with pytest.raises(ProductError) as ei:
+        LS.reconcile_unstarted_session_budget_effect(
+            store, tid, ekey, container_probe=lambda _: [])
+    assert ei.value.code == "EVIDENCE_START_PRESENT"
+    ev = json.loads(json.dumps(
+        store.effect(tid, ekey)))  # 仍 reserved
+    assert ev["state"] == "reserved"
+    assert not store.effect(tid, ekey)["detail"].get("closure")
+
+
+def test_w3_evidence_read_only_never_repairs_or_writes_metadata(tmp_path):
+    from orchestrator.product.session_meter import SessionMeter
+    from orchestrator.rsi_bridge.session_ledger import SessionLedger
+
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 只读取证不修补 head")
+
+    # 合法 genesis/head 基线
+    m = SessionMeter(store.task_path(tid, "state", "sessions.jsonl"),
+                     hard_cap_sessions=6)
+    m.start_session(session_id="design-1", model="mock", touchpoint="b:design")
+    m.finish_session(session_id="design-1", usage=None, exit_status="OK")
+    _write_live_state(store, tid, [{"session_id": "design-1"}])
+    import time
+    led_p = store.task_path(tid, "state", "sessions.jsonl")
+    head_p = led_p.with_name(led_p.name + ".head.json")
+    ekey = _seed_reserved(store, tid, "design-new",
+                          reserved_ms=int(time.time() * 1000) + 3600_000)
+
+    # 1) head 落后（未提交尾）在只读模式必须判 UNTRUSTED_BASELINE 且不修头
+    first = SessionLedger(led_p, hard_cap_sessions=6).read()[0]
+    from orchestrator.rsi_bridge.session_ledger import _row_hash
+    head_behind = json.dumps({"count": 1, "head_sha256": _row_hash(first)},
+                             sort_keys=True) + "\n"
+    head_p.write_text(head_behind, encoding="utf-8")
+    before_files = {str(p.relative_to(store.task_dir(tid))): p.read_bytes()
+                    for p in store.task_dir(tid).rglob("*") if p.is_file()}
+    with pytest.raises(ProductError) as ei:
+        LS.reconcile_unstarted_session_budget_effect(
+            store, tid, ekey, container_probe=lambda _: [])
+    assert ei.value.code == "EVIDENCE_INSUFFICIENT"
+    assert head_p.read_text(encoding="utf-8") == head_behind
+    # 直接构造只读 SessionLedger 同样拒绝且不写
+    with pytest.raises(Exception) as ei_ro:
+        SessionLedger(led_p, hard_cap_sessions=6, read_only=True)
+    assert getattr(ei_ro.value, "code", "") == "UNTRUSTED_BASELINE"
+    assert head_p.read_text(encoding="utf-8") == head_behind
+    after_files = {str(p.relative_to(store.task_dir(tid))): p.read_bytes()
+                   for p in store.task_dir(tid).rglob("*") if p.is_file()}
+    assert after_files == before_files
+
+    # 2) 正常头部：正向结案期间不得新增/改写任何任务文件
+    SessionLedger(led_p, hard_cap_sessions=6)  # 默认模式修头回合法
+    before = {str(p.relative_to(store.task_dir(tid))):
+              (p.read_bytes(), p.stat().st_mtime_ns)
+              for p in store.task_dir(tid).rglob("*") if p.is_file()}
+    out = LS.reconcile_unstarted_session_budget_effect(
+        store, tid, ekey, container_probe=lambda _: [])
+    assert out["state"] == "aborted_before_start"
+    after = {str(p.relative_to(store.task_dir(tid))):
+             (p.read_bytes(), p.stat().st_mtime_ns)
+             for p in store.task_dir(tid).rglob("*") if p.is_file()}
+    assert after == before
+
+
+def test_w3_happy_path_fixture_trusted_baseline_then_closure(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 happy path")
+    _write_live_state(store, tid, [])
+    _write_empty_trusted_ledger(store, tid)
+    ekey = _seed_reserved(store, tid, "design-happy", reserved_ms=5000)
+    ev = LS.collect_unstarted_session_evidence(
+        store, tid, store.effect(tid, ekey),
+        container_probe=lambda _: {"matching": [], "names": []})
+    assert ev["verdict"] == "no_session_started"
+    assert ev["reserved_session_id"] == "design-happy"
+    assert ev["session_start_absent"] is True
+    assert ev["details"]["session_ledger"]["reserved_session_id_matches"] == 0
+    out = LS.reconcile_unstarted_session_budget_effect(
+        store, tid, ekey, container_probe=lambda _: [])
+    assert out["state"] == "aborted_before_start"

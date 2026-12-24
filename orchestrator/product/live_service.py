@@ -2289,18 +2289,51 @@ def collect_unstarted_session_evidence(
     payload = effect.get("detail")
     if not isinstance(payload, Mapping):
         payload = {}
+    reserved_sid = str(payload.get("session_id") or "")
+    if not reserved_sid:
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           "session_budget 副作用缺 reserved session_id")
     ledger_p = store.task_path(task_id, "state", "sessions.jsonl")
+    head_p = ledger_p.with_name(ledger_p.name + ".head.json")
+    if not ledger_p.is_file():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺会话账 state/sessions.jsonl（不得默认零）")
+    if not head_p.is_file():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺会话账链头 state/sessions.jsonl.head.json（基线不可信）")
     try:
-        ledger = SessionLedger(ledger_p, hard_cap_sessions=1_000_000)
+        # W3：只读验链，不创建目录、不修补 head、不写锁/元数据。
+        ledger = SessionLedger(ledger_p, hard_cap_sessions=1_000_000,
+                               read_only=True)
         rows = ledger.read()
     except SessionLedgerError as exc:
         raise ProductError(
             "EVIDENCE_INSUFFICIENT",
             f"会话账不可取证：{exc.code}: {exc.detail}") from None
+    state_p = store.task_path(task_id, "state", "live_service_state.json")
+    if not state_p.is_file():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺 live state（基线不可信，不得默认零会话）")
+    try:
+        st_doc = json.loads(state_p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"live state 不可读：{type(exc).__name__}") from None
+    if not isinstance(st_doc, Mapping) or \
+            not isinstance(st_doc.get("sessions"), list):
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           "live state 缺 sessions 列表（基线不可信）")
+    state_sessions = len(st_doc["sessions"])
     starts = [r for r in rows if r.get("kind") == "session_start"]
     ends = [r for r in rows if r.get("kind") == "session_end"]
     end_ids = {r.get("session_id") for r in ends}
     open_starts = [s for s in starts if s.get("session_id") not in end_ids]
+    matching_reserved = [s for s in starts
+                         if str(s.get("session_id")) == reserved_sid]
     rows_after = 0
     latest: tuple[int, str] | None = None
     for r in rows:
@@ -2315,16 +2348,12 @@ def collect_unstarted_session_evidence(
         ts = str(r.get("ts_iso") or "")
         if latest is None or ms > latest[0]:
             latest = (ms, ts)
-    state_p = store.task_path(task_id, "state", "live_service_state.json")
-    state_sessions = 0
-    if state_p.is_file():
-        try:
-            st_doc = json.loads(state_p.read_text(encoding="utf-8"))
-            state_sessions = len(st_doc.get("sessions") or [])
-        except Exception as exc:  # noqa: BLE001
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                f"live state 不可读：{type(exc).__name__}") from None
+    baseline_ok = len(starts) == state_sessions
+    if not baseline_ok:
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"基线不一致：ledger starts={len(starts)} state sessions="
+            f"{state_sessions}")
     probe = container_probe or _default_task_container_probe
     try:
         probe_res = probe(task_id)
@@ -2335,13 +2364,29 @@ def collect_unstarted_session_evidence(
             "EVIDENCE_INSUFFICIENT",
             f"容器探针异常：{type(exc).__name__}: {exc}") from None
     if isinstance(probe_res, Mapping):
-        c_names = list(probe_res.get("matching") or
-                       probe_res.get("names") or [])
-    elif isinstance(probe_res, bool):
-        c_names = ["container"] if probe_res else []
+        if "matching" in probe_res:
+            raw_names = probe_res.get("matching")
+        elif "names" in probe_res:
+            raw_names = probe_res.get("names")
+        else:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                "容器探针结构畸形：缺 matching/names，不得算 absent")
+        if not isinstance(raw_names, (list, tuple)):
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                "容器探针结构畸形：matching/names 不是列表")
+        c_names = list(raw_names)
+    elif isinstance(probe_res, (list, tuple)):
+        c_names = list(probe_res)
     else:
-        c_names = list(probe_res or [])
-    c_names = sorted({str(x) for x in c_names if str(x)})
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"容器探针返回结构非法：{type(probe_res).__name__}")
+    if any(not isinstance(x, str) for x in c_names):
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           "容器探针结构畸形：matching/names 含非字符串")
+    c_names = sorted({x for x in c_names if x})
     proxy_dir = store.task_path(
         task_id, "evidence", "live_sessions/sessions/proxy_logs")
     proxy_files = sorted(proxy_dir.glob("*.jsonl")) \
@@ -2351,6 +2396,16 @@ def collect_unstarted_session_evidence(
     proxy_latest: tuple[int, str] | None = None
     pmeta: list[dict[str, Any]] = []
     for f in proxy_files:
+        try:
+            fbytes = f.stat().st_size
+        except OSError as exc:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"代理日志不可读：{f.name}: {exc}") from None
+        if fbytes == 0:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"代理日志为零字节（不得算 absent）：{f.name}")
         lines = 0
         for line_no, raw in enumerate(
                 f.read_text(encoding="utf-8", errors="replace").splitlines(),
@@ -2374,9 +2429,9 @@ def collect_unstarted_session_evidence(
         pmeta.append({
             "file": str(f.relative_to(store.task_path(
                 task_id, "evidence", "live_sessions"))),
-            "records": lines})
-    ledger_ok = (rows_after == 0 and len(open_starts) == 0 and
-                 len(starts) == state_sessions)
+            "records": lines, "bytes": fbytes})
+    ledger_ok = (len(matching_reserved) == 0 and rows_after == 0
+                 and len(open_starts) == 0 and baseline_ok)
     container_ok = len(c_names) == 0
     proxy_ok = proxy_after == 0
     verdict = ("no_session_started"
@@ -2387,7 +2442,7 @@ def collect_unstarted_session_evidence(
         "effect_key": effect.get("effect_key"),
         "effect_kind": effect.get("kind"),
         "reserved_ms": reserved_ms,
-        "reserved_session_id": str(payload.get("session_id") or ""),
+        "reserved_session_id": reserved_sid,
         "reserved_phase": str(payload.get("phase") or ""),
         "checked_utc": now_iso(),
         "verdict": verdict,
@@ -2397,12 +2452,16 @@ def collect_unstarted_session_evidence(
         "details": {
             "session_ledger": {
                 "path": "state/sessions.jsonl",
+                "read_only": True,
                 "rows": len(rows),
                 "session_start_count": len(starts),
                 "session_end_count": len(ends),
                 "open_session_start_count": len(open_starts),
+                "reserved_session_id": reserved_sid,
+                "reserved_session_id_matches": len(matching_reserved),
                 "rows_at_or_after_reserved": rows_after,
                 "state_sessions_count": state_sessions,
+                "baseline_ok": baseline_ok,
                 "latest_ts_utc": latest[1] if latest else None,
                 "latest_ts_ms": latest[0] if latest else None,
             },

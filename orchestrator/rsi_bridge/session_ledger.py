@@ -62,9 +62,12 @@ class SessionLedger:
     """append-only 会话账；每次 start/finish 追加一行并维护哈希链。"""
 
     def __init__(self, path: Path | str, *,
-                 hard_cap_sessions: int = DEFAULT_SESSION_CAP):
+                 hard_cap_sessions: int = DEFAULT_SESSION_CAP,
+                 read_only: bool = False):
         self.path = Path(path)
-        ensure_private_dir(self.path.parent, mode=0o700)
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            ensure_private_dir(self.path.parent, mode=0o700)
         if isinstance(hard_cap_sessions, bool) or hard_cap_sessions <= 0:
             raise SessionLedgerError("CAP_INVALID", f"{hard_cap_sessions!r}")
         self.hard_cap_sessions = int(hard_cap_sessions)
@@ -88,6 +91,9 @@ class SessionLedger:
     def _read_head_doc(self) -> "dict[str, Any] | None":
         anchor = self._head_path()
         if not anchor.is_file():
+            if self.read_only:
+                raise SessionLedgerError(
+                    "HEAD_MISSING", f"只读取证缺链头锚：{anchor}")
             return None  # 旧账无锚：放行，下一次 append 补写
         try:
             doc = json.loads(anchor.read_text(encoding="utf-8"))
@@ -130,6 +136,11 @@ class SessionLedger:
             raise SessionLedgerError(
                 "TAIL_TRUNCATED", f"{self.path} 空账但锚头非零")
         if count < n:
+            if self.read_only:
+                raise SessionLedgerError(
+                    "UNTRUSTED_BASELINE",
+                    f"{self.path} 链头 count={count} 落后 journal {n} 行；"
+                    "只读取证不修补，基线不可信")
             # 未提交尾：把 head 推进到真实链头（并发持锁/竞争时静默跳过，
             # 由持锁者或下一次读取收敛）。
             self._try_repair_head(rows)
@@ -174,6 +185,9 @@ class SessionLedger:
         # 尾），不会制造"head 领先 journal"的假截断。
         head_doc = self._read_head_doc()
         if not self.path.exists():
+            if self.read_only:
+                raise SessionLedgerError(
+                    "LEDGER_MISSING", f"只读取证缺会话账：{self.path}")
             if head_doc is not None and int(head_doc.get("count", 0)) > 0:
                 raise SessionLedgerError(
                     "TAIL_TRUNCATED", f"尾部锚存在但账本缺失：{self.path}")
@@ -209,6 +223,8 @@ class SessionLedger:
 
     # -- 写 --------------------------------------------------------------
     def _append(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        if self.read_only:
+            raise SessionLedgerError("READ_ONLY", "只读取证账本禁止写入")
         # 整个临界区持排他锁，并在锁内以**盘上现状**重算 seq/prev：否则两进程
         # 各自从内存续链会产出同 seq/prev 的分叉行（L4-03）。
         with self._exclusive():

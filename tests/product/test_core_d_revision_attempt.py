@@ -101,6 +101,19 @@ def _deliver_blocked(store: TaskStore, tid: str):
                          "external_blocked", detail={"code": "DESIGN_INVALID"})
 
 
+def _seed_trusted_empty_baseline(store: TaskStore, tid: str):
+    """W3：正向结案先建立可信 genesis/head 与 live state（空会话基线）。"""
+    _write_state(store, tid, [])
+    p = store.task_path(tid, "state", "sessions.jsonl")
+    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    p.write_text("", encoding="utf-8")
+    p.chmod(0o600)
+    hp = p.with_name(p.name + ".head.json")
+    hp.write_text(json.dumps({"count": 0, "head_sha256": "0" * 64}) + "\n",
+                  encoding="utf-8")
+    hp.chmod(0o600)
+
+
 def _ledger_start(store: TaskStore, tid: str, session_id: str):
     m = SessionMeter(store.task_path(tid, "state", "sessions.jsonl"),
                      hard_cap_sessions=6)
@@ -206,6 +219,7 @@ def test_reserved_session_budget_closed_only_with_no_start_evidence(tmp_path):
     cfg = _cfg(tmp_path)
     store = TaskStore(cfg.root)
     tid, _ = _approved_task(store, cfg, "未启动副作用结案")
+    _seed_trusted_empty_baseline(store, tid)
     ekey = TaskStore.effect_key(tid, 1, "session-design", "d" * 64)
     reserved_ms = 1798093850268
     r = store.reserve_effect(
@@ -243,6 +257,7 @@ def test_reserved_closure_refuses_insufficient_or_start_evidence(tmp_path):
 
     # (c) 取证不可用（探针失败）→ 拒绝自动结案
     tid1, _ = _approved_task(store, cfg, "取证不足")
+    _seed_trusted_empty_baseline(store, tid1)
     ekey1 = TaskStore.effect_key(tid1, 1, "session-design", "e" * 64)
     store.reserve_effect(tid1, ekey1, "session_budget",
                          payload={"session_id": "design-1", "phase": "design"},
@@ -269,6 +284,7 @@ def test_reserved_closure_refuses_insufficient_or_start_evidence(tmp_path):
                          payload={"session_id": "design-1", "phase": "design"},
                          now_ms=1000)
     _ledger_start(store, tid2, "design-1")
+    _write_state(store, tid2, [{"session_id": "design-1"}])
     with pytest.raises(ProductError) as ei2:
         LS.reconcile_unstarted_session_budget_effect(
             store, tid2, ekey2, container_probe=lambda _: [])
@@ -277,6 +293,7 @@ def test_reserved_closure_refuses_insufficient_or_start_evidence(tmp_path):
 
     # (d) 有容器证据 → 拒绝
     tid3, _ = _approved_task(store, cfg, "有启动证据-容器")
+    _seed_trusted_empty_baseline(store, tid3)
     ekey3 = TaskStore.effect_key(tid3, 1, "session-design", "g" * 64)
     store.reserve_effect(tid3, ekey3, "session_budget",
                          payload={"session_id": "design-1", "phase": "design"},
@@ -290,6 +307,7 @@ def test_reserved_closure_refuses_insufficient_or_start_evidence(tmp_path):
 
     # (d) 有代理记录（reserved 之后）→ 拒绝
     tid4, _ = _approved_task(store, cfg, "有启动证据-代理")
+    _seed_trusted_empty_baseline(store, tid4)
     ekey4 = TaskStore.effect_key(tid4, 1, "session-design", "h" * 64)
     store.reserve_effect(tid4, ekey4, "session_budget",
                          payload={"session_id": "design-1", "phase": "design"},
@@ -312,6 +330,7 @@ def test_open_task_revision_reconciles_unstarted_effect_or_stops(tmp_path):
     store = TaskStore(cfg.root)
     # 安全：reserved 但无启动证据 → revision 前自动结案并进入 queued
     tid_ok, _ = _approved_task(store, cfg, "revision 结案未启动")
+    _seed_trusted_empty_baseline(store, tid_ok)
     _deliver_blocked(store, tid_ok)
     ekey = TaskStore.effect_key(tid_ok, 1, "session-design", "i" * 64)
     store.reserve_effect(tid_ok, ekey, "session_budget",
@@ -331,12 +350,13 @@ def test_open_task_revision_reconciles_unstarted_effect_or_stops(tmp_path):
 
     # 证据不足/有启动证据 → 拒绝重开且任务态不变
     tid_bad, _ = _approved_task(store, cfg, "revision 有启动证据")
+    _write_state(store, tid_bad, [{"session_id": "design-1"}])
+    _ledger_start(store, tid_bad, "design-1")
     _deliver_blocked(store, tid_bad)
     ekey_bad = TaskStore.effect_key(tid_bad, 1, "session-design", "j" * 64)
     store.reserve_effect(tid_bad, ekey_bad, "session_budget",
                          payload={"session_id": "design-1", "phase": "design"},
                          now_ms=1000)
-    _ledger_start(store, tid_bad, "design-1")
     before_result = store.task_path(tid_bad, "result", "result.json").read_bytes()
     with pytest.raises(ProductError) as ei:
         LS.open_task_revision(
