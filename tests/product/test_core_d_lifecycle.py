@@ -834,6 +834,14 @@ def test_w5_stale_worker_terminal_writes_rejected_new_state_preserved(
         svc_old.notify_result(tid, fence=("old-owner", old_gen))
     assert ei5.value.code == "FENCED_OUT"
     assert new_state_path.read_bytes() == new_state_bytes
+    with pytest.raises(ProductError) as ei6:
+        svc_old._write_candidates_to_kb(
+            tid, store.get_task(tid),
+            [{"id": "C1", "candidate_version_digest": "d" * 64}],
+            {"C1": {"approved": True, "operator_open_id": "human:owner",
+                    "callback_id": "cb"}}, fence=("old-owner", old_gen))
+    assert ei6.value.code == "FENCED_OUT"
+    assert new_state_path.read_bytes() == new_state_bytes
 
 
 # ------------------------------ W6 linked retry 门槛 ------------------------------
@@ -979,6 +987,12 @@ def test_w6_retry_inherited_usage_reads_append_only_ledger_not_state(tmp_path):
         LS.open_linked_retry(cfg6, src6, request_id="tok-w6-zeroproxy")
     assert ei4.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
 
+    # 缺失代理日志目录（有会话却无日志）→ 费用/请求数不确定，拒绝创建
+    cfg7, store7, src7 = _retry_source(tmp_path, "noproxy", proxy_n=0)
+    with pytest.raises(ProductError) as ei5:
+        LS.open_linked_retry(cfg7, src7, request_id="tok-w6-noproxy")
+    assert ei5.value.code == "RETRY_SOURCE_BUDGET_UNKNOWN"
+
 
 def test_w6_retry_rejects_unknown_starting_and_active_holdings(tmp_path):
     import time
@@ -1061,3 +1075,148 @@ def test_w6_retry_token_idempotent_timeout_concurrent_and_active_guard(tmp_path)
     assert sum(1 for o in outs if o["created"]) == 1
     kids2 = [t for t in store2.list_tasks() if t.get("revision_of") == src2]
     assert len(kids2) == 1 and kids2[0]["task_id"] in ids
+
+
+# ---------------------- §3.2 #1/#7 revision 崩溃原子性与排队可见性 ----------------------
+def test_regression_07_open_revision_crash_before_sidecar_is_atomic(
+        tmp_path, monkeypatch):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "R7 revision 崩溃原子性")
+    RV._write_state(store, tid, [], active=10.0)
+    RV._deliver_blocked(store, tid)
+    td = store.task_dir(tid)
+    res_path = td / "result" / "result.json"
+    state_path = td / "state" / "live_service_state.json"
+    res_before = res_path.read_bytes()
+    state_before = state_path.read_bytes()
+    task_before = store.get_task(tid)
+    real_write_json = LS._write_json
+
+    def crash_on_sidecar(p, obj):
+        if str(p).endswith("revision-2_opened.json"):
+            raise RuntimeError("injected crash after queued before sidecar")
+        return real_write_json(p, obj)
+
+    monkeypatch.setattr(LS, "_write_json", crash_on_sidecar)
+    with pytest.raises(RuntimeError) as ei:
+        LS.open_task_revision(cfg, tid, reason="crash-r7",
+                              effect_container_probe=lambda _: [])
+    assert "injected crash" in str(ei.value)
+    # 崩溃点：DB 不得停在 queued；结果/状态/归档/sidecar 必须回到崩溃前
+    cur = store.get_task(tid)
+    assert cur["state"] == task_before["state"]
+    assert cur["result_status"] == task_before["result_status"]
+    assert res_path.read_bytes() == res_before
+    assert state_path.read_bytes() == state_before
+    assert not (td / "evidence" / "revisions" /
+                "revision-2_opened.json").exists()
+    assert not (td / "result" / "revisions" / "r1_result.json").exists()
+    # 解除注入后可正常重开（无残留半状态干扰）
+    monkeypatch.setattr(LS, "_write_json", real_write_json)
+    out = LS.open_task_revision(cfg, tid, reason="recovery-r7",
+                                effect_container_probe=lambda _: [])
+    assert out["task"]["state"] == "queued"
+    assert out["state_update"]["revision"] == 2
+    assert (td / "evidence" / "revisions" /
+            "revision-2_opened.json").is_file()
+    assert (td / "result" / "revisions" / "r1_result.json").is_file()
+
+
+def test_regression_01_db_queued_visible_only_after_state_updated(
+        tmp_path, monkeypatch):
+    import time
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "R1 DB queued 与 state 竞态")
+    RV._write_state(store, tid, [], active=10.0)
+    RV._deliver_blocked(store, tid)
+    state_path = store.task_path(tid, "state", "live_service_state.json")
+    real_write_json = LS._write_json
+    state_write_started = threading.Event()
+    release_state_write = threading.Event()
+
+    def slow_state_write(p, obj):
+        if Path(p) == state_path:
+            state_write_started.set()
+            assert release_state_write.wait(timeout=5)
+        return real_write_json(p, obj)
+
+    monkeypatch.setattr(LS, "_write_json", slow_state_write)
+    early_queued: list[bool] = []
+    observed: dict = {}
+
+    def watcher():
+        s = TaskStore(cfg.root)
+        try:
+            assert state_write_started.wait(timeout=5)
+            # 在 state 写入被阻塞的窗口内检查 DB 是否已提前对外可见 queued
+            deadline = time.time() + 0.3
+            while time.time() < deadline:
+                if s.get_task(tid)["state"] == "queued":
+                    early_queued.append(True)
+                    break
+                time.sleep(0.002)
+            release_state_write.set()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if s.get_task(tid)["state"] == "queued":
+                    observed["task_state"] = "queued"
+                    observed["state_doc"] = json.loads(
+                        state_path.read_text(encoding="utf-8"))
+                    return
+                time.sleep(0.002)
+        finally:
+            s.close()
+
+    th = threading.Thread(target=watcher, daemon=True)
+    th.start()
+    try:
+        out = LS.open_task_revision(cfg, tid, reason="race-r1",
+                                    effect_container_probe=lambda _: [])
+    finally:
+        release_state_write.set()
+        th.join(timeout=8)
+    assert out["task"]["state"] == "queued"
+    assert early_queued == [], "DB queued 在 state/sidecar 写完前对外可见（竞态窗口）"
+    assert observed.get("task_state") == "queued"
+    # worker/观察者第一次看到 DB queued 时，state 文件必须已是新 revision + fresh flag
+    assert observed["state_doc"]["revision"] == 2
+    assert observed["state_doc"]["revision_fresh_pending"] is True
+
+def test_regression_08_revision_refuses_lease_only_and_slot_only(tmp_path):
+    import time
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    nowms = int(time.time() * 1000)
+    # lease-only 活动
+    tid1, _ = RV._approved_task(store, cfg, "R8 lease-only")
+    RV._write_state(store, tid1, [], active=1.0)
+    RV._deliver_blocked(store, tid1)
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE tasks SET lease_owner=?, lease_expires_ms=?"
+            " WHERE task_id=?", ("prod-99999999-x", nowms + 600_000, tid1))
+    with pytest.raises(ProductError) as ei:
+        LS.open_task_revision(cfg, tid1, reason="lease-only",
+                              effect_container_probe=lambda _: [])
+    assert ei.value.code == "REVISION_SOURCE_ACTIVE"
+    assert store.get_task(tid1)["state"] == "delivered"
+    # slot-only 活动
+    tid2, _ = RV._approved_task(store, cfg, "R8 slot-only")
+    RV._write_state(store, tid2, [], active=1.0)
+    RV._deliver_blocked(store, tid2)
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "INSERT INTO global_slot(slot_id, task_id, owner, generation,"
+            " acquired_ms, expires_ms, heartbeat_ms, progress_ms)"
+            " VALUES(1,?,?,?,?,?,?,NULL) ON CONFLICT(slot_id) DO UPDATE SET"
+            " task_id=excluded.task_id, owner=excluded.owner,"
+            " generation=excluded.generation, acquired_ms=excluded.acquired_ms,"
+            " expires_ms=excluded.expires_ms, heartbeat_ms=excluded.heartbeat_ms",
+            (tid2, "other-owner", 1, nowms, nowms + 600_000, nowms))
+    with pytest.raises(ProductError) as ei2:
+        LS.open_task_revision(cfg, tid2, reason="slot-only",
+                              effect_container_probe=lambda _: [])
+    assert ei2.value.code == "REVISION_SOURCE_ACTIVE"
+    assert store.get_task(tid2)["state"] == "delivered"

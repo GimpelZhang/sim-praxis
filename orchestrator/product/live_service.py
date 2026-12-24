@@ -2740,33 +2740,65 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
         store, task_id, container_probe=effect_container_probe)
     ev = store.task_path(task_id, "evidence")
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-    res = store.open_revision(task_id, reason=reason)
     sp = store.task_path(task_id, "state", "live_service_state.json")
-    st = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
-    st.pop("accepted_result", None)
-    st["revision"] = int(st.get("revision", 1)) + 1
-    st["revision_fresh_pending"] = True
-    st["revision_reason"] = reason
-    st["revision_prior_result_status"] = res["prior_result_status"]
-    st["revision_prior_result_sha256"] = res["prior_result_sha256"]
-    st["revision_engine_version"] = _git_head(Path(__file__).resolve().parents[2])
-    _write_json(sp, st)
-    _write_json(ev / "revisions" / (
-        f"revision-{st['revision']}_opened.json"), {
-            "task_id": task_id, "revision": st["revision"],
-            "reason": reason,
-            "prior_result_status": res["prior_result_status"],
-            "prior_result_sha256": res["prior_result_sha256"],
-            "archived_result": res["archived_result"],
-            "engine_version": st["revision_engine_version"],
-            "budget_cumulative": {"sessions_used": len(st.get(
-                "sessions", [])), "repairs_used": st.get("repairs_used", 0),
-                "active_seconds": st.get("active_seconds", 0)},
-            "frozen_design_reused": store.task_path(
-                task_id, "state", "l3_frozen/freeze.json").is_file(),
-            "closed_unstarted_effects": closed_effects,
-            "opened_utc": now_iso()})
-    return {**res, "state_update": st,
+    orig_state: "bytes | None" = sp.read_bytes() if sp.is_file() else None
+    st_base: dict[str, Any] = {}
+    if sp.is_file():
+        try:
+            st_base = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            st_base = {}
+    st_base.pop("accepted_result", None)
+    st_base["revision"] = int(st_base.get("revision", 1) or 1) + 1
+    sidecar_p = ev / "revisions" / (
+        f"revision-{st_base['revision']}_opened.json")
+    orig_sidecar: "bytes | None" = (sidecar_p.read_bytes()
+                                    if sidecar_p.is_file() else None)
+    st_base["revision_fresh_pending"] = True
+    st_base["revision_reason"] = reason
+    st_base["revision_engine_version"] = _git_head(
+        Path(__file__).resolve().parents[2])
+    out_st: dict[str, Any] = {}
+
+    def _on_open(res: Mapping[str, Any]) -> None:
+        st2 = dict(st_base)
+        st2["revision_prior_result_status"] = res["prior_result_status"]
+        st2["revision_prior_result_sha256"] = res["prior_result_sha256"]
+        # 先写 state，再写 sidecar；DB commit 在回调返回后发生，保证 worker
+        # 第一次看到 queued 时 state/sidecar 均已就绪（§3.2 #1/#7）。
+        _write_json(sp, st2)
+        _write_json(ev / "revisions" / (
+            f"revision-{st2['revision']}_opened.json"), {
+                "task_id": task_id, "revision": st2["revision"],
+                "reason": reason,
+                "prior_result_status": res["prior_result_status"],
+                "prior_result_sha256": res["prior_result_sha256"],
+                "archived_result": res["archived_result"],
+                "engine_version": st2["revision_engine_version"],
+                "budget_cumulative": {"sessions_used": len(st2.get(
+                    "sessions", [])), "repairs_used": st2.get(
+                        "repairs_used", 0),
+                    "active_seconds": st2.get("active_seconds", 0)},
+                "frozen_design_reused": store.task_path(
+                    task_id, "state", "l3_frozen/freeze.json").is_file(),
+                "closed_unstarted_effects": closed_effects,
+                "opened_utc": now_iso()})
+        out_st.update(st2)
+
+    try:
+        res = store.open_revision(task_id, reason=reason, on_open=_on_open)
+    except Exception:
+        # 回调内崩溃：恢复 state/sidecar 原字节，不留半状态（DB 已回滚、归档已清理）
+        if orig_state is not None:
+            sp.write_bytes(orig_state)
+        elif sp.is_file():
+            sp.unlink()
+        if orig_sidecar is not None:
+            sidecar_p.write_bytes(orig_sidecar)
+        elif sidecar_p.is_file():
+            sidecar_p.unlink()
+        raise
+    return {**res, "state_update": out_st,
             "closed_unstarted_effects": closed_effects}
 
 
