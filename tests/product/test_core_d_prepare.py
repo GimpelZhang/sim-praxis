@@ -405,11 +405,9 @@ def test_a3_mirrors_build_direct_install_probe(tmp_path):
     cfg.extra["platforms"]["mujoco"]["install_probe"] = recipe
     store = TaskStore(cfg.root)
     tid, contract = RV._approved_task(store, cfg, "A3 探针失败阻塞")
-    c2 = dict(contract)
-    c2["environment"] = dict(contract["environment"])
-    c2["environment"]["install_probe"] = recipe
+    assert contract["environment"]["provisioning_envelope"]["install_probe"] == recipe
     svc = LS.LiveProductionService(
-        cfg, contract=c2,
+        cfg, contract=contract,
         provisioning_hooks={
             "install_fn": install_fn,
             "probe_fn": lambda _i: {"import_ok": True},
@@ -517,9 +515,29 @@ def test_a5_stack_selection_boundaries_ledger_and_design_artifact(tmp_path):
     cfg = RV._cfg(tmp_path / "live")
     cfg.provisioning = {"allowed_sources": ["hf-mirror",
                                             "https://github.com/allowed-org"]}
+    cfg.extra["platforms"] = {
+        "mujoco": {**cfg.extra["platforms"]["mujoco"],
+                   "stack_probe": {"steps": 3, "sensor": True,
+                                   "headless_egl": True}}}
     store = TaskStore(cfg.root)
     tid, contract = RV._approved_task(store, cfg, "A5 设计产物选择")
-    svc = LS.LiveProductionService(cfg, contract=contract, owner="sel-owner")
+    calls = {"install": 0, "probe": 0}
+
+    def stack_install(info):
+        calls["install"] += 1
+        assert info["selection"]["commit"] == "a" * 40
+        assert info["env"]["SIMPRAXIS_USE_PROXY"] == "0"
+        return {"installed": "stack-a", "commit": info["selection"]["commit"]}
+
+    def stack_probe(info):
+        calls["probe"] += 1
+        return {"import_ok": True, "minimal_step_ok": True, "steps_run": 3,
+                "egl_headless": True, "sensor_probe_ok": True}
+
+    svc = LS.LiveProductionService(
+        cfg, contract=contract, owner="sel-owner",
+        provisioning_hooks={"install_fn": stack_install,
+                            "probe_fn": stack_probe})
     lease = store.acquire_execution_slot(tid, "sel-owner", 60)
     gen = int(lease["lease_generation"])
     st = svc._load_state(tid)
@@ -529,11 +547,25 @@ def test_a5_stack_selection_boundaries_ledger_and_design_artifact(tmp_path):
         json.dumps(sel, ensure_ascii=False), encoding="utf-8")
     rec2 = svc._validate_design_stack_selection(tid, dout, st, "sel-owner", gen)
     assert rec2["name"] == "open-stack-a"
+    assert calls == {"install": 1, "probe": 1}
     evp = store.task_path(tid, "evidence", "stack_selection.json")
     assert evp.is_file() and json.loads(evp.read_text())["commit"] == "a" * 40
+    rcp = store.task_path(tid, "evidence", "stack_install_receipt.json")
+    assert rcp.is_file()
+    rcpt = json.loads(rcp.read_text())
+    assert rcpt["status"] == "stack_installed_and_probed"
+    assert rcpt["selection"]["commit"] == "a" * 40
     assert st["stack_selection"]["license"] == "apache-2.0"
+    assert st["stack_install_receipt"]["install"]["installed"] == "stack-a"
     assert any(e["kind"] == "stack_selection_recorded"
                for e in store.events(tid))
+    assert any(e["kind"] == "stack_install_probed"
+               for e in store.events(tid))
+    solve_in = svc._stack_solve_inputs(st)
+    assert "STACK_SELECTION.json" in solve_in
+    sin = json.loads(solve_in["STACK_SELECTION.json"])
+    assert sin["selection"]["commit"] == "a" * 40
+    assert sin["install_receipt"]["probe"]["egl_headless"] is True
     # 报告渲染包含选择来源/提交/版本/许可
     doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
            "status": "accepted", "answer": "a", "media": [],
@@ -547,7 +579,17 @@ def test_a5_stack_selection_boundaries_ledger_and_design_artifact(tmp_path):
     store.release_execution(tid, "sel-owner", gen, requeue=False)
     # 设计产物选了信封外仓库 → 拒绝（不写证据）
     tid2, contract2 = RV._approved_task(store, cfg, "A5 信封外拒绝")
-    svc2 = LS.LiveProductionService(cfg, contract=contract2, owner="sel2")
+    outside_calls = {"install": 0, "probe": 0}
+    svc2 = LS.LiveProductionService(
+        cfg, contract=contract2, owner="sel2",
+        provisioning_hooks={
+            "install_fn": lambda info: outside_calls.__setitem__(
+                "install", outside_calls["install"] + 1) or {"ok": True},
+            "probe_fn": lambda info: {"import_ok": True,
+                                      "minimal_step_ok": True,
+                                      "steps_run": 3,
+                                      "egl_headless": True,
+                                      "sensor_probe_ok": True}})
     lease2 = store.acquire_execution_slot(tid2, "sel2", 60)
     dout2 = tmp_path / "dout2"
     dout2.mkdir()
@@ -558,4 +600,416 @@ def test_a5_stack_selection_boundaries_ledger_and_design_artifact(tmp_path):
         svc2._validate_design_stack_selection(
             tid2, dout2, st2, "sel2", int(lease2["lease_generation"]))
     assert eio.value.code == "PROVISIONING_SOURCE_DENIED"
+    assert outside_calls == {"install": 0, "probe": 0}
     assert not store.task_path(tid2, "evidence", "stack_selection.json").is_file()
+    # 无适配器 → 明确 PROVISIONING_ADAPTER_MISSING，不落证据
+    store.release_execution(tid2, "sel2", int(lease2["lease_generation"]),
+                            requeue=False)
+    dout3 = tmp_path / "dout3"
+    dout3.mkdir()
+    (dout3 / "stack_selection.json").write_text(json.dumps(sel),
+                                                encoding="utf-8")
+    tid3, contract3 = RV._approved_task(store, cfg, "A5 无适配器")
+    svc3 = LS.LiveProductionService(cfg, contract=contract3, owner="sel3",
+                                    provisioning_hooks={})
+    lease3 = store.acquire_execution_slot(tid3, "sel3", 60)
+    st3 = svc3._load_state(tid3)
+    with pytest.raises(ProductError) as eia:
+        svc3._validate_design_stack_selection(
+            tid3, dout3, st3, "sel3", int(lease3["lease_generation"]))
+    assert eia.value.code == "PROVISIONING_ADAPTER_MISSING"
+    assert not store.task_path(tid3, "evidence",
+                               "stack_install_receipt.json").is_file()
+
+
+def test_h1_end_to_end_contract_verify_preflight_uses_approved_envelope(
+        tmp_path):
+    prof_free = None
+    base = _cfg(tmp_path / "e2e", provisioning={
+        "allowed_sources": ["hf-mirror"]},
+        assets=[{"name": "a.bin", "url": "https://hf-mirror.com/models/a.bin",
+                 "bytes": 123, "license": "apache-2.0", "sha256": "1" * 64,
+                 "version": "1.0"}])
+    cfg = _cfg(tmp_path / "e2e", provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64,
+        "provisioning_assets": [
+            {"name": "a.bin", "url": "https://hf-mirror.com/models/a.bin",
+             "bytes": 123, "license": "apache-2.0", "sha256": "1" * 64,
+             "version": "1.0"}],
+        "install_probe": {
+            "assets": [{"name": "pkg", "source": "https://hf-mirror.com/pkg",
+                        "version": "2.0", "sha256": "2" * 64,
+                        "license": "mit"}],
+            "imports": ["mujoco"],
+            "minimal_step": {"steps": 4, "sensor": True,
+                             "headless_egl": True}},
+        "license_approvals": {"pkg": {"approved": True,
+                                      "approver_id": "human:owner",
+                                      "approval_ref": "appr-pkg",
+                                      "license": "mit"}},
+    })
+    cleanup_dir = cfg.root / "cache" / "job-e2e"
+    cleanup_dir.mkdir(parents=True)
+    (cleanup_dir / "x.tmp").write_bytes(b"1")
+    cfg.extra["platforms"]["mujoco"]["cleanup_paths"] = [str(cleanup_dir)]
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "H1 端到端预置")
+    # CF.build_contract → verify_task_contract → 运行时从绑定 contract 快照派生
+    verified = CF.verify_task_contract(store, cfg, tid)
+    envp = verified["environment"]["provisioning_envelope"]
+    assert envp["image"] == "fixture/p3:1"
+    assert envp["image_digest"] == "sha256:" + "d" * 64
+    assert envp["download_plan"][0]["dest_rel"] == "a.bin"
+    assert envp["install_probe"]["minimal_step"]["sensor"] is True
+    assert envp["license_approvals"]["pkg"]["approval_ref"] == "appr-pkg"
+    assert envp["cleanup_paths"] == [str(cleanup_dir)]
+    order: list[str] = []
+
+    def inspect_ok(img):
+        order.append("inspect")
+        assert img == "fixture/p3:1"
+        return {"present": True, "digest": "sha256:" + "d" * 64}
+
+    def install_fn(info):
+        order.append("install")
+        return {"installed": True}
+
+    def probe_fn(info):
+        order.append("probe")
+        return {"import_ok": True, "minimal_step_ok": True, "steps_run": 4,
+                "egl_headless": True, "sensor_probe_ok": True}
+
+    hooks = {"inspect_fn": inspect_ok,
+             "pull_fn": lambda *a: order.append("pull"),
+             "fetcher": lambda *a: order.append("fetch"),
+             "install_fn": install_fn, "probe_fn": probe_fn,
+             "free_bytes": 50 * GIB}
+    svc = LS.LiveProductionService(cfg, contract=verified, owner="e2e-owner",
+                                   provisioning_hooks=hooks)
+    lease = store.acquire_execution_slot(tid, "e2e-owner", 60)
+    st = svc._load_state(tid)
+    receipt = svc._provisioning_preflight(
+        tid, store.get_task(tid), st, "e2e-owner",
+        int(lease["lease_generation"]))
+    assert order == ["inspect", "install", "probe"]  # profile 缺失仍检查镜像
+    assert receipt["image"]["status"] == "reused"
+    assert receipt["install_probe"]["status"] == "installed_and_probed"
+    assert receipt["cleanup"]["applied"] is True and not cleanup_dir.exists()
+    assert receipt["disk_floor"]["min_free_bytes"] == 20 * GIB
+    assert store.task_path(tid, "evidence",
+                           "provisioning_receipt.json").is_file()
+    # 信封内 approved 资产与运行时消费一致；信封外 URL 在任何下载/安装前拒绝
+    env_rt = PR.envelope_from_authorized(envp, cfg)
+    evil_calls: list[int] = []
+    bad_recipe = dict(envp["install_probe"], assets=[
+        dict(envp["install_probe"]["assets"][0],
+             source="https://evil.example/pkg")])
+    with pytest.raises(ProductError) as eiev:
+        PR.run_install_and_probe(
+            env_rt, bad_recipe,
+            install_fn=lambda _i: evil_calls.append(1),
+            probe_fn=probe_fn, free_bytes=50 * GIB)
+    assert eiev.value.code == "PROVISIONING_SOURCE_DENIED"
+    assert evil_calls == []
+    # 负控 1：既有镜像摘要与批准值不符 → 阻塞且不调 pull/fetch/install
+    cfg_bad = _cfg(tmp_path / "bad", provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg_bad.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:1", "image_digest": "sha256:" + "f" * 64})
+    store_bad = TaskStore(cfg_bad.root)
+    tid_bad, _ = RV._approved_task(store_bad, cfg_bad, "H1 摘要不符")
+    verified_bad = CF.verify_task_contract(store_bad, cfg_bad, tid_bad)
+    side: list[str] = []
+    svc_bad = LS.LiveProductionService(
+        cfg_bad, contract=verified_bad, owner="bad-owner",
+        provisioning_hooks={
+            "inspect_fn": lambda _i: {"present": True,
+                                      "digest": "sha256:" + "d" * 64},
+            "pull_fn": lambda *a: side.append("pull"),
+            "fetcher": lambda *a: side.append("fetch"),
+            "install_fn": lambda _i: side.append("install"),
+            "probe_fn": lambda _i: side.append("probe")})
+    lease_bad = store_bad.acquire_execution_slot(tid_bad, "bad-owner", 60)
+    st_bad = svc_bad._load_state(tid_bad)
+    with pytest.raises(ProductError) as eid:
+        svc_bad._provisioning_preflight(
+            tid_bad, store_bad.get_task(tid_bad), st_bad, "bad-owner",
+            int(lease_bad["lease_generation"]))
+    assert eid.value.code == "PROVISIONING_IMAGE_DIGEST_MISMATCH"
+    assert side == []
+    # 负控 2：缺件且信封有 approved image plan → 替身 pull 调一次
+    cfg_pull = _cfg(tmp_path / "pull", provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg_pull.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:missing", "image_digest": "sha256:" + "e" * 64,
+        "image_plan": {"name": "p3.tar", "url": "https://hf-mirror.com/p3.tar",
+                       "bytes": 99, "license": "apache-2.0",
+                       "sha256": "e" * 64, "dest_rel": "p3.tar"}})
+    store_pull = TaskStore(cfg_pull.root)
+    tid_pull, _ = RV._approved_task(store_pull, cfg_pull, "H1 缺件下载")
+    vpull = CF.verify_task_contract(store_pull, cfg_pull, tid_pull)
+    pulls: list[str] = []
+    svc_pull = LS.LiveProductionService(
+        cfg_pull, contract=vpull, owner="pull-owner",
+        provisioning_hooks={
+            "inspect_fn": lambda _i: None,
+            "pull_fn": lambda image, item: (pulls.append(image) or
+                                            {"digest": "sha256:" + "e" * 64}),
+            "free_bytes": 50 * GIB})
+    lease_p = store_pull.acquire_execution_slot(tid_pull, "pull-owner", 60)
+    r_pull = svc_pull._provisioning_preflight(
+        tid_pull, store_pull.get_task(tid_pull),
+        svc_pull._load_state(tid_pull), "pull-owner",
+        int(lease_p["lease_generation"]))
+    assert pulls == ["fixture/p3:missing"]
+    assert r_pull["image"]["status"] == "downloaded"
+    assert r_pull["image"]["receipt"]["status"] == "downloaded"
+    # 负控 3：缺件且信封无 plan → 阻塞
+    cfg_miss = _cfg(tmp_path / "miss", provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg_miss.extra["platforms"]["mujoco"].update({"image": "fixture/p3:none"})
+    store_m = TaskStore(cfg_miss.root)
+    tid_m, _ = RV._approved_task(store_m, cfg_miss, "H1 缺件无计划")
+    vmiss = CF.verify_task_contract(store_m, cfg_miss, tid_m)
+    svc_m = LS.LiveProductionService(
+        cfg_miss, contract=vmiss, owner="m-owner",
+        provisioning_hooks={"inspect_fn": lambda _i: None})
+    lease_m = store_m.acquire_execution_slot(tid_m, "m-owner", 60)
+    with pytest.raises(ProductError) as eim:
+        svc_m._provisioning_preflight(
+            tid_m, store_m.get_task(tid_m), svc_m._load_state(tid_m),
+            "m-owner", int(lease_m["lease_generation"]))
+    assert eim.value.code == "PROVISIONING_IMAGE_MISSING"
+    # 负控 4：contract 被改或 cfg 漂移 → CONTRACT_CHANGED，且在任何获取前拒绝
+    drifted_cfg = _cfg(tmp_path / "drift",
+                       provisioning={"allowed_sources": ["hf-mirror"]})
+    drifted_cfg.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64})
+    store_d = TaskStore(drifted_cfg.root)
+    tid_d, _ = RV._approved_task(store_d, drifted_cfg, "H1 漂移")
+    vd = CF.verify_task_contract(store_d, drifted_cfg, tid_d)
+    side2: list[str] = []
+    svc_d = LS.LiveProductionService(
+        drifted_cfg, contract=vd, owner="d-owner",
+        provisioning_hooks={"inspect_fn": lambda _i: side2.append("inspect")})
+    lease_d = store_d.acquire_execution_slot(tid_d, "d-owner", 60)
+    # cfg 漂移：修改 cfg.provisioning allowed_sources
+    drifted_cfg.provisioning = {"allowed_sources": ["hf-mirror",
+                                                     "https://github.com/x"]}
+    with pytest.raises(ProductError) as eic:
+        svc_d._provisioning_preflight(
+            tid_d, store_d.get_task(tid_d), svc_d._load_state(tid_d),
+            "d-owner", int(lease_d["lease_generation"]))
+    assert eic.value.code == "CONTRACT_CHANGED" and side2 == []
+    # contract 被改（信封字段）→ CONTRACT_CHANGED 且无获取动作
+    cfg_t = _cfg(tmp_path / "tamper", provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg_t.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64})
+    store_t = TaskStore(cfg_t.root)
+    tid_t, _ = RV._approved_task(store_t, cfg_t, "H1 篡改")
+    vt = CF.verify_task_contract(store_t, cfg_t, tid_t)
+    tampered = json.loads(json.dumps(vt))
+    tampered["environment"]["provisioning_envelope"]["allowed_sources"].append(
+        {"host": "evil.example", "path_prefix": ""})
+    side3: list[str] = []
+    svc_t = LS.LiveProductionService(
+        cfg_t, contract=tampered, owner="t-owner",
+        provisioning_hooks={"inspect_fn": lambda _i: side3.append("inspect"),
+                            "pull_fn": lambda *a: side3.append("pull"),
+                            "fetcher": lambda *a: side3.append("fetch")})
+    lease_t = store_t.acquire_execution_slot(tid_t, "t-owner", 60)
+    with pytest.raises(ProductError) as eit:
+        svc_t._provisioning_preflight(
+            tid_t, store_t.get_task(tid_t), svc_t._load_state(tid_t),
+            "t-owner", int(lease_t["lease_generation"]))
+    assert eit.value.code == "CONTRACT_CHANGED" and side3 == []
+    # 探针失败在任何 design session 前阻塞（preflight 直接抛）
+    cfg_probe = _cfg(tmp_path / "probe",
+                     provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg_probe.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64,
+        "install_probe": {"assets": [
+            {"name": "pkg", "source": "https://hf-mirror.com/pkg",
+             "version": "1", "sha256": "3" * 64, "license": "mit"}],
+            "minimal_step": {"steps": 2, "sensor": True,
+                             "headless_egl": True}}})
+    store_pr = TaskStore(cfg_probe.root)
+    tid_pr, _ = RV._approved_task(store_pr, cfg_probe, "H1 探针失败")
+    vpr = CF.verify_task_contract(store_pr, cfg_probe, tid_pr)
+    svc_pr = LS.LiveProductionService(
+        cfg_probe, contract=vpr, owner="pr-owner",
+        provisioning_hooks={
+            "inspect_fn": lambda _i: {"present": True,
+                                      "digest": "sha256:" + "d" * 64},
+            "install_fn": lambda _i: {"installed": True},
+            "probe_fn": lambda _i: {"import_ok": True}})
+    lease_pr = store_pr.acquire_execution_slot(tid_pr, "pr-owner", 60)
+    with pytest.raises(ProductError) as eipr:
+        svc_pr._provisioning_preflight(
+            tid_pr, store_pr.get_task(tid_pr),
+            svc_pr._load_state(tid_pr), "pr-owner",
+            int(lease_pr["lease_generation"]))
+    assert eipr.value.code == "PROVISIONING_PROBE_FAILED"
+
+
+def test_h2_production_worker_adapter_runs_preflight_before_design(
+        tmp_path, monkeypatch):
+    from orchestrator.product.production import ProductionWorker
+    cfg = _cfg(tmp_path / "worker", provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64,
+        "install_probe": {
+            "assets": [{"name": "pkg", "source": "https://hf-mirror.com/pkg",
+                        "version": "1", "sha256": "4" * 64,
+                        "license": "mit"}],
+            "imports": ["mujoco"],
+            "minimal_step": {"steps": 2, "sensor": True,
+                             "headless_egl": True}}})
+    cdir = cfg.root / "cache" / "job-worker"
+    cdir.mkdir(parents=True)
+    (cdir / "t.tmp").write_bytes(b"x")
+    cfg.extra["platforms"]["mujoco"]["cleanup_paths"] = [str(cdir)]
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "H2 worker 预置链")
+    order: list[str] = []
+
+    hooks = {
+        "inspect_fn": lambda _img: (order.append("inspect") or
+                                    {"present": True,
+                                     "digest": "sha256:" + "d" * 64}),
+        "fetcher": lambda *a: order.append("fetch"),
+        "pull_fn": lambda *a: order.append("pull"),
+        "install_fn": lambda _i: (order.append("install") or {"ok": True}),
+        "probe_fn": lambda _i: (order.append("probe") or {
+            "import_ok": True, "minimal_step_ok": True, "steps_run": 2,
+            "egl_headless": True, "sensor_probe_ok": True}),
+        "free_bytes": 50 * GIB,
+    }
+    monkeypatch.setattr(LS.LiveProductionService, "_kb_lookup",
+                        lambda self, tid_, task_, *, query, phase: {
+                            "query": query, "phase": phase, "status": {},
+                            "hits": [], "log": ""})
+    monkeypatch.setattr(LS.LiveProductionService, "_stage_kb_assets",
+                        lambda self, tid_, hits, d: [])
+    monkeypatch.setattr(LS.LiveProductionService, "_run_session",
+                        lambda self, tid_, st_, *, phase, **kw: (
+                            order.append("session:" + str(phase)) or {
+                                "ok": False, "error": "stopped", "rc": 1,
+                                "timed_out": False, "elapsed_s": 0.1,
+                                "watchdog": {}, "proxy_stats": {},
+                                "cleanup": {}, "transcript": ""}))
+    monkeypatch.setattr(LS.LiveProductionService, "notify_result",
+                        lambda self, task_id, **kw: {"status": "skipped"})
+    worker = ProductionWorker(cfg, store=store, owner="prod-adapter",
+                              provisioning_hooks=hooks)
+    tick = worker.run_prod_tick()
+    assert tick["started"] == 1
+    assert order == ["inspect", "install", "probe", "session:design"], order
+    assert not cdir.exists()
+    evp = store.task_path(tid, "evidence", "provisioning_receipt.json")
+    assert evp.is_file()
+    rec = json.loads(evp.read_text())
+    assert rec["install_probe"]["status"] == "installed_and_probed"
+    assert rec["cleanup"]["applied"] is True
+    res = store.read_result(tid)
+    assert res["error_code"] == "DESIGN_SESSION_FAILED"
+    # 无适配器（且缺件有 plan）→ 明确 PROVISIONING_ADAPTER_MISSING，不静默跳过
+    cfg2 = _cfg(tmp_path / "noadapt",
+                provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg2.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:missing", "image_plan": {
+            "name": "p.tar", "url": "https://hf-mirror.com/p.tar",
+            "bytes": 10, "license": "apache-2.0", "sha256": "a" * 64,
+            "dest_rel": "p.tar"}})
+    store2 = TaskStore(cfg2.root)
+    tid2, _ = RV._approved_task(store2, cfg2, "H2 无适配器")
+    called: list[str] = []
+    monkeypatch.setattr(LS.LiveProductionService, "_run_session",
+                        lambda self, *a, **k: called.append("session"))
+    worker2 = ProductionWorker(
+        cfg2, store=store2, owner="prod-noadapt",
+        provisioning_hooks={"inspect_fn": lambda _i: None})
+    tick2 = worker2.run_prod_tick()
+    assert tick2["started"] == 1
+    res2 = store2.read_result(tid2)
+    assert res2["error_code"] == "PROVISIONING_ADAPTER_MISSING", res2
+    assert "session" not in called
+    # 磁盘低于 min_free_bytes → 停止新获取并阻塞，无 inspect/install
+    cfg3 = _cfg(tmp_path / "disk",
+                provisioning={"allowed_sources": ["hf-mirror"]})
+    cfg3.extra["platforms"]["mujoco"].update({
+        "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64})
+    store3 = TaskStore(cfg3.root)
+    tid3, _ = RV._approved_task(store3, cfg3, "H2 磁盘底线")
+    side: list[str] = []
+    svc3 = LS.LiveProductionService(
+        cfg3, contract=CF.verify_task_contract(store3, cfg3, tid3),
+        owner="disk-owner",
+        provisioning_hooks={"free_bytes": 1,
+                            "inspect_fn": lambda _i: side.append("inspect")})
+    lease3 = store3.acquire_execution_slot(tid3, "disk-owner", 60)
+    with pytest.raises(ProductError) as eid:
+        svc3._provisioning_preflight(
+            tid3, store3.get_task(tid3), svc3._load_state(tid3),
+            "disk-owner", int(lease3["lease_generation"]))
+    assert eid.value.code == "PROVISIONING_DISK_FLOOR" and side == []
+
+
+def test_h2_a5_license_approval_carried_in_gate1_contract(tmp_path):
+    sel_r = {"name": "open-stack-r",
+             "source": "https://github.com/allowed-org/repo",
+             "commit": "b" * 40, "version": "v9",
+             "license": "llama-3-community", "reason": "最贴合题面"}
+    for approved_flag, expect_ok in ((True, True), (False, False)):
+        cfg = _cfg(tmp_path / f"lic-{approved_flag}",
+                   provisioning={"allowed_sources": [
+                       "hf-mirror", "https://github.com/allowed-org"]})
+        cfg.extra["platforms"]["mujoco"].update({
+            "image": "fixture/p3:1",
+            "image_digest": "sha256:" + "d" * 64,
+            "stack_probe": {"steps": 1, "sensor": False,
+                            "headless_egl": False},
+            "license_approvals": {"open-stack-r": {
+                "approved": True, "approver_id": "human:owner",
+                "approval_ref": "appr-r",
+                "license": "llama-3-community"}} if approved_flag else {}})
+        store = TaskStore(cfg.root)
+        tid, _ = RV._approved_task(store, cfg, f"H2 许可批准-{approved_flag}")
+        vc = CF.verify_task_contract(store, cfg, tid)
+        appr = vc["environment"]["provisioning_envelope"]["license_approvals"]
+        assert ("open-stack-r" in appr) is approved_flag
+        calls = {"install": 0, "probe": 0}
+        svc = LS.LiveProductionService(
+            cfg, contract=vc, owner="lic-owner",
+            provisioning_hooks={
+                "inspect_fn": lambda _i: {"present": True,
+                                          "digest": "sha256:" + "d" * 64},
+                "install_fn": lambda _i: (calls.__setitem__(
+                    "install", calls["install"] + 1) or {"ok": True}),
+                "probe_fn": lambda _i: (calls.__setitem__(
+                    "probe", calls["probe"] + 1) or {
+                        "import_ok": True, "minimal_step_ok": True,
+                        "steps_run": 1, "egl_headless": True,
+                        "sensor_probe_ok": True})})
+        lease = store.acquire_execution_slot(tid, "lic-owner", 60)
+        st = svc._load_state(tid)
+        dout = tmp_path / f"dout-{approved_flag}"
+        dout.mkdir()
+        (dout / "stack_selection.json").write_text(json.dumps(sel_r),
+                                                    encoding="utf-8")
+        if expect_ok:
+            rec = svc._validate_design_stack_selection(
+                tid, dout, st, "lic-owner", int(lease["lease_generation"]))
+            assert rec["license_approved_by_user"] is True
+            assert calls == {"install": 1, "probe": 1}
+            assert st["stack_install_receipt"]["status"] == \
+                "stack_installed_and_probed"
+        else:
+            with pytest.raises(ProductError) as eil:
+                svc._validate_design_stack_selection(
+                    tid, dout, st, "lic-owner",
+                    int(lease["lease_generation"]))
+            assert eil.value.code == "PROVISIONING_LICENSE_RESTRICTED"
+            assert calls == {"install": 0, "probe": 0}
+            assert not store.task_path(
+                tid, "evidence", "stack_install_receipt.json").is_file()
+        store.release_execution(tid, "lic-owner",
+                                int(lease["lease_generation"]), requeue=False)
