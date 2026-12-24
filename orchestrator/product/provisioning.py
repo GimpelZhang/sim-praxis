@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -51,8 +52,18 @@ OPEN_LICENSES = frozenset({
 ALLOWED_CONFIG_KEYS = frozenset({
     "allowed_sources", "max_batch_download_bytes", "min_free_bytes",
     "cleanup_roots", "download_root", "audit_log", "task_owned_roots",
-    "allow_restricted_licenses",
+    "allow_restricted_licenses", "allowed_mirror_hosts",
+    "max_install_seconds",
 })
+
+#: A3：包管理器仅允许已授权镜像源（清华 / USTC）；可用配置收窄，不可扩到别家。
+PACKAGE_MIRROR_HOSTS = frozenset({
+    "pypi.tuna.tsinghua.edu.cn", "mirrors.tuna.tsinghua.edu.cn",
+    "mirrors.ustc.edu.cn", "pypi.mirrors.ustc.edu.cn",
+})
+DEFAULT_ALLOWED_MIRROR_HOSTS = tuple(sorted(PACKAGE_MIRROR_HOSTS))
+PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY",
+                  "HTTPS_PROXY", "ALL_PROXY")
 
 #: 绝不允许作为任务自有根/清理根的绝对路径：系统/家目录/挂载点本身（仅精确匹配）。
 FORBIDDEN_EXACT_ROOTS = frozenset({
@@ -71,7 +82,7 @@ FORBIDDEN_TASK_PREFIXES = (
     "/mnt/artifacts/simpraxis/phase25", "/mnt/artifacts/simpraxis/phase26",
     "/mnt/artifacts/simpraxis/phase27", "/mnt/artifacts/simpraxis/phase281",
     "/home/vipuser/sim-praxis", "/home/vipuser/embodied-ai-sim-knowledge-base",
-    "/home/vipuser/access",
+    "/home/vipuser/access", "/mnt/artifacts/simpraxis/core/d",
 )
 _HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 
@@ -92,12 +103,13 @@ def _norm_host(host: str) -> str:
     return h
 
 
-def _parse_source_host(entry: Any) -> str:
+def _parse_source_rule(entry: Any) -> dict[str, str]:
+    """允许来源：主机或 https://host/path-prefix（主机+路径前缀白名单）。"""
     s = str(entry or "").strip()
     if not s:
         raise ProductError("PROVISIONING_SOURCE_INVALID", "允许来源为空")
     if s.lower() == "hf-mirror":
-        return HF_MIRROR_HOST
+        return {"host": HF_MIRROR_HOST, "path_prefix": ""}
     if "://" in s:
         u = urlsplit(s)
         if u.scheme.lower() not in ("https", "http"):
@@ -106,8 +118,23 @@ def _parse_source_host(entry: Any) -> str:
         if not u.hostname:
             raise ProductError("PROVISIONING_SOURCE_INVALID",
                                f"允许来源缺主机：{s!r}")
-        return _norm_host(u.hostname)
-    return _norm_host(s)
+        if u.query or u.fragment:
+            raise ProductError("PROVISIONING_SOURCE_INVALID",
+                               f"允许来源不得带 query/fragment：{s!r}")
+        host = _norm_host(u.hostname)
+        path = u.path or ""
+        prefix = ("/" + path.strip("/")) if path.strip("/") else ""
+        return {"host": host, "path_prefix": prefix}
+    if "/" in s:
+        host_raw, _, rest = s.partition("/")
+        host = _norm_host(host_raw)
+        prefix = ("/" + rest.strip("/")) if rest.strip("/") else ""
+        return {"host": host, "path_prefix": prefix}
+    return {"host": _norm_host(s), "path_prefix": ""}
+
+
+def _parse_source_host(entry: Any) -> str:
+    return _parse_source_rule(entry)["host"]
 
 
 def _is_under(path: Path, root: Path) -> bool:
@@ -176,7 +203,9 @@ class ProvisioningEnvelope:
                  download_root: str = "downloads",
                  audit_log: str = "state/provisioning_audit.jsonl",
                  task_owned_roots: Iterable[str] = (),
-                 allow_restricted_licenses: bool = False):
+                 allow_restricted_licenses: bool = False,
+                 allowed_mirror_hosts: Iterable[Any] = DEFAULT_ALLOWED_MIRROR_HOSTS,
+                 max_install_seconds: int = 1800):
         rootp = Path(root).resolve(strict=False)
         self.root = rootp
         if allow_restricted_licenses:
@@ -194,11 +223,40 @@ class ProvisioningEnvelope:
                 "PROVISIONING_DISK_FLOOR_INVALID",
                 f"min_free_bytes 不得低于硬下限 20 GiB"
                 f"（{HARD_DISK_FLOOR_BYTES}），收到 {min_free_bytes!r}")
-        self.allowed_hosts: tuple[str, ...] = tuple(dict.fromkeys(
-            _parse_source_host(x) for x in (allowed_sources or ())))
-        if not self.allowed_hosts:
+        rules = [_parse_source_rule(x) for x in (allowed_sources or ())]
+        if not rules:
             raise ProductError("PROVISIONING_SOURCE_INVALID",
                                "allowed_sources 不能为空")
+        # 去重（host,prefix）
+        seen_rules: set[tuple[str, str]] = set()
+        self.source_rules: list[dict[str, str]] = []
+        for r in rules:
+            key = (r["host"], r["path_prefix"])
+            if key not in seen_rules:
+                seen_rules.add(key)
+                self.source_rules.append(r)
+        self.allowed_hosts: tuple[str, ...] = tuple(dict.fromkeys(
+            r["host"] for r in self.source_rules))
+        if isinstance(max_install_seconds, bool) or \
+                not isinstance(max_install_seconds, int) or \
+                max_install_seconds <= 0:
+            raise ProductError("PROVISIONING_CONFIG_INVALID",
+                               "max_install_seconds 必须为正整数")
+        self.max_install_seconds = int(max_install_seconds)
+        mirrors: list[str] = []
+        for raw_m in (allowed_mirror_hosts or ()):
+            m = _parse_source_host(raw_m)
+            if m not in PACKAGE_MIRROR_HOSTS:
+                raise ProductError(
+                    "PROVISIONING_MIRROR_DENIED",
+                    f"包镜像源仅允许清华/USTC：{raw_m!r}（允许："
+                    f"{sorted(PACKAGE_MIRROR_HOSTS)}）")
+            if m not in mirrors:
+                mirrors.append(m)
+        if not mirrors:
+            raise ProductError("PROVISIONING_MIRROR_DENIED",
+                               "allowed_mirror_hosts 不能为空")
+        self.allowed_mirror_hosts: tuple[str, ...] = tuple(mirrors)
         self.max_batch_download_bytes = int(max_batch_download_bytes)
         self.min_free_bytes = int(min_free_bytes)
 
@@ -258,6 +316,9 @@ class ProvisioningEnvelope:
             "schema": ENVELOPE_SCHEMA,
             "root": str(self.root),
             "allowed_hosts": list(self.allowed_hosts),
+            "allowed_source_rules": [dict(r) for r in self.source_rules],
+            "allowed_mirror_hosts": list(self.allowed_mirror_hosts),
+            "max_install_seconds": self.max_install_seconds,
             "max_batch_download_bytes": self.max_batch_download_bytes,
             "min_free_bytes": self.min_free_bytes,
             "cleanup_roots": [str(p) for p in self.cleanup_roots],
@@ -285,6 +346,7 @@ class ProvisioningEnvelope:
         s = str(url_or_host or "").strip()
         if not s:
             raise ProductError("PROVISIONING_SOURCE_DENIED", "来源为空")
+        url_path = ""
         if "://" in s:
             u = urlsplit(s)
             if u.scheme.lower() not in ("https", "http"):
@@ -295,6 +357,7 @@ class ProvisioningEnvelope:
                 raise ProductError(
                     "PROVISIONING_SOURCE_DENIED",
                     f"仅允许 https 来源：{s!r}")
+            url_path = u.path or "/"
         else:
             host = s.lower().rstrip(".")
         if host not in self.allowed_hosts:
@@ -302,7 +365,69 @@ class ProvisioningEnvelope:
                 "PROVISIONING_SOURCE_DENIED",
                 f"来源 {host or s!r} 不在预置包络白名单（允许：{list(self.allowed_hosts)}）；"
                 "需用户另行批准")
+        host_rules = [r for r in self.source_rules if r["host"] == host]
+        if "://" in s:
+            matched = False
+            for r in host_rules:
+                pfx = r["path_prefix"]
+                if not pfx or url_path == pfx or \
+                        url_path.startswith(pfx + "/"):
+                    matched = True
+                    break
+            if not matched:
+                raise ProductError(
+                    "PROVISIONING_SOURCE_DENIED",
+                    f"来源路径 {url_path!r} 不在主机 {host} 的路径前缀白名单"
+                    f"（允许：{[r['path_prefix'] for r in host_rules]}）")
         return host
+
+    def check_package_mirror(self, url_or_host: str) -> str:
+        """A3：pip/apt 包源只允许配置白名单内的清华/USTC 主机。"""
+        s = str(url_or_host or "").strip()
+        if not s:
+            raise ProductError("PROVISIONING_MIRROR_DENIED", "镜像源为空")
+        if "://" in s:
+            u = urlsplit(s)
+            if u.scheme.lower() != "https":
+                raise ProductError("PROVISIONING_MIRROR_DENIED",
+                                   f"包镜像源须为 https：{s!r}")
+            host = str(u.hostname or "").lower().rstrip(".")
+        else:
+            host = s.lower().rstrip(".")
+        if host not in self.allowed_mirror_hosts:
+            raise ProductError(
+                "PROVISIONING_MIRROR_DENIED",
+                f"包镜像源 {host!r} 不在授权清单（{list(self.allowed_mirror_hosts)}）；"
+                "仅允许已授权清华/USTC 镜像")
+        return host
+
+    @staticmethod
+    def direct_build_env(base_env: "Mapping[str, str] | None" = None
+                         ) -> dict[str, str]:
+        """A3：容器构建直连——剥离全部代理变量并显式 SIMPRAXIS_USE_PROXY=0。"""
+        env = {str(k): str(v) for k, v in dict(base_env or {}).items()
+               if str(k) not in PROXY_ENV_KEYS
+               and str(k).lower() not in ("http_proxy", "https_proxy",
+                                          "all_proxy")}
+        env["SIMPRAXIS_USE_PROXY"] = "0"
+        return env
+
+    @staticmethod
+    def guard_build_argv(argv: Iterable[Any],
+                         base_env: "Mapping[str, str] | None" = None
+                         ) -> dict[str, str]:
+        if any("proxy" in str(a).lower() for a in (argv or ())):
+            raise ProductError("PROVISIONING_BUILD_PROXY_FORBIDDEN",
+                               "容器构建 argv 不得携带代理参数")
+        return ProvisioningEnvelope.direct_build_env(base_env)
+
+    def check_disk_floor(self, free_bytes: "int | None" = None) -> int:
+        free = self._free_bytes(free_bytes)
+        if free < self.min_free_bytes:
+            raise ProductError(
+                "PROVISIONING_DISK_FLOOR",
+                f"可用磁盘 {free} B 低于底线 {self.min_free_bytes} B；停止新获取")
+        return free
 
     def _free_bytes(self, free_bytes: "int | None") -> int:
         if free_bytes is not None:
@@ -529,6 +654,307 @@ class ProvisioningEnvelope:
         return summary
 
 
+def _license_allowed(license_raw: Any,
+                     approval: "Mapping[str, Any] | None") -> tuple[str, bool]:
+    """返回 (normalized_license, allowed)；受限/未知许可须显式用户逐次批准记录。"""
+    lic = _norm_license(license_raw)
+    if lic in OPEN_LICENSES:
+        return lic, True
+    if isinstance(approval, Mapping):
+        approver = str(approval.get("approver_id") or "").strip()
+        ref = str(approval.get("approval_ref") or "").strip()
+        appr_lic = _norm_license(approval.get("license"))
+        approved = approval.get("approved") is True
+        if approved and approver and ref and appr_lic == lic:
+            return lic, True
+    return lic, False
+
+
+def normalization_license(value: Any) -> str:
+    return _norm_license(value)
+
+
+def build_authorization_envelope(cfg: Any,
+                                 platform_entry: Mapping[str, Any]
+                                 ) -> dict[str, Any]:
+    """A2：由配置/平台静态字段构造 Gate1 授权信封（不含动态探测结果）。"""
+    env = envelope_from_config(cfg)
+    raw_assets = platform_entry.get("provisioning_assets")
+    if raw_assets is None:
+        raw_assets = platform_entry.get("assets") or []
+    if not isinstance(raw_assets, list):
+        raise ProductError("PROVISIONING_PLAN_INVALID",
+                           "provisioning_assets 必须是列表")
+    assets: list[dict[str, Any]] = []
+    total = 0
+    for i, raw in enumerate(raw_assets):
+        if not isinstance(raw, Mapping):
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"资产 {i} 非对象")
+        name = str(raw.get("name") or raw.get("id") or "").strip()
+        if not name:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"资产 {i} 缺 name")
+        url = str(raw.get("url") or raw.get("source") or "").strip()
+        if not url:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"资产 {name!r} 缺 url/source")
+        host = env.check_source(url)
+        nbytes = raw.get("bytes", 0)
+        if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"资产 {name!r} bytes 非法")
+        lic = _norm_license(raw.get("license"))
+        item = {
+            "name": name, "url": url, "host": host, "bytes": nbytes,
+            "license": lic,
+            "sha256": str(raw.get("sha256") or raw.get("digest") or ""),
+            "version": str(raw.get("version") or ""),
+        }
+        if not item["sha256"] and not item["version"]:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"资产 {name!r} 须给出 sha256 摘要或 version 要求")
+        total += nbytes
+        assets.append(item)
+    return {
+        "schema": "simpraxis.product.provisioning_authorization.v1",
+        "allowed_sources": [dict(r) for r in env.source_rules],
+        "estimated_download_bytes": total,
+        "disk_budget": {
+            "max_batch_download_bytes": env.max_batch_download_bytes,
+            "min_free_bytes": env.min_free_bytes},
+        "install_root": str(env.download_root),
+        "max_install_seconds": env.max_install_seconds,
+        "assets": assets,
+        "open_licenses": sorted(OPEN_LICENSES),
+        "restricted_licenses_require_user_approval": True,
+        "allowed_mirror_hosts": list(env.allowed_mirror_hosts),
+    }
+
+
+def ensure_image_ready(envelope: ProvisioningEnvelope, image: str, *,
+                       expected_digest: "str | None" = None,
+                       inspect_fn: "Callable[[str], Any] | None" = None,
+                       pull_fn: "Callable[[str, Mapping[str, Any]], Any] | None" = None,
+                       plan_item: "Mapping[str, Any] | None" = None,
+                       free_bytes: "int | None" = None) -> dict[str, Any]:
+    """A1：镜像缺件检测先于下载；已存在且摘要匹配直接复用并留回执；不符阻塞。"""
+    if not image or not str(image).strip():
+        raise ProductError("PROVISIONING_IMAGE_INVALID", "镜像名不能为空")
+    image = str(image)
+
+    def _inspect(name: str) -> "str | None":
+        if inspect_fn is not None:
+            res = inspect_fn(name)
+            if isinstance(res, Mapping):
+                if res.get("present") is False:
+                    return None
+                dig = res.get("digest") or res.get("id")
+                return str(dig) if dig else None
+            return str(res) if res else None
+        try:
+            r = subprocess.run(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", name],
+                capture_output=True, text=True, timeout=10)
+        except Exception:  # noqa: BLE001
+            return None
+        if r.returncode != 0:
+            return None
+        return (r.stdout or "").strip() or None
+
+    def _norm_digest(d: str) -> str:
+        return str(d or "").strip().lower().removeprefix("sha256:")
+
+    got = _inspect(image)
+    if got is not None:
+        if expected_digest and _norm_digest(got) != _norm_digest(expected_digest):
+            envelope._audit({"action": "image_ensure", "image": image,
+                             "status": "digest_mismatch",
+                             "expected": expected_digest, "actual": got})
+            raise ProductError(
+                "PROVISIONING_IMAGE_DIGEST_MISMATCH",
+                f"已存在镜像 {image!r} 摘要 {got!r} 与要求 "
+                f"{expected_digest!r} 不符；拒绝复用/不继续下载")
+        receipt = {"schema": RECEIPT_SCHEMA, "status": "reused",
+                   "auto_approved": True, "downloaded": False,
+                   "image": image, "digest": got,
+                   "items": [{"name": image, "digest": got,
+                              "reused": True}]}
+        envelope._audit({"action": "image_ensure", "image": image,
+                         "status": "reused", "digest": got})
+        return {"status": "reused", "downloaded": False, "image": image,
+                "digest": got, "receipt": receipt}
+    # 缺件：先做磁盘/授权检查，再允许下载
+    if plan_item is None or pull_fn is None:
+        envelope._audit({"action": "image_ensure", "image": image,
+                         "status": "missing_blocked"})
+        raise ProductError(
+            "PROVISIONING_IMAGE_MISSING",
+            f"镜像 {image!r} 不存在且无授权下载计划/执行器；阻塞")
+    envelope.check_disk_floor(free_bytes)
+    envelope.evaluate_download_batch([plan_item], free_bytes=free_bytes)
+    try:
+        pull_res = pull_fn(image, plan_item)
+    except Exception as exc:
+        envelope._audit({"action": "image_ensure", "image": image,
+                         "status": "failed",
+                         "error": f"{type(exc).__name__}: {exc}"})
+        raise
+    new_dig = None
+    if isinstance(pull_res, Mapping):
+        new_dig = pull_res.get("digest") or pull_res.get("id")
+    if not new_dig:
+        new_dig = _inspect(image)
+    if not new_dig:
+        raise ProductError("PROVISIONING_IMAGE_MISSING",
+                           f"下载后镜像 {image!r} 仍不可见")
+    want = expected_digest or str(plan_item.get("sha256") or "")
+    if want and _norm_digest(new_dig) != _norm_digest(want):
+        envelope._audit({"action": "image_ensure", "image": image,
+                         "status": "digest_mismatch", "expected": want,
+                         "actual": new_dig})
+        raise ProductError(
+            "PROVISIONING_IMAGE_DIGEST_MISMATCH",
+            f"下载后镜像摘要 {new_dig!r} 与要求 {want!r} 不符")
+    receipt = {"schema": RECEIPT_SCHEMA, "status": "downloaded",
+               "auto_approved": True, "downloaded": True,
+               "image": image, "digest": str(new_dig),
+               "items": [{"name": image, "digest": str(new_dig),
+                          "url": str(plan_item.get("url") or ""),
+                          "bytes": plan_item.get("bytes"),
+                          "license": _norm_license(plan_item.get("license"))}]}
+    envelope._audit({"action": "image_ensure", "image": image,
+                     "status": "downloaded", "digest": str(new_dig),
+                     "source": str(plan_item.get("url") or "")})
+    return {"status": "downloaded", "downloaded": True, "image": image,
+            "digest": str(new_dig), "receipt": receipt}
+
+
+def validate_stack_selection(envelope: ProvisioningEnvelope,
+                             selection: Mapping[str, Any], *,
+                             user_license_approvals: "Mapping[str, Any] | None" = None
+                             ) -> dict[str, Any]:
+    """A5：无候选清单；校验来源白名单/开放许可（或用户逐次批准）/commit 等。"""
+    if not isinstance(selection, Mapping):
+        raise ProductError("STACK_SELECTION_INVALID", "选择必须是对象")
+    name = str(selection.get("name") or "").strip()
+    source = str(selection.get("source") or selection.get("url")
+                 or selection.get("repo") or "").strip()
+    commit = str(selection.get("commit") or "").strip()
+    version = str(selection.get("version") or "").strip()
+    reason = str(selection.get("reason") or "").strip()
+    if not name or not source or not commit or not version or not reason:
+        raise ProductError("STACK_SELECTION_INVALID",
+                           "选择须含 name/source/commit/version/reason")
+    if not re.match(r"^[0-9a-fA-F]{7,64}$", commit):
+        raise ProductError("STACK_SELECTION_INVALID",
+                           f"commit 须为 7..64 位十六进制哈希：{commit!r}")
+    host = envelope.check_source(source)
+    approvals = user_license_approvals if isinstance(user_license_approvals, Mapping) else {}
+    approval = approvals.get(name) if isinstance(approvals.get(name), Mapping) else None
+    lic, ok = _license_allowed(selection.get("license"), approval)
+    if not ok:
+        raise ProductError(
+            "PROVISIONING_LICENSE_RESTRICTED",
+            f"许可 {selection.get('license')!r} 不在 OPEN_LICENSES 且无用户逐次批准记录；"
+            "fail-closed 停止请示")
+    record = {
+        "schema": "simpraxis.product.stack_selection.v1",
+        "name": name, "source": source, "host": host, "commit": commit,
+        "version": version, "license": lic,
+        "license_approved_by_user": lic not in OPEN_LICENSES,
+        "reason": reason,
+    }
+    envelope._audit({"action": "stack_selection", "status": "accepted",
+                     "name": name, "source": source, "commit": commit,
+                     "version": version, "license": lic,
+                     "license_approved_by_user": record["license_approved_by_user"]})
+    return record
+
+
+def run_install_and_probe(envelope: ProvisioningEnvelope,
+                          recipe: Mapping[str, Any], *,
+                          install_fn: Callable[[Mapping[str, Any]], Any],
+                          probe_fn: Callable[[Mapping[str, Any]], Any],
+                          free_bytes: "int | None" = None,
+                          user_license_approvals: "Mapping[str, Any] | None" = None
+                          ) -> dict[str, Any]:
+    """A3：授权源安装 + 真实导入/最小步进探针（传感器须无头 EGL）；失败即阻塞。"""
+    if not isinstance(recipe, Mapping):
+        raise ProductError("PROVISIONING_RECIPE_INVALID", "recipe 非对象")
+    raw_assets = recipe.get("assets") or []
+    if not isinstance(raw_assets, list) or not raw_assets:
+        raise ProductError("PROVISIONING_RECIPE_INVALID", "recipe 缺 assets")
+    approvals = user_license_approvals if isinstance(user_license_approvals, Mapping) else {}
+    assets: list[dict[str, Any]] = []
+    for i, raw in enumerate(raw_assets):
+        if not isinstance(raw, Mapping):
+            raise ProductError("PROVISIONING_RECIPE_INVALID", f"资产 {i} 非对象")
+        name = str(raw.get("name") or "").strip()
+        source = str(raw.get("source") or raw.get("url") or "").strip()
+        version = str(raw.get("version") or "").strip()
+        sha = str(raw.get("sha256") or raw.get("digest") or "").strip()
+        if not name or not source or not version or not sha:
+            raise ProductError("PROVISIONING_RECIPE_INVALID",
+                               f"资产 {i} 须含 name/source/version/sha256")
+        host = envelope.check_source(source)
+        approval = approvals.get(name) if isinstance(approvals.get(name), Mapping) else None
+        lic, ok = _license_allowed(raw.get("license"), approval)
+        if not ok:
+            raise ProductError("PROVISIONING_LICENSE_RESTRICTED",
+                               f"资产 {name!r} 许可 {raw.get('license')!r} 非开放且无用户批准")
+        assets.append({"name": name, "source": source, "host": host,
+                       "version": version, "sha256": sha, "license": lic,
+                       "license_approved_by_user": lic not in OPEN_LICENSES})
+    mirrors = recipe.get("mirrors") or []
+    for m in mirrors:
+        envelope.check_package_mirror(str(m))
+    for argv_key in ("build_argv", "install_argv"):
+        if recipe.get(argv_key):
+            ProvisioningEnvelope.guard_build_argv(recipe.get(argv_key))
+    envelope.check_disk_floor(free_bytes)
+    try:
+        install_res = install_fn({"assets": assets, "mirrors": list(mirrors),
+                                  "env": ProvisioningEnvelope.direct_build_env(
+                                      recipe.get("env") if isinstance(recipe.get("env"), Mapping) else None)})
+        probe_res = probe_fn({"assets": assets,
+                              "imports": list(recipe.get("imports") or [])})
+    except Exception as exc:
+        envelope._audit({"action": "install_probe", "status": "failed",
+                         "error": f"{type(exc).__name__}: {exc}",
+                         "assets": assets})
+        raise
+    if not isinstance(probe_res, Mapping):
+        raise ProductError("PROVISIONING_PROBE_FAILED", "探针结果非对象")
+    req = recipe.get("minimal_step") or {}
+    req = req if isinstance(req, Mapping) else {}
+    want_steps = int(req.get("steps", 1) or 1)
+    sensor = bool(req.get("sensor") or recipe.get("sensor"))
+    headless_egl = bool(req.get("headless_egl") or recipe.get("headless_egl") or sensor)
+    import_ok = probe_res.get("import_ok") is True
+    step_ok = probe_res.get("minimal_step_ok") is True and         int(probe_res.get("steps_run") or 0) >= max(1, want_steps)
+    egl_ok = (probe_res.get("egl_headless") is True) if headless_egl else True
+    sensor_ok = (probe_res.get("sensor_probe_ok") is True) if sensor else True
+    if not (import_ok and step_ok and egl_ok and sensor_ok):
+        envelope._audit({"action": "install_probe", "status": "probe_failed",
+                         "probe": dict(probe_res), "assets": assets})
+        raise ProductError(
+            "PROVISIONING_PROBE_FAILED",
+            f"探针未通过（import_ok={import_ok} minimal_step_ok={step_ok} "
+            f"egl_headless={egl_ok} sensor_probe_ok={sensor_ok}）；阻塞不进入设计")
+    receipt = {
+        "schema": RECEIPT_SCHEMA, "status": "installed_and_probed",
+        "auto_approved": True, "assets": assets,
+        "install": install_res if isinstance(install_res, Mapping) else {},
+        "probe": dict(probe_res),
+        "mirrors": list(mirrors),
+    }
+    envelope._audit({"action": "install_probe", "status": "ok",
+                     "assets": assets, "probe": dict(probe_res),
+                     "install": receipt["install"]})
+    return receipt
+
+
 def validate_provisioning_config(root: "str | Path",
                                  raw: Mapping[str, Any] | None) -> None:
     """ProductConfig.validate 调用：配置期即校验包络（非法即 CONFIG 拒绝）。"""
@@ -552,7 +978,10 @@ def validate_provisioning_config(root: "str | Path",
         audit_log=raw.get("audit_log", "state/provisioning_audit.jsonl"),
         task_owned_roots=raw.get("task_owned_roots", ()),
         allow_restricted_licenses=bool(
-            raw.get("allow_restricted_licenses", False)))
+            raw.get("allow_restricted_licenses", False)),
+        allowed_mirror_hosts=raw.get(
+            "allowed_mirror_hosts", DEFAULT_ALLOWED_MIRROR_HOSTS),
+        max_install_seconds=raw.get("max_install_seconds", 1800))
 
 
 def envelope_from_config(cfg: Any) -> ProvisioningEnvelope:
@@ -568,6 +997,9 @@ def envelope_from_config(cfg: Any) -> ProvisioningEnvelope:
         "task_owned_roots": raw.get("task_owned_roots", ()),
         "allow_restricted_licenses": bool(
             raw.get("allow_restricted_licenses", False)),
+        "allowed_mirror_hosts": raw.get(
+            "allowed_mirror_hosts", DEFAULT_ALLOWED_MIRROR_HOSTS),
+        "max_install_seconds": raw.get("max_install_seconds", 1800),
     })
 
 
@@ -585,8 +1017,20 @@ def ensure_platform_ready(envelope: ProvisioningEnvelope,
         rt = prepare_platform_runtime(
             profile_path, writable_root=writable_root,
             expected_image=expected_image)
+        rtd = rt.to_dict()
+        reused_items = []
+        for ro in rtd.get("readonly_verified") or []:
+            for f in ro.get("files") or []:
+                reused_items.append({
+                    "name": str(f.get("relpath") or ""),
+                    "sha256": str(f.get("sha256") or ""),
+                    "bytes": f.get("bytes"),
+                    "reused": True})
+        receipt = {"schema": RECEIPT_SCHEMA, "status": "reused",
+                   "auto_approved": True, "downloaded": False,
+                   "items": reused_items} if profile_path else None
         return {"status": "ready", "provisioned": False,
-                "runtime": rt.to_dict()}
+                "receipt": receipt, "runtime": rtd}
     except ProductError as exc:
         if exc.code not in ("PLATFORM_CACHE_MISSING",
                             "PLATFORM_PROFILE_INVALID") or \

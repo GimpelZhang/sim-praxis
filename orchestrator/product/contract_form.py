@@ -118,6 +118,12 @@ def build_contract(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
     for key in ("platform_profile", "platform", "environment_description"):
         if entry.get(key) not in (None, ""):
             env[key] = entry[key]
+    try:
+        from orchestrator.product import provisioning as PR
+        env["provisioning_envelope"] = PR.build_authorization_envelope(cfg, entry)
+    except ProductError as exc:
+        return _needs(track, task.get("toolchain"), [
+            f"预置授权信封非法（{exc.code}）：{exc.detail}"])
     scope: list[str] = []
     for src in (task.get("external_contact_scope") or [],
                 getattr(cfg, "external_contact_scope", None) or []):
