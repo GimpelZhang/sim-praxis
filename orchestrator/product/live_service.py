@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -46,6 +47,8 @@ from orchestrator.product.modes import (
     read_root_mode, real_execution_capability)
 from orchestrator.product.session_meter import SessionMeter
 from orchestrator.product.task_store import TaskStore
+from orchestrator.rsi_bridge.session_ledger import (
+    SessionLedger, SessionLedgerError)
 from orchestrator.product.writer_core import (
     ProductionWriterAdapter, backup_before_first_write,
     candidate_summary_digest, read_only_inventory)
@@ -472,8 +475,9 @@ class LiveProductionService:
         timeout_s = self._session_timeout_s(eff_active, int(timeout_s))
         model = os.environ.get("ANTHROPIC_MODEL", "") or "UNKNOWN"
         session_digest = _sha_text(
-            prompt + json.dumps(dict(input_files), ensure_ascii=False,
-                                sort_keys=True))
+            session_id + "\n" + prompt +
+            json.dumps(dict(input_files), ensure_ascii=False,
+                       sort_keys=True))
         eff_key = TaskStore.effect_key(
             tid, int(task.get("version", 1)), f"session-{phase}",
             session_digest)
@@ -1451,6 +1455,13 @@ class LiveProductionService:
                 kb_staged = self._stage_kb_assets(task_id, kb["hits"],
                                                   kb_stage_dir)
                 ws = self.store.task_path(task_id, "work", "design")
+                design_revision = max(1, int(st.get("revision", 1) or 1))
+                design_attempt = int(st.get("design_attempts", 0) or 0) + 1
+                design_sid = (f"design-{design_attempt}"
+                              if design_revision <= 1 else
+                              f"design-r{design_revision}-{design_attempt}")
+                st["design_attempts"] = design_attempt
+                self._save_state(task_id, st)
                 prompt = DESIGN_PROMPT.replace(
                     "{ENVIRONMENT_FACTS}", self._environment_facts_text()) + (
                     "\n\n任务 ID：" + task_id +
@@ -1465,7 +1476,7 @@ class LiveProductionService:
                         self._kb_summary_doc(kb, kb_staged),
                         ensure_ascii=False, indent=2, sort_keys=True)}
                 sres = self._run_session(
-                    task_id, st, phase="design", session_id=f"design-1",
+                    task_id, st, phase="design", session_id=design_sid,
                     workspace=ws, prompt=prompt, input_files=inputs,
                     timeout_s=design_timeout_s, task=task,
                     owner=owner, generation=gen)
@@ -1596,9 +1607,12 @@ class LiveProductionService:
                     "\n\n任务 ID：" + task_id +
                     f"\n本轮为第 {attempt_no} 轮（公开契约见 /work/input/"
                     "PUBLIC_CONTRACT.json）。\n")
+                solve_revision = max(1, int(st.get("revision", 1) or 1))
+                solve_sid = (f"solve-{attempt_no}" if solve_revision <= 1 else
+                             f"solve-r{solve_revision}-{attempt_no}")
                 sres = self._run_session(
                     task_id, st, phase=f"solve-{attempt_no}",
-                    session_id=f"solve-{attempt_no}", workspace=ws,
+                    session_id=solve_sid, workspace=ws,
                     prompt=prompt, input_files=inputs,
                     timeout_s=solve_timeout_s, task=task,
                     owner=owner, generation=gen)
@@ -2220,12 +2234,256 @@ class LiveProductionService:
 RESULT_SCHEMA_TEXT = render_result_schema_text()
 
 
+def _utc_iso_to_ms(value: Any) -> int:
+    if not isinstance(value, str) or not value.strip().endswith("Z"):
+        raise ValueError("时间戳须为 ISO8601 UTC ...Z")
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError("时间戳缺时区")
+    return int(dt.astimezone(timezone.utc).timestamp() * 1000)
+
+
+def _default_task_container_probe(task_id: str) -> list[str]:
+    """默认容器探针：只返回与本任务相关的容器名（任务短号或挂载任务路径）。"""
+    tid = str(task_id)
+    short = tid.replace("pt-", "")[-8:]
+    try:
+        p = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Mounts}}"],
+            capture_output=True, text=True, timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"容器探针失败：{type(exc).__name__}: {exc}") from None
+    if p.returncode != 0:
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           f"容器探针 rc={p.returncode}")
+    out: list[str] = []
+    for line in p.stdout.splitlines():
+        parts = line.split("\t", 1)
+        name = parts[0].strip() if parts else ""
+        mounts = parts[1] if len(parts) > 1 else ""
+        if not name:
+            continue
+        if (short and name.startswith(f"simpraxis-b-{short}-")) or \
+                (tid and tid in mounts) or (short and short in mounts):
+            out.append(name)
+    return sorted(set(out))
+
+
+def collect_unstarted_session_evidence(
+        store: TaskStore, task_id: str, effect: Mapping[str, Any], *,
+        container_probe: "Callable[[str], Any] | None" = None,
+        now_ms: int | None = None) -> dict[str, Any]:
+    """只读收集“该 reserved session_budget 未启动会话”的证据（fail-closed）。"""
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    reserved_ms = int(effect.get("updated_ms") or 0)
+    if reserved_ms <= 0:
+        raise ProductError("EVIDENCE_INSUFFICIENT",
+                           "session_budget 副作用缺 updated_ms")
+    reserved_floor = reserved_ms - (reserved_ms % 1000)
+    payload = effect.get("detail")
+    if not isinstance(payload, Mapping):
+        payload = {}
+    ledger_p = store.task_path(task_id, "state", "sessions.jsonl")
+    try:
+        ledger = SessionLedger(ledger_p, hard_cap_sessions=1_000_000)
+        rows = ledger.read()
+    except SessionLedgerError as exc:
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"会话账不可取证：{exc.code}: {exc.detail}") from None
+    starts = [r for r in rows if r.get("kind") == "session_start"]
+    ends = [r for r in rows if r.get("kind") == "session_end"]
+    end_ids = {r.get("session_id") for r in ends}
+    open_starts = [s for s in starts if s.get("session_id") not in end_ids]
+    rows_after = 0
+    latest: tuple[int, str] | None = None
+    for r in rows:
+        try:
+            ms = _utc_iso_to_ms(r.get("ts_iso"))
+        except ValueError as exc:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"会话账时间戳非法：{exc}") from None
+        if ms >= reserved_floor:
+            rows_after += 1
+        ts = str(r.get("ts_iso") or "")
+        if latest is None or ms > latest[0]:
+            latest = (ms, ts)
+    state_p = store.task_path(task_id, "state", "live_service_state.json")
+    state_sessions = 0
+    if state_p.is_file():
+        try:
+            st_doc = json.loads(state_p.read_text(encoding="utf-8"))
+            state_sessions = len(st_doc.get("sessions") or [])
+        except Exception as exc:  # noqa: BLE001
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"live state 不可读：{type(exc).__name__}") from None
+    probe = container_probe or _default_task_container_probe
+    try:
+        probe_res = probe(task_id)
+    except ProductError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            f"容器探针异常：{type(exc).__name__}: {exc}") from None
+    if isinstance(probe_res, Mapping):
+        c_names = list(probe_res.get("matching") or
+                       probe_res.get("names") or [])
+    elif isinstance(probe_res, bool):
+        c_names = ["container"] if probe_res else []
+    else:
+        c_names = list(probe_res or [])
+    c_names = sorted({str(x) for x in c_names if str(x)})
+    proxy_dir = store.task_path(
+        task_id, "evidence", "live_sessions/sessions/proxy_logs")
+    proxy_files = sorted(proxy_dir.glob("*.jsonl")) \
+        if proxy_dir.is_dir() else []
+    proxy_total = 0
+    proxy_after = 0
+    proxy_latest: tuple[int, str] | None = None
+    pmeta: list[dict[str, Any]] = []
+    for f in proxy_files:
+        lines = 0
+        for line_no, raw in enumerate(
+                f.read_text(encoding="utf-8", errors="replace").splitlines(),
+                start=1):
+            if not raw.strip():
+                continue
+            lines += 1
+            try:
+                rec = json.loads(raw)
+                ms = _utc_iso_to_ms(rec.get("ts_utc"))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                raise ProductError(
+                    "EVIDENCE_INSUFFICIENT",
+                    f"代理日志不可取证：{f.name}:{line_no}") from None
+            proxy_total += 1
+            if ms >= reserved_floor:
+                proxy_after += 1
+            ts = str(rec.get("ts_utc") or "")
+            if proxy_latest is None or ms > proxy_latest[0]:
+                proxy_latest = (ms, ts)
+        pmeta.append({
+            "file": str(f.relative_to(store.task_path(
+                task_id, "evidence", "live_sessions"))),
+            "records": lines})
+    ledger_ok = (rows_after == 0 and len(open_starts) == 0 and
+                 len(starts) == state_sessions)
+    container_ok = len(c_names) == 0
+    proxy_ok = proxy_after == 0
+    verdict = ("no_session_started"
+               if (ledger_ok and container_ok and proxy_ok)
+               else "start_evidence_present")
+    return {
+        "task_id": task_id,
+        "effect_key": effect.get("effect_key"),
+        "effect_kind": effect.get("kind"),
+        "reserved_ms": reserved_ms,
+        "reserved_session_id": str(payload.get("session_id") or ""),
+        "reserved_phase": str(payload.get("phase") or ""),
+        "checked_utc": now_iso(),
+        "verdict": verdict,
+        "session_start_absent": ledger_ok,
+        "container_absent": container_ok,
+        "proxy_absent": proxy_ok,
+        "details": {
+            "session_ledger": {
+                "path": "state/sessions.jsonl",
+                "rows": len(rows),
+                "session_start_count": len(starts),
+                "session_end_count": len(ends),
+                "open_session_start_count": len(open_starts),
+                "rows_at_or_after_reserved": rows_after,
+                "state_sessions_count": state_sessions,
+                "latest_ts_utc": latest[1] if latest else None,
+                "latest_ts_ms": latest[0] if latest else None,
+            },
+            "containers": {
+                "probe": ("injected" if container_probe is not None
+                          else "docker_ps_a"),
+                "matching": c_names,
+                "count": len(c_names),
+            },
+            "proxy_logs": {
+                "dir": "evidence/live_sessions/sessions/proxy_logs",
+                "files": pmeta,
+                "records_total": proxy_total,
+                "records_at_or_after_reserved": proxy_after,
+                "latest_ts_utc": proxy_latest[1] if proxy_latest else None,
+                "latest_ts_ms": proxy_latest[0] if proxy_latest else None,
+            },
+        },
+    }
+
+
+def reconcile_unstarted_session_budget_effect(
+        store: TaskStore, task_id: str, effect_key: str, *,
+        container_probe: "Callable[[str], Any] | None" = None,
+        now_ms: int | None = None) -> dict[str, Any]:
+    """仅在证据证明未启动会话时，把 reserved session_budget 结案 aborted_before_start。"""
+    eff = store.effect(task_id, effect_key)
+    if eff is None:
+        raise ProductError("EFFECT_NOT_FOUND", effect_key)
+    if eff.get("kind") != "session_budget":
+        raise ProductError("EFFECT_KIND_INVALID",
+                           f"仅 session_budget 可结案，当前 {eff.get('kind')}")
+    if eff.get("state") != "reserved":
+        raise ProductError("EFFECT_STATE_INVALID",
+                           f"仅 reserved 可结案，当前 {eff.get('state')}")
+    evidence = collect_unstarted_session_evidence(
+        store, task_id, eff, container_probe=container_probe, now_ms=now_ms)
+    if evidence["verdict"] != "no_session_started":
+        raise ProductError(
+            "EVIDENCE_START_PRESENT",
+            "存在启动证据或证据不足，不得结案为 aborted_before_start："
+            + json.dumps({
+                "session_start_absent": evidence["session_start_absent"],
+                "container_absent": evidence["container_absent"],
+                "proxy_absent": evidence["proxy_absent"],
+                "details": evidence["details"]}, ensure_ascii=False)[:1500])
+    return store.mark_effect_aborted_before_start(
+        task_id, effect_key, evidence=evidence, now_ms=now_ms)
+
+
+def reconcile_unstarted_session_budget_effects(
+        store: TaskStore, task_id: str, *,
+        container_probe: "Callable[[str], Any] | None" = None,
+        now_ms: int | None = None) -> list[dict[str, Any]]:
+    closed: list[dict[str, Any]] = []
+    for eff in store.list_effects(task_id):
+        if eff.get("kind") == "session_budget" and \
+                eff.get("state") == "reserved":
+            closed.append(reconcile_unstarted_session_budget_effect(
+                store, task_id, str(eff["effect_key"]),
+                container_probe=container_probe, now_ms=now_ms))
+    return closed
+
+
 def open_task_revision(cfg: ProductConfig, task_id: str, *,
                        evidence_root: Path | None = None,
-                       reason: str) -> dict[str, Any]:
-    """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。"""
+                       reason: str,
+                       effect_container_probe: "Callable[[str], Any] | None" = None
+                       ) -> dict[str, Any]:
+    """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。
+
+    revision 前只读取证并结案“未启动会话”的 reserved session_budget；
+    若存在启动证据/取证不足则拒绝重开。
+    """
     assert_production_config(cfg)
     store = TaskStore(cfg.root)
+    task = store.get_task(task_id)
+    if task["state"] not in ("delivered", "blocked"):
+        raise ProductError(
+            "BAD_STATE",
+            f"仅 delivered/blocked 可重开修订，当前 {task['state']}")
+    if not store.task_path(task_id, "result", "result.json").is_file():
+        raise ProductError("RESULT_MISSING", task_id)
+    closed_effects = reconcile_unstarted_session_budget_effects(
+        store, task_id, container_probe=effect_container_probe)
     ev = store.task_path(task_id, "evidence")
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
     res = store.open_revision(task_id, reason=reason)
@@ -2252,8 +2510,10 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
                 "active_seconds": st.get("active_seconds", 0)},
             "frozen_design_reused": store.task_path(
                 task_id, "state", "l3_frozen/freeze.json").is_file(),
+            "closed_unstarted_effects": closed_effects,
             "opened_utc": now_iso()})
-    return {**res, "state_update": st}
+    return {**res, "state_update": st,
+            "closed_unstarted_effects": closed_effects}
 
 
 # -- F-retry: linked retry child task ---------------------------------------
