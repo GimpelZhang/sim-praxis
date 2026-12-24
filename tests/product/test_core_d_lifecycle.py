@@ -718,3 +718,119 @@ def test_w4_stop_down_docker_rm_failure_and_log_oserror_and_lease_takeover(
     l1 = store.acquire_lease(tid, "w1", 60, takeover=True, now_ms=100_000)
     assert l1 is not None and l1["state"] == "verifying"
     assert l1["lease_owner"] == "w1"
+
+
+# ------------------------------ W5 终结后代次 fencing ------------------------------
+def test_w5_fenced_publish_holds_slot_until_explicit_release(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W5 hold slot")
+    slot = store.acquire_execution_slot(tid, "old-owner", 60)
+    gen = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "hold-slot"}
+    store.fenced_publish(tid, "old-owner", gen, doc, "success",
+                         release_slot=False)
+    cur = store.get_task(tid)
+    assert cur["state"] == "delivered"
+    assert cur["lease_owner"] == "old-owner"
+    gs = store.global_slot()
+    assert gs["task_id"] == tid and gs["owner"] == "old-owner"
+    # 旧代次在持有期间可写；释放后槽清空
+    store.write_task_file_fenced(tid, "old-owner", gen, "state",
+                                 "probe.json", "{}\n")
+    store.release_execution(tid, "old-owner", gen, requeue=False)
+    gs2 = store.global_slot()
+    assert gs2["task_id"] is None and gs2["owner"] is None
+    assert store.get_task(tid)["lease_owner"] is None
+
+
+def test_w5_run_keeps_slot_through_report_card_signoff_then_releases(
+        tmp_path, monkeypatch):
+    from tests.product import test_core_b_reliability as BR
+    cfg, store, tid, cand, ev, gw, cstore, svc = BR._signoff_setup(
+        tmp_path, monkeypatch)
+    seen: list[tuple[str, str | None]] = []
+    for name in ("_write_report", "notify_result", "poll_signoff"):
+        orig = getattr(svc, name)
+
+        def make(n, fn):
+            def wrapper(*a, **kw):
+                slot = store.global_slot()
+                seen.append((n, slot.get("task_id") if slot else None))
+                return fn(*a, **kw)
+            return wrapper
+        setattr(svc, name, make(name, orig))
+    out = svc.run(tid)
+    assert out["status"] == "accepted_signoff_pending", out
+    assert [n for n, _ in seen] == ["_write_report", "notify_result",
+                                    "poll_signoff"]
+    assert all(t == tid for _, t in seen), seen
+    # 报告、结果卡、签收处理全部结束后才释放 slot
+    slot = store.global_slot()
+    assert slot["task_id"] is None and slot["owner"] is None
+    cstore.close()
+
+
+def test_w5_stale_worker_terminal_writes_rejected_new_state_preserved(
+        tmp_path, monkeypatch):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W5 旧 worker 拒绝写入")
+    svc_old = LS.LiveProductionService(cfg, contract=contract,
+                                       owner="old-owner")
+    slot = store.acquire_execution_slot(tid, "old-owner", 60)
+    old_gen = int(slot["lease_generation"])
+    doc = {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
+           "status": "accepted", "answer": "old", "media": [],
+           "candidates": [], "qualification": "q"}
+    out = svc_old._publish(tid, "old-owner", old_gen, doc, "success",
+                           hold_slot=True)
+    assert out["published"] is True
+    # 旧代次在未释放时仍可写自己的状态/报告
+    svc_old._save_state(tid, {"marker": "old"}, fence=("old-owner", old_gen))
+    svc_old._write_report(tid, doc)
+    assert store.global_slot()["task_id"] == tid
+    svc_old._release_write_fence(tid, "old-owner", old_gen)
+    assert store.global_slot()["task_id"] is None
+
+    # 新代次接管：revision 重开后取得新 generation 并写入新状态/报告
+    rev = LS.open_task_revision(cfg, tid, reason="new-gen")
+    assert rev["task"]["state"] == "queued"
+    slot_new = store.acquire_execution_slot(tid, "new-owner", 60)
+    new_gen = int(slot_new["lease_generation"])
+    assert new_gen > old_gen
+    svc_new = LS.LiveProductionService(cfg, contract=contract,
+                                       owner="new-owner")
+    svc_new._save_state(tid, {"marker": "new"}, fence=("new-owner", new_gen))
+    new_state_path = store.task_path(tid, "state", "live_service_state.json")
+    new_state_bytes = new_state_path.read_bytes()
+    assert json.loads(new_state_bytes)["marker"] == "new"
+    # 新代次可写报告（写前先清旧报告验证拒绝不覆盖）
+    report_path = store.task_path(tid, "result", "report.html")
+    report_path.write_text("NEW-REPORT\n", encoding="utf-8")
+    report_before = report_path.read_bytes()
+
+    # 模拟旧 worker 在新代次写入后继续写 state / report / signoff / 证据
+    with pytest.raises(ProductError) as ei:
+        svc_old._save_state(tid, {"marker": "old-late"},
+                            fence=("old-owner", old_gen))
+    assert ei.value.code == "FENCED_OUT"
+    assert new_state_path.read_bytes() == new_state_bytes
+    with pytest.raises(ProductError) as ei2:
+        svc_old._write_report(tid, doc, fence=("old-owner", old_gen))
+    assert ei2.value.code == "FENCED_OUT"
+    assert report_path.read_bytes() == report_before
+    with pytest.raises(ProductError) as ei3:
+        svc_old.poll_signoff(tid, timeout_s=0,
+                             fence=("old-owner", old_gen))
+    assert ei3.value.code == "FENCED_OUT"
+    with pytest.raises(ProductError) as ei4:
+        store.write_task_file_fenced(tid, "old-owner", old_gen,
+                                     "evidence", "late.json", "{}\n")
+    assert ei4.value.code == "FENCED_OUT"
+    assert not store.task_path(tid, "evidence", "late.json").exists()
+    with pytest.raises(ProductError) as ei5:
+        svc_old.notify_result(tid, fence=("old-owner", old_gen))
+    assert ei5.value.code == "FENCED_OUT"
+    assert new_state_path.read_bytes() == new_state_bytes

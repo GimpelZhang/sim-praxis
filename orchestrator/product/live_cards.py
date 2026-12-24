@@ -10,7 +10,7 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from orchestrator.product.errors import ProductError
 from orchestrator.product.feishu_live import (
@@ -366,8 +366,11 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
                      image_paths: list[tuple[str, Path]],
                      video_path: Path | None = None,
                      cover_path: Path | None = None,
-                     evidence_dir: Path, timeout_wait_s: float = 2.0
+                     evidence_dir: Path, timeout_wait_s: float = 2.0,
+                     fence_check: "Callable[[], None] | None" = None
                      ) -> dict[str, Any]:
+    if fence_check is not None:
+        fence_check()
     ver = int(task["version"])
     expires = _now_ms() + 24 * 3600 * 1000
     img_keys = []
@@ -465,6 +468,8 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
     out = {"card_sent": sent, "images_uploaded": len(
                [k for _, k in img_keys if k]),
            "video_send": video_res, "expires_at_ms": expires}
+    if fence_check is not None:
+        fence_check()
     (evidence_dir / "result_card_sent.json").write_text(
         json.dumps(out, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
@@ -525,7 +530,8 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                                 evidence_dir: Path,
                                 timeout_s: int = DEFAULT_WAIT_S,
                                 store: Any | None = None,
-                                channel_dir: Path | None = None
+                                channel_dir: Path | None = None,
+                                fence_check: "Callable[[], None] | None" = None
                                 ) -> dict[str, Any]:
     """逐项发签收卡并等回调；已登记卡复用不重发（三态副作用台账幂等）。
 
@@ -537,6 +543,8 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
     if mapping_path.is_file():
         mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
     try:
+        if fence_check is not None:
+            fence_check()
         expires = _now_ms() + 24 * 3600 * 1000
         for cand in candidates:
             cid = str(cand["id"])
@@ -564,6 +572,8 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                             "reconcile": [cid], "cards": mapping}
             sent = None
             if action == "proceed":
+                if fence_check is not None:
+                    fence_check()
                 try:
                     sent = gw.send_product_card(
                         card, card_key=f"signoff:{task['task_id']}:{cid}:{dig[:12]}",
@@ -577,10 +587,14 @@ def send_signoff_cards_and_wait(*, task: Mapping[str, Any],
                                     "error": f"{type(exc).__name__}: {exc}"})
                     raise
                 if store is not None:
+                    if fence_check is not None:
+                        fence_check()
                     store.confirm_effect(
                         task["task_id"], ekey,
                         detail={"candidate_id": cid, "card_task_id": ctask,
                                 "sent": sent})
+            if fence_check is not None:
+                fence_check()
             mapping[cid] = {
                 "card_task_id": ctask,
                 "candidate_version_digest": dig,

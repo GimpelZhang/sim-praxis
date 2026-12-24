@@ -266,6 +266,18 @@ class TaskStore:
             pass
         return p
 
+    def write_task_file_fenced(self, task_id: str, owner: str,
+                               generation: int, area: str, rel: str,
+                               data: "str | bytes", *, mode: int = 0o600,
+                               now_ms: int | None = None) -> Path:
+        """W5：终结后的 state/sidecar/证据写入必须通过代次 fencing 校验。"""
+        now = now_ms if now_ms is not None else _now_ms()
+        with self._tx() as conn:
+            self.verify_fence(
+                task_id, owner, generation, now_ms=now, conn=conn,
+                states=("running", "verifying", "delivered"))
+            return self.write_task_file(task_id, area, rel, data, mode=mode)
+
     def read_task_file(self, task_id: str, area: str,
                        rel: str) -> bytes:
         return self.task_path(task_id, area, rel).read_bytes()
@@ -1108,8 +1120,14 @@ class TaskStore:
     def fenced_publish(self, task_id: str, owner: str, generation: int,
                        result_doc: Mapping[str, Any], result_status: str, *,
                        detail: Mapping[str, Any] | None = None,
+                       release_slot: bool = True,
                        now_ms: int | None = None) -> dict[str, Any]:
-        """在 fenced 事务内写结果并终结（旧代次不得发布结果）。"""
+        """在 fenced 事务内写结果并终结（旧代次不得发布结果）。
+
+        ``release_slot=False`` 时保留本代次 lease/slot，供发布后的报告、
+        结果卡、签收与 KB 写入继续在代次 fencing 下执行；调用方写完后必须
+        ``release_execution`` 显式释放。
+        """
         if result_status not in RESULT_STATUSES:
             raise ProductError("BAD_RESULT_STATUS",
                                f"结果状态非法：{result_status!r}")
@@ -1122,19 +1140,27 @@ class TaskStore:
             if row["state"] == "delivered":
                 raise ProductError("ALREADY_DELIVERED", task_id)
             self.write_task_file(task_id, "result", "result.json", doc_text)
-            conn.execute(
-                "UPDATE tasks SET state='delivered', result_status=?,"
-                " lease_owner=NULL, lease_expires_ms=NULL, updated_at_ms=?"
-                " WHERE task_id=?", (result_status, now, task_id))
+            if release_slot:
+                conn.execute(
+                    "UPDATE tasks SET state='delivered', result_status=?,"
+                    " lease_owner=NULL, lease_expires_ms=NULL, updated_at_ms=?"
+                    " WHERE task_id=?", (result_status, now, task_id))
+            else:
+                conn.execute(
+                    "UPDATE tasks SET state='delivered', result_status=?,"
+                    " updated_at_ms=? WHERE task_id=?",
+                    (result_status, now, task_id))
             self._event(conn, task_id, "task_delivered",
                         {"from": row["state"], "result_status": result_status,
                          "generation": int(generation),
+                         "slot_held": not bool(release_slot),
                          **(dict(detail or {}))}, now)
-            conn.execute(
-                "UPDATE global_slot SET task_id=NULL, owner=NULL,"
-                " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
-                " WHERE slot_id=1 AND task_id=? AND owner=? AND generation=?",
-                (task_id, owner, int(generation)))
+            if release_slot:
+                conn.execute(
+                    "UPDATE global_slot SET task_id=NULL, owner=NULL,"
+                    " expires_ms=NULL, heartbeat_ms=NULL, progress_ms=NULL"
+                    " WHERE slot_id=1 AND task_id=? AND owner=? AND generation=?",
+                    (task_id, owner, int(generation)))
             out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
                                (task_id,)).fetchone()
         return self._row_to_dict(out)

@@ -252,6 +252,8 @@ class LiveProductionService:
         self.channel_dir = self.feishu_dir.parent if feishu_dir is not None \
             else self.evidence_root
         self.store = TaskStore(cfg.root)
+        # W5：发布后持有 slot 期间的活动代次 fencing 上下文。
+        self._write_fence: "tuple[str, int] | None" = None
         self.engine_version = _git_head(self.repo)
         self.worker = ProductionWorker(
             cfg, owner=self.owner, lease_ttl_s=self._lease_ttl_s(),
@@ -286,7 +288,17 @@ class LiveProductionService:
         _write_json(p, st)
         return st
 
-    def _save_state(self, tid: str, st: Mapping[str, Any]) -> None:
+    def _save_state(self, tid: str, st: Mapping[str, Any], *,
+                    fence: "tuple[str, int] | None" = None) -> None:
+        fence = fence or self._write_fence
+        if fence:
+            owner, generation = fence
+            text = json.dumps(dict(st), ensure_ascii=False, indent=2,
+                              sort_keys=True) + "\n"
+            self.store.write_task_file_fenced(
+                tid, str(owner), int(generation), "state",
+                "live_service_state.json", text)
+            return
         _write_json(self._state_path(tid), st)
 
     def _event(self, tid: str, kind: str, detail: Mapping[str, Any]) -> None:
@@ -941,7 +953,21 @@ class LiveProductionService:
         return staged
 
     # -- result summary / candidates ----------------------------------------
-    def _write_report(self, tid: str, doc: Mapping[str, Any]) -> dict[str, Any]:
+    def _verify_write_fence(self, tid: str,
+                            fence: "tuple[str, int] | None") -> None:
+        if not fence:
+            return
+        owner, generation = fence
+        self.store.verify_fence(
+            tid, str(owner), int(generation),
+            states=("running", "verifying", "delivered"))
+
+    def _write_report(self, tid: str, doc: Mapping[str, Any], *,
+                      fence: "tuple[str, int] | None" = None
+                      ) -> dict[str, Any]:
+        fence = fence or self._write_fence
+        if fence:
+            self._verify_write_fence(tid, fence)
         out = self.store.task_path(tid, "result", "report.html")
         try:
             info = RR.write_report(doc, task_dir=self.store.task_dir(tid),
@@ -949,10 +975,19 @@ class LiveProductionService:
             self._event(tid, "report_generated", {
                 "path": str(out), "result_digest": info.get("result_digest")})
             return info
+        except ProductError:
+            raise
         except Exception as exc:  # noqa: BLE001
             err = {"path": str(out), "error": f"{type(exc).__name__}: {exc}"}
-            _write_json(self.store.task_path(tid, "evidence",
-                                             "report_error.json"), err)
+            if fence:
+                self.store.write_task_file_fenced(
+                    tid, fence[0], int(fence[1]), "evidence",
+                    "report_error.json",
+                    json.dumps(err, ensure_ascii=False, indent=2,
+                               sort_keys=True) + "\n")
+            else:
+                _write_json(self.store.task_path(tid, "evidence",
+                                                 "report_error.json"), err)
             self._event(tid, "report_failed", err)
             return {"error": err}
 
@@ -1116,18 +1151,22 @@ class LiveProductionService:
 
     def _publish(self, tid: str, owner: str, gen: int,
                  doc: Mapping[str, Any], status: str,
-                 detail: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                 detail: Mapping[str, Any] | None = None, *,
+                 hold_slot: bool = False) -> dict[str, Any]:
         # 先验栅栏：被 fencing 的旧代次不预留副作用
         if not self.store.renew_execution(tid, owner, gen,
                                           self._lease_ttl_s()):
             raise ProductError("FENCED_OUT", "发布前心跳续约失败")
         self.store.verify_fence(tid, owner, gen,
                                 states=("running", "verifying"))
-        pending = self.store.task_path(tid, "state", "pending_result.json")
-        _write_json(pending, {
+        pending_text = json.dumps({
             "schema": "simpraxis.product.pending_result.v1",
             "result_status": status, "detail": dict(detail or {}),
-            "doc": dict(doc)})
+            "doc": dict(doc)}, ensure_ascii=False, indent=2,
+            sort_keys=True) + "\n"
+        self.store.write_task_file_fenced(
+            tid, owner, int(gen), "state", "pending_result.json",
+            pending_text)
         task = self.store.get_task(tid)
         digest = _sha_text(_canon(doc))
         ekey = TaskStore.effect_key(tid, int(task.get("version", 1)),
@@ -1153,8 +1192,9 @@ class LiveProductionService:
                     "EFFECT_RECONCILIATION_REQUIRED",
                     "发布副作用未决且既有结果摘要不符，停在待对账")
         try:
-            out = self.store.fenced_publish(tid, owner, gen, dict(doc),
-                                            status, detail=detail)
+            out = self.store.fenced_publish(
+                tid, owner, gen, dict(doc), status, detail=detail,
+                release_slot=not hold_slot)
         except Exception:
             self.store.mark_effect_unknown(
                 tid, ekey, detail={"stage": "fenced_publish"})
@@ -1162,8 +1202,15 @@ class LiveProductionService:
         self.store.confirm_effect(tid, ekey, detail={
             "result_status": status, "digest": digest,
             "generation": int(gen)})
+        if hold_slot:
+            self._write_fence = (str(owner), int(gen))
         return {"published": True, "state": out["state"],
                 "result_status": status, "generation": int(gen)}
+
+    def _release_write_fence(self, tid: str, owner: str, gen: int) -> None:
+        """W5：报告/结果卡/签收/KB 写入全部结束后才释放本代次 slot。"""
+        self._write_fence = None
+        self.store.release_execution(tid, owner, gen, requeue=False)
 
     def _publish_error(self, tid: str, owner: str, gen: int, st: dict[str, Any],
                        code: str, detail: str) -> dict[str, Any]:
@@ -1174,17 +1221,23 @@ class LiveProductionService:
             "sessions": st.get("sessions", []),
             "active_seconds": st.get("active_seconds", 0),
             "finalized_utc": now_iso()}
+        held = False
         try:
-            self._publish(tid, owner, gen, doc, "external_blocked",
-                          detail={"code": code})
-            card_res = self.notify_result(tid)
-        except ProductError as exc:
+            try:
+                self._publish(tid, owner, gen, doc, "external_blocked",
+                              detail={"code": code}, hold_slot=True)
+                held = True
+                card_res = self.notify_result(tid)
+            except ProductError as exc:
+                self._save_state(tid, st)
+                return {"status": "blocked", "code": code, "detail": detail,
+                        "publish_error": exc.code}
             self._save_state(tid, st)
             return {"status": "blocked", "code": code, "detail": detail,
-                    "publish_error": exc.code}
-        self._save_state(tid, st)
-        return {"status": "blocked", "code": code, "detail": detail,
-                "result_card": card_res}
+                    "result_card": card_res}
+        finally:
+            if held:
+                self._release_write_fence(tid, owner, gen)
 
     def _signoff_state_path(self, task_id: str) -> Path:
         return self.store.task_path(task_id, "state", "signoff_state.json")
@@ -1195,13 +1248,25 @@ class LiveProductionService:
             return json.loads(p.read_text(encoding="utf-8"))
         return {}
 
-    def _save_signoff_state(self, task_id: str, state: Mapping[str, Any]
-                            ) -> None:
+    def _save_signoff_state(self, task_id: str, state: Mapping[str, Any], *,
+                            fence: "tuple[str, int] | None" = None) -> None:
+        fence = fence or self._write_fence
+        if fence:
+            text = json.dumps(dict(state), ensure_ascii=False, indent=2,
+                              sort_keys=True) + "\n"
+            self.store.write_task_file_fenced(
+                task_id, str(fence[0]), int(fence[1]), "state",
+                "signoff_state.json", text)
+            return
         _write_json(self._signoff_state_path(task_id), dict(state))
 
     def poll_signoff(self, task_id: str, *,
-                     timeout_s: float = 0.0) -> dict[str, Any]:
+                     timeout_s: float = 0.0,
+                     fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立签收步骤（非阻塞轮询；不改写已发布结果）。"""
+        fence = fence or self._write_fence
+        if fence:
+            self._verify_write_fence(task_id, fence)
         task = self.store.get_task(task_id)
         if task["state"] != "delivered":
             return {"status": "not_delivered", "task_id": task_id,
@@ -1234,9 +1299,18 @@ class LiveProductionService:
             n = 1
             while (arch_dir / f"signoff_state_archive_{n}.json").exists():
                 n += 1
-            _write_json(arch_dir / f"signoff_state_archive_{n}.json", {
+            archive_doc = {
                 "archived_utc": now_iso(), "state": existing,
-                "current_candidate_digests": digests})
+                "current_candidate_digests": digests}
+            if fence:
+                self.store.write_task_file_fenced(
+                    task_id, str(fence[0]), int(fence[1]), "state",
+                    f"signoff_archives/signoff_state_archive_{n}.json",
+                    json.dumps(archive_doc, ensure_ascii=False, indent=2,
+                               sort_keys=True) + "\n")
+            else:
+                _write_json(arch_dir / f"signoff_state_archive_{n}.json",
+                            archive_doc)
             self._event(task_id, "signoff_state_archived", {
                 "archive": f"signoff_state_archive_{n}.json",
                 "prior_status": existing.get("status")})
@@ -1256,7 +1330,9 @@ class LiveProductionService:
                 task=task, candidates=candidates,
                 evidence_dir=self._task_evidence(task_id),
                 timeout_s=timeout_s, store=self.store,
-                channel_dir=self.channel_dir)
+                channel_dir=self.channel_dir,
+                fence_check=(lambda: self._verify_write_fence(task_id, fence))
+                if fence else None)
             if sg.get("status") == "effect_reconciliation_required":
                 return {"status": "effect_reconciliation_required",
                         "task_id": task_id, "signoff": sg}
@@ -1274,7 +1350,7 @@ class LiveProductionService:
                                       decisions.get(str(c["id"]), {}).get(
                                           "approved")],
                          "updated_utc": now_iso()}
-                self._save_signoff_state(task_id, state)
+                self._save_signoff_state(task_id, state, fence=fence)
                 return {"status": "waiting_signoff_callback",
                         "task_id": task_id, "signoff": sg}
             decisions = sg.get("decisions") or {}
@@ -1290,7 +1366,7 @@ class LiveProductionService:
         if approved:
             try:
                 write_res.update(self._write_candidates_to_kb(
-                    task_id, task, approved, decisions))
+                    task_id, task, approved, decisions, fence=fence))
             except ProductError as exc:
                 write_res["error"] = {"code": exc.code,
                                       "detail": exc.detail}
@@ -1310,7 +1386,7 @@ class LiveProductionService:
             state = {**base, "status": "write_failed",
                      "reason": code, "failure_count": failures,
                      "last_error": err}
-            self._save_signoff_state(task_id, state)
+            self._save_signoff_state(task_id, state, fence=fence)
             if not isinstance(prev_err, Mapping) or \
                     str(prev_err.get("code") or "") != code:
                 self._event(task_id, "signoff_write_failed", {
@@ -1323,7 +1399,7 @@ class LiveProductionService:
                     "attempts": failures, "signoff": decisions,
                     "kb_write": write_res}
         state = {**base, "status": "completed"}
-        self._save_signoff_state(task_id, state)
+        self._save_signoff_state(task_id, state, fence=fence)
         return {"status": "accepted_signoff_done", "task_id": task_id,
                 "signoff": decisions, "kb_write": write_res}
 
@@ -1819,9 +1895,16 @@ class LiveProductionService:
                                 "detail": "budget exhausted at solve closeout"})
                     card_res = self.notify_result(task_id)
                     return {**out, "result_card": card_res}
-                out = self._publish(task_id, owner, gen, doc, "negative",
-                                    detail={"code": "L3_NOT_ACCEPTED"})
-                card_res = self.notify_result(task_id)
+                held = False
+                try:
+                    out = self._publish(task_id, owner, gen, doc, "negative",
+                                        detail={"code": "L3_NOT_ACCEPTED"},
+                                        hold_slot=True)
+                    held = True
+                    card_res = self.notify_result(task_id)
+                finally:
+                    if held:
+                        self._release_write_fence(task_id, owner, gen)
                 return {"status": "not_accepted", "task_id": task_id,
                         "result_card": card_res, **out}
             # ---- Build accepted result doc ----
@@ -1891,11 +1974,18 @@ class LiveProductionService:
                     evidence_dir=self._task_evidence(task_id))
                 if v2doc is not None:
                     doc = v2doc
-                out = self._publish(task_id, owner, gen, doc, "success",
-                                    detail={"freeze_digest":
-                                            doc["design_freeze_digest"]})
-                self._write_report(task_id, doc)
-                card_res = self.notify_result(task_id)
+                held = False
+                try:
+                    out = self._publish(task_id, owner, gen, doc, "success",
+                                        detail={"freeze_digest":
+                                                doc["design_freeze_digest"]},
+                                        hold_slot=True)
+                    held = True
+                    self._write_report(task_id, doc)
+                    card_res = self.notify_result(task_id)
+                finally:
+                    if held:
+                        self._release_write_fence(task_id, owner, gen)
                 return {"status": "accepted", "task_id": task_id,
                         "result_card": card_res, **out}
             # ---- 先发布（delivered，签收 pending）并释放槽；送往/签收为发布后步骤 ----
@@ -1903,17 +1993,23 @@ class LiveProductionService:
                 "required": True, "status": "pending",
                 "note": ("结果已发布；签收在发布后独立进行，未签收保持 pending，"
                          "不代签；决定与写库回执单独记录，不改写已发布结果。")}
-            out = self._publish(
-                task_id, owner, gen, doc, "success",
-                detail={"freeze_digest": doc["design_freeze_digest"],
-                        "signoff": "pending"})
-            self._write_report(task_id, doc)
-            st["published_signoff"] = {
-                "status": "pending", "published_utc": now_iso(),
-                "result_status": "success"}
-            self._save_state(task_id, st)
-            card_res = self.notify_result(task_id)
-            sg = self.poll_signoff(task_id, timeout_s=0.0)
+            held = False
+            try:
+                out = self._publish(
+                    task_id, owner, gen, doc, "success",
+                    detail={"freeze_digest": doc["design_freeze_digest"],
+                            "signoff": "pending"}, hold_slot=True)
+                held = True
+                self._write_report(task_id, doc)
+                st["published_signoff"] = {
+                    "status": "pending", "published_utc": now_iso(),
+                    "result_status": "success"}
+                self._save_state(task_id, st)
+                card_res = self.notify_result(task_id)
+                sg = self.poll_signoff(task_id, timeout_s=0.0)
+            finally:
+                if held:
+                    self._release_write_fence(task_id, owner, gen)
             status = ("accepted_signoff_done"
                       if sg.get("status") == "accepted_signoff_done"
                       else "accepted_signoff_pending")
@@ -1954,8 +2050,12 @@ class LiveProductionService:
                              video_path: Path | None,
                              cover_path: Path | None,
                              evidence_dir: Path,
-                             channel_dir: Path | None = None
+                             channel_dir: Path | None = None,
+                             fence: "tuple[str, int] | None" = None
                              ) -> dict[str, Any]:
+        fence = fence or self._write_fence
+        if fence:
+            self._verify_write_fence(tid, fence)
         fields = {
             "task_id": tid, "status": doc.get("status"),
             "answer": doc.get("answer", ""),
@@ -2002,7 +2102,11 @@ class LiveProductionService:
             res = send_result_card(
                 gw=gw, cstore=cstore, task=task, result_doc=doc,
                 image_paths=image_paths, video_path=video_path,
-                cover_path=cover_path, evidence_dir=evidence_dir)
+                cover_path=cover_path, evidence_dir=evidence_dir,
+                fence_check=(lambda: self._verify_write_fence(tid, fence))
+                if fence else None)
+        except ProductError:
+            raise
         except Exception as exc:  # noqa: BLE001
             self.store.mark_effect_unknown(
                 tid, ekey, detail={"attempt": attempt,
@@ -2023,13 +2127,19 @@ class LiveProductionService:
                                    "error": err, "result": out})
             return out
         out = {**res, "status": "sent", "attempt": attempt}
+        if fence:
+            self._verify_write_fence(tid, fence)
         self.store.confirm_effect(
             tid, ekey, detail={"outcome": "sent", "attempt": attempt,
                                "result": out})
         return out
 
-    def notify_result(self, task_id: str) -> dict[str, Any]:
+    def notify_result(self, task_id: str, *,
+                      fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立结果卡投递（失败只补通知，不重跑实验）。"""
+        fence = fence or self._write_fence
+        if fence:
+            self._verify_write_fence(task_id, fence)
         task = self.store.get_task(task_id)
         doc = self.store.read_result(task_id)
         if task["state"] not in ("delivered", "blocked", "cancelled") \
@@ -2046,19 +2156,33 @@ class LiveProductionService:
               Path(str(m["path"]))) for m in img_media],
             Path(vid_media[0]["path"]) if vid_media else None,
             None, self._task_evidence(task_id),
-            channel_dir=self.channel_dir)
+            channel_dir=self.channel_dir, fence=fence)
         st = self._load_state(task_id)
         st["result_card_sent"] = card_res
-        self._save_state(task_id, st)
+        self._save_state(task_id, st, fence=fence)
         return card_res
 
     # -- real KB write -------------------------------------------------------
     def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],
                                 approved: list[dict[str, Any]],
-                                decisions: Mapping[str, Any]
+                                decisions: Mapping[str, Any], *,
+                                fence: "tuple[str, int] | None" = None
                                 ) -> dict[str, Any]:
+        fence = fence or self._write_fence
+        if fence:
+            self._verify_write_fence(tid, fence)
         ev = self.store.task_path(tid, "evidence", "kb_write")
         ev.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        def _write_ev(rel: str, obj: Any) -> None:
+            if fence:
+                self.store.write_task_file_fenced(
+                    tid, str(fence[0]), int(fence[1]), "evidence",
+                    f"kb_write/{rel}",
+                    json.dumps(obj, ensure_ascii=False, indent=2,
+                               sort_keys=True) + "\n")
+            else:
+                _write_json(ev / rel, obj)
         allow_live = self._live_product_root_allowed()
         prod_root = Path(self.data_product_root)
         version = int(task.get("version", 1))
@@ -2076,7 +2200,7 @@ class LiveProductionService:
             plan.append((c, ekey, eff["action"]))
         inv_before = read_only_inventory(self.data_product_root,
                                          allow_live=allow_live)
-        _write_json(ev / "inventory_before.json", inv_before)
+        _write_ev("inventory_before.json", inv_before)
         if not inv_before.get("consistent"):
             raise ProductError("LIVE_INVENTORY_INCONSISTENT",
                                f"首次真写前盘点不一致，停在写入前："
@@ -2099,7 +2223,7 @@ class LiveProductionService:
         elif need_write:
             backup = backup_before_first_write(
                 self.data_product_root, backup_dest, allow_live=allow_live)
-            _write_json(ev / "backup_receipt.json", backup)
+            _write_ev("backup_receipt.json", backup)
             backup_info = {"dest": str(backup_dest),
                            "files": backup.get("files"),
                            "verified_restorable": backup.get(
@@ -2128,7 +2252,7 @@ class LiveProductionService:
                     ) -> tuple[dict[str, Any], dict[str, Any]]:
             inv_after = read_only_inventory(self.data_product_root,
                                             allow_live=allow_live)
-            _write_json(ev / "inventory_after.json", inv_after)
+            _write_ev("inventory_after.json", inv_after)
             try:
                 current_after = json.loads(
                     (prod_root / "current.json").read_text(encoding="utf-8"))
@@ -2212,6 +2336,8 @@ class LiveProductionService:
                     "visibility_scope": "private",
                     "expected_current_version":
                         str(current.get("version_name", ""))}}
+            if fence:
+                self._verify_write_fence(tid, fence)
             try:
                 rec = adapter.deliver(c, approval)
             except Exception:
@@ -2230,9 +2356,11 @@ class LiveProductionService:
                     tid, ekey, detail={"stage": "verify",
                                        "candidate_id": c["id"]})
                 raise
+            if fence:
+                self._verify_write_fence(tid, fence)
             self.store.confirm_effect(tid, ekey, detail={
                 "candidate_id": c["id"], "receipt": rec})
-        _write_json(ev / "receipts.json", receipts)
+        _write_ev("receipts.json", receipts)
         if inv_after is None:
             inv_after, current_after = _verify(set())
         return {"inventory_before_consistent": True,
