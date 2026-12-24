@@ -416,15 +416,26 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
                 watchdog_root=wd_root, ledger_path=ledger,
                 pause_state_path=pause, cwd=str(REPO_ROOT),
                 silence_s=int(spec.silence_s), poll_s=15.0,
-                max_ticks=max_ticks, timeout_s=float(spec.timeout_s))
+                max_ticks=max_ticks, timeout_s=float(spec.timeout_s),
+                text_mode=True, proxy_log_path=proxy_log)
         except ProductError as exc:
             if exc.code == "WATCHDOG_TIMEOUT":
                 timed_out = True
                 error = "timeout"
+                wd = {
+                    "run_dir": getattr(exc, "run_dir", None),
+                    "exit_code": getattr(exc, "exit_code", None),
+                    "exit_code_path": getattr(exc, "exit_code_path", None),
+                    "stdout_path": getattr(exc, "stdout_path", None),
+                    "stderr_path": getattr(exc, "stderr_path", None),
+                    "run_watched_rc": getattr(exc, "run_watched_rc", None),
+                    "watch_loop_rc": getattr(exc, "watch_loop_rc", None),
+                    "timed_out": True,
+                }
             else:
                 raise
-        if wd:
-            run_dir = Path(str(wd.get("run_dir", "")))
+        if wd and wd.get("run_dir"):
+            run_dir = Path(str(wd.get("run_dir")))
         rc_val = wd.get("exit_code")
         if rc_val is None and run_dir and (run_dir / "exit_code").is_file():
             try:
@@ -488,7 +499,9 @@ def run_live_session(spec: LiveSessionSpec) -> LiveSessionResult:
             "run_watched_rc": wd.get("run_watched_rc"),
             "watch_loop_rc": wd.get("watch_loop_rc"),
             "exit_code": wd.get("exit_code"),
+            "exit_code_path": wd.get("exit_code_path"),
             "run_dir": wd.get("run_dir"),
+            "timed_out": bool(wd.get("timed_out", timed_out)),
             "silence_signature": wd.get("watch_loop_rc") == 4,
             "death_signature": wd.get("watch_loop_rc") == 3,
         },

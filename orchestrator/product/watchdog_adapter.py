@@ -34,6 +34,8 @@ def run_watched_command(
     poll_s: float = 15.0,
     max_ticks: int = 240,
     timeout_s: float = 120.0,
+    text_mode: bool = False,
+    proxy_log_path: "str | Path | None" = None,
 ) -> dict[str, Any]:
     wd = _require_path(watchdog_root, "watchdog_root")
     ledger = _require_path(ledger_path, "ledger_path")
@@ -66,13 +68,25 @@ def run_watched_command(
     if run_dir is None:
         proc.kill()
         raise ProductError("WATCHDOG_START_FAILED", "run 目录未创建")
-    wl = subprocess.Popen([
-        sys.executable, "-m", "orchestrator.common.watched", "watch-loop",
-        "--run-dir", str(run_dir), "--watchdog-root", str(wd),
-        "--ledger", str(ledger), "--pause-state", str(pause),
-        "--notifier", "none", "--poll-s", str(poll_s),
-        "--max-ticks", str(max_ticks),
-    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if text_mode:
+        wl_cmd = [
+            sys.executable, "-m", "orchestrator.product.text_watch",
+            "--run-dir", str(run_dir), "--watchdog-root", str(wd),
+            "--silence-s", str(silence_s), "--poll-s", str(poll_s),
+            "--max-ticks", str(max_ticks),
+        ]
+        if proxy_log_path is not None and str(proxy_log_path) != "":
+            wl_cmd += ["--proxy-log", str(proxy_log_path)]
+    else:
+        wl_cmd = [
+            sys.executable, "-m", "orchestrator.common.watched", "watch-loop",
+            "--run-dir", str(run_dir), "--watchdog-root", str(wd),
+            "--ledger", str(ledger), "--pause-state", str(pause),
+            "--notifier", "none", "--poll-s", str(poll_s),
+            "--max-ticks", str(max_ticks),
+        ]
+    wl = subprocess.Popen(wl_cmd, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True)
     try:
         out, err = proc.communicate(timeout=timeout_s)
         run_rc = proc.returncode
@@ -81,9 +95,45 @@ def run_watched_command(
     except subprocess.TimeoutExpired:
         proc.kill()
         wl.kill()
-        proc.communicate()
-        wl.communicate()
-        raise ProductError("WATCHDOG_TIMEOUT", f"{name} 超时") from None
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except Exception:  # noqa: BLE001
+            out = ""
+        try:
+            wl_out, _ = wl.communicate(timeout=5)
+        except Exception:  # noqa: BLE001
+            wl_out = ""
+        exit_code = None
+        ecp = run_dir / "exit_code"
+        if ecp.is_file():
+            try:
+                exit_code = int(ecp.read_text().strip())
+            except ValueError:
+                exit_code = None
+        stdout_txt = ""
+        stderr_txt = ""
+        for target, attr in ((run_dir / "stdout", "stdout"),
+                             (run_dir / "stderr", "stderr")):
+            try:
+                val = target.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                val = ""
+            if attr == "stdout":
+                stdout_txt = val
+            else:
+                stderr_txt = val
+        exc = ProductError("WATCHDOG_TIMEOUT", f"{name} 超时")
+        exc.run_dir = str(run_dir)
+        exc.exit_code = exit_code
+        exc.exit_code_path = str(ecp)
+        exc.stdout = stdout_txt
+        exc.stderr = stderr_txt
+        exc.stdout_path = str(run_dir / "stdout")
+        exc.stderr_path = str(run_dir / "stderr")
+        exc.run_watched_rc = proc.returncode
+        exc.watch_loop_rc = wl.returncode
+        exc.timed_out = True
+        raise exc from None
     exit_code_path = run_dir / "exit_code"
     exit_code = None
     if exit_code_path.is_file():

@@ -254,3 +254,162 @@ def test_f2_blocked_missing_result_synthesized_and_card_sent_once(
     assert len([c for c in gw.cards if c["card_kind"] == "result_ack"
                 and c["task_id"] == tid]) == 1
     cstore.close()
+
+
+# ---------------- F3：text 模式 silence 改心跳+代理活性；超时保留证据 ----------------
+def test_f3_text_silence_with_proxy_activity_never_exits(tmp_path):
+    import dataclasses
+    import os
+    import time
+    from orchestrator.common import watched as W
+    from orchestrator.product import text_watch as TW
+
+    proxy = tmp_path / "proxy.jsonl"
+    proxy.write_text('{"decision":"allow","status":200}\n', encoding="utf-8")
+    now = time.time()
+    snap = W.Snapshot(
+        taken_iso="2026-01-01T00:00:00Z", pid=os.getpid(), pid_alive=True,
+        exit_code=None, heartbeat_age_s=0.2, newest_log_age_s=700.0,
+        failure_hits=[], success_grep_hit=False, success_marker=False,
+        artifacts=[], container=W.ContainerStatus("unconfigured"),
+        awaiting_human=False, start_age_s=800.0, silence_s=600.0)
+    # 正例：log mtime 静默 700s，但代理日志新鲜 -> 活性成立，不告警不退出
+    v, live = TW.evaluate_text_verdict(
+        snap, proxy_log=proxy, silence_s=600, heartbeat_timeout_s=50, now=now)
+    assert v.status == "PENDING" and v.reason == "text_liveness_active"
+    assert live["heartbeat_fresh"] and live["proxy_fresh"]
+    # 正例：心跳缺失但代理请求持续 -> 仍按代理活性保持 PENDING
+    snap_proxy = dataclasses.replace(snap, heartbeat_age_s=None)
+    v2, live2 = TW.evaluate_text_verdict(
+        snap_proxy, proxy_log=proxy, silence_s=600, heartbeat_timeout_s=50, now=now)
+    assert v2.status == "PENDING" and v2.reason == "text_liveness_active"
+    assert live2["proxy_fresh"]
+    # 负例：无心跳/无代理活性 -> 仅记一次 silence 告警，watch-loop 不退出（PENDING）
+    os.utime(proxy, (now - 1000, now - 1000))
+    snap_none = dataclasses.replace(snap, heartbeat_age_s=None)
+    run_dir = tmp_path / "run"; run_dir.mkdir()
+    (run_dir / "meta.json").write_text(json.dumps({
+        "schema": "simpraxis.watchdog_run.v1", "name": "t",
+        "silence_s": 600, "heartbeat_interval_s": 15,
+        "cwd": str(tmp_path), "start_iso": "2026-01-01T00:00:00Z"}),
+        encoding="utf-8")
+    alerts = []
+    rc = TW.run_text_watch_loop(
+        run_dir, tmp_path / "wd", proxy_log=proxy, silence_s=600,
+        poll_s=0, max_ticks=1, snapshot_fn=lambda cfg: snap_none,
+        alert_fn=lambda *a, **k: alerts.append((a, k)), sleep_fn=lambda s: None)
+    assert rc == TW.EXIT_PENDING
+    assert len(alerts) == 1 and alerts[0][1].get("kind") == "silence"
+    # 负例：真实死亡（进程消失/心跳超时）仍退出 DEATH
+    snap_dead = dataclasses.replace(snap, heartbeat_age_s=999.0, pid_alive=False)
+    alerts2 = []
+    rc2 = TW.run_text_watch_loop(
+        run_dir, tmp_path / "wd2", proxy_log=None, silence_s=600,
+        poll_s=0, max_ticks=1, snapshot_fn=lambda cfg: snap_dead,
+        alert_fn=lambda *a, **k: alerts2.append((a, k)), sleep_fn=lambda s: None)
+    assert rc2 == TW.EXIT_DEATH and alerts2 and alerts2[0][1].get("kind") == "death"
+
+
+def test_f3_text_mode_run_watched_does_not_exit_on_log_silence(tmp_path):
+    import sys
+    import time
+    from orchestrator.product.watchdog_adapter import run_watched_command
+    proxy = tmp_path / "proxy.jsonl"
+    proxy.write_text('{"decision":"allow"}\n', encoding="utf-8")
+    r = run_watched_command(
+        name="text_silent_ok",
+        cmd=[sys.executable, "-c", "import time; time.sleep(0.8)"],
+        watchdog_root=tmp_path / "wd", ledger_path=tmp_path / "l.jsonl",
+        pause_state_path=tmp_path / "p.json", cwd=tmp_path,
+        poll_s=0.05, max_ticks=100, timeout_s=10.0, silence_s=0,
+        text_mode=True, proxy_log_path=proxy)
+    assert r["run_watched_rc"] == 0 and r["exit_code"] == 0
+    assert r["watch_loop_rc"] == 0, r  # 旧 log-mtime 判据会提前 rc=4
+
+
+def test_f3_timeout_preserves_run_dir_stdout_stderr_exit_code(tmp_path):
+    import sys
+    import time
+    import pytest
+    from orchestrator.product.errors import ProductError
+    from orchestrator.product.watchdog_adapter import run_watched_command
+    cmd = [sys.executable, "-c",
+           "import sys,time; print('out-line',flush=True); "
+           "print('err-line',file=sys.stderr,flush=True); time.sleep(0.8)"]
+    with pytest.raises(ProductError) as ei:
+        run_watched_command(
+            name="timeout_keep", cmd=cmd, watchdog_root=tmp_path / "wd",
+            ledger_path=tmp_path / "l.jsonl",
+            pause_state_path=tmp_path / "p.json", cwd=tmp_path,
+            poll_s=0.05, max_ticks=100, timeout_s=0.35, silence_s=600,
+            text_mode=True)
+    exc = ei.value
+    assert exc.code == "WATCHDOG_TIMEOUT"
+    rd = Path(exc.run_dir)
+    assert rd.is_dir()
+    assert "out-line" in (rd / "stdout").read_text(encoding="utf-8")
+    assert "err-line" in (rd / "stderr").read_text(encoding="utf-8")
+    assert exc.stdout_path == str(rd / "stdout")
+    assert exc.stderr_path == str(rd / "stderr")
+    assert exc.exit_code_path == str(rd / "exit_code")
+    assert hasattr(exc, "exit_code")
+    time.sleep(0.6)
+
+
+def test_f3_live_session_timeout_retains_run_dir_and_outputs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator.product import live_session as LX
+    from orchestrator.product import session_launch as SL
+    from orchestrator.product.errors import ProductError
+    monkeypatch.setenv("ANTHROPIC_MODEL", "fixture-model")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://provider.invalid")
+    monkeypatch.setattr(LX, "_creds", lambda: ("fixture-token", "bearer"))
+    monkeypatch.setattr(LX, "ensure_internal_network", lambda: "fixture-net")
+    monkeypatch.setattr(SL, "start_auth_sidecar_proxy",
+                        lambda **kw: {"proxy_url": "http://127.0.0.1:1"})
+    monkeypatch.setattr(SL, "stop_auth_sidecar_proxy", lambda h: None)
+    monkeypatch.setattr(SL.ProductContainer, "up",
+                        lambda self: setattr(self, "started", True) or self)
+    monkeypatch.setattr(SL.ProductContainer, "down",
+                        lambda self: setattr(self, "started", False))
+    monkeypatch.setattr(
+        LX.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))
+    run_dir = tmp_path / "wd_run"; run_dir.mkdir()
+    (run_dir / "stdout").write_text("partial-out\n", encoding="utf-8")
+    (run_dir / "stderr").write_text("partial-err\n", encoding="utf-8")
+    (run_dir / "exit_code").write_text("137\n", encoding="utf-8")
+    kw_seen = {}
+
+    def fake_watched(**kw):
+        kw_seen.update(kw)
+        e = ProductError("WATCHDOG_TIMEOUT", "timeout")
+        e.run_dir = str(run_dir)
+        e.exit_code = 137
+        e.exit_code_path = str(run_dir / "exit_code")
+        e.stdout = "partial-out\n"
+        e.stderr = "partial-err\n"
+        e.stdout_path = str(run_dir / "stdout")
+        e.stderr_path = str(run_dir / "stderr")
+        e.run_watched_rc = None
+        e.watch_loop_rc = None
+        e.timed_out = True
+        raise e
+    monkeypatch.setattr(LX, "run_watched_command", fake_watched)
+    ws = tmp_path / "ws"; ws.mkdir()
+    spec = LX.LiveSessionSpec(
+        session_id="s1", task_id="pt-000000000001", phase="design",
+        workspace=ws, prompt="p", input_files={},
+        evidence_root=tmp_path / "ev", timeout_s=60,
+        image="fixture/image:1")
+    res = LX.run_live_session(spec)
+    assert kw_seen.get("text_mode") is True
+    assert kw_seen.get("proxy_log_path")
+    assert res.timed_out is True and res.error == "timeout" and res.rc == 137
+    assert res.watchdog["run_dir"] == str(run_dir)
+    assert res.watchdog["timed_out"] is True
+    assert res.watchdog["exit_code_path"] == str(run_dir / "exit_code")
+    sess = tmp_path / "ev" / "sessions"
+    assert (sess / "s1.stdout.txt").read_text() == "partial-out\n"
+    assert (sess / "s1.stderr.txt").read_text() == "partial-err\n"
+    assert (sess / "s1_watchdog_run" / "stdout").is_file()
