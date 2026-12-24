@@ -321,10 +321,40 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
             img_keys.append((caption, key))
         except Exception as exc:  # noqa: BLE001
             img_keys.append((caption, None))
-    answer = str(result_doc.get("answer", ""))
+    answer = str(result_doc.get("answer", "") or result_doc.get("headline", "")
+                 or (result_doc.get("status", "")
+                     if result_doc.get("status") not in ("accepted", "success")
+                     else ""))
     kv = result_doc.get("key_values") or {}
     limits = result_doc.get("limits") or []
     checks = result_doc.get("checks") or []
+    status_txt = str(result_doc.get("status") or "unknown")
+    err_code = str(result_doc.get("error_code") or "")
+    detail = result_doc.get("detail")
+    if isinstance(detail, Mapping):
+        detail_txt = json.dumps(detail, ensure_ascii=False, sort_keys=True)
+    else:
+        detail_txt = str(detail or "")
+    failure_line = f"**失败类别/终态**：{status_txt}"
+    if err_code:
+        failure_line += f"（error_code={err_code}）"
+    if detail_txt:
+        failure_line += f"；详情：{detail_txt[:240]}"
+    budget = result_doc.get("budget") if isinstance(result_doc.get("budget"), Mapping) else {}
+    spent_sessions = budget.get("sessions_used", len(result_doc.get("sessions") or []))
+    max_sessions = budget.get("max_sessions")
+    repairs_used = budget.get("repairs_used", result_doc.get("repairs_used", 0))
+    max_repairs = budget.get("max_repair_rounds")
+    active_s = budget.get("active_seconds", result_doc.get("active_seconds", 0))
+    max_active = budget.get("max_active_seconds")
+    budget_line = (f"**已花预算**：会话 {spent_sessions}"
+                   + (f"/{max_sessions}" if max_sessions is not None else "")
+                   + f"；修复轮 {repairs_used}"
+                   + (f"/{max_repairs}" if max_repairs is not None else "")
+                   + f"；活动时间 {active_s}s"
+                   + (f"/{max_active}s" if max_active is not None else ""))
+    evidence_line = (f"**证据位置**：任务 `{task['task_id']}` 本地记录"
+                     "（`result/result.json`、`evidence/`，宿主保留）")
     cand_lines = []
     for c in result_doc.get("candidates") or []:
         cand_lines.append(f"- `{c.get('id')}` {c.get('title')}："
@@ -334,6 +364,9 @@ def send_result_card(*, gw: Any, cstore: CallbackStore,
         f"**直接答案/结论**：{answer}\n\n"
         f"**结论限定**：{qual}\n\n"
         f"**任务**：{task['statement']}（`{task['task_id']}`）\n\n"
+        f"{failure_line}\n\n"
+        f"{budget_line}\n\n"
+        f"{evidence_line}\n\n"
         f"**关键数值**：{json.dumps(kv, ensure_ascii=False, sort_keys=True)}\n\n"
         f"**验收检查**：{len([x for x in checks if x.get('ok')])}/{len(checks)} 通过\n\n"
         f"**限制/未知**：{'; '.join(str(x) for x in limits) or '无'}\n\n"
