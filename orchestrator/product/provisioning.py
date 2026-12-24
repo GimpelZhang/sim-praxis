@@ -65,6 +65,47 @@ PACKAGE_MIRROR_HOSTS = frozenset({
 DEFAULT_ALLOWED_MIRROR_HOSTS = tuple(sorted(PACKAGE_MIRROR_HOSTS))
 PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY",
                   "HTTPS_PROXY", "ALL_PROXY")
+#: H3：默认适配器子进程最小显式环境白名单（绝不透传宿主凭据/云凭据）。
+SAFE_RUNTIME_ENV_KEYS = frozenset({
+    "PATH", "HOME", "LANG", "LC_ALL", "LANGUAGE", "TMPDIR", "PYTHONPATH",
+    "MUJOCO_GL", "PYOPENGL_PLATFORM", "NVIDIA_DRIVER_CAPABILITIES",
+    "CUDA_VISIBLE_DEVICES"})
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(sk-[A-Za-z0-9_-]{8,})"),
+    re.compile(r"(?i)(gh[pous]_[A-Za-z0-9]{12,})"),
+    re.compile(r"(?i)(AKIA[0-9A-Z]{12,})"),
+    re.compile(r"(?i)(bearer\s+[A-Za-z0-9._-]{12,})"),
+    re.compile(r"(?i)((?:ANTHROPIC|OPENAI|API|SECRET|TOKEN|PASSWORD|ACCESS|"
+               r"PRIVATE)[A-Z0-9_]*\s*[=:]\s*\S{6,})"),
+)
+
+
+def sanitize_runtime_env(extra: "Mapping[str, Any] | None" = None,
+                         host_env: "Mapping[str, str] | None" = None
+                         ) -> dict[str, str]:
+    """H3：最小显式环境（仅白名单键），剥离全部凭据/代理/云 env。"""
+    src = os.environ if host_env is None else host_env
+    env: dict[str, str] = {}
+    for k in SAFE_RUNTIME_ENV_KEYS:
+        if k in src and str(src[k]):
+            env[k] = str(src[k])
+    for k, v in dict(extra or {}).items():
+        ks = str(k)
+        if ks in SAFE_RUNTIME_ENV_KEYS or ks in (
+                "SIMPRAXIS_APT_MIRROR", "SIMPRAXIS_USE_PROXY") or \
+                ks.startswith(("PIP_", "PROVISIONING_")):
+            env[ks] = str(v)
+    env["SIMPRAXIS_USE_PROXY"] = "0"
+    env["MUJOCO_GL"] = "egl"
+    env["PYOPENGL_PLATFORM"] = "egl"
+    return env
+
+
+def redact_runtime_output(text: str) -> str:
+    out = str(text or "")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[redacted]", out)
+    return out
 
 #: 绝不允许作为任务自有根/清理根的绝对路径：系统/家目录/挂载点本身（仅精确匹配）。
 FORBIDDEN_EXACT_ROOTS = frozenset({
@@ -688,13 +729,13 @@ def _default_image_inspect(name: str) -> "str | None":
 
 
 def _default_image_pull(image: str, item: Mapping[str, Any]) -> Any:
-    env = ProvisioningEnvelope.direct_build_env(os.environ)
+    env = sanitize_runtime_env()
     r = subprocess.run(["docker", "pull", image], capture_output=True,
                        text=True, timeout=1800, env=env)
     if r.returncode != 0:
         raise ProductError("PROVISIONING_IMAGE_PULL_FAILED",
                            f"docker pull {image} rc={r.returncode}: "
-                           f"{(r.stderr or '')[-400:]}")
+                           f"{redact_runtime_output((r.stderr or '')[-400:])}")
     return {"digest": _default_image_inspect(image)}
 
 
@@ -726,59 +767,236 @@ def _default_fetch(item: Mapping[str, Any], dest: Path) -> int:
     return total
 
 
+def _validate_command_urls(commands: Any, envelope: "ProvisioningEnvelope | None"
+                           ) -> None:
+    if envelope is None:
+        return
+    for cmd in (commands or []):
+        text = str(cmd)
+        low = text.lower()
+        for m in re.finditer(r"https?://[^\s'\"]+", text):
+            u = urlsplit(m.group(0))
+            host = (u.hostname or "").lower()
+            is_pkg = any(x in low for x in ("pip", "apt", "uv ", "conda"))
+            if is_pkg and host not in envelope.allowed_mirror_hosts:
+                raise ProductError(
+                    "PROVISIONING_MIRROR_DENIED",
+                    f"安装命令使用未授权包镜像源 {host!r}（仅允许 "
+                    f"{list(envelope.allowed_mirror_hosts)}）")
+            if host not in envelope.allowed_mirror_hosts and \
+                    host not in envelope.allowed_hosts:
+                raise ProductError(
+                    "PROVISIONING_SOURCE_DENIED",
+                    f"命令包含信封外 URL 主机：{host!r}")
+
+
+def _asset_env_key(name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", str(name)).upper().strip("_")
+    return f"PROVISIONING_ASSET_{clean or 'ITEM'}"
+
+
+def _verify_fetched_asset(envelope: ProvisioningEnvelope,
+                          asset: Mapping[str, Any],
+                          fetcher: "Callable[[Mapping[str, Any], Path], Any] | None"
+                          ) -> dict[str, Any]:
+    """H2：默认适配器按信封校验并 fetch 资产，复核 bytes/sha256/版本/许可。"""
+    source = str(asset.get("source") or asset.get("url") or "")
+    host = envelope.check_source(source)
+    name = str(asset.get("name") or "asset")
+    sha_want = str(asset.get("sha256") or "").strip().lower()
+    version = str(asset.get("version") or "").strip()
+    lic_raw = asset.get("license")
+    lic = _norm_license(lic_raw)
+    approval = None
+    if isinstance(envelope.__dict__.get("_approvals"), Mapping):
+        approval = envelope.__dict__["_approvals"].get(name)
+    if lic not in OPEN_LICENSES:
+        ok_appr = isinstance(approval, Mapping) and \
+            approval.get("approved") is True and \
+            str(approval.get("approver_id") or "").strip() and \
+            str(approval.get("approval_ref") or "").strip() and \
+            _norm_license(approval.get("license")) == lic and \
+            ((asset.get("license_approved_by_user") is True) or
+             (asset.get("_approved") is True))
+        if not ok_appr and not asset.get("license_approved_by_user"):
+            raise ProductError("PROVISIONING_LICENSE_RESTRICTED",
+                               f"资产 {name!r} 许可非开放且无用户批准")
+    if not sha_want or len(sha_want) != 64:
+        raise ProductError("PROVISIONING_PLAN_INVALID",
+                           f"资产 {name!r} 缺 64 位 sha256")
+    dest_rel = str(asset.get("dest_rel") or name).strip()
+    dp = Path(dest_rel)
+    if dp.is_absolute() or any(seg in ("", ".", "..")
+                               for seg in dest_rel.split("/")):
+        raise ProductError("PROVISIONING_PATH_INVALID",
+                           f"资产 {name!r} dest_rel 非法")
+    dest = (envelope.download_root / dp).resolve(strict=False)
+    if not _is_under(dest, envelope.download_root) or dest == envelope.download_root:
+        raise ProductError("PROVISIONING_PATH_OUTSIDE_ROOT",
+                           f"资产 {name!r} 下载目标越界")
+    item = {"name": name, "url": source, "host": host,
+            "bytes": int(asset.get("bytes") or 0),
+            "license": lic, "dest_rel": dest_rel, "dest": str(dest),
+            "sha256": sha_want, "version": version}
+    if not dest.is_file():
+        if fetcher is None:
+            raise ProductError("PROVISIONING_ADAPTER_MISSING",
+                               f"资产 {name!r} 缺件且无 fetcher 适配器")
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fetcher(item, dest)
+    if not dest.is_file():
+        raise ProductError("PROVISIONING_FETCH_FAILED",
+                           f"资产 {name!r} 获取后文件缺失")
+    actual = dest.stat().st_size
+    got = hashlib.sha256(dest.read_bytes()).hexdigest()
+    if item["bytes"] and actual > item["bytes"]:
+        raise ProductError("PROVISIONING_DOWNLOAD_SIZE_MISMATCH",
+                           f"资产 {name!r} 实际 {actual} B 超过声明 {item['bytes']} B")
+    if got.lower() != sha_want:
+        raise ProductError("PROVISIONING_DOWNLOAD_SHA_MISMATCH",
+                           f"资产 {name!r} sha256 不符（期望 {sha_want[:12]}… "
+                           f"实际 {got[:12]}…）")
+    return {"name": name, "source": source, "host": host,
+            "version": version, "sha256": got, "license": lic,
+            "bytes_actual": actual, "dest": str(dest),
+            "fetched": True, "verified": True}
+
+
 def _run_recipe_commands(commands: Any, *, kind: str,
-                         extra_env: "Mapping[str, str] | None" = None) -> Any:
+                         extra_env: "Mapping[str, str] | None" = None,
+                         envelope: "ProvisioningEnvelope | None" = None
+                         ) -> Any:
     if not isinstance(commands, list) or not commands:
         raise ProductError("PROVISIONING_ADAPTER_MISSING",
                            f"{kind} 适配器缺可执行命令配置")
-    env = ProvisioningEnvelope.direct_build_env(os.environ)
-    env.update({"MUJOCO_GL": "egl", "PYOPENGL_PLATFORM": "egl"})
-    env.update({str(k): str(v) for k, v in dict(extra_env or {}).items()})
+    _validate_command_urls(commands, envelope)
+    env = sanitize_runtime_env(extra_env)
     out_lines: list[str] = []
     for cmd in commands:
-        r = subprocess.run(["bash", "-lc", str(cmd)], capture_output=True,
-                           text=True, timeout=1800, env=env)
-        out_lines.append(r.stdout or "")
+        r = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", str(cmd)],
+            capture_output=True, text=True, timeout=1800, env=env)
+        out_lines.append(redact_runtime_output(r.stdout or ""))
         if r.returncode != 0:
-            raise ProductError("PROVISIONING_PROBE_FAILED"
-                               if kind == "probe" else
-                               "PROVISIONING_INSTALL_FAILED",
-                               f"{kind} 命令失败 rc={r.returncode}: "
-                               f"{(r.stderr or '')[-400:]}")
-    return {"commands": [str(c) for c in commands],
+            raise ProductError(
+                "PROVISIONING_PROBE_FAILED" if kind == "probe"
+                else "PROVISIONING_INSTALL_FAILED",
+                f"{kind} 命令失败 rc={r.returncode}: "
+                f"{redact_runtime_output((r.stderr or '')[-400:])}")
+    return {"commands": [redact_runtime_output(str(c)) for c in commands],
             "stdout_tail": ("\n".join(out_lines))[-2000:]}
 
 
 def default_provisioning_hooks() -> dict[str, Any]:
-    """生产默认预置适配器（真实执行；无 recipe 命令时明确 PROVISIONING_ADAPTER_MISSING）。"""
+    """生产默认预置适配器（真实执行、最小环境白名单、验证资产/选择项）。
+
+    - 有 assets/selection 时：先按信封校验来源/许可/摘要，fetch 资产到授权
+      下载根并复核 bytes/sha256，再把路径/选择项经受限 env 传给受控命令；
+    - selection 无 `artifact_url/bytes/sha256` 时 fail-closed（不接受任意选择）；
+    - 命令用非 login shell + 最小显式 env；pip/apt 镜像只允许清华/USTC。
+    """
     def _install(info: Mapping[str, Any]) -> Any:
-        # run_install_and_probe 传入的 assets/mirrors/env；安装命令可由
-        # recipe 的 install_commands 放在 recipe["install_commands"] 中，
-        # 但 run_install_and_probe 未透传 recipe 本体；生产适配器以
-        # 显式 hook 注入为准，缺命令/入口即明确报错。
+        env_rt = info.get("envelope") if hasattr(info, "get") else None
+        envelope = env_rt if isinstance(env_rt, ProvisioningEnvelope) else None
+        if envelope is None:
+            raise ProductError("PROVISIONING_ADAPTER_MISSING",
+                               "默认安装适配器需要 envelope 上下文")
+        fetcher = info.get("fetcher") or _default_fetch
+        extra_env = sanitize_runtime_env(info.get("env")
+                                         if isinstance(info.get("env"), Mapping)
+                                         else None)
+        mirrors = list(info.get("mirrors") or envelope.allowed_mirror_hosts)
+        for m in mirrors:
+            envelope.check_package_mirror(str(m))
+        mirror_host = _parse_source_host(mirrors[0]) if mirrors else \
+            envelope.allowed_mirror_hosts[0]
+        _validate_command_urls(info.get("install_commands"), envelope)
+        extra_env["PIP_INDEX_URL"] = f"https://{mirror_host}/simple"
+        extra_env["PIP_EXTRA_INDEX_URL"] = f"https://{mirror_host}/simple"
+        extra_env["SIMPRAXIS_APT_MIRROR"] = f"https://{mirror_host}"
+        assets_out: list[dict[str, Any]] = []
+        sel = info.get("selection") if isinstance(info.get("selection"), Mapping) else None
+        if sel is not None:
+            url = str(sel.get("artifact_url") or sel.get("url") or "").strip()
+            sha = str(sel.get("sha256") or "").strip().lower()
+            if not url or len(sha) != 64:
+                raise ProductError(
+                    "PROVISIONING_SELECTION_UNVERIFIABLE",
+                    "默认适配器不支持无可校验 artifact_url/bytes/sha256 的选定栈；"
+                    "fail-closed，需显式 install_fn 或补充可校验制品字段")
+            asset = {"name": sel.get("name"), "source": url,
+                     "bytes": sel.get("bytes"), "sha256": sha,
+                     "license": sel.get("license"),
+                     "version": sel.get("version"),
+                     "dest_rel": sel.get("dest_rel") or str(sel.get("name")),
+                     "license_approved_by_user":
+                         sel.get("license_approved_by_user")}
+            assets_out.append(_verify_fetched_asset(envelope, asset, fetcher))
+            for k, ev in (("PROVISIONING_SELECTION_NAME", sel.get("name")),
+                          ("PROVISIONING_SELECTION_SOURCE", sel.get("source")),
+                          ("PROVISIONING_SELECTION_COMMIT", sel.get("commit")),
+                          ("PROVISIONING_SELECTION_VERSION", sel.get("version")),
+                          ("PROVISIONING_SELECTION_LICENSE", sel.get("license")),
+                          ("PROVISIONING_SELECTION_ASSET",
+                           assets_out[-1]["dest"])):
+                if ev is not None:
+                    extra_env[k] = str(ev)
+        for a in info.get("assets") or []:
+            if not isinstance(a, Mapping):
+                continue
+            ar = dict(a)
+            if "url" not in ar and "source" in ar:
+                ar["url"] = ar["source"]
+            # install_probe 资产以版本/摘要/许可校验后 fetch
+            if ar.get("bytes") in (None, 0):
+                raise ProductError("PROVISIONING_PLAN_INVALID",
+                                   f"资产 {ar.get('name')!r} 缺显式 bytes")
+            assets_out.append(_verify_fetched_asset(envelope, ar, fetcher))
+            extra_env[_asset_env_key(str(ar.get("name") or "asset"))] = \
+                assets_out[-1]["dest"]
         cmds = info.get("install_commands")
-        if not cmds:
-            raise ProductError(
-                "PROVISIONING_ADAPTER_MISSING",
-                "默认安装适配器需 recipe.install_commands 或显式 install_fn")
-        return _run_recipe_commands(cmds, kind="install", extra_env=info.get("env"))
+        if cmds:
+            res = _run_recipe_commands(cmds, kind="install",
+                                       extra_env=extra_env, envelope=envelope)
+            res["assets"] = assets_out
+            return res
+        return {"commands": [], "stdout_tail": "", "assets": assets_out}
 
     def _probe(info: Mapping[str, Any]) -> Any:
+        envelope = info.get("envelope") if isinstance(info.get("envelope"),
+                                                      ProvisioningEnvelope) else None
+        if envelope is None:
+            raise ProductError("PROVISIONING_ADAPTER_MISSING",
+                               "默认探针适配器需要 envelope 上下文")
+        extra_env = sanitize_runtime_env()
+        sel = info.get("selection") if isinstance(info.get("selection"), Mapping) else None
+        if sel is not None:
+            for k, ev in (("PROVISIONING_SELECTION_NAME", sel.get("name")),
+                          ("PROVISIONING_SELECTION_SOURCE", sel.get("source")),
+                          ("PROVISIONING_SELECTION_COMMIT", sel.get("commit")),
+                          ("PROVISIONING_SELECTION_VERSION", sel.get("version")),
+                          ("PROVISIONING_SELECTION_LICENSE", sel.get("license"))):
+                if ev is not None:
+                    extra_env[k] = str(ev)
         cmds = info.get("probe_commands")
         if not cmds:
-            raise ProductError(
-                "PROVISIONING_ADAPTER_MISSING",
-                "默认探针适配器需 recipe.probe_commands 或显式 probe_fn")
-        res = _run_recipe_commands(cmds, kind="probe")
+            raise ProductError("PROVISIONING_ADAPTER_MISSING",
+                               "默认探针适配器需 probe_commands 或显式 probe_fn")
+        res = _run_recipe_commands(cmds, kind="probe", extra_env=extra_env,
+                                   envelope=envelope)
         tail = str(res.get("stdout_tail") or "").strip().splitlines()
-        out = {}
+        out: dict[str, Any] = {}
         if tail:
             try:
                 out = json.loads(tail[-1])
             except ValueError:
-                out = {}
+                raise ProductError(
+                    "PROVISIONING_PROBE_FAILED",
+                    "探针输出最后一行不是合法 JSON：" +
+                    redact_runtime_output(tail[-1][:200])) from None
         if not isinstance(out, dict):
-            out = {}
+            raise ProductError("PROVISIONING_PROBE_FAILED",
+                               "探针 JSON 输出不是对象")
         out.setdefault("_probe_output", res)
         return out
 
@@ -813,20 +1031,20 @@ def build_authorization_envelope(cfg: Any,
             raise ProductError("PROVISIONING_PLAN_INVALID",
                                f"资产 {name!r} 缺 url/source")
         host = env.check_source(url)
-        nbytes = raw.get("bytes", 0)
-        if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
+        nbytes = raw.get("bytes")
+        if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
             raise ProductError("PROVISIONING_PLAN_INVALID",
-                               f"资产 {name!r} bytes 非法")
+                               f"资产 {name!r} bytes 必须为正整数（实际声明大小）")
         lic = _norm_license(raw.get("license"))
+        sha_val = str(raw.get("sha256") or raw.get("digest") or "").strip().lower()
+        if len(sha_val) != 64:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"资产 {name!r} 须给出 64 位 sha256 摘要")
         item = {
             "name": name, "url": url, "host": host, "bytes": nbytes,
-            "license": lic,
-            "sha256": str(raw.get("sha256") or raw.get("digest") or ""),
+            "license": lic, "sha256": sha_val,
             "version": str(raw.get("version") or ""),
         }
-        if not item["sha256"] and not item["version"]:
-            raise ProductError("PROVISIONING_PLAN_INVALID",
-                               f"资产 {name!r} 须给出 sha256 摘要或 version 要求")
         total += nbytes
         assets.append(item)
     plan_items: list[dict[str, Any]] = []
@@ -855,16 +1073,62 @@ def build_authorization_envelope(cfg: Any,
         if not iurl:
             raise ProductError("PROVISIONING_PLAN_INVALID", "image_plan 缺 url")
         env.check_source(iurl)
+        ib = ip.get("bytes")
+        if isinstance(ib, bool) or not isinstance(ib, int) or ib <= 0:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               "image_plan bytes 必须为正整数")
         image_plan = {
             "name": str(ip.get("name") or Path(image).name or "image"),
-            "url": iurl, "bytes": ip.get("bytes"),
+            "url": iurl, "bytes": ib,
             "license": _norm_license(ip.get("license")),
-            "sha256": str(ip.get("sha256") or image_digest or ""),
+            "sha256": str(ip.get("sha256") or image_digest or "").lower(),
             "dest_rel": str(ip.get("dest_rel") or Path(image).name or "image")}
+        total += ib
+
+    def _norm_recipe(rec: Mapping[str, Any], label: str) -> dict[str, Any]:
+        out = dict(rec)
+        raw_a = rec.get("assets") or []
+        if not isinstance(raw_a, list):
+            raise ProductError("PROVISIONING_RECIPE_INVALID",
+                               f"{label}.assets 必须是列表")
+        norm_a = []
+        for j, raw in enumerate(raw_a):
+            if not isinstance(raw, Mapping):
+                raise ProductError("PROVISIONING_RECIPE_INVALID",
+                                   f"{label} 资产 {j} 非对象")
+            nm = str(raw.get("name") or "").strip()
+            src = str(raw.get("source") or raw.get("url") or "").strip()
+            if not nm or not src:
+                raise ProductError("PROVISIONING_RECIPE_INVALID",
+                                   f"{label} 资产 {j} 缺 name/source")
+            h = env.check_source(src)
+            b = raw.get("bytes")
+            if isinstance(b, bool) or not isinstance(b, int) or b <= 0:
+                raise ProductError("PROVISIONING_PLAN_INVALID",
+                                   f"{label} 资产 {nm!r} 缺显式正 bytes")
+            sh = str(raw.get("sha256") or raw.get("digest") or "").strip().lower()
+            if len(sh) != 64:
+                raise ProductError("PROVISIONING_PLAN_INVALID",
+                                   f"{label} 资产 {nm!r} 缺 64 位 sha256")
+            norm_a.append({
+                "name": nm, "source": src, "url": src, "host": h,
+                "bytes": b, "license": _norm_license(raw.get("license")),
+                "sha256": sh, "version": str(raw.get("version") or ""),
+                "dest_rel": str(raw.get("dest_rel") or nm)})
+        out["assets"] = norm_a
+        for key in ("install_commands", "probe_commands"):
+            if key in out and out[key] is not None and not isinstance(out[key], list):
+                raise ProductError("PROVISIONING_RECIPE_INVALID",
+                                   f"{label}.{key} 必须是列表")
+        return out
+
     install_probe = platform_entry.get("install_probe")
     if install_probe is not None and not isinstance(install_probe, Mapping):
         raise ProductError("PROVISIONING_RECIPE_INVALID",
                            "install_probe 必须是对象")
+    if isinstance(install_probe, Mapping):
+        install_probe = _norm_recipe(install_probe, "install_probe")
+        total += sum(int(a["bytes"]) for a in install_probe.get("assets") or [])
     license_approvals = platform_entry.get("license_approvals") or {}
     if not isinstance(license_approvals, Mapping):
         raise ProductError("PROVISIONING_CONFIG_INVALID",
@@ -874,6 +1138,10 @@ def build_authorization_envelope(cfg: Any,
         raise ProductError("PROVISIONING_CONFIG_INVALID",
                            "cleanup_paths 必须是列表")
     stack_probe = platform_entry.get("stack_probe")
+    if isinstance(stack_probe, Mapping):
+        stack_probe = _norm_recipe(stack_probe, "stack_probe")
+        total += sum(int(a["bytes"]) for a in stack_probe.get("assets") or [])
+    img_plan_total = int(image_plan["bytes"]) if image_plan else 0
     return {
         "schema": "simpraxis.product.provisioning_authorization.v1",
         "allowed_sources": [dict(r) for r in env.source_rules],
@@ -892,6 +1160,7 @@ def build_authorization_envelope(cfg: Any,
         "stack_probe": dict(stack_probe) if isinstance(stack_probe, Mapping) else None,
         "license_approvals": dict(license_approvals),
         "cleanup_paths": [str(x) for x in cleanup_paths],
+        "cleanup_roots": [str(x) for x in env.cleanup_roots],
         "open_licenses": sorted(OPEN_LICENSES),
         "restricted_licenses_require_user_approval": True,
         "allowed_mirror_hosts": list(env.allowed_mirror_hosts),
@@ -918,7 +1187,7 @@ def envelope_from_authorized(approved: Mapping[str, Any], cfg: Any
         cfg.root, allowed_sources=allowed_sources,
         max_batch_download_bytes=int(disk.get("max_batch_download_bytes", 10 * GIB)),
         min_free_bytes=int(disk.get("min_free_bytes", HARD_DISK_FLOOR_BYTES)),
-        cleanup_roots=("cache", "tmp"),
+        cleanup_roots=tuple(approved.get("cleanup_roots") or ("cache", "tmp")),
         download_root=str(approved.get("install_root") or "downloads"),
         allowed_mirror_hosts=approved.get("allowed_mirror_hosts",
                                           DEFAULT_ALLOWED_MIRROR_HOSTS),
@@ -1057,6 +1326,20 @@ def validate_stack_selection(envelope: ProvisioningEnvelope,
         "license_approved_by_user": lic not in OPEN_LICENSES,
         "reason": reason,
     }
+    # 可选可校验制品字段（默认适配器 fetch 所需；缺失时默认适配器 fail-closed）
+    if selection.get("artifact_url") is not None:
+        aurl = str(selection.get("artifact_url") or "").strip()
+        envelope.check_source(aurl)
+        ab = selection.get("bytes")
+        if isinstance(ab, bool) or not isinstance(ab, int) or ab <= 0:
+            raise ProductError("STACK_SELECTION_INVALID",
+                               "artifact_url 需要正 bytes 声明")
+        ash = str(selection.get("sha256") or "").strip().lower()
+        if len(ash) != 64:
+            raise ProductError("STACK_SELECTION_INVALID",
+                               "artifact_url 需要 64 位 sha256")
+        record.update({"artifact_url": aurl, "bytes": ab, "sha256": ash,
+                       "dest_rel": str(selection.get("dest_rel") or name)})
     envelope._audit({"action": "stack_selection", "status": "accepted",
                      "name": name, "source": source, "commit": commit,
                      "version": version, "license": lic,
@@ -1069,7 +1352,8 @@ def run_install_and_probe(envelope: ProvisioningEnvelope,
                           install_fn: Callable[[Mapping[str, Any]], Any],
                           probe_fn: Callable[[Mapping[str, Any]], Any],
                           free_bytes: "int | None" = None,
-                          user_license_approvals: "Mapping[str, Any] | None" = None
+                          user_license_approvals: "Mapping[str, Any] | None" = None,
+                          fetcher: "Callable[[Mapping[str, Any], Path], Any] | None" = None
                           ) -> dict[str, Any]:
     """A3：授权源安装 + 真实导入/最小步进探针（传感器须无头 EGL）；失败即阻塞。"""
     if not isinstance(recipe, Mapping):
@@ -1095,8 +1379,15 @@ def run_install_and_probe(envelope: ProvisioningEnvelope,
         if not ok:
             raise ProductError("PROVISIONING_LICENSE_RESTRICTED",
                                f"资产 {name!r} 许可 {raw.get('license')!r} 非开放且无用户批准")
-        assets.append({"name": name, "source": source, "host": host,
-                       "version": version, "sha256": sha, "license": lic,
+        ab = raw.get("bytes")
+        if ab is not None and (isinstance(ab, bool)
+                               or not isinstance(ab, int) or ab <= 0):
+            raise ProductError("PROVISIONING_RECIPE_INVALID",
+                               f"资产 {name!r} bytes 非法")
+        assets.append({"name": name, "source": source, "url": source,
+                       "host": host, "version": version, "sha256": sha,
+                       "license": lic, "bytes": int(ab) if ab else 0,
+                       "dest_rel": str(raw.get("dest_rel") or name),
                        "license_approved_by_user": lic not in OPEN_LICENSES})
     mirrors = recipe.get("mirrors") or []
     for m in mirrors:
@@ -1107,14 +1398,18 @@ def run_install_and_probe(envelope: ProvisioningEnvelope,
     req0 = recipe.get("minimal_step") if isinstance(recipe.get("minimal_step"), Mapping) else {}
     envelope.check_disk_floor(free_bytes)
     try:
-        install_res = install_fn({"assets": assets, "mirrors": list(mirrors),
-                                  "env": ProvisioningEnvelope.direct_build_env(
-                                      recipe.get("env") if isinstance(recipe.get("env"), Mapping) else None),
-                                  "install_commands": recipe.get("install_commands")})
-        probe_res = probe_fn({"assets": assets,
-                              "imports": list(recipe.get("imports") or []),
-                              "probe_commands": recipe.get("probe_commands"),
-                              "minimal_step": dict(req0) if isinstance(req0, Mapping) else {}})
+        install_res = install_fn({
+            "assets": assets, "mirrors": list(mirrors),
+            "env": sanitize_runtime_env(
+                recipe.get("env") if isinstance(recipe.get("env"), Mapping) else None),
+            "install_commands": recipe.get("install_commands"),
+            "envelope": envelope, "fetcher": fetcher})
+        probe_res = probe_fn({
+            "assets": assets,
+            "imports": list(recipe.get("imports") or []),
+            "probe_commands": recipe.get("probe_commands"),
+            "minimal_step": dict(req0) if isinstance(req0, Mapping) else {},
+            "envelope": envelope})
     except Exception as exc:
         envelope._audit({"action": "install_probe", "status": "failed",
                          "error": f"{type(exc).__name__}: {exc}",
@@ -1138,15 +1433,23 @@ def run_install_and_probe(envelope: ProvisioningEnvelope,
             "PROVISIONING_PROBE_FAILED",
             f"探针未通过（import_ok={import_ok} minimal_step_ok={step_ok} "
             f"egl_headless={egl_ok} sensor_probe_ok={sensor_ok}）；阻塞不进入设计")
+    def _red(obj: Any) -> Any:
+        if isinstance(obj, str):
+            return redact_runtime_output(obj)
+        if isinstance(obj, Mapping):
+            return {str(k): _red(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_red(x) for x in obj]
+        return obj
     receipt = {
         "schema": RECEIPT_SCHEMA, "status": "installed_and_probed",
         "auto_approved": True, "assets": assets,
-        "install": install_res if isinstance(install_res, Mapping) else {},
-        "probe": dict(probe_res),
+        "install": _red(install_res if isinstance(install_res, Mapping) else {}),
+        "probe": _red(dict(probe_res)),
         "mirrors": list(mirrors),
     }
     envelope._audit({"action": "install_probe", "status": "ok",
-                     "assets": assets, "probe": dict(probe_res),
+                     "assets": assets, "probe": _red(dict(probe_res)),
                      "install": receipt["install"]})
     return receipt
 
@@ -1156,7 +1459,8 @@ def install_selected_stack(envelope: ProvisioningEnvelope,
                            install_fn: "Callable[[Mapping[str, Any]], Any] | None",
                            probe_fn: "Callable[[Mapping[str, Any]], Any] | None",
                            requirements: "Mapping[str, Any] | None" = None,
-                           free_bytes: "int | None" = None
+                           free_bytes: "int | None" = None,
+                           fetcher: "Callable[[Mapping[str, Any], Path], Any] | None" = None
                            ) -> dict[str, Any]:
     """A5：设计选定栈校验通过后实际安装+探针并出回执（供 freeze/solve 使用）。"""
     if install_fn is None or probe_fn is None:
@@ -1167,12 +1471,14 @@ def install_selected_stack(envelope: ProvisioningEnvelope,
     envelope.check_disk_floor(free_bytes)
     req = requirements if isinstance(requirements, Mapping) else {}
     try:
-        install_res = install_fn({"selection": dict(selection),
-                                  "env": ProvisioningEnvelope.direct_build_env(),
-                                  "install_commands": req.get("install_commands")})
-        probe_res = probe_fn({"selection": dict(selection),
-                              "requirements": dict(req),
-                              "probe_commands": req.get("probe_commands")})
+        install_res = install_fn({
+            "selection": dict(selection), "envelope": envelope,
+            "fetcher": fetcher, "env": sanitize_runtime_env(),
+            "install_commands": req.get("install_commands")})
+        probe_res = probe_fn({
+            "selection": dict(selection), "requirements": dict(req),
+            "probe_commands": req.get("probe_commands"),
+            "envelope": envelope})
     except ProductError:
         envelope._audit({"action": "stack_install_probe",
                          "status": "failed", "selection": dict(selection)})
@@ -1201,15 +1507,135 @@ def install_selected_stack(envelope: ProvisioningEnvelope,
         raise ProductError(
             "PROVISIONING_PROBE_FAILED",
             "选定栈探针未通过（import/最小步进/EGL/传感器）；阻塞不进入求解")
+    def _red(obj: Any) -> Any:
+        if isinstance(obj, str):
+            return redact_runtime_output(obj)
+        if isinstance(obj, Mapping):
+            return {str(k): _red(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_red(x) for x in obj]
+        return obj
     receipt = {
         "schema": RECEIPT_SCHEMA, "status": "stack_installed_and_probed",
         "auto_approved": True, "selection": dict(selection),
-        "install": install_res if isinstance(install_res, Mapping) else {},
-        "probe": dict(probe_res),
+        "install": _red(install_res if isinstance(install_res, Mapping) else {}),
+        "probe": _red(dict(probe_res)),
     }
     envelope._audit({"action": "stack_install_probe", "status": "ok",
                      "selection": dict(selection),
-                     "probe": dict(probe_res)})
+                     "probe": _red(dict(probe_res))})
+    return receipt
+
+
+def execute_approved_download_plan(envelope: ProvisioningEnvelope,
+                                   approved: Mapping[str, Any], *,
+                                   fetcher: "Callable[[Mapping[str, Any], Path], Any] | None",
+                                   free_bytes: "int | None" = None
+                                   ) -> dict[str, Any]:
+    """H1：明确执行 Gate1 绑定的 download_plan（先全量校验，再 fetch 一次）。"""
+    items = approved.get("download_plan") or []
+    if not isinstance(items, list):
+        raise ProductError("PROVISIONING_PLAN_INVALID", "download_plan 非列表")
+    if not items:
+        return {"schema": RECEIPT_SCHEMA, "status": "empty",
+                "auto_approved": True, "items": [], "downloaded": False,
+                "reused": 0}
+    approvals = approved.get("license_approvals")
+    approvals = approvals if isinstance(approvals, Mapping) else {}
+    validated: list[dict[str, Any]] = []
+    total = 0
+    for i, raw in enumerate(items):
+        if not isinstance(raw, Mapping):
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"download_plan[{i}] 非对象")
+        name = str(raw.get("name") or "").strip()
+        url = str(raw.get("url") or "").strip()
+        host = envelope.check_source(url)
+        nb = raw.get("bytes")
+        if isinstance(nb, bool) or not isinstance(nb, int) or nb <= 0:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"download_plan[{i}] bytes 必须正")
+        lic = _norm_license(raw.get("license"))
+        approval = approvals.get(name) if isinstance(approvals.get(name), Mapping) else None
+        lic_ok = lic in OPEN_LICENSES
+        if not lic_ok:
+            if isinstance(approval, Mapping) and approval.get("approved") is True \
+                    and str(approval.get("approver_id") or "").strip() \
+                    and str(approval.get("approval_ref") or "").strip() \
+                    and _norm_license(approval.get("license")) == lic:
+                lic_ok = True
+            else:
+                raise ProductError("PROVISIONING_LICENSE_RESTRICTED",
+                                   f"download_plan[{i}] 许可非开放且无用户批准")
+        sha = str(raw.get("sha256") or "").strip().lower()
+        if len(sha) != 64:
+            raise ProductError("PROVISIONING_PLAN_INVALID",
+                               f"download_plan[{i}] 缺 64 位 sha256")
+        dest_rel = str(raw.get("dest_rel") or name).strip()
+        dp = Path(dest_rel)
+        if dp.is_absolute() or any(seg in ("", ".", "..")
+                                   for seg in dest_rel.split("/")):
+            raise ProductError("PROVISIONING_PATH_INVALID",
+                               f"download_plan[{i}] dest_rel 非法")
+        dest = (envelope.download_root / dp).resolve(strict=False)
+        if not _is_under(dest, envelope.download_root) or dest == envelope.download_root:
+            raise ProductError("PROVISIONING_PATH_OUTSIDE_ROOT",
+                               f"download_plan[{i}] 目标越界")
+        total += nb
+        validated.append({"name": name, "url": url, "host": host,
+                          "bytes": nb, "license": lic, "sha256": sha,
+                          "dest_rel": dest_rel, "dest": str(dest)})
+    if total > envelope.max_batch_download_bytes:
+        raise ProductError("PROVISIONING_BATCH_CAP_EXCEEDED",
+                           f"download_plan 声明总量 {total} B 超上限")
+    free = envelope.check_disk_floor(free_bytes)
+    if free - total < envelope.min_free_bytes:
+        raise ProductError("PROVISIONING_DISK_FLOOR",
+                           f"预计剩余 {free - total} B 低于磁盘底线")
+    reused: list[dict[str, Any]] = []
+    to_fetch: list[dict[str, Any]] = []
+    for it in validated:
+        dest = Path(it["dest"])
+        if dest.exists():
+            if dest.is_symlink():
+                raise ProductError("PROVISIONING_PATH_SYMLINK",
+                                   f"已有目标为符号链接：{dest}")
+            got = hashlib.sha256(dest.read_bytes()).hexdigest()
+            if got.lower() != it["sha256"]:
+                raise ProductError(
+                    "PROVISIONING_DOWNLOAD_SHA_MISMATCH",
+                    f"已有资产 {it['name']} 摘要不符；不覆盖不继续 fetch")
+            reused.append({"name": it["name"], "url": it["url"],
+                           "host": it["host"], "license": it["license"],
+                           "bytes_declared": it["bytes"],
+                           "bytes_actual": dest.stat().st_size,
+                           "sha256": got, "dest": it["dest"],
+                           "reused": True})
+        else:
+            to_fetch.append(it)
+    if to_fetch and fetcher is None:
+        raise ProductError("PROVISIONING_ADAPTER_MISSING",
+                           "download_plan 有缺件且未配置 fetcher 适配器；阻塞")
+    fetched_items: list[dict[str, Any]] = []
+    if to_fetch:
+        rec = envelope.apply_download_batch(to_fetch, fetcher,
+                                            free_bytes=free_bytes)
+        fetched_items = rec["items"]
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "status": "applied" if fetched_items else "reused",
+        "auto_approved": True,
+        "downloaded": bool(fetched_items),
+        "items": reused + fetched_items,
+        "reused": len(reused),
+        "fetched": len(fetched_items),
+        "total_bytes_declared": total,
+        "free_bytes_after_estimate": free - total,
+    }
+    envelope._audit({"action": "download_plan", "status": receipt["status"],
+                     "reused": len(reused),
+                     "fetched": len(fetched_items),
+                     "items": receipt["items"]})
     return receipt
 
 

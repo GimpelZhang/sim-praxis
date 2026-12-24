@@ -738,8 +738,12 @@ class LiveProductionService:
         profile = env_cfg.get("platform_profile") or None
         plan_items = approved.get("download_plan") or None
         image = str(approved.get("image") or "")
+        # H1：先全量校验并明确执行 approved download_plan（已有匹配复用）
+        dl_receipt = PR.execute_approved_download_plan(
+            env, approved, fetcher=hooks.get("fetcher"),
+            free_bytes=free_bytes)
         out = PR.ensure_platform_ready(
-            env, profile, plan_items=plan_items,
+            env, profile, plan_items=None,
             fetcher=hooks.get("fetcher"),
             writable_root=(self.store.task_path(tid, "work",
                                                  "platform_runtime")
@@ -762,14 +766,16 @@ class LiveProductionService:
             probe_receipt = PR.run_install_and_probe(
                 env, recipe, install_fn=hooks["install_fn"],
                 probe_fn=hooks["probe_fn"], free_bytes=free_bytes,
-                user_license_approvals=approved.get("license_approvals"))
+                user_license_approvals=approved.get("license_approvals"),
+                fetcher=hooks.get("fetcher"))
         cleanup_receipt = None
         cpaths = approved.get("cleanup_paths") or []
         if cpaths:
             cleanup_receipt = env.cleanup_task_paths(cpaths, apply=True)
         receipt = {
             "schema": "simpraxis.product.provisioning_preflight.v1",
-            "envelope": approved, "platform": out, "image": img_res,
+            "envelope": approved, "download_plan": dl_receipt,
+            "platform": out, "image": img_res,
             "install_probe": probe_receipt, "cleanup": cleanup_receipt,
             "disk_floor": {"free_bytes": disk_free,
                            "min_free_bytes": env.min_free_bytes},
@@ -813,7 +819,8 @@ class LiveProductionService:
         inst_receipt = PR.install_selected_stack(
             env, rec, install_fn=hooks.get("install_fn"),
             probe_fn=hooks.get("probe_fn"), requirements=req,
-            free_bytes=hooks.get("free_bytes"))
+            free_bytes=hooks.get("free_bytes"),
+            fetcher=hooks.get("fetcher"))
         evp = self.store.task_path(tid, "evidence", "stack_selection.json")
         self.store.write_task_file_fenced(
             tid, str(owner), int(gen), "evidence", "stack_selection.json",

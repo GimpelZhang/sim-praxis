@@ -216,7 +216,8 @@ def test_a2_gate1_envelope_card_binding_and_out_of_envelope(tmp_path):
          "bytes": 1234, "license": "apache-2.0", "sha256": "a" * 64,
          "version": "1.0"},
         {"name": "repo1", "url": "https://github.com/allowed-org/repo/tarball",
-         "bytes": 200, "license": "mit", "version": "v2.0-commit-abc1234"},
+         "bytes": 200, "license": "mit", "sha256": "c" * 64,
+         "version": "v2.0-commit-abc1234"},
     ]
     cfg = _cfg(tmp_path, provisioning={
         "allowed_sources": ["hf-mirror", "https://github.com/allowed-org"],
@@ -321,7 +322,8 @@ def test_a3_mirrors_build_direct_install_probe(tmp_path):
     # 安装后真实导入 + 最小步进探针（传感器无头 EGL）；记录来源/版本/摘要/许可
     recipe = {
         "assets": [{"name": "pkg", "source": "https://hf-mirror.com/pkg.tar.gz",
-                    "version": "1.2.3", "sha256": "b" * 64, "license": "mit"}],
+                    "version": "1.2.3", "sha256": "b" * 64, "license": "mit",
+                    "bytes": 100}],
         "imports": ["numpy"],
         "mirrors": ["https://pypi.tuna.tsinghua.edu.cn/simple"],
         "env": {"http_proxy": "http://host-proxy:1", "PATH": "/usr/bin"},
@@ -405,7 +407,10 @@ def test_a3_mirrors_build_direct_install_probe(tmp_path):
     cfg.extra["platforms"]["mujoco"]["install_probe"] = recipe
     store = TaskStore(cfg.root)
     tid, contract = RV._approved_task(store, cfg, "A3 探针失败阻塞")
-    assert contract["environment"]["provisioning_envelope"]["install_probe"] == recipe
+    ip_env = contract["environment"]["provisioning_envelope"]["install_probe"]
+    assert ip_env["assets"][0]["source"] == recipe["assets"][0]["source"]
+    assert ip_env["assets"][0]["sha256"] == "b" * 64
+    assert ip_env["minimal_step"]["sensor"] is True
     svc = LS.LiveProductionService(
         cfg, contract=contract,
         provisioning_hooks={
@@ -631,16 +636,18 @@ def test_h1_end_to_end_contract_verify_preflight_uses_approved_envelope(
                  "bytes": 123, "license": "apache-2.0", "sha256": "1" * 64,
                  "version": "1.0"}])
     cfg = _cfg(tmp_path / "e2e", provisioning={"allowed_sources": ["hf-mirror"]})
+    asset_data = b"a" * 123
+    asset_sha = hashlib.sha256(asset_data).hexdigest()
     cfg.extra["platforms"]["mujoco"].update({
         "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64,
         "provisioning_assets": [
             {"name": "a.bin", "url": "https://hf-mirror.com/models/a.bin",
-             "bytes": 123, "license": "apache-2.0", "sha256": "1" * 64,
+             "bytes": 123, "license": "apache-2.0", "sha256": asset_sha,
              "version": "1.0"}],
         "install_probe": {
             "assets": [{"name": "pkg", "source": "https://hf-mirror.com/pkg",
                         "version": "2.0", "sha256": "2" * 64,
-                        "license": "mit"}],
+                        "license": "mit", "bytes": 64}],
             "imports": ["mujoco"],
             "minimal_step": {"steps": 4, "sensor": True,
                              "headless_egl": True}},
@@ -680,9 +687,15 @@ def test_h1_end_to_end_contract_verify_preflight_uses_approved_envelope(
         return {"import_ok": True, "minimal_step_ok": True, "steps_run": 4,
                 "egl_headless": True, "sensor_probe_ok": True}
 
+    def fetch_ok(item, dest):
+        order.append("fetch")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(asset_data)
+        return len(asset_data)
+
     hooks = {"inspect_fn": inspect_ok,
              "pull_fn": lambda *a: order.append("pull"),
-             "fetcher": lambda *a: order.append("fetch"),
+             "fetcher": fetch_ok,
              "install_fn": install_fn, "probe_fn": probe_fn,
              "free_bytes": 50 * GIB}
     svc = LS.LiveProductionService(cfg, contract=verified, owner="e2e-owner",
@@ -692,7 +705,9 @@ def test_h1_end_to_end_contract_verify_preflight_uses_approved_envelope(
     receipt = svc._provisioning_preflight(
         tid, store.get_task(tid), st, "e2e-owner",
         int(lease["lease_generation"]))
-    assert order == ["inspect", "install", "probe"]  # profile 缺失仍检查镜像
+    assert order == ["fetch", "inspect", "install", "probe"]  # download_plan 先执行
+    assert receipt["download_plan"]["status"] == "applied"
+    assert receipt["download_plan"]["fetched"] == 1
     assert receipt["image"]["status"] == "reused"
     assert receipt["install_probe"]["status"] == "installed_and_probed"
     assert receipt["cleanup"]["applied"] is True and not cleanup_dir.exists()
@@ -828,7 +843,8 @@ def test_h1_end_to_end_contract_verify_preflight_uses_approved_envelope(
         "image": "fixture/p3:1", "image_digest": "sha256:" + "d" * 64,
         "install_probe": {"assets": [
             {"name": "pkg", "source": "https://hf-mirror.com/pkg",
-             "version": "1", "sha256": "3" * 64, "license": "mit"}],
+             "version": "1", "sha256": "3" * 64, "license": "mit",
+             "bytes": 64}],
             "minimal_step": {"steps": 2, "sensor": True,
                              "headless_egl": True}}})
     store_pr = TaskStore(cfg_probe.root)
@@ -859,7 +875,7 @@ def test_h2_production_worker_adapter_runs_preflight_before_design(
         "install_probe": {
             "assets": [{"name": "pkg", "source": "https://hf-mirror.com/pkg",
                         "version": "1", "sha256": "4" * 64,
-                        "license": "mit"}],
+                        "license": "mit", "bytes": 64}],
             "imports": ["mujoco"],
             "minimal_step": {"steps": 2, "sensor": True,
                              "headless_egl": True}}})
@@ -1013,3 +1029,163 @@ def test_h2_a5_license_approval_carried_in_gate1_contract(tmp_path):
                 tid, "evidence", "stack_install_receipt.json").is_file()
         store.release_execution(tid, "lic-owner",
                                 int(lease["lease_generation"]), requeue=False)
+
+
+def test_h2_h3_default_hooks_assets_selection_env_mirrors_secrets(
+        tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    # 宿主假造凭据：子进程 env/argv/输出/审计均不得出现
+    fake_sk = "sk-" + "SECRETLEAK1234567890"
+    fake_ghp = "ghp" + "_" + "SECRETLEAK1234567890"
+    fake_aws = "AKIA" + "SECRETLEAK9999"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", fake_sk)
+    monkeypatch.setenv("GITHUB_TOKEN", fake_ghp)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", fake_aws)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://secret-host.example")
+    env = PR.ProvisioningEnvelope(
+        tmp_path / "root",
+        allowed_sources=["hf-mirror", "https://github.com/allowed-org"])
+    hooks = PR.default_provisioning_hooks()
+    payload = b"DEFAULT-HOOKS-ASSET"
+    sha = hashlib.sha256(payload).hexdigest()
+    fetched: list[str] = []
+    sub_calls: list[dict] = []
+
+    def fake_fetch(item, dest):
+        fetched.append(item["name"])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return len(payload)
+
+    monkeypatch.setattr(PR, "_default_fetch", fake_fetch)
+
+    def fake_run(argv, **kw):
+        sub_calls.append({"argv": list(argv), "env": dict(kw.get("env") or {})})
+        if "--probe" in " ".join(argv):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"import_ok": true, "minimal_step_ok": true, '
+                       '"steps_run": 2, "egl_headless": true, '
+                       '"sensor_probe_ok": true, "leak": "' + fake_sk + '"}\n',
+                stderr="")
+        return SimpleNamespace(returncode=0,
+                               stdout="installed " + fake_sk + "\n",
+                               stderr="")
+
+    monkeypatch.setattr(PR.subprocess, "run", fake_run)
+    recipe = {
+        "assets": [{"name": "pkg", "source": "https://hf-mirror.com/pkg.tar.gz",
+                    "url": "https://hf-mirror.com/pkg.tar.gz",
+                    "version": "1.2.3", "sha256": sha, "license": "mit",
+                    "bytes": len(payload), "dest_rel": "pkg.tar.gz"}],
+        "mirrors": ["https://pypi.tuna.tsinghua.edu.cn/simple"],
+        "install_commands": ["pip install --index-url $PIP_INDEX_URL example"],
+        "probe_commands": ["python probe.py --probe"],
+        "minimal_step": {"steps": 2, "sensor": True, "headless_egl": True},
+    }
+    out = PR.run_install_and_probe(
+        env, recipe, install_fn=hooks["install_fn"], probe_fn=hooks["probe_fn"],
+        fetcher=fake_fetch, free_bytes=50 * GIB)
+    assert out["status"] == "installed_and_probed"
+    assert fetched == ["pkg"]
+    assert out["assets"][0]["sha256"] == sha
+    assert out["assets"][0]["version"] == "1.2.3"
+    assert out["assets"][0]["license"] == "mit"
+    # 子进程：非 login shell + 最小显式 env，凭据/代理均不出现
+    assert len(sub_calls) == 2
+    for call in sub_calls:
+        argv = call["argv"]
+        assert argv[0] == "bash" and "--noprofile" in argv and "--norc" in argv
+        assert "-l" not in argv
+        e = call["env"]
+        assert "ANTHROPIC_API_KEY" not in e and "GITHUB_TOKEN" not in e
+        assert "AWS_SECRET_ACCESS_KEY" not in e
+        assert "ANTHROPIC_BASE_URL" not in e
+        assert "http_proxy" not in e and e["SIMPRAXIS_USE_PROXY"] == "0"
+        assert "PIP_INDEX_URL" not in e or e["PIP_INDEX_URL"] == \
+            "https://pypi.tuna.tsinghua.edu.cn/simple"
+    e_inst = sub_calls[0]["env"]
+    assert e_inst["PIP_INDEX_URL"] == \
+        "https://pypi.tuna.tsinghua.edu.cn/simple"
+    assert e_inst["PROVISIONING_ASSET_PKG"].endswith("pkg.tar.gz")
+    # 输出/审计/回执不得含假造 secret（含 probe JSON 中的 leak 字段）
+    blob = json.dumps(out, ensure_ascii=False)
+    assert "SECRETLEAK" not in blob
+    audit_txt = env.audit_log.read_text(encoding="utf-8")
+    assert "SECRETLEAK" not in audit_txt
+    assert "ANTHROPIC_API_KEY" not in audit_txt
+    # 没有 install_commands：仅校验并获取资产也可成功
+    recipe_no_cmd = {"assets": recipe["assets"],
+                     "probe_commands": ["python probe.py --probe"],
+                     "minimal_step": {"steps": 2, "sensor": True}}
+    fetched.clear()
+    out2 = PR.run_install_and_probe(
+        env, recipe_no_cmd, install_fn=hooks["install_fn"],
+        probe_fn=hooks["probe_fn"], fetcher=fake_fetch, free_bytes=50 * GIB)
+    assert out2["status"] == "installed_and_probed"
+    assert fetched == []  # 已有且摘要匹配 → 复用不重复 fetch
+    assert out2["install"]["assets"][0]["verified"] is True
+    # 未授权镜像源命令在任何命令执行前拒绝
+    before = len(sub_calls)
+    bad_recipe = dict(recipe, install_commands=[
+        "pip install -i https://mirrors.aliyun.com/simple example"])
+    with pytest.raises(ProductError) as eim:
+        PR.run_install_and_probe(
+            env, bad_recipe, install_fn=hooks["install_fn"],
+            probe_fn=hooks["probe_fn"], fetcher=fake_fetch,
+            free_bytes=50 * GIB)
+    assert eim.value.code == "PROVISIONING_MIRROR_DENIED"
+    assert len(sub_calls) == before
+    # probe JSON 非法 → PROVISIONING_PROBE_FAILED
+    def bad_json(argv, **kw):
+        return SimpleNamespace(returncode=0, stdout="not-json\n", stderr="")
+
+    monkeypatch.setattr(PR.subprocess, "run", bad_json)
+    with pytest.raises(ProductError) as eip:
+        PR.run_install_and_probe(
+            env, recipe_no_cmd, install_fn=hooks["install_fn"],
+            probe_fn=hooks["probe_fn"], fetcher=fake_fetch,
+            free_bytes=50 * GIB)
+    assert eip.value.code == "PROVISIONING_PROBE_FAILED"
+    # 默认适配器消费 selection：校验并 fetch 制品，把 selection 经受限 env 传入命令
+    monkeypatch.setattr(PR.subprocess, "run", fake_run)
+    env_sel = PR.ProvisioningEnvelope(
+        tmp_path / "root_sel",
+        allowed_sources=["https://github.com/allowed-org"])
+    sel = {"name": "stk", "source": "https://github.com/allowed-org/repo",
+           "commit": "c" * 40, "version": "v1", "license": "mit",
+           "reason": "最贴合",
+           "artifact_url":
+               "https://github.com/allowed-org/repo/archive.tar.gz",
+           "bytes": len(payload), "sha256": sha, "dest_rel": "stk.tar.gz"}
+    rec = PR.validate_stack_selection(env_sel, sel)
+    assert rec["artifact_url"].endswith("archive.tar.gz")
+    sub_calls.clear()
+    fetched.clear()
+    r_sel = PR.install_selected_stack(
+        env_sel, rec, install_fn=hooks["install_fn"], probe_fn=hooks["probe_fn"],
+        requirements={"steps": 2, "sensor": True, "headless_egl": True,
+                      "install_commands": [
+                          "echo $PROVISIONING_SELECTION_COMMIT "
+                          "$PROVISIONING_SELECTION_SOURCE"],
+                      "probe_commands": ["python probe.py --probe"]},
+        fetcher=fake_fetch, free_bytes=50 * GIB)
+    assert r_sel["status"] == "stack_installed_and_probed"
+    assert fetched == ["stk"]
+    inst_env = sub_calls[0]["env"]
+    assert inst_env["PROVISIONING_SELECTION_COMMIT"] == "c" * 40
+    assert inst_env["PROVISIONING_SELECTION_SOURCE"] == \
+        "https://github.com/allowed-org/repo"
+    assert inst_env["PROVISIONING_SELECTION_VERSION"] == "v1"
+    assert inst_env["PROVISIONING_SELECTION_LICENSE"] == "mit"
+    assert inst_env["PROVISIONING_SELECTION_ASSET"].endswith("stk.tar.gz")
+    # 不支持任意 selection（无可校验制品字段）→ 默认适配器 fail-closed
+    sel_nofile = dict(sel)
+    sel_nofile.pop("artifact_url")
+    rec2 = PR.validate_stack_selection(env_sel, sel_nofile)
+    with pytest.raises(ProductError) as eiu:
+        PR.install_selected_stack(
+            env_sel, rec2, install_fn=hooks["install_fn"],
+            probe_fn=hooks["probe_fn"], requirements={"steps": 2},
+            fetcher=fake_fetch, free_bytes=50 * GIB)
+    assert eiu.value.code == "PROVISIONING_SELECTION_UNVERIFIABLE"
