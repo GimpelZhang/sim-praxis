@@ -188,7 +188,9 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         lic_appr = penv.get("license_approvals") or {}
         cleanup_lines = (
             f"- 清理路径（先 ls 后删，仅自有根内）：{list(penv.get('cleanup_paths') or [])}\n"
-            f"- 清理根（cleanup_roots）：{list(penv.get('cleanup_roots') or [])}\n")
+            f"- 清理根（cleanup_roots）：{list(penv.get('cleanup_roots') or [])}\n"
+            f"- 额外任务自有根（task_owned_roots）：{list(penv.get('task_owned_roots') or [])}\n"
+            f"- 预置审计日志（audit_log）：`{penv.get('audit_log', '')}`\n")
         prov_note = (
             "**预置授权信封（用户批准即授权该信封全部字段；信封外获取/执行一律拒绝并停止）**：\n"
             f"- 下载来源（主机+路径前缀白名单）：{src_txt}\n"

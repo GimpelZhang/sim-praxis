@@ -1354,6 +1354,11 @@ def build_authorization_envelope(cfg: Any,
         "license_approvals": dict(license_approvals),
         "cleanup_paths": [str(x) for x in cleanup_paths],
         "cleanup_roots": [str(x) for x in env.cleanup_roots],
+        # 额外 task-owned 根（root 本身由重建时 cfg.root 隐式拥有，不重复列入，
+        # 否则 D 根路径会在运行时触发 FORBIDDEN 自拒）；与 audit_log 一并进入 Gate1 绑定。
+        "task_owned_roots": [str(p) for p in env.task_owned_roots
+                             if p != env.root],
+        "audit_log": str(env.audit_log),
         "open_licenses": sorted(OPEN_LICENSES),
         "restricted_licenses_require_user_approval": True,
         "allowed_mirror_hosts": list(env.allowed_mirror_hosts),
@@ -1376,12 +1381,31 @@ def envelope_from_authorized(approved: Mapping[str, Any], cfg: Any
         pfx = str(r.get("path_prefix") or "")
         allowed_sources.append(f"https://{r['host']}{pfx}" if pfx else str(r["host"]))
     disk = approved.get("disk_budget") or {}
+    raw_owned = approved.get("task_owned_roots")
+    if raw_owned is None:
+        owned_extra: tuple[str, ...] = ()
+    elif not isinstance(raw_owned, list) or any(
+            not isinstance(x, str) for x in raw_owned):
+        raise ProductError("PROVISIONING_ENVELOPE_MISSING",
+                           "授权信封 task_owned_roots 必须为绝对路径字符串列表")
+    else:
+        owned_extra = tuple(raw_owned)
+    raw_audit = approved.get("audit_log")
+    if raw_audit is None:
+        audit_log = "state/provisioning_audit.jsonl"
+    elif not isinstance(raw_audit, str) or not raw_audit.strip():
+        raise ProductError("PROVISIONING_ENVELOPE_MISSING",
+                           "授权信封 audit_log 必须为绝对路径字符串")
+    else:
+        audit_log = raw_audit
     env = ProvisioningEnvelope(
         cfg.root, allowed_sources=allowed_sources,
         max_batch_download_bytes=int(disk.get("max_batch_download_bytes", 10 * GIB)),
         min_free_bytes=int(disk.get("min_free_bytes", HARD_DISK_FLOOR_BYTES)),
         cleanup_roots=tuple(approved.get("cleanup_roots") or ("cache", "tmp")),
         download_root=str(approved.get("install_root") or "downloads"),
+        audit_log=audit_log,
+        task_owned_roots=owned_extra,
         allowed_mirror_hosts=approved.get("allowed_mirror_hosts",
                                           DEFAULT_ALLOWED_MIRROR_HOSTS),
         max_install_seconds=int(approved.get("max_install_seconds", 1800)))
