@@ -228,11 +228,13 @@ class LiveProductionService:
                  evidence_root: Path | None = None,
                  feishu_dir: Path | None = None,
                  owner: str | None = None,
-                 probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None):
+                 probe_fn: "Callable[[Mapping[str, Any]], Mapping[str, Any]] | None" = None,
+                 provisioning_hooks: "Mapping[str, Any] | None" = None):
         assert_production_config(cfg)
         self.cfg = cfg
         self.owner = owner or f"prod-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.probe_fn = probe_fn
+        self.provisioning_hooks = dict(provisioning_hooks or {})
         self.repo = Path(__file__).resolve().parents[2]
         extra = dict(getattr(cfg, "extra", {}) or {})
         # 数据根由配置 extra 给出；缺省值等于现行常量（旧配置行为不变）
@@ -678,6 +680,91 @@ class LiveProductionService:
         return res.to_dict()
 
     # -- L3 design ----------------------------------------------------------
+    def _provisioning_preflight(self, tid: str, task: Mapping[str, Any],
+                                st: dict[str, Any], owner: str,
+                                gen: int) -> dict[str, Any]:
+        """A1/A3：设计会话启动前的按需准备与探针门（失败即阻塞不启动设计）。"""
+        import orchestrator.product.provisioning as PR
+        env = PR.envelope_from_config(self.cfg)
+        env_cfg = self.contract.get("environment") or {}
+        env_cfg = env_cfg if isinstance(env_cfg, Mapping) else {}
+        profile = env_cfg.get("platform_profile") or None
+        image = str(env_cfg.get("image") or "")
+        plan_items = env_cfg.get("provisioning_plan") or None
+        hooks = self.provisioning_hooks
+        fetcher = hooks.get("fetcher")
+        out = PR.ensure_platform_ready(
+            env, profile, plan_items=plan_items, fetcher=fetcher,
+            writable_root=(self.store.task_path(tid, "work",
+                                                 "platform_runtime")
+                           if profile else None),
+            expected_image=image or None)
+        img_res = None
+        if profile or env_cfg.get("image_digest"):
+            img_res = PR.ensure_image_ready(
+                env, image, expected_digest=env_cfg.get("image_digest"),
+                inspect_fn=hooks.get("inspect_fn"),
+                pull_fn=hooks.get("pull_fn"),
+                plan_item=(plan_items[0] if plan_items else None))
+        probe_receipt = None
+        recipe = env_cfg.get("install_probe")
+        if recipe is not None:
+            if hooks.get("install_fn") is None or hooks.get("probe_fn") is None:
+                raise ProductError(
+                    "PROVISIONING_PROBE_FAILED",
+                    "配置了 install_probe 但缺少离线/生产安装与探针执行器；阻塞")
+            probe_receipt = PR.run_install_and_probe(
+                env, recipe, install_fn=hooks["install_fn"],
+                probe_fn=hooks["probe_fn"],
+                user_license_approvals=hooks.get("user_license_approvals"))
+        receipt = {
+            "schema": "simpraxis.product.provisioning_preflight.v1",
+            "envelope": env.to_dict(), "platform": out, "image": img_res,
+            "install_probe": probe_receipt,
+        }
+        st["provisioning_receipt"] = receipt
+        self._save_state(tid, st, fence=("run", str(owner), int(gen)))
+        self.store.write_task_file_fenced(
+            tid, str(owner), int(gen), "evidence",
+            "provisioning_receipt.json",
+            json.dumps(receipt, ensure_ascii=False, indent=2,
+                       sort_keys=True) + "\n", mode=0o600, fence_kind="run")
+        self._event(tid, "provisioning_preflight_ok", {
+            "platform_status": out.get("status"),
+            "provisioned": bool(out.get("provisioned")),
+            "image_status": (img_res or {}).get("status"),
+            "probe_status": (probe_receipt or {}).get("status")})
+        return receipt
+
+    def _validate_design_stack_selection(self, tid: str, dout: Path,
+                                         st: dict[str, Any], owner: str,
+                                         gen: int) -> "dict[str, Any] | None":
+        """A5：设计产物中的开源栈选择必须满足来源/许可边界并写入证据台账。"""
+        sp = dout / "stack_selection.json"
+        if not sp.is_file():
+            return None
+        import orchestrator.product.provisioning as PR
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise ProductError("STACK_SELECTION_INVALID",
+                               f"stack_selection.json 不可解析：{exc}") from None
+        env = PR.envelope_from_config(self.cfg)
+        rec = PR.validate_stack_selection(
+            env, raw,
+            user_license_approvals=self.provisioning_hooks.get(
+                "user_license_approvals"))
+        self.store.write_task_file_fenced(
+            tid, str(owner), int(gen), "evidence", "stack_selection.json",
+            json.dumps(rec, ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n", mode=0o600, fence_kind="run")
+        st["stack_selection"] = rec
+        self._save_state(tid, st, fence=("run", str(owner), int(gen)))
+        self._event(tid, "stack_selection_recorded", {
+            k: rec[k] for k in ("name", "source", "commit", "version",
+                                "license")})
+        return rec
+
     def _design_schema_checks(self, tid: str, dout: Path,
                               ) -> tuple[dict[str, Any], dict[str, Any]]:
         plan_p = dout / "acceptance_design.json"
@@ -1698,6 +1785,7 @@ class LiveProductionService:
 
             if freeze is None:
                 self._check_budget(task_id, st)
+                self._provisioning_preflight(task_id, task, st, owner, gen)
                 # 设计会话也可见经 KB 授权路径检索的资产摘要（不读 A 单工作区/结果）
                 kb = _startup_lookup()
                 kb_stage_dir = self.store.task_path(
@@ -1740,6 +1828,8 @@ class LiveProductionService:
                 dout = ws / "design_out"
                 try:
                     plan, _meta = self._design_schema_checks(task_id, dout)
+                    self._validate_design_stack_selection(
+                        task_id, dout, st, owner, gen)
                     freeze = self._freeze_design(task_id, st, dout, plan)
                 except ProductError as exc:
                     st["design_failed"] = {"code": exc.code,
@@ -2124,6 +2214,7 @@ class LiveProductionService:
                 "result_workspace": str(ws),
                 "delivery_format_version": DF.DELIVERY_FORMAT_VERSION,
                 "claims": qres["claims"],
+                "stack_selection": st.get("stack_selection"),
                 "finalized_utc": now_iso()}
             signoff_required = bool(self.contract.get("signoff_required"))
             if not signoff_required:
