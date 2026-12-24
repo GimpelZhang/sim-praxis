@@ -50,18 +50,20 @@ class ProductionWorker:
         self.probe_fn = probe_fn
 
     @staticmethod
-    def _owner_process_alive(owner: Any) -> bool:
-        if not owner or not str(owner).startswith("prod-"):
-            return False
-        parts = str(owner).split("-")
+    def _owner_process_alive(owner: Any) -> "bool | None":
+        """返回 None 表示 owner 类型/格式未知（不得按进程已死处理）。"""
+        if not owner or not isinstance(owner, str) or \
+                not owner.startswith("prod-"):
+            return None
+        parts = owner.split("-")
         if len(parts) < 3:
-            return False
+            return None
         try:
             pid = int(parts[1])
         except ValueError:
-            return False
+            return None
         if pid <= 0:
-            return False
+            return None
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -69,10 +71,11 @@ class ProductionWorker:
         except PermissionError:
             return True
         except OSError:
-            return False
+            return None
         return True
 
-    def _container_running(self, task_id: str) -> bool:
+    def _container_running(self, task_id: str) -> "bool | None":
+        """返回 None 表示 docker 探针失败（状态未知，不得按未运行处理）。"""
         short = task_id.replace("pt-", "")[-8:]
         prefix = f"simpraxis-b-{short}-"
         try:
@@ -80,17 +83,28 @@ class ProductionWorker:
                 ["docker", "ps", "--format", "{{.Names}}"],
                 capture_output=True, text=True, timeout=5)
         except Exception:  # noqa: BLE001
-            return False
+            return None
         if r.returncode != 0:
-            return False
+            return None
         return any(line.startswith(prefix) for line in r.stdout.splitlines())
 
     def _default_probe(self, task: Mapping[str, Any]) -> dict[str, Any]:
         tid = str(task["task_id"])
         alive = self._owner_process_alive(task.get("lease_owner"))
+        if alive is True:
+            container: "bool | None" = False
+            trusted = True
+        elif alive is False:
+            container = self._container_running(tid)
+            trusted = container is not None
+        else:
+            container = None
+            trusted = False
         return {
-            "process_alive": alive,
-            "container_running": False if alive else self._container_running(tid),
+            "process_alive": False if alive is None else bool(alive),
+            "process_alive_known": alive is not None,
+            "container_running": container,
+            "probe_trusted": trusted,
             "result_ready": self.store.task_path(
                 tid, "state", "pending_result.json").is_file(),
             "result_published": self.store.task_path(

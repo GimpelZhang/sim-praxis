@@ -552,9 +552,20 @@ class LiveProductionService:
             meter.finish_session(session_id=session_id, usage=None,
                                  exit_status="ERROR")
             raise crashed_exc
-        self.store.confirm_effect(
-            tid, eff_key, detail={"session_id": session_id, "ok": res.ok,
-                                  "rc": res.rc})
+        # W4：仅进程与清理状态可信时才确认副作用；超时/异常/清理不可信保持 unknown。
+        if _session_result_trusted(res):
+            self.store.confirm_effect(
+                tid, eff_key, detail={"session_id": session_id, "ok": res.ok,
+                                      "rc": res.rc})
+        else:
+            self.store.mark_effect_unknown(
+                tid, eff_key, detail={
+                    "session_id": session_id, "phase": phase,
+                    "reason": "untrusted_session_result",
+                    "timed_out": bool(res.timed_out), "rc": res.rc,
+                    "error": str(res.error or ""),
+                    "cleanup": dict(res.cleanup)
+                    if isinstance(res.cleanup, Mapping) else {}})
         meter.finish_session(session_id=session_id, usage=None,
                              exit_status="OK" if res.ok else "ERROR")
         wd = res.watchdog if isinstance(res.watchdog, Mapping) else {}
@@ -2238,6 +2249,23 @@ class LiveProductionService:
 RESULT_SCHEMA_TEXT = render_result_schema_text()
 
 
+def _session_result_trusted(res: Any) -> bool:
+    """W4：进程与清理状态均可信才允许把 session_budget 记为 confirmed。"""
+    if bool(getattr(res, "timed_out", False)):
+        return False
+    if str(getattr(res, "error", "") or ""):
+        return False
+    rc = getattr(res, "rc", None)
+    if not isinstance(rc, int) or isinstance(rc, bool):
+        return False
+    cleanup = getattr(res, "cleanup", None)
+    if not isinstance(cleanup, Mapping):
+        return False
+    return (cleanup.get("container_down") is True
+            and cleanup.get("proxy_stopped") is True
+            and cleanup.get("container_absent_after") is True)
+
+
 def _utc_iso_to_ms(value: Any) -> int:
     if not isinstance(value, str) or not value.strip().endswith("Z"):
         raise ValueError("时间戳须为 ISO8601 UTC ...Z")
@@ -2512,10 +2540,33 @@ def reconcile_unstarted_session_budget_effect(
         task_id, effect_key, evidence=evidence, now_ms=now_ms)
 
 
+def _revision_execution_preflight(store: TaskStore, task_id: str, *,
+                                  now_ms: int | None = None) -> dict[str, Any]:
+    """W4/W6：活动 lease/slot 或 unknown/starting/非会话 reserved 均拒绝结算与重开。"""
+    holdings = store.execution_holdings(task_id, now_ms=now_ms)
+    if holdings["lease_active"] or holdings["slot_active"]:
+        raise ProductError(
+            "REVISION_SOURCE_ACTIVE",
+            "任务仍有活动 lease/slot（执行可能仍在进行），拒绝结算/重开")
+    unresolved = holdings["unresolved_effects"]
+    bad = [e for e in unresolved
+           if e.get("state") in ("unknown", "starting")
+           or (e.get("state") == "reserved"
+               and e.get("kind") != "session_budget")]
+    if bad:
+        raise ProductError(
+            "REVISION_EFFECTS_UNRECONCILED",
+            "存在未对账/启动中/非 session_budget 未决副作用："
+            + ", ".join(f"{e.get('kind')}:{e.get('state')}"
+                        for e in bad))
+    return holdings
+
+
 def reconcile_unstarted_session_budget_effects(
         store: TaskStore, task_id: str, *,
         container_probe: "Callable[[str], Any] | None" = None,
         now_ms: int | None = None) -> list[dict[str, Any]]:
+    _revision_execution_preflight(store, task_id, now_ms=now_ms)
     closed: list[dict[str, Any]] = []
     for eff in store.list_effects(task_id):
         if eff.get("kind") == "session_budget" and \
@@ -2523,6 +2574,11 @@ def reconcile_unstarted_session_budget_effects(
             closed.append(reconcile_unstarted_session_budget_effect(
                 store, task_id, str(eff["effect_key"]),
                 container_probe=container_probe, now_ms=now_ms))
+    remaining = store.unresolved_effects(task_id)
+    if remaining:
+        raise ProductError(
+            "REVISION_EFFECTS_UNRECONCILED",
+            f"结案后仍有未决副作用 {len(remaining)} 项")
     return closed
 
 
@@ -2545,6 +2601,7 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
             f"仅 delivered/blocked 可重开修订，当前 {task['state']}")
     if not store.task_path(task_id, "result", "result.json").is_file():
         raise ProductError("RESULT_MISSING", task_id)
+    _revision_execution_preflight(store, task_id)
     closed_effects = reconcile_unstarted_session_budget_effects(
         store, task_id, container_probe=effect_container_probe)
     ev = store.task_path(task_id, "evidence")

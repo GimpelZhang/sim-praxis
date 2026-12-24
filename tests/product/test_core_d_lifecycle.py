@@ -471,3 +471,250 @@ def test_w3_happy_path_fixture_trusted_baseline_then_closure(tmp_path):
     out = LS.reconcile_unstarted_session_budget_effect(
         store, tid, ekey, container_probe=lambda _: [])
     assert out["state"] == "aborted_before_start"
+
+
+# ------------------------------ W4 仅可信时结算 ------------------------------
+def _fake_live_result(spec, **over):
+    from orchestrator.product.live_session import LiveSessionResult
+    base = dict(
+        session_id=spec.session_id, task_id=spec.task_id,
+        phase=spec.phase, ok=True, rc=0, timed_out=False,
+        elapsed_s=1.0, stdout_path="", stderr_path="", transcript="ok",
+        cleanup={"container_down": True, "proxy_stopped": True,
+                 "container_absent_after": True}, error="")
+    base.update(over)
+    return LiveSessionResult(**base)
+
+
+def _session_budget_effects(store, tid):
+    return [e for e in store.list_effects(tid)
+            if e["kind"] == "session_budget"]
+
+
+@pytest.mark.parametrize("over", [
+    {"timed_out": True, "ok": False, "rc": None, "error": "timeout"},
+    {"ok": False, "rc": 1, "error": "boom"},
+    {"ok": True, "rc": None},
+    {"ok": False, "rc": 0, "cleanup": {
+        "container_down": False, "proxy_stopped": True,
+        "container_absent_after": True}},
+    {"ok": False, "rc": 0, "cleanup": {
+        "container_down": True, "proxy_stopped": False,
+        "container_absent_after": True}},
+    {"ok": False, "rc": 0, "cleanup": {
+        "container_down": True, "proxy_stopped": True,
+        "container_absent_after": None}},
+])
+def test_w4_run_session_timeout_error_or_untrusted_keeps_unknown(
+        tmp_path, monkeypatch, over):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W4 不可信不 confirm")
+    task = store.get_task(tid)
+    svc = LS.LiveProductionService(cfg, contract=contract)
+    ws = tmp_path / "ws"; ws.mkdir()
+
+    def fake_live(spec):
+        return _fake_live_result(spec, **over)
+
+    monkeypatch.setattr(LS, "run_live_session", fake_live)
+    st = svc._load_state(tid)
+    svc._run_session(tid, st, phase="solve-1", session_id="solve-1",
+                     workspace=ws, prompt="p", input_files={},
+                     timeout_s=100, task=task)
+    effs = _session_budget_effects(store, tid)
+    assert len(effs) == 1 and effs[0]["state"] == "unknown", (over, effs)
+    # 账已记录 start/end（finish 仍执行），但副作用保持 unknown
+    from orchestrator.rsi_bridge.session_ledger import SessionLedger
+    led = SessionLedger(store.task_path(tid, "state", "sessions.jsonl"),
+                        hard_cap_sessions=6)
+    assert [r["session_id"] for r in led.started()] == ["solve-1"]
+    assert [r["session_id"] for r in led.finished()] == ["solve-1"]
+
+
+def test_w4_run_session_exception_marks_unknown_and_trusted_confirms(
+        tmp_path, monkeypatch):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, contract = RV._approved_task(store, cfg, "W4 异常与可信")
+    task = store.get_task(tid)
+    svc = LS.LiveProductionService(cfg, contract=contract)
+    ws = tmp_path / "ws"; ws.mkdir()
+
+    def boom(spec):
+        raise RuntimeError("crashed")
+
+    monkeypatch.setattr(LS, "run_live_session", boom)
+    st = svc._load_state(tid)
+    with pytest.raises(RuntimeError):
+        svc._run_session(tid, st, phase="solve-1", session_id="solve-1",
+                         workspace=ws, prompt="p", input_files={},
+                         timeout_s=100, task=task)
+    effs = _session_budget_effects(store, tid)
+    assert len(effs) == 1 and effs[0]["state"] == "unknown"
+
+    # 可信正常结果（非超时、无 error、rc 整数、清理三项可信）→ confirmed
+    cfg2 = RV._cfg(tmp_path / "c2")
+    store2 = TaskStore(cfg2.root)
+    tid2, contract2 = RV._approved_task(store2, cfg2, "W4 可信")
+    task2 = store2.get_task(tid2)
+    svc2 = LS.LiveProductionService(cfg2, contract=contract2)
+    ws2 = tmp_path / "ws2"; ws2.mkdir()
+    monkeypatch.setattr(LS, "run_live_session",
+                        lambda spec: _fake_live_result(spec))
+    st2 = svc2._load_state(tid2)
+    svc2._run_session(tid2, st2, phase="design", session_id="design-1",
+                      workspace=ws2, prompt="p", input_files={},
+                      timeout_s=100, task=task2)
+    effs2 = _session_budget_effects(store2, tid2)
+    assert len(effs2) == 1 and effs2[0]["state"] == "confirmed"
+
+
+def test_w4_reconcile_and_reopen_refuse_unknown_or_active_holdings(tmp_path):
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    # unknown 副作用：reconcile 与 open_task_revision 均拒绝，reserved 不被动
+    tid, _ = RV._approved_task(store, cfg, "W4 unknown 拒绝重开")
+    RV._write_state(store, tid, [])
+    # 空基线
+    from tests.product.test_core_d_revision_attempt import (
+        _seed_trusted_empty_baseline)
+    _seed_trusted_empty_baseline(store, tid)
+    RV._deliver_blocked(store, tid)
+    k_unk = TaskStore.effect_key(tid, 1, "session-design", "u" * 64)
+    store.reserve_effect(tid, k_unk, "session_budget",
+                         payload={"session_id": "design-u", "phase": "design"})
+    store.mark_effect_unknown(tid, k_unk, detail={"lost": True})
+    k_res = TaskStore.effect_key(tid, 1, "session-design", "r" * 64)
+    store.reserve_effect(tid, k_res, "session_budget",
+                         payload={"session_id": "design-r", "phase": "design"},
+                         now_ms=1798093850268)
+    with pytest.raises(ProductError) as ei:
+        LS.reconcile_unstarted_session_budget_effects(
+            store, tid, container_probe=lambda _: [])
+    assert ei.value.code == "REVISION_EFFECTS_UNRECONCILED"
+    assert store.effect(tid, k_res)["state"] == "reserved"
+    with pytest.raises(ProductError) as ei2:
+        LS.open_task_revision(cfg, tid, reason="must-stop",
+                              effect_container_probe=lambda _: [])
+    assert ei2.value.code == "REVISION_EFFECTS_UNRECONCILED"
+    assert store.get_task(tid)["state"] == "delivered"
+    assert store.effect(tid, k_res)["state"] == "reserved"
+    # starting 副作用同样拒绝
+    k_st = TaskStore.effect_key(tid, 1, "session-design", "s" * 64)
+    store.reserve_effect(tid, k_st, "session_budget",
+                         payload={"session_id": "design-s", "phase": "design"})
+    store.begin_effect(tid, k_st)
+    with pytest.raises(ProductError) as ei3:
+        LS.reconcile_unstarted_session_budget_effects(
+            store, tid, container_probe=lambda _: [])
+    assert ei3.value.code == "REVISION_EFFECTS_UNRECONCILED"
+
+    # 活动 lease / 活动 slot → 拒绝重开
+    tid2, _ = RV._approved_task(store, cfg, "W4 active slot 拒绝重开")
+    _seed_trusted_empty_baseline(store, tid2)
+    RV._deliver_blocked(store, tid2)
+    import time
+    nowms = int(time.time() * 1000)
+    with store._tx() as conn:  # noqa: SLF001 - 构造带活动租约/槽的损坏态
+        conn.execute(
+            "INSERT INTO global_slot(slot_id, task_id, owner, generation,"
+            " acquired_ms, expires_ms, heartbeat_ms, progress_ms)"
+            " VALUES(1,?,?,?,?,?,?,NULL) ON CONFLICT(slot_id) DO UPDATE SET"
+            " task_id=excluded.task_id, owner=excluded.owner,"
+            " generation=excluded.generation, acquired_ms=excluded.acquired_ms,"
+            " expires_ms=excluded.expires_ms, heartbeat_ms=excluded.heartbeat_ms",
+            (tid2, "other-owner", 1, nowms, nowms + 60_000, nowms))
+        conn.execute(
+            "UPDATE tasks SET lease_owner=?, lease_expires_ms=? WHERE task_id=?",
+            ("other-owner", nowms + 60_000, tid2))
+    with pytest.raises(ProductError) as ei4:
+        LS.open_task_revision(cfg, tid2, reason="must-stop-active",
+                              effect_container_probe=lambda _: [])
+    assert ei4.value.code == "REVISION_SOURCE_ACTIVE"
+    assert store.get_task(tid2)["state"] == "delivered"
+
+
+def test_w4_worker_probe_failure_or_unknown_owner_not_dead(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator.product.production import ProductionWorker
+    from orchestrator.product.execution_health import assess_takeover_decision
+
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W4 probe 不可信")
+    # 造过期租约持有者（未知 owner 类型）
+    leased = store.acquire_execution_slot(tid, "weird-owner", 1, now_ms=1)
+    assert leased is not None
+    worker = ProductionWorker(cfg, store=store, owner="prod-99999999-test")
+    monkeypatch.setattr(worker, "_container_running", lambda _tid: None)
+    probe = worker._probe(store.get_task(tid))
+    assert probe.get("probe_trusted") is False
+    holding = store.expired_holdings()[0]
+    dec = assess_takeover_decision(holding=holding, probe=probe,
+                                   unresolved_effects=[], now_ms=10**13)
+    assert dec["action"] != "take_over_requeue"
+    rec = worker.reconcile_task(tid, now_ms=10**13)
+    assert rec["action"] in ("needs_reconciliation", "wait_alive")
+    cur = store.get_task(tid)
+    assert cur["state"] == "running" and cur["lease_owner"] == "weird-owner"
+
+    # docker probe 失败的两种返回都为 None（非 dead）
+    monkeypatch.setattr(
+        "orchestrator.product.production.subprocess.run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="down"))
+    assert worker._container_running(tid) is None
+
+    def raise_os(*a, **k):
+        raise OSError("docker missing")
+    monkeypatch.setattr("orchestrator.product.production.subprocess.run",
+                        raise_os)
+    assert worker._container_running(tid) is None
+    assert worker._owner_process_alive("not-prod-owner") is None
+    assert worker._owner_process_alive("prod-bad") is None
+    assert worker._owner_process_alive("prod-99999999-x") is False
+
+
+def test_w4_stop_down_docker_rm_failure_and_log_oserror_and_lease_takeover(
+        tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator.product import session_launch as SL
+
+    # ProductContainer.down：docker rm 失败必须抛错（调用方不得记 cleanup=true）
+    monkeypatch.setattr(
+        SL.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="rm failed"))
+    c = SL.ProductContainer(name="simpraxis-b-x-s1", image="img",
+                            workspace=tmp_path, network="net")
+    with pytest.raises(ProductError) as ei:
+        c.down()
+    assert ei.value.code == "CONTAINER_DOWN_FAILED"
+    # stop_auth_sidecar_proxy：docker rm 失败必须抛错
+    with pytest.raises(ProductError) as ei2:
+        SL.stop_auth_sidecar_proxy({"sidecar_name": "sidecar-x"})
+    assert ei2.value.code == "PROXY_STOP_FAILED"
+
+    # _log 不得吞掉 OSError；forward 路径同样传播
+    proxy = SL.AuthInjectingProxy(
+        upstream_base_url="https://provider.invalid",
+        real_token="sk-fixture-not-real", log_path=None)
+    proxy._log_path = tmp_path  # 目录 → open("a") 抛 IsADirectoryError(OSError)
+    with pytest.raises(OSError):
+        proxy._log({"decision": "allow"})
+    with pytest.raises(OSError):
+        proxy.forward("POST", "/v1/messages",
+                      {"Authorization": "Bearer wrong"}, b"{}")
+
+    # acquire_lease 的 takeover 名已修正：verifying 无 takeover 拒绝，有则允许
+    cfg = RV._cfg(tmp_path / "lease")
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W4 acquire_lease takeover")
+    store.queue_task(tid)
+    l0 = store.acquire_lease(tid, "w0", 60, now_ms=1000)
+    assert l0 is not None
+    store.start_verifying(tid)
+    assert store.acquire_lease(tid, "w1", 60, takeover=False,
+                               now_ms=100_000) is None
+    l1 = store.acquire_lease(tid, "w1", 60, takeover=True, now_ms=100_000)
+    assert l1 is not None and l1["state"] == "verifying"
+    assert l1["lease_owner"] == "w1"

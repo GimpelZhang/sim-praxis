@@ -104,6 +104,11 @@ def assess_takeover_decision(*, holding: Mapping[str, Any],
     - 状态 verifying 且结果已产生 → 只接管发布/收尾，不再起新会话。
     - 运行中且进程已死、无未决副作用 → 允许接管（调用方递增代次）。
     """
+    if probe.get("probe_trusted") is False:
+        return {"action": "needs_reconciliation",
+                "reason": "probe_untrusted",
+                "detail": "process/container 状态未知，不得按 dead 接管",
+                "restart": False}
     if probe.get("process_alive") is True or probe.get("container_running") is True:
         return {"action": "wait_alive",
                 "reason": "original_process_or_container_still_alive",

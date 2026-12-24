@@ -523,7 +523,8 @@ def test_session_timeout_single_margin_and_active_cap(tmp_path, monkeypatch):
             session_id=spec.session_id, task_id=spec.task_id,
             phase=spec.phase, ok=True, rc=0, timed_out=False,
             elapsed_s=float(spec.timeout_s) + 5.0,
-            stdout_path="", stderr_path="", transcript="")
+            stdout_path="", stderr_path="", transcript="",
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True})
     monkeypatch.setattr(LS, "run_live_session", fake_live)
     res = svc._run_session(
         tid, st, phase="solve-x", session_id="solve-x", workspace=ws,

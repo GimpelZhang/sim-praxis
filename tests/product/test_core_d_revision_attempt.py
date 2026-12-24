@@ -198,7 +198,8 @@ def test_duplicate_start_same_attempt_still_rejected(tmp_path, monkeypatch):
         return LX.LiveSessionResult(
             session_id=spec.session_id, task_id=spec.task_id,
             phase=spec.phase, ok=True, rc=0, timed_out=False,
-            elapsed_s=1.0, stdout_path="", stderr_path="", transcript="")
+            elapsed_s=1.0, stdout_path="", stderr_path="", transcript="",
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True})
 
     monkeypatch.setattr(LS, "run_live_session", fake_live)
     st = svc._load_state(tid)

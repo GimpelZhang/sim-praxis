@@ -384,7 +384,8 @@ def test_b_heartbeat_silent_session_keeps_lease(tmp_path, monkeypatch):
             session_id=spec.session_id, task_id=spec.task_id,
             phase=spec.phase, ok=True, rc=0, timed_out=False,
             elapsed_s=1.6, stdout_path="", stderr_path="",
-            transcript="done", watchdog={}, proxy_stats={}, cleanup={},
+            transcript="done", watchdog={}, proxy_stats={},
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True},
             error="")
 
     monkeypatch.setattr(LS, "run_live_session", slow_live)
@@ -570,13 +571,15 @@ def test_b_session_timeout_policy_and_health_mapping(tmp_path, monkeypatch):
             timed_out=False, elapsed_s=1.0, stdout_path="", stderr_path="",
             transcript="ok", watchdog={"run_watched_rc": 0,
                                        "watch_loop_rc": 4, "exit_code": 0},
-            proxy_stats={}, cleanup={}, error=""),
+            proxy_stats={},
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True}, error=""),
         LX.LiveSessionResult(
             session_id="s2", task_id=tid, phase="solve-2", ok=False, rc=9,
             timed_out=False, elapsed_s=1.0, stdout_path="", stderr_path="",
             transcript="", watchdog={"run_watched_rc": 0,
                                      "watch_loop_rc": 3, "exit_code": 9},
-            proxy_stats={}, cleanup={}, error=""),
+            proxy_stats={},
+            cleanup={"container_down": True, "proxy_stopped": True, "container_absent_after": True}, error=""),
     ]
 
     def fake_live(spec):

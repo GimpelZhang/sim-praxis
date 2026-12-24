@@ -533,6 +533,7 @@ class TaskStore:
 
     # -- 租约（同一时刻至多一个执行者） -------------------------------------
     def acquire_lease(self, task_id: str, owner: str, ttl_s: int, *,
+                      takeover: bool = False,
                       now_ms: int | None = None) -> "dict[str, Any] | None":
         if not owner or ttl_s <= 0:
             raise ProductError("BAD_LEASE", "owner 非空且 ttl_s>0")
@@ -555,14 +556,16 @@ class TaskStore:
                     None, owner) and (row["lease_expires_ms"] or 0) > now:
                 return None
             cur_state = row["state"]
-            if cur_state not in ("queued", "running"):
+            if cur_state not in ("queued", "running", "verifying"):
                 return None
             gen = int(row["lease_generation"] or 0) + 1
+            new_state = "verifying" if cur_state == "verifying" else "running"
             conn.execute(
-                "UPDATE tasks SET state='running', lease_owner=?,"
+                "UPDATE tasks SET state=?, lease_owner=?,"
                 " lease_expires_ms=?, lease_generation=?, updated_at_ms=?"
                 " WHERE task_id=?",
-                (owner, now + int(ttl_s * 1000), gen, now, task_id))
+                (new_state, owner, now + int(ttl_s * 1000), gen, now,
+                 task_id))
             if cur_state != "running":
                 self._event(conn, task_id, "lease_acquired",
                             {"owner": owner, "ttl_s": ttl_s}, now)
@@ -1176,6 +1179,35 @@ class TaskStore:
     def unresolved_effects(self, task_id: str) -> list[dict[str, Any]]:
         return [e for e in self.list_effects(task_id)
                 if e["state"] in self.EFFECT_UNRESOLVED_STATES]
+
+    def execution_holdings(self, task_id: str, *,
+                           now_ms: int | None = None) -> dict[str, Any]:
+        """W2/W4/W6 统一状态判定：活动 lease、活动 slot 与未决副作用。"""
+        self._require_task_id(task_id)
+        now = now_ms if now_ms is not None else _now_ms()
+        row = self._conn.execute(
+            "SELECT state, lease_owner, lease_expires_ms FROM tasks"
+            " WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ProductError("TASK_NOT_FOUND", task_id)
+        slot = self._conn.execute(
+            "SELECT * FROM global_slot WHERE slot_id=1").fetchone()
+        lease_active = bool(
+            row["lease_owner"] is not None
+            and (row["lease_expires_ms"] or 0) > now)
+        slot_active = bool(
+            slot is not None and slot["task_id"] == task_id
+            and slot["owner"] is not None
+            and (slot["expires_ms"] or 0) > now)
+        return {
+            "task_id": task_id,
+            "state": row["state"],
+            "lease_owner": row["lease_owner"],
+            "lease_expires_ms": row["lease_expires_ms"],
+            "lease_active": lease_active,
+            "slot_active": slot_active,
+            "unresolved_effects": self.unresolved_effects(task_id),
+        }
 
     def reserve_effect(self, task_id: str, effect_key: str, kind: str, *,
                        payload: Mapping[str, Any] | None = None,
