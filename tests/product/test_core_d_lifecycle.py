@@ -79,11 +79,6 @@ def test_w1_cli_revision_refuses_delivered_and_blocked_without_mutation(
 
 
 # ------------------------------ W2 启动/结案 CAS ------------------------------
-def _valid_no_start_evidence():
-    return {"verdict": "no_session_started", "session_start_absent": True,
-            "container_absent": True, "proxy_absent": True}
-
-
 def _session_effect_key(tid, task, phase, session_id, prompt, input_files):
     digest = LS._sha_text(
         session_id + "\n" + prompt +
@@ -154,13 +149,16 @@ def test_w2_reserve_abort_start_blocked_and_cas_conflict(tmp_path, monkeypatch):
                      "container_absent_after": True}, error="")
 
     monkeypatch.setattr(LS, "run_live_session", fake_live)
+    _write_live_state(store, tid, [])
+    _write_empty_trusted_ledger(store, tid)
+    _write_proxy_fixture(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
     ekey = _session_effect_key(tid, task, "design", "design-1", "p", {})
     r = store.reserve_effect(tid, ekey, "session_budget",
                              payload={"session_id": "design-1",
                                       "phase": "design"})
     assert r["action"] == "proceed"
-    store.mark_effect_aborted_before_start(
-        tid, ekey, evidence=_valid_no_start_evidence())
+    LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     # reserve→abort→start：CAS 不能从 aborted_before_start 转 starting
     with pytest.raises(ProductError) as ei:
         store.begin_effect(tid, ekey)
@@ -173,31 +171,38 @@ def test_w2_reserve_abort_start_blocked_and_cas_conflict(tmp_path, monkeypatch):
                          timeout_s=100, task=task)
     assert ei2.value.code == "EFFECT_RECONCILIATION_REQUIRED"
     assert calls["n"] == 0
-    assert not store.task_path(tid, "state", "sessions.jsonl").exists()
+    from orchestrator.rsi_bridge.session_ledger import SessionLedger
+    led = SessionLedger(store.task_path(tid, "state", "sessions.jsonl"),
+                        hard_cap_sessions=6, read_only=True)
+    assert led.started() == [] and led.read() == []
     assert store.effect(tid, ekey)["state"] == "aborted_before_start"
 
 
-def test_w2_abort_only_from_reserved_and_terminal_rejects_with_event(tmp_path):
+def test_w2_abort_only_from_reserved_and_terminal_rejects_with_event(
+        tmp_path, monkeypatch):
     cfg = RV._cfg(tmp_path)
     store = TaskStore(cfg.root)
     tid, _ = RV._approved_task(store, cfg, "W2 abort 状态机")
+    _write_live_state(store, tid, [])
+    _write_empty_trusted_ledger(store, tid)
+    _write_proxy_fixture(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
     # starting 不得结案
     k1 = TaskStore.effect_key(tid, 1, "session-design", "a" * 64)
     store.reserve_effect(tid, k1, "session_budget",
                          payload={"session_id": "design-1", "phase": "design"})
     store.begin_effect(tid, k1)
     with pytest.raises(ProductError) as ei:
-        store.mark_effect_aborted_before_start(
-            tid, k1, evidence=_valid_no_start_evidence())
+        LS.reconcile_unstarted_session_budget_effect(store, tid, k1)
     assert ei.value.code == "EFFECT_STATE_INVALID"
     assert store.effect(tid, k1)["state"] == "starting"
 
-    # reserved 可结案；结案后 confirm/unknown 一律拒绝且同事务写事件
+    # reserved 可经 collector 证明结案；结案后 confirm/unknown 一律拒绝且同事务写事件
     k2 = TaskStore.effect_key(tid, 1, "session-design", "b" * 64)
     store.reserve_effect(tid, k2, "session_budget",
                          payload={"session_id": "design-2", "phase": "design"})
-    store.mark_effect_aborted_before_start(
-        tid, k2, evidence=_valid_no_start_evidence())
+    out = LS.reconcile_unstarted_session_budget_effect(store, tid, k2)
+    assert out["state"] == "aborted_before_start"
     assert store.effect(tid, k2)["state"] == "aborted_before_start"
     ev_before = len(store.events(tid))
     with pytest.raises(ProductError) as ei2:
@@ -217,11 +222,15 @@ def test_w2_abort_only_from_reserved_and_terminal_rejects_with_event(tmp_path):
     assert all(e["detail"]["effect_key"] == k2 for e in rej)
     assert {e["detail"]["attempt"] for e in rej} == {"confirm", "unknown"}
 
-
-def test_w2_abort_and_start_concurrent_barrier_single_winner(tmp_path):
+def test_w2_abort_and_start_concurrent_barrier_single_winner(
+        tmp_path, monkeypatch):
     cfg = RV._cfg(tmp_path)
     store = TaskStore(cfg.root)
     tid, _ = RV._approved_task(store, cfg, "W2 并发 abort/start")
+    _write_live_state(store, tid, [])
+    _write_empty_trusted_ledger(store, tid)
+    _write_proxy_fixture(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
     from concurrent.futures import ThreadPoolExecutor
 
     for i in range(12):
@@ -230,14 +239,17 @@ def test_w2_abort_and_start_concurrent_barrier_single_winner(tmp_path):
         store.reserve_effect(tid, key, "session_budget",
                              payload={"session_id": f"design-{i}",
                                       "phase": "design"})
+        eff = store.effect(tid, key)
+        proof_doc = LS.collect_unstarted_session_evidence(store, tid, eff)
+        assert proof_doc["verdict"] == "no_session_started"
+        proof = proof_doc["verified_proof"]
         barrier = threading.Barrier(2)
 
         def do_abort():
             s = TaskStore(cfg.root)
             barrier.wait(timeout=10)
             try:
-                s.mark_effect_aborted_before_start(
-                    tid, key, evidence=_valid_no_start_evidence())
+                s._mark_effect_aborted_before_start(proof)
                 return "abort"
             except ProductError:
                 return "error"
@@ -290,6 +302,19 @@ def _write_empty_trusted_ledger(store: TaskStore, tid: str):
     hp.chmod(0o600)
 
 
+def _write_proxy_fixture(store: TaskStore, tid: str, *, lines: list[dict] | None = None):
+    pdir = store.task_path(tid, "evidence",
+                           "live_sessions/sessions/proxy_logs")
+    pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if lines is None:
+        lines = [{"decision": "allow", "method": "POST",
+                  "path": "/v1/messages", "status": 200,
+                  "ts_utc": "1970-01-01T00:00:00Z"}]
+    (pdir / "proxy_logs_auth_proxy.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines),
+        encoding="utf-8")
+
+
 def _seed_reserved(store: TaskStore, tid: str, sid: str = "design-new",
                    reserved_ms: int = 1000):
     dig = hashlib.sha256(f"{sid}:{reserved_ms}".encode()).hexdigest()
@@ -308,8 +333,7 @@ def test_w3_evidence_fail_closed_missing_ledger_head_state(tmp_path):
     # 缺账（无 ledger 无 head）
     e1 = _seed_reserved(store, tid, "design-e1")
     with pytest.raises(ProductError) as ei:
-        LS.reconcile_unstarted_session_budget_effect(
-            store, tid, e1, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effect(store, tid, e1)
     assert ei.value.code == "EVIDENCE_INSUFFICIENT"
 
     # 有 ledger 但缺 head
@@ -317,8 +341,7 @@ def test_w3_evidence_fail_closed_missing_ledger_head_state(tmp_path):
     p.write_text("", encoding="utf-8")
     _write_live_state(store, tid, [])
     with pytest.raises(ProductError) as ei2:
-        LS.reconcile_unstarted_session_budget_effect(
-            store, tid, e1, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effect(store, tid, e1)
     assert ei2.value.code == "EVIDENCE_INSUFFICIENT"
     assert not p.with_name(p.name + ".head.json").exists()
 
@@ -326,18 +349,19 @@ def test_w3_evidence_fail_closed_missing_ledger_head_state(tmp_path):
     _write_empty_trusted_ledger(store, tid)
     store.task_path(tid, "state", "live_service_state.json").unlink()
     with pytest.raises(ProductError) as ei3:
-        LS.reconcile_unstarted_session_budget_effect(
-            store, tid, e1, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effect(store, tid, e1)
     assert ei3.value.code == "EVIDENCE_INSUFFICIENT"
     assert store.effect(tid, e1)["state"] == "reserved"
 
 
-def test_w3_evidence_fail_closed_zero_byte_proxy_and_malformed_probe(tmp_path):
+def test_w3_evidence_fail_closed_zero_byte_proxy_and_malformed_probe(
+        tmp_path, monkeypatch):
     cfg = RV._cfg(tmp_path)
     store = TaskStore(cfg.root)
     tid, _ = RV._approved_task(store, cfg, "W3 零字节代理与畸形探针")
     _write_live_state(store, tid, [])
     _write_empty_trusted_ledger(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
     ekey = _seed_reserved(store, tid, "design-z")
 
     # 零字节代理日志 → 证据不足（不得算 absent）
@@ -347,8 +371,7 @@ def test_w3_evidence_fail_closed_zero_byte_proxy_and_malformed_probe(tmp_path):
     pf = pdir / "design-z.jsonl"
     pf.write_text("", encoding="utf-8")
     with pytest.raises(ProductError) as ei:
-        LS.reconcile_unstarted_session_budget_effect(
-            store, tid, ekey, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     assert ei.value.code == "EVIDENCE_INSUFFICIENT"
     assert store.effect(tid, ekey)["state"] == "reserved"
     pf.unlink()
@@ -356,23 +379,27 @@ def test_w3_evidence_fail_closed_zero_byte_proxy_and_malformed_probe(tmp_path):
     # 畸形 probe：dict 缺 matching/names、非法类型、None 均证据不足
     for bad in ({"other": []}, {"matching": "not-a-list"},
                 {"names": 123}, "container-name", None, True, 42):
+        monkeypatch.setattr(LS, "_default_task_container_probe",
+                            lambda _t, b=bad: b)
         with pytest.raises(ProductError) as eim:
-            LS.reconcile_unstarted_session_budget_effect(
-                store, tid, ekey, container_probe=lambda _t, b=bad: b)
+            LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
         assert eim.value.code == "EVIDENCE_INSUFFICIENT", (bad, eim.value.code)
         assert store.effect(tid, ekey)["state"] == "reserved"
 
-    # 结构正确的 matching/names 视为 absent；正向结案
-    out = LS.reconcile_unstarted_session_budget_effect(
-        store, tid, ekey, container_probe=lambda _t: {"matching": []})
+    # 结构正确的 matching/names 视为 absent；正向结案（经 collector 出 proof）
+    _write_proxy_fixture(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe",
+                        lambda _t: {"matching": []})
+    out = LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     assert out["state"] == "aborted_before_start"
     e2 = _seed_reserved(store, tid, "design-z2")
-    out2 = LS.reconcile_unstarted_session_budget_effect(
-        store, tid, e2, container_probe=lambda _t: {"names": []})
+    monkeypatch.setattr(LS, "_default_task_container_probe",
+                        lambda _t: {"names": []})
+    out2 = LS.reconcile_unstarted_session_budget_effect(store, tid, e2)
     assert out2["state"] == "aborted_before_start"
 
 
-def test_w3_evidence_session_id_exact_full_history_match(tmp_path):
+def test_w3_evidence_session_id_exact_full_history_match(tmp_path, monkeypatch):
     from orchestrator.product.session_meter import SessionMeter
     import time
 
@@ -385,12 +412,13 @@ def test_w3_evidence_session_id_exact_full_history_match(tmp_path):
     m.start_session(session_id="design-1", model="mock", touchpoint="b:design")
     m.finish_session(session_id="design-1", usage=None, exit_status="OK")
     _write_live_state(store, tid, [{"session_id": "design-1"}])
+    _write_proxy_fixture(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
     future_ms = int(time.time() * 1000) + 3600_000
     # 保留的 session_id 与历史行相同（即使时间戳早于保留时刻）→ 启动证据存在
     ekey = _seed_reserved(store, tid, "design-1", reserved_ms=future_ms)
     with pytest.raises(ProductError) as ei:
-        LS.reconcile_unstarted_session_budget_effect(
-            store, tid, ekey, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     assert ei.value.code == "EVIDENCE_START_PRESENT"
     ev = json.loads(json.dumps(
         store.effect(tid, ekey)))  # 仍 reserved
@@ -398,20 +426,23 @@ def test_w3_evidence_session_id_exact_full_history_match(tmp_path):
     assert not store.effect(tid, ekey)["detail"].get("closure")
 
 
-def test_w3_evidence_read_only_never_repairs_or_writes_metadata(tmp_path):
+def test_w3_evidence_read_only_never_repairs_or_writes_metadata(
+        tmp_path, monkeypatch):
     from orchestrator.product.session_meter import SessionMeter
     from orchestrator.rsi_bridge.session_ledger import SessionLedger
 
     cfg = RV._cfg(tmp_path)
     store = TaskStore(cfg.root)
     tid, _ = RV._approved_task(store, cfg, "W3 只读取证不修补 head")
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
 
-    # 合法 genesis/head 基线
+    # 合法 genesis/head 基线 + 有效代理日志（预留前记录）
     m = SessionMeter(store.task_path(tid, "state", "sessions.jsonl"),
                      hard_cap_sessions=6)
     m.start_session(session_id="design-1", model="mock", touchpoint="b:design")
     m.finish_session(session_id="design-1", usage=None, exit_status="OK")
     _write_live_state(store, tid, [{"session_id": "design-1"}])
+    _write_proxy_fixture(store, tid)
     import time
     led_p = store.task_path(tid, "state", "sessions.jsonl")
     head_p = led_p.with_name(led_p.name + ".head.json")
@@ -427,8 +458,7 @@ def test_w3_evidence_read_only_never_repairs_or_writes_metadata(tmp_path):
     before_files = {str(p.relative_to(store.task_dir(tid))): p.read_bytes()
                     for p in store.task_dir(tid).rglob("*") if p.is_file()}
     with pytest.raises(ProductError) as ei:
-        LS.reconcile_unstarted_session_budget_effect(
-            store, tid, ekey, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     assert ei.value.code == "EVIDENCE_INSUFFICIENT"
     assert head_p.read_text(encoding="utf-8") == head_behind
     # 直接构造只读 SessionLedger 同样拒绝且不写
@@ -445,8 +475,7 @@ def test_w3_evidence_read_only_never_repairs_or_writes_metadata(tmp_path):
     before = {str(p.relative_to(store.task_dir(tid))):
               (p.read_bytes(), p.stat().st_mtime_ns)
               for p in store.task_dir(tid).rglob("*") if p.is_file()}
-    out = LS.reconcile_unstarted_session_budget_effect(
-        store, tid, ekey, container_probe=lambda _: [])
+    out = LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     assert out["state"] == "aborted_before_start"
     after = {str(p.relative_to(store.task_dir(tid))):
              (p.read_bytes(), p.stat().st_mtime_ns)
@@ -454,23 +483,212 @@ def test_w3_evidence_read_only_never_repairs_or_writes_metadata(tmp_path):
     assert after == before
 
 
-def test_w3_happy_path_fixture_trusted_baseline_then_closure(tmp_path):
+def test_w3_happy_path_fixture_trusted_baseline_then_closure(
+        tmp_path, monkeypatch):
+    from orchestrator.product.no_start_proof import VerifiedNoStartProof
+    from orchestrator.rsi_bridge.session_ledger import _row_hash
     cfg = RV._cfg(tmp_path)
     store = TaskStore(cfg.root)
     tid, _ = RV._approved_task(store, cfg, "W3 happy path")
     _write_live_state(store, tid, [])
     _write_empty_trusted_ledger(store, tid)
+    _write_proxy_fixture(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe",
+                        lambda _t: {"matching": [], "names": []})
     ekey = _seed_reserved(store, tid, "design-happy", reserved_ms=5000)
-    ev = LS.collect_unstarted_session_evidence(
-        store, tid, store.effect(tid, ekey),
-        container_probe=lambda _: {"matching": [], "names": []})
+    eff = store.effect(tid, ekey)
+    ev = LS.collect_unstarted_session_evidence(store, tid, eff)
     assert ev["verdict"] == "no_session_started"
     assert ev["reserved_session_id"] == "design-happy"
     assert ev["session_start_absent"] is True
     assert ev["details"]["session_ledger"]["reserved_session_id_matches"] == 0
-    out = LS.reconcile_unstarted_session_budget_effect(
-        store, tid, ekey, container_probe=lambda _: [])
+    # collector 生成 typed 绑定 proof，逐字段核验
+    proof = ev.get("verified_proof")
+    assert isinstance(proof, VerifiedNoStartProof)
+    assert proof.task_id == tid
+    assert proof.effect_key == ekey
+    assert proof.session_id == "design-happy"
+    assert proof.reserved_ms == int(eff["updated_ms"]) == 5000
+    assert proof.revision == int(store.get_task(tid)["version"]) == 1
+    led_p = store.task_path(tid, "state", "sessions.jsonl")
+    head_p = led_p.with_name(led_p.name + ".head.json")
+    assert proof.ledger_sha256 == hashlib.sha256(
+        led_p.read_bytes()).hexdigest()
+    assert proof.head_sha256 == hashlib.sha256(
+        head_p.read_bytes()).hexdigest()
+    assert proof.head_count == 0
+    assert proof.probe_source == "docker_ps_a" and proof.probe_trusted is True
+    assert proof.verdict == "no_session_started"
+    assert proof.session_start_absent is True
+    assert proof.container_absent is True and proof.proxy_absent is True
+    with pytest.raises(Exception):
+        proof.task_id = "tampered"  # frozen
+    # 直接构造被拒（唯一合法构造路径为 collector）
+    with pytest.raises(TypeError):
+        VerifiedNoStartProof(
+            task_id=tid, effect_key=ekey, session_id="design-happy",
+            reserved_ms=5000, revision=1, ledger_sha256="0" * 64,
+            head_sha256="0" * 64, head_count=0, probe_source="injected",
+            probe_trusted=True, verdict="no_session_started",
+            session_start_absent=True, container_absent=True,
+            proxy_absent=True, checked_utc="2026-12-24T00:00:00Z",
+            details_json="{}")
+    out = LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
     assert out["state"] == "aborted_before_start"
+    closure = store.effect(tid, ekey)["detail"]["closure"]
+    assert closure["proof"]["effect_key"] == ekey
+    assert closure["proof"]["session_id"] == "design-happy"
+    assert closure["proof"]["ledger_sha256"] == proof.ledger_sha256
+    assert closure["proof"]["head_sha256"] == proof.head_sha256
+
+
+def test_w3_forged_complete_evidence_mapping_rejected(tmp_path):
+    """负控 (a)：完整伪造 evidence（字段齐全、四项全 True）调低层结案被拒。"""
+    from orchestrator.product.no_start_proof import VerifiedNoStartProof
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 伪造完整 evidence")
+    ekey = _seed_reserved(store, tid, "design-forged")
+    eff = store.effect(tid, ekey)
+    forged = {
+        "task_id": tid, "effect_key": ekey, "session_id": "design-forged",
+        "reserved_session_id": "design-forged",
+        "reserved_ms": int(eff["updated_ms"]), "revision": 1,
+        "ledger_sha256": "a" * 64, "head_sha256": "b" * 64, "head_count": 0,
+        "probe_source": "injected", "probe_trusted": True,
+        "verdict": "no_session_started", "session_start_absent": True,
+        "container_absent": True, "proxy_absent": True,
+        "checked_utc": "2026-12-24T00:00:00Z", "details_json": "{}",
+        "details": {"containers": {"count": 0}},
+    }
+    assert not hasattr(store, "mark_effect_aborted_before_start")
+    for bad in (forged, {"verdict": "no_session_started",
+                         "session_start_absent": True,
+                         "container_absent": True, "proxy_absent": True},
+                True, ["no_session_started"]):
+        with pytest.raises(ProductError) as ei:
+            store._mark_effect_aborted_before_start(bad)
+        assert ei.value.code == "EVIDENCE_INSUFFICIENT"
+        assert store.effect(tid, ekey)["state"] == "reserved"
+    # 裸布尔/映射均非 VerifiedNoStartProof；对象也仅 collector 可建
+    assert not isinstance(forged, VerifiedNoStartProof)
+
+
+def test_w3_production_service_rejects_injected_empty_probe(tmp_path):
+    """负控 (b)：完整空 probe 经生产 service 入口传入被拒绝（不得当作无容器证明）。"""
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 空 probe 注入拒绝")
+    ekey = _seed_reserved(store, tid, "design-probe")
+    eff = store.effect(tid, ekey)
+    task_state_before = store.get_task(tid)["state"]
+    empty_probe = {"matching": [], "names": [], "count": 0,
+                   "probe": "injected", "probe_trusted": True}
+    with pytest.raises(TypeError):
+        LS.reconcile_unstarted_session_budget_effect(
+            store, tid, ekey, container_probe=lambda _t: empty_probe)
+    assert store.effect(tid, ekey)["state"] == "reserved"
+    with pytest.raises(TypeError):
+        LS.reconcile_unstarted_session_budget_effects(
+            store, tid, container_probe=lambda _t: empty_probe)
+    assert store.effect(tid, ekey)["state"] == "reserved"
+    with pytest.raises(TypeError):
+        LS.collect_unstarted_session_evidence(
+            store, tid, eff, container_probe=lambda _t: empty_probe)
+    with pytest.raises(TypeError):
+        LS.open_task_revision(cfg, tid, reason="probe-injection",
+                              effect_container_probe=lambda _t: empty_probe)
+    assert store.effect(tid, ekey)["state"] == "reserved"
+    assert store.get_task(tid)["state"] == task_state_before
+
+
+def test_w3_proxy_dir_absent_or_whitespace_fails_closed(
+        tmp_path, monkeypatch):
+    """负控：代理日志目录 absent / 空目录 / 仅空白文件均 fail-closed。"""
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid, _ = RV._approved_task(store, cfg, "W3 代理日志缺/空白")
+    _write_live_state(store, tid, [])
+    _write_empty_trusted_ledger(store, tid)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
+    ekey = _seed_reserved(store, tid, "design-proxy")
+    # 1) 目录 absent
+    with pytest.raises(ProductError) as ei:
+        LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
+    assert ei.value.code == "EVIDENCE_INSUFFICIENT"
+    assert store.effect(tid, ekey)["state"] == "reserved"
+    # 2) 目录存在但无 *.jsonl
+    pdir = store.task_path(tid, "evidence",
+                           "live_sessions/sessions/proxy_logs")
+    pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with pytest.raises(ProductError) as ei2:
+        LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
+    assert ei2.value.code == "EVIDENCE_INSUFFICIENT"
+    # 3) 文件仅空白/换行
+    (pdir / "proxy_logs_auth_proxy.jsonl").write_text("   \n\t\n\n",
+                                                      encoding="utf-8")
+    with pytest.raises(ProductError) as ei3:
+        LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
+    assert ei3.value.code == "EVIDENCE_INSUFFICIENT"
+    assert store.effect(tid, ekey)["state"] == "reserved"
+    # 有效预留前记录后可通过
+    _write_proxy_fixture(store, tid)
+    out = LS.reconcile_unstarted_session_budget_effect(store, tid, ekey)
+    assert out["state"] == "aborted_before_start"
+
+
+def test_w3_proof_binding_mismatch_rejected_in_cas(tmp_path, monkeypatch):
+    """CAS 内绑定校验：task/effect/session/reserved_ms/revision 任一不符拒绝。"""
+    cfg = RV._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    monkeypatch.setattr(LS, "_default_task_container_probe", lambda _t: [])
+    # revision mismatch：collector 出 proof 后任务版本递增
+    tid1, _ = RV._approved_task(store, cfg, "W3 binding revision")
+    _write_live_state(store, tid1, [])
+    _write_empty_trusted_ledger(store, tid1)
+    _write_proxy_fixture(store, tid1)
+    e1 = _seed_reserved(store, tid1, "design-b1")
+    proof1 = LS.collect_unstarted_session_evidence(
+        store, tid1, store.effect(tid1, e1))["verified_proof"]
+    store.bump_version(tid1)
+    with pytest.raises(ProductError) as ei1:
+        store._mark_effect_aborted_before_start(proof1)
+    assert ei1.value.code == "PROOF_BINDING_MISMATCH"
+    assert store.effect(tid1, e1)["state"] == "reserved"
+    # session_id mismatch：proof 后 DB detail session_id 被改
+    tid2, _ = RV._approved_task(store, cfg, "W3 binding session")
+    _write_live_state(store, tid2, [])
+    _write_empty_trusted_ledger(store, tid2)
+    _write_proxy_fixture(store, tid2)
+    e2 = _seed_reserved(store, tid2, "design-b2")
+    proof2 = LS.collect_unstarted_session_evidence(
+        store, tid2, store.effect(tid2, e2))["verified_proof"]
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE side_effects SET detail_json=? WHERE task_id=?"
+            " AND effect_key=?",
+            (json.dumps({"session_id": "design-other", "phase": "design"}),
+             tid2, e2))
+    with pytest.raises(ProductError) as ei2:
+        store._mark_effect_aborted_before_start(proof2)
+    assert ei2.value.code == "PROOF_BINDING_MISMATCH"
+    assert store.effect(tid2, e2)["state"] == "reserved"
+    # reserved_ms mismatch：proof 后 DB updated_ms 被改
+    tid3, _ = RV._approved_task(store, cfg, "W3 binding reserved_ms")
+    _write_live_state(store, tid3, [])
+    _write_empty_trusted_ledger(store, tid3)
+    _write_proxy_fixture(store, tid3)
+    e3 = _seed_reserved(store, tid3, "design-b3")
+    proof3 = LS.collect_unstarted_session_evidence(
+        store, tid3, store.effect(tid3, e3))["verified_proof"]
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE side_effects SET updated_ms=updated_ms+1"
+            " WHERE task_id=? AND effect_key=?", (tid3, e3))
+    with pytest.raises(ProductError) as ei3:
+        store._mark_effect_aborted_before_start(proof3)
+    assert ei3.value.code == "PROOF_BINDING_MISMATCH"
+    assert store.effect(tid3, e3)["state"] == "reserved"
 
 
 # ------------------------------ W4 仅可信时结算 ------------------------------
@@ -590,13 +808,11 @@ def test_w4_reconcile_and_reopen_refuse_unknown_or_active_holdings(tmp_path):
                          payload={"session_id": "design-r", "phase": "design"},
                          now_ms=1798093850268)
     with pytest.raises(ProductError) as ei:
-        LS.reconcile_unstarted_session_budget_effects(
-            store, tid, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effects(store, tid)
     assert ei.value.code == "REVISION_EFFECTS_UNRECONCILED"
     assert store.effect(tid, k_res)["state"] == "reserved"
     with pytest.raises(ProductError) as ei2:
-        LS.open_task_revision(cfg, tid, reason="must-stop",
-                              effect_container_probe=lambda _: [])
+        LS.open_task_revision(cfg, tid, reason="must-stop")
     assert ei2.value.code == "REVISION_EFFECTS_UNRECONCILED"
     assert store.get_task(tid)["state"] == "delivered"
     assert store.effect(tid, k_res)["state"] == "reserved"
@@ -606,8 +822,7 @@ def test_w4_reconcile_and_reopen_refuse_unknown_or_active_holdings(tmp_path):
                          payload={"session_id": "design-s", "phase": "design"})
     store.begin_effect(tid, k_st)
     with pytest.raises(ProductError) as ei3:
-        LS.reconcile_unstarted_session_budget_effects(
-            store, tid, container_probe=lambda _: [])
+        LS.reconcile_unstarted_session_budget_effects(store, tid)
     assert ei3.value.code == "REVISION_EFFECTS_UNRECONCILED"
 
     # 活动 lease / 活动 slot → 拒绝重开
@@ -629,8 +844,7 @@ def test_w4_reconcile_and_reopen_refuse_unknown_or_active_holdings(tmp_path):
             "UPDATE tasks SET lease_owner=?, lease_expires_ms=? WHERE task_id=?",
             ("other-owner", nowms + 60_000, tid2))
     with pytest.raises(ProductError) as ei4:
-        LS.open_task_revision(cfg, tid2, reason="must-stop-active",
-                              effect_container_probe=lambda _: [])
+        LS.open_task_revision(cfg, tid2, reason="must-stop-active")
     assert ei4.value.code == "REVISION_SOURCE_ACTIVE"
     assert store.get_task(tid2)["state"] == "delivered"
 
@@ -1100,8 +1314,7 @@ def test_regression_07_open_revision_crash_before_sidecar_is_atomic(
 
     monkeypatch.setattr(LS, "_write_json", crash_on_sidecar)
     with pytest.raises(RuntimeError) as ei:
-        LS.open_task_revision(cfg, tid, reason="crash-r7",
-                              effect_container_probe=lambda _: [])
+        LS.open_task_revision(cfg, tid, reason="crash-r7")
     assert "injected crash" in str(ei.value)
     # 崩溃点：DB 不得停在 queued；结果/状态/归档/sidecar 必须回到崩溃前
     cur = store.get_task(tid)
@@ -1114,8 +1327,7 @@ def test_regression_07_open_revision_crash_before_sidecar_is_atomic(
     assert not (td / "result" / "revisions" / "r1_result.json").exists()
     # 解除注入后可正常重开（无残留半状态干扰）
     monkeypatch.setattr(LS, "_write_json", real_write_json)
-    out = LS.open_task_revision(cfg, tid, reason="recovery-r7",
-                                effect_container_probe=lambda _: [])
+    out = LS.open_task_revision(cfg, tid, reason="recovery-r7")
     assert out["task"]["state"] == "queued"
     assert out["state_update"]["revision"] == 2
     assert (td / "evidence" / "revisions" /
@@ -1172,8 +1384,7 @@ def test_regression_01_db_queued_visible_only_after_state_updated(
     th = threading.Thread(target=watcher, daemon=True)
     th.start()
     try:
-        out = LS.open_task_revision(cfg, tid, reason="race-r1",
-                                    effect_container_probe=lambda _: [])
+        out = LS.open_task_revision(cfg, tid, reason="race-r1")
     finally:
         release_state_write.set()
         th.join(timeout=8)
@@ -1198,8 +1409,7 @@ def test_regression_08_revision_refuses_lease_only_and_slot_only(tmp_path):
             "UPDATE tasks SET lease_owner=?, lease_expires_ms=?"
             " WHERE task_id=?", ("prod-99999999-x", nowms + 600_000, tid1))
     with pytest.raises(ProductError) as ei:
-        LS.open_task_revision(cfg, tid1, reason="lease-only",
-                              effect_container_probe=lambda _: [])
+        LS.open_task_revision(cfg, tid1, reason="lease-only")
     assert ei.value.code == "REVISION_SOURCE_ACTIVE"
     assert store.get_task(tid1)["state"] == "delivered"
     # slot-only 活动
@@ -1216,7 +1426,6 @@ def test_regression_08_revision_refuses_lease_only_and_slot_only(tmp_path):
             " expires_ms=excluded.expires_ms, heartbeat_ms=excluded.heartbeat_ms",
             (tid2, "other-owner", 1, nowms, nowms + 600_000, nowms))
     with pytest.raises(ProductError) as ei2:
-        LS.open_task_revision(cfg, tid2, reason="slot-only",
-                              effect_container_probe=lambda _: [])
+        LS.open_task_revision(cfg, tid2, reason="slot-only")
     assert ei2.value.code == "REVISION_SOURCE_ACTIVE"
     assert store.get_task(tid2)["state"] == "delivered"

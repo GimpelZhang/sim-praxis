@@ -28,6 +28,8 @@ from orchestrator.product import delivery_host as DH
 from orchestrator.product import report_render as RR
 from orchestrator.product.acceptance import TwoLookupPolicy
 from orchestrator.product.errors import ProductError
+from orchestrator.product.no_start_proof import (
+    VerifiedNoStartProof, _build_verified_no_start_proof)
 from orchestrator.product.config import ProductConfig
 from orchestrator.product.execution_health import (
     assess_takeover_decision, classify_health, health_from_watchdog)
@@ -497,7 +499,8 @@ class LiveProductionService:
             session_digest)
         eff = self.store.reserve_effect(
             tid, eff_key, "session_budget",
-            payload={"session_id": session_id, "phase": phase})
+            payload={"session_id": session_id, "phase": phase,
+                     "revision": int(task.get("version", 1))})
         if eff["action"] == "skip":
             raise ProductError("EFFECT_ALREADY_CONFIRMED",
                                "同输入会话额度已确认，拒绝重放")
@@ -2439,9 +2442,13 @@ def _default_task_container_probe(task_id: str) -> list[str]:
 
 def collect_unstarted_session_evidence(
         store: TaskStore, task_id: str, effect: Mapping[str, Any], *,
-        container_probe: "Callable[[str], Any] | None" = None,
         now_ms: int | None = None) -> dict[str, Any]:
-    """只读收集“该 reserved session_budget 未启动会话”的证据（fail-closed）。"""
+    """只读收集“该 reserved session_budget 未启动会话”的证据（fail-closed）。
+
+    生产路径固定使用本模块默认 docker 探针（无调用方可注入 probe）；测试
+    依赖注入仅通过测试模块 monkeypatch ``_default_task_container_probe``。
+    仅在 verdict=no_session_started 时构造并附带 VerifiedNoStartProof。
+    """
     now = now_ms if now_ms is not None else int(time.time() * 1000)
     reserved_ms = int(effect.get("updated_ms") or 0)
     if reserved_ms <= 0:
@@ -2516,7 +2523,7 @@ def collect_unstarted_session_evidence(
             "EVIDENCE_INSUFFICIENT",
             f"基线不一致：ledger starts={len(starts)} state sessions="
             f"{state_sessions}")
-    probe = container_probe or _default_task_container_probe
+    probe = _default_task_container_probe
     try:
         probe_res = probe(task_id)
     except ProductError:
@@ -2551,8 +2558,16 @@ def collect_unstarted_session_evidence(
     c_names = sorted({x for x in c_names if x})
     proxy_dir = store.task_path(
         task_id, "evidence", "live_sessions/sessions/proxy_logs")
-    proxy_files = sorted(proxy_dir.glob("*.jsonl")) \
-        if proxy_dir.is_dir() else []
+    if not proxy_dir.is_dir():
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "缺代理日志目录 evidence/live_sessions/sessions/proxy_logs"
+            "（不得当作零记录/absent）")
+    proxy_files = sorted(proxy_dir.glob("*.jsonl"))
+    if not proxy_files:
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "代理日志目录无 *.jsonl（不得当作零记录/absent）")
     proxy_total = 0
     proxy_after = 0
     proxy_latest: tuple[int, str] | None = None
@@ -2588,6 +2603,10 @@ def collect_unstarted_session_evidence(
             ts = str(rec.get("ts_utc") or "")
             if proxy_latest is None or ms > proxy_latest[0]:
                 proxy_latest = (ms, ts)
+        if lines == 0:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"代理日志仅空白（不得当作零记录/absent）：{f.name}")
         pmeta.append({
             "file": str(f.relative_to(store.task_path(
                 task_id, "evidence", "live_sessions"))),
@@ -2599,7 +2618,7 @@ def collect_unstarted_session_evidence(
     verdict = ("no_session_started"
                if (ledger_ok and container_ok and proxy_ok)
                else "start_evidence_present")
-    return {
+    evidence: dict[str, Any] = {
         "task_id": task_id,
         "effect_key": effect.get("effect_key"),
         "effect_kind": effect.get("kind"),
@@ -2628,8 +2647,7 @@ def collect_unstarted_session_evidence(
                 "latest_ts_ms": latest[0] if latest else None,
             },
             "containers": {
-                "probe": ("injected" if container_probe is not None
-                          else "docker_ps_a"),
+                "probe": "docker_ps_a",
                 "matching": c_names,
                 "count": len(c_names),
             },
@@ -2643,13 +2661,40 @@ def collect_unstarted_session_evidence(
             },
         },
     }
+    if verdict == "no_session_started":
+        task_row = store.get_task(task_id)
+        try:
+            head_doc = json.loads(head_p.read_text(encoding="utf-8"))
+            head_count = int(head_doc.get("count"))
+            if isinstance(head_doc.get("count"), bool) or head_count < 0:
+                raise ValueError("head_count")
+            ledger_sha = hashlib.sha256(ledger_p.read_bytes()).hexdigest()
+            head_sha = hashlib.sha256(head_p.read_bytes()).hexdigest()
+            details_json = json.dumps(evidence["details"],
+                                      ensure_ascii=False, sort_keys=True)
+            proof = _build_verified_no_start_proof(
+                task_id=task_id,
+                effect_key=str(effect.get("effect_key") or ""),
+                session_id=reserved_sid, reserved_ms=int(reserved_ms),
+                revision=int(task_row["version"]),
+                ledger_sha256=ledger_sha, head_sha256=head_sha,
+                head_count=head_count, probe_source="docker_ps_a",
+                probe_trusted=True, verdict="no_session_started",
+                session_start_absent=True, container_absent=True,
+                proxy_absent=True, checked_utc=evidence["checked_utc"],
+                details_json=details_json)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            raise ProductError(
+                "EVIDENCE_INSUFFICIENT",
+                f"VerifiedNoStartProof 构造失败：{exc}") from None
+        evidence["verified_proof"] = proof
+    return evidence
 
 
 def reconcile_unstarted_session_budget_effect(
         store: TaskStore, task_id: str, effect_key: str, *,
-        container_probe: "Callable[[str], Any] | None" = None,
         now_ms: int | None = None) -> dict[str, Any]:
-    """仅在证据证明未启动会话时，把 reserved session_budget 结案 aborted_before_start。"""
+    """仅在 collector 产出绑定证明时，把 reserved session_budget 结案。"""
     eff = store.effect(task_id, effect_key)
     if eff is None:
         raise ProductError("EFFECT_NOT_FOUND", effect_key)
@@ -2660,7 +2705,7 @@ def reconcile_unstarted_session_budget_effect(
         raise ProductError("EFFECT_STATE_INVALID",
                            f"仅 reserved 可结案，当前 {eff.get('state')}")
     evidence = collect_unstarted_session_evidence(
-        store, task_id, eff, container_probe=container_probe, now_ms=now_ms)
+        store, task_id, eff, now_ms=now_ms)
     if evidence["verdict"] != "no_session_started":
         raise ProductError(
             "EVIDENCE_START_PRESENT",
@@ -2670,8 +2715,12 @@ def reconcile_unstarted_session_budget_effect(
                 "container_absent": evidence["container_absent"],
                 "proxy_absent": evidence["proxy_absent"],
                 "details": evidence["details"]}, ensure_ascii=False)[:1500])
-    return store.mark_effect_aborted_before_start(
-        task_id, effect_key, evidence=evidence, now_ms=now_ms)
+    proof = evidence.get("verified_proof")
+    if not isinstance(proof, VerifiedNoStartProof):
+        raise ProductError(
+            "EVIDENCE_INSUFFICIENT",
+            "collector 未产出 VerifiedNoStartProof，拒绝低层结案")
+    return store._mark_effect_aborted_before_start(proof, now_ms=now_ms)
 
 
 def _revision_execution_preflight(store: TaskStore, task_id: str, *,
@@ -2698,7 +2747,6 @@ def _revision_execution_preflight(store: TaskStore, task_id: str, *,
 
 def reconcile_unstarted_session_budget_effects(
         store: TaskStore, task_id: str, *,
-        container_probe: "Callable[[str], Any] | None" = None,
         now_ms: int | None = None) -> list[dict[str, Any]]:
     _revision_execution_preflight(store, task_id, now_ms=now_ms)
     closed: list[dict[str, Any]] = []
@@ -2706,8 +2754,7 @@ def reconcile_unstarted_session_budget_effects(
         if eff.get("kind") == "session_budget" and \
                 eff.get("state") == "reserved":
             closed.append(reconcile_unstarted_session_budget_effect(
-                store, task_id, str(eff["effect_key"]),
-                container_probe=container_probe, now_ms=now_ms))
+                store, task_id, str(eff["effect_key"]), now_ms=now_ms))
     remaining = store.unresolved_effects(task_id)
     if remaining:
         raise ProductError(
@@ -2718,9 +2765,7 @@ def reconcile_unstarted_session_budget_effects(
 
 def open_task_revision(cfg: ProductConfig, task_id: str, *,
                        evidence_root: Path | None = None,
-                       reason: str,
-                       effect_container_probe: "Callable[[str], Any] | None" = None
-                       ) -> dict[str, Any]:
+                       reason: str) -> dict[str, Any]:
     """在原 task_id 下重开 revision-2：归档原结果、预算累计、复用既有冻结方案。
 
     revision 前只读取证并结案“未启动会话”的 reserved session_budget；
@@ -2737,7 +2782,7 @@ def open_task_revision(cfg: ProductConfig, task_id: str, *,
         raise ProductError("RESULT_MISSING", task_id)
     _revision_execution_preflight(store, task_id)
     closed_effects = reconcile_unstarted_session_budget_effects(
-        store, task_id, container_probe=effect_container_probe)
+        store, task_id)
     ev = store.task_path(task_id, "evidence")
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
     sp = store.task_path(task_id, "state", "live_service_state.json")
@@ -2958,6 +3003,7 @@ def _retry_proxy_usage(store: TaskStore, task_id: str, *,
             "RETRY_SOURCE_BUDGET_UNKNOWN",
             f"{label} 有 {sessions} 个会话但缺代理日志，费用/请求数不确定")
     allow = 0
+    total_records = 0
     for f in files:
         try:
             if f.stat().st_size == 0:
@@ -2984,8 +3030,13 @@ def _retry_proxy_usage(store: TaskStore, task_id: str, *,
                 raise ProductError(
                     "RETRY_SOURCE_BUDGET_UNKNOWN",
                     f"{label} 代理日志结构非法：{f.name}:{line_no}")
+            total_records += 1
             if rec.get("decision") == "allow":
                 allow += 1
+    if sessions > 0 and total_records == 0:
+        raise ProductError(
+            "RETRY_SOURCE_BUDGET_UNKNOWN",
+            f"{label} 代理日志仅空白/零记录，费用/请求数不确定")
     return allow
 
 
