@@ -106,6 +106,11 @@ def main(argv: "list[str] | None" = None) -> int:
     rv.add_argument("task_id")
     rv.add_argument("--reason", default="")
     rv.add_argument("--evidence-root", default=None)
+    rt = sub.add_parser("retry")
+    rt.add_argument("task_id")
+    rt.add_argument("--reason", default="")
+    rt.add_argument("--request-id", "--retry-request-id",
+                    dest="request_id", default=None)
     dp = sub.add_parser("deps")
     dp.add_argument("--layer", default=None)
     dp.add_argument("--platform", default=None)
@@ -187,6 +192,13 @@ def main(argv: "list[str] | None" = None) -> int:
             out = open_task_revision(
                 cfg, ns.task_id, evidence_root=ev,
                 reason=ns.reason or "revision-2")
+            _print(out)
+            return 0
+        if ns.cmd == "retry":
+            from orchestrator.product.live_service import open_linked_retry
+            out = open_linked_retry(
+                cfg, ns.task_id, request_id=ns.request_id,
+                reason=ns.reason or "linked-retry")
             _print(out)
             return 0
         if ns.cmd == "worker-prod":
