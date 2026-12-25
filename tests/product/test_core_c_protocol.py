@@ -915,5 +915,50 @@ def test_design_prompt_interface_sample_contract_explained():
             "episodes.measurements[]", "不包含 solver_outputs、runs、自定义 sim_meta",
             "不得崩溃/抛异常", "observation/target",
             "expected_missing_custom_outputs", "不作为冻结失败",
+            "自定义 solver_outputs 路径若要做 format 校验，必须同时在其 extra_fields 中声明，否则按未声明字段计 instrument 失败",
             "未声明字段", "缺 category", "基础格式字段", "仍判设计接口失败"):
         assert needle in p, needle
+
+
+def test_interface_sample_solver_outputs_only_field_requires_extra_fields_declaration(
+        tmp_path, monkeypatch):
+    # solver_outputs-only 且未列入 extra_fields 的 format field → instrument 拒绝
+    cfg = _cfg(tmp_path / "undeclared")
+    store = TaskStore(cfg.root)
+    tid = _new_task(store, cfg, "solver_outputs 未声明")
+    svc = _service(cfg)
+    dout = _iface_dout(tmp_path / "undeclared", IFACE_EXTRA)
+    plan, _ = svc._design_schema_checks(tid, dout)
+    field = "solver_outputs.cli.entry_rel"
+    assert field not in {f["path"] for f in IFACE_EXTRA}
+    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
+        {"id": "F_solver", "ok": False, "category": "format",
+         "field": field, "public_message": "solver output missing"},
+    ]))
+    fr = svc._freeze_design(tid, {}, dout, plan)
+    assert fr["controls_passed"] is False
+    ic = fr["interface_check"]
+    assert ic["passed"] is False
+    assert any(x.get("class") == "instrument"
+               and x.get("reason") == "format_field_not_declared"
+               and x.get("field") == field for x in ic["issues"]), ic
+    assert ic["expected_missing_custom_outputs"] == []
+    # 同一路径列入 extra_fields 后 → expected_missing_custom_outputs，interface 通过
+    cfg2 = _cfg(tmp_path / "declared")
+    store2 = TaskStore(cfg2.root)
+    tid2 = _new_task(store2, cfg2, "solver_outputs 已声明")
+    svc2 = _service(cfg2)
+    extra = IFACE_EXTRA + [{"path": field, "type": "string", "unit": None,
+                            "required": True, "example": "tool/run.py"}]
+    dout2 = _iface_dout(tmp_path / "declared", extra)
+    plan2, _ = svc2._design_schema_checks(tid2, dout2)
+    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
+        {"id": "F_solver", "ok": False, "category": "format",
+         "field": field, "public_message": "solver output missing"},
+    ]))
+    fr2 = svc2._freeze_design(tid2, {}, dout2, plan2)
+    assert fr2["controls_passed"] is True, fr2["interface_check"]
+    ic2 = fr2["interface_check"]
+    assert ic2["passed"] is True and ic2["issues"] == []
+    assert ic2["expected_missing_custom_outputs"] == [
+        {"check_id": "F_solver", "field": field}]
