@@ -118,7 +118,7 @@ EXTRA_FIELD_FIELDS = [
     _f("path", "string", nonempty=True, desc="点号字段路径"),
     _f("type", "string", enum=EXTRA_FIELD_TYPES,
        desc="字段类型（仅限下列枚举，不得自造泛型或路径子类型）"),
-    _f("unit", "string", required=False, nullable=True, desc="单位或 null"),
+    _f("unit", "string", required=False, nullable=True, desc="单位"),
     _f("required", "boolean", desc="是否必需"),
     _f("example", "any", desc="示例值（生成接口样例用）"),
     _f("formula", "string", required=False, desc="可选公式"),
@@ -289,8 +289,16 @@ def _type_desc(spec):
         t += " [扁平标量对象]"
     if spec.get("min") is not None:
         t += f" >= {spec['min']}"
-    if not spec["required"]:
-        t += " 可选"
+    if spec["required"]:
+        if spec.get("nullable"):
+            t += " 必填，可 null"
+        else:
+            t += " 必填，不可为 null"
+    else:
+        if spec.get("nullable"):
+            t += " 可选，可 null"
+        else:
+            t += " 可选（null 等同缺省）"
     return t
 
 
@@ -715,8 +723,121 @@ def format_issue_line(issue):
     return f"[{issue.get('class')}] {issue.get('path')}: {issue.get('message')}"
 
 
+DESIGN_CONTRACT_SCHEMA = "simpraxis.product.design_contract_schema.v1"
+
+
+def _spec_to_schema(spec):
+    """canonical 字段 spec → 机器可读 schema 节点（递归 fields/item）。"""
+    out = {
+        "name": spec["name"], "type": spec["type"],
+        "required": bool(spec["required"]),
+        "nullable": bool(spec.get("nullable", False)),
+    }
+    if spec.get("enum") is not None:
+        out["enum"] = list(spec["enum"])
+    item = spec.get("item")
+    if isinstance(item, list):
+        out["item"] = [_spec_to_schema(f) for f in item]
+    elif isinstance(item, Mapping):
+        out["item"] = _spec_to_schema(item)
+    if isinstance(spec.get("fields"), list):
+        out["fields"] = [_spec_to_schema(f) for f in spec["fields"]]
+    for key in ("scalar_map", "nonempty", "rel_path", "utc", "min"):
+        if key in spec and spec.get(key) not in (None, False):
+            out[key] = spec[key]
+    if spec.get("pattern") is not None:
+        out["pattern"] = spec["pattern"].pattern
+    if spec.get("desc"):
+        out["desc"] = spec["desc"]
+    return out
+
+
+def design_contract_schema():
+    """与宿主校验同一 canonical 表生成的 public_contract 机器可读 schema。"""
+    pub = {
+        "episode_plan": _spec_to_schema(_f(
+            "episode_plan", "object", fields=EPISODE_PLAN_FIELDS,
+            desc="设计声明并冻结")),
+        "extra_fields": _spec_to_schema(_f(
+            "extra_fields", "array", required=False, item=EXTRA_FIELD_FIELDS,
+            desc="extra_fields 数组项")),
+        "claim_baseline": _spec_to_schema(_f(
+            "claim_baseline", "object", required=False,
+            fields=BASELINE_FIELDS, desc="设计声明的基准")),
+    }
+    return {
+        "schema": DESIGN_CONTRACT_SCHEMA,
+        "delivery_format_version": DELIVERY_FORMAT_VERSION,
+        "public_contract": pub,
+        "required_public_contract_keys": ["episode_plan"],
+        "nullable_rules": (
+            "required 字段必须出现；required 且 nullable=false 不得为 null；"
+            "required 且 nullable=true 允许 null；optional 可省略（null 视为缺省）；"
+            "optional 且 nullable=true 允许 null。"
+        ),
+        "notes": [
+            "public_contract.extra_fields[].example 必填且不可为 null：必须给非 null 示例值。",
+            "本 schema 由 delivery_format canonical 字段表生成，与宿主 validator 同源。",
+        ],
+    }
+
+
+def validate_design_public_contract(body):
+    """设计 public_contract 的唯一校验入口（宿主复核与 design_selfcheck 共用）。"""
+    if not isinstance(body, Mapping):
+        return [_issue("instrument", "public_contract", "必须为 object")]
+    issues = []
+    if "episode_plan" not in body:
+        issues.append(_issue("instrument", "public_contract.episode_plan",
+                             "缺少必需字段"))
+    else:
+        issues.extend(validate_episode_plan_declaration(
+            body.get("episode_plan")))
+    issues.extend(validate_extra_fields_declaration(body.get("extra_fields")))
+    if body.get("claim_baseline") is not None:
+        issues.extend(validate_claim_baseline_declaration(
+            body.get("claim_baseline")))
+    return issues
+
+
+def validate_design_document(doc):
+    if not isinstance(doc, Mapping):
+        return [_issue("instrument", "acceptance_design", "必须为 object")]
+    if "public_contract" not in doc:
+        return [_issue("instrument", "public_contract", "缺少必需字段")]
+    return validate_design_public_contract(doc.get("public_contract"))
+
+
+def _design_selfcheck_cli(path_str):
+    p = Path(path_str)
+    if not p.is_file():
+        print("DESIGN CONTRACT ERROR: " + format_issue_line(_issue(
+            "instrument", "acceptance_design", f"文件缺失 {p}")))
+        return 1
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        print("DESIGN CONTRACT ERROR: " + format_issue_line(_issue(
+            "instrument", "acceptance_design", f"非法 JSON: {exc}")))
+        return 1
+    issues = validate_design_document(doc)
+    if issues:
+        for x in issues:
+            print("DESIGN CONTRACT ERROR: " + format_issue_line(x))
+        print("DESIGN CONTRACT CHECK FAILED: %d issue(s)" % len(issues))
+        return 1
+    print("DESIGN CONTRACT OK")
+    return 0
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--design-selfcheck" in args:
+        idx = args.index("--design-selfcheck")
+        rest = args[:idx] + args[idx + 1:]
+        path = rest[0] if rest and not rest[0].startswith("--") \
+            else "design_out/acceptance_design.json"
+        return _design_selfcheck_cli(path)
     contract_path = args[args.index("--contract") + 1] \
         if "--contract" in args and args.index("--contract") + 1 < len(args) \
         else None

@@ -185,11 +185,11 @@ def _assert_render_contains_schema(text, root_tables):
 def test_recursive_render_covers_all_nested_fields_for_design_and_format():
     design_text = DF.render_design_contract_text()
     _assert_render_contains_schema(design_text, _DESIGN_ROOT_TABLES)
-    assert "`comparison`: object {data: string(same|different|unknown), " \
-           "metric: string(same|different|unknown), " \
-           "budget: string(same|different|unknown)} 可选" in design_text
-    assert "`conditions`: array of {key: object [扁平标量对象], " \
-           "n_main: integer >= 1} 可选" in design_text
+    assert "`comparison`: object {data: string(same|different|unknown) 必填，不可为 null, " \
+           "metric: string(same|different|unknown) 必填，不可为 null, " \
+           "budget: string(same|different|unknown) 必填，不可为 null} 可选（null 等同缺省）" in design_text
+    assert "`conditions`: array of {key: object [扁平标量对象] 必填，不可为 null, " \
+           "n_main: integer >= 1 必填，不可为 null} 可选（null 等同缺省）" in design_text
     format_text = DF._format_tables_text()
     _assert_render_contains_schema(format_text, _FORMAT_ROOT_TABLES)
     assert "`claims`: array of {" in format_text
@@ -278,3 +278,240 @@ def test_schema_constructed_claim_baseline_valid_and_invalid(tmp_path):
             assert "枚举非法" in str(exc)
         else:
             raise AssertionError("错枚举必须被拒")
+
+
+# ---------------------- nullable 语义与 canonical 表/渲染一致性 ----------------------
+_ALL_CANONICAL_TABLES = (
+    DF.COMPARISON_FIELDS, DF.COMPONENT_FIELDS, DF.MEASUREMENT_FIELDS,
+    DF.EPISODE_FIELDS, DF.MEDIA_ITEM_FIELDS, DF.CANDIDATE_FIELDS,
+    DF.KB_USAGE_FIELDS, DF.CLAIM_FIELDS, DF.SUMMARY_FIELDS,
+    DF.EXTRA_FIELD_FIELDS, DF.PLAN_CELL_FIELDS, DF.PLAN_REQ_FIELDS,
+    DF.EPISODE_PLAN_FIELDS, DF.BASELINE_FIELDS)
+
+
+def _expected_marker(spec):
+    if spec["required"]:
+        return " 必填，可 null" if spec.get("nullable") else " 必填，不可为 null"
+    return " 可选，可 null" if spec.get("nullable") else " 可选（null 等同缺省）"
+
+
+def test_full_field_table_nullability_and_enum_match_validator():
+    specs = []
+    for table in _ALL_CANONICAL_TABLES:
+        specs.extend(_walk_field_specs(table))
+    assert specs
+    seen_nullable = False
+    for spec in specs:
+        name = spec["name"]
+        desc = DF._type_desc(spec)
+        marker = _expected_marker(spec)
+        assert desc.endswith(marker), (name, desc, marker)
+        if spec.get("nullable"):
+            seen_nullable = True
+        # 1) missing：required 报缺少必需字段；optional 不报
+        issues = []
+        DF._validate_fields({}, [spec], "x", issues)
+        if spec["required"]:
+            assert any(x["path"] == f"x.{name}" and
+                       x["message"] == "缺少必需字段" for x in issues), (
+                           name, issues)
+        else:
+            assert issues == [], (name, issues)
+        # 2) 显式 None：optional 跳过；required 非 nullable 报不能为 null；
+        #    required nullable 接受
+        issues = []
+        DF._validate_fields({name: None}, [spec], "x", issues)
+        if not spec["required"] or spec.get("nullable"):
+            assert issues == [], (name, spec["required"],
+                                  spec.get("nullable"), issues)
+        else:
+            assert any(x["path"] == f"x.{name}" and
+                       x["message"] == "不能为 null" for x in issues), (
+                           name, issues)
+        # 3) enum：合法值通过，错值报枚举非法；desc 带全枚举
+        if spec.get("enum"):
+            vals = list(spec["enum"])
+            enum_txt = "string(" + "|".join(vals) + ")"
+            assert enum_txt in desc, (name, desc, enum_txt)
+            issues = []
+            DF._validate_fields({name: vals[0]}, [spec], "x", issues)
+            assert issues == [], (name, vals[0], issues)
+            issues = []
+            DF._validate_fields({name: "__BAD_ENUM__"}, [spec], "x", issues)
+            assert any(x["path"] == f"x.{name}" and
+                       x["message"].startswith("枚举非法：") for x in issues), (
+                           name, issues)
+    # canonical 表中确有一个显式 nullable 字段（EXTRA_FIELD_FIELDS.unit）
+    assert seen_nullable
+    unit = next(f for f in DF.EXTRA_FIELD_FIELDS if f["name"] == "unit")
+    assert DF._type_desc(unit) == "string 可选，可 null"
+    assert "单位或 null" not in DF._fields_text(DF.EXTRA_FIELD_FIELDS)
+
+
+def test_extra_fields_example_null_rejected_and_non_null_passes(tmp_path):
+    # 非 null 的合法构造通过
+    dout_ok = tmp_path / "ok"
+    dout_ok.mkdir()
+    d = _design_dout(dout_ok)
+    plan, _ = LS.LiveProductionService._design_schema_checks(
+        None, "pt-contract-test", d)
+    assert plan["public_contract"]["extra_fields"] == VALID_EXTRA
+    # example:null 构造必须 DESIGN_CONTRACT_INVALID（同一路径+消息）
+    for idx in range(len(VALID_EXTRA)):
+        (tmp_path / f"bad{idx}").mkdir(exist_ok=True)
+        dout_bad = _design_dout(tmp_path / f"bad{idx}")
+        p = dout_bad / "acceptance_design.json"
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc["public_contract"]["extra_fields"][idx]["example"] = None
+        p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        issues = DF.validate_design_public_contract(
+            doc["public_contract"])
+        assert any(x["path"] ==
+                   f"public_contract.extra_fields[{idx}].example" and
+                   x["message"] == "不能为 null" for x in issues), issues
+        try:
+            LS.LiveProductionService._design_schema_checks(
+                None, "pt-contract-test", dout_bad)
+        except ProductError as exc:
+            assert exc.code == "DESIGN_CONTRACT_INVALID"
+            assert f"extra_fields[{idx}].example" in str(exc)
+            assert "不能为 null" in str(exc)
+        else:
+            raise AssertionError("example:null 必须被拒")
+    # EXTRA_FIELD_FIELDS.example 语义：required=True, nullable=False
+    ex = next(f for f in DF.EXTRA_FIELD_FIELDS if f["name"] == "example")
+    assert ex["required"] is True and not ex.get("nullable")
+    assert DF._type_desc(ex).endswith(" 必填，不可为 null")
+
+
+# ---------------------- canonical schema + 设计会话内自检脚本 ----------------------
+def _assert_schema_matches_spec(spec, node):
+    assert node["name"] == spec["name"]
+    assert node["type"] == spec["type"]
+    assert node["required"] == bool(spec["required"])
+    assert node["nullable"] == bool(spec.get("nullable", False))
+    if spec.get("enum") is not None:
+        assert node.get("enum") == list(spec["enum"])
+    if isinstance(spec.get("fields"), list):
+        assert len(node["fields"]) == len(spec["fields"])
+        for ch, cnode in zip(spec["fields"], node["fields"]):
+            _assert_schema_matches_spec(ch, cnode)
+    else:
+        assert not node.get("fields")
+    item = spec.get("item")
+    if isinstance(item, list):
+        assert isinstance(node.get("item"), list) and \
+            len(node["item"]) == len(item)
+        for ch, cnode in zip(item, node["item"]):
+            _assert_schema_matches_spec(ch, cnode)
+    elif isinstance(item, _abc.Mapping):
+        _assert_schema_matches_spec(item, node["item"])
+    else:
+        assert not node.get("item")
+    if spec.get("min") is not None:
+        assert node.get("min") == spec["min"]
+    if spec.get("pattern") is not None:
+        assert node.get("pattern") == spec["pattern"].pattern
+
+
+def test_design_contract_schema_generated_from_canonical_tables():
+    schema = DF.design_contract_schema()
+    assert schema["schema"] == DF.DESIGN_CONTRACT_SCHEMA
+    assert schema["delivery_format_version"] == DF.DELIVERY_FORMAT_VERSION
+    pub = schema["public_contract"]
+    _assert_schema_matches_spec(
+        DF._f("episode_plan", "object", fields=DF.EPISODE_PLAN_FIELDS),
+        pub["episode_plan"])
+    _assert_schema_matches_spec(
+        DF._f("extra_fields", "array", required=False,
+              item=DF.EXTRA_FIELD_FIELDS), pub["extra_fields"])
+    _assert_schema_matches_spec(
+        DF._f("claim_baseline", "object", required=False,
+              fields=DF.BASELINE_FIELDS), pub["claim_baseline"])
+    # 递归到 comparison 子字段 / extra_fields example nullable 语义
+    comp = next(f for f in pub["claim_baseline"]["fields"]
+                if f["name"] == "comparison")
+    assert {f["name"]: f["nullable"] for f in comp["fields"]} == {
+        "data": False, "metric": False, "budget": False}
+    ex = next(f for f in pub["extra_fields"]["item"]
+              if f["name"] == "example")
+    assert ex["required"] is True and ex["nullable"] is False
+    unt = next(f for f in pub["extra_fields"]["item"]
+               if f["name"] == "unit")
+    assert unt["required"] is False and unt["nullable"] is True
+    assert json.loads(json.dumps(schema)) == schema  # 可 JSON 序列化
+
+
+def _run_selfcheck(tmp_path: Path, doc: dict, label: str):
+    import subprocess
+    import sys
+    inputs = LS.design_contract_input_files()
+    assert json.loads(inputs["DESIGN_CONTRACT_SCHEMA.json"]) == \
+        DF.design_contract_schema()
+    script = tmp_path / f"{label}_selfcheck.py"
+    script.write_text(inputs["design_selfcheck.py"], encoding="utf-8")
+    docp = tmp_path / f"{label}_acceptance_design.json"
+    docp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, "-I", str(script), "--design-selfcheck", str(docp)],
+        capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stdout, r.stderr
+
+
+def test_design_selfcheck_equivalence_with_host_validator(tmp_path):
+    (tmp_path / "base").mkdir()
+    dout = _design_dout(tmp_path / "base")
+    base_doc = json.loads(
+        (dout / "acceptance_design.json").read_text(encoding="utf-8"))
+    # 合法样例通过
+    rc, out, err = _run_selfcheck(tmp_path, base_doc, "ok")
+    assert rc == 0 and "DESIGN CONTRACT OK" in out, (rc, out, err)
+    # 错例：与宿主 validator 输出同一路径+消息
+    cases = {}
+    c1 = json.loads(json.dumps(base_doc))
+    c1["public_contract"]["extra_fields"][0]["example"] = None
+    cases["example_null"] = c1
+    c2 = json.loads(json.dumps(base_doc))
+    c2["public_contract"]["claim_baseline"] = {
+        "comparison": {"data": "same"}}
+    cases["missing_comparison_subfield"] = c2
+    c3 = json.loads(json.dumps(base_doc))
+    c3["public_contract"]["claim_baseline"] = {
+        "comparison": {"data": "not_in_enum", "metric": "same",
+                       "budget": "same"}}
+    cases["wrong_enum"] = c3
+    c4 = json.loads(json.dumps(base_doc))
+    c4["public_contract"]["extra_fields"][0].pop("type")
+    cases["missing_declared_field"] = c4
+    for label, doc in cases.items():
+        host_issues = DF.validate_design_document(doc)
+        assert host_issues, label
+        rc, out, err = _run_selfcheck(tmp_path, doc, label)
+        assert rc == 1, (label, rc, out, err)
+        expected_lines = [DF.format_issue_line(x) for x in host_issues]
+        for ln in expected_lines:
+            assert ln in out, (label, ln, out)
+        assert "DESIGN CONTRACT CHECK FAILED" in out
+        err_lines = [x for x in out.splitlines()
+                     if x.startswith("DESIGN CONTRACT ERROR: ")]
+        assert len(err_lines) == len(host_issues), (label, out, host_issues)
+
+
+def test_design_prompt_nullable_rules_and_selfcheck_required():
+    p = LS.DESIGN_PROMPT
+    for needle in (
+            "required 字段必须出现",
+            "非 nullable 的 required 字段不得为 null",
+            "optional 可省略（null 视为缺省",
+            "显式 nullable 的 required 字段允许 null",
+            "extra_fields[].example",
+            "必填且不可为 null",
+            "必须给非 null 示例值",
+            "DESIGN_CONTRACT_SCHEMA.json",
+            "design_selfcheck.py",
+            "结束会话前必须运行并让其通过",
+            "DESIGN CONTRACT OK",
+            "design_out/design_selfcheck.txt",
+            "宿主仍用同一权威 validator 复核",
+            "不得只信自检"):
+        assert needle in p, needle
