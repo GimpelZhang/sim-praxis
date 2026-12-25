@@ -100,6 +100,7 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 【路径规范】public_contract 中凡涉及清单/媒体/帧等文件路径字段，必须明确其相对基准目录（例如相对工作区或相对 media/<case_id>/）；verify.py 读取这些路径时须校验位于允许根内并拒绝缺失/越界/sha 不符。
 【证据枚举】若 public_contract 要求 KB/工具使用证据的 adopted_assets.gain_grade，必须写明允许枚举值：none|matched|adopted_not_reproduced|reproduced|measured（区分命中/采用/增益，禁止用未声明的自造等级）。
 【宿主留出运行协议】若验收要求宿主在 verify 前用隐藏初态执行求解方工具：hidden_inputs 须含 host_run_protocol（机器可读命令可放 command 字符串/argv 列表，或 steps 内一行 `run: ...`；占位符 `<workspace>`、`<hidden_state.json>`、`<hidden_case.case_id>` 等）、hidden_case（至少 case_id/run_dir_rel）与 hidden_initial_state.state（隐藏初态 JSON 对象）；宿主在隔离容器以 /workspace 可写副本执行命令（隐藏初态只读挂载于 /host_run/hidden_state.json），待 host_run_protocol.expected_hidden_run_dir_rel 生成后再只读运行 verify.py。expected_hidden_run_dir_rel 同样支持上述 `<...>` 占位符（宿主等值替换；未解析占位符/绝对路径/越界即拒，缺省回退 hidden_case.run_dir_rel）。多隐藏留出用例：hidden_initial_state 可给 `cases: {case_id: 状态对象}`，host_run_protocol 给 `runs: [{case_id, run_dir_rel, state_file_rel?}]`（或 hidden_cases 列表）；命令与 expected_hidden_run_dir_rel 使用 `<hidden_case.case_id>` 等占位符，宿主逐例把对应状态只读挂载 `/host_run/hidden_state.json`、逐例替换并执行命令、逐例校验输出目录（未解析/越界/已存在/缺失/rc≠0 即拒绝）并逐例留证后再只读运行 verify.py。
+多例元数据合法组合与去重规则：`hidden_cases`（无 command 的用例元数据列表）与 `host_run_protocol.runs` 可二选一；两者同时提供时，相同 case_id 的条目必须元数据完全一致（run_dir_rel/state_file_rel 等共享键不得冲突），宿主会按 runs 顺序优先、hidden_cases 补足去重合并；同一列表内重复 case_id、跨表同一 case_id 元数据冲突、case_id 不在 `hidden_initial_state.cases`、条目缺必需 case_id、或相对路径/占位符非法均拒绝（错误码区分 `host_run_duplicate_case` 与 `host_run_case_conflict`）。示例（合法）：`hidden_cases=[{"case_id":"h_a","run_dir_rel":"runs/h_a"},{"case_id":"h_b","run_dir_rel":"runs/h_b"}]` 且 `runs` 给出完全相同两条可同时存在；`host_run_protocol.expected_hidden_run_dir_rel="runs/<hidden_case.case_id>"`。
 """ + render_design_contract_text() + """
 【字段必填/null 精确规则】required 字段必须出现，非 nullable 的 required 字段不得为 null；optional 可省略（null 视为缺省，即使 nullable=false 也不报错）；显式 nullable 的 required 字段允许 null；显式 nullable 的 optional 字段允许 null。`extra_fields[].example` 必填且不可为 null（required=true, nullable=false），必须给非 null 示例值（不能写 `example: null`）。
 【设计契约机器可读 schema 与自检】`/work/input/DESIGN_CONTRACT_SCHEMA.json` 由宿主 canonical 字段表生成（递归 type/required/nullable/enum/fields/item），与宿主 validator 同源；`/work/input/design_selfcheck.py` 直接嵌入同一 validator 规则。结束会话前必须运行并让其通过：
@@ -178,57 +179,11 @@ _HIDDEN_REAL_KEYS = ("hidden_initial_state", "host_run_protocol",
 
 
 def _resolve_design_hidden_inputs(dout: Path, hidden: Any) -> Any:
-    """解析设计产物的隐藏输入：内嵌完整对象为准，兼容 source_file 指针。
-
-    - 内嵌 Mapping/list 且非空：直接采用（canonical）。
-    - 元数据指针（含 ``source_file`` 且无真实隐藏键）：安全解析
-      ``design_out/<source_file>``（相对路径、禁绝对/.. /符号链接/越界、
-      必须位于 dout 内、常规文件、JSON 非空对象/列表）。
-    - 空对象、仅元数据 stub、缺失/非法文件、越界：一律 fail-closed。
-    """
-    if hidden is None or hidden == {} or hidden == []:
-        raise ProductError("DESIGN_HIDDEN_INPUTS_MISSING",
-                           "acceptance_design.hidden_inputs 缺失/为空")
-    if isinstance(hidden, Mapping) and "source_file" in hidden and \
-            not any(k in hidden for k in _HIDDEN_REAL_KEYS):
-        src = hidden.get("source_file")
-        if not isinstance(src, str) or not src or src.startswith("/") or \
-                "\\" in src or any(p in ("", ".", "..") for p in src.split("/")):
-            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
-                               f"hidden_inputs.source_file 非法：{src!r}")
-        dres = Path(dout).resolve()
-        fp = (dres / src).resolve(strict=False)
-        try:
-            fp.relative_to(dres)
-        except ValueError:
-            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
-                               f"hidden_inputs.source_file 越界：{src!r}") \
-                from None
-        if fp.is_symlink() or not fp.is_file():
-            raise ProductError("DESIGN_HIDDEN_INPUTS_MISSING",
-                               f"hidden_inputs.source_file 缺失/非常规文件：{src!r}")
-        try:
-            obj = json.loads(fp.read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
-                               f"hidden_inputs.source_file JSON 不可解析：{exc}") \
-                from None
-        if not isinstance(obj, (Mapping, list)) or not obj:
-            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
-                               "source_file 指向的隐藏输入非空对象/列表不成立")
-        return obj
-    if isinstance(hidden, Mapping) and \
-            any(k in hidden for k in ("contains", "held_by_host",
-                                      "delivered_to_solver")) and \
-            not any(k in hidden for k in _HIDDEN_REAL_KEYS):
-        raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
-                           "hidden_inputs 仅含元数据 stub（缺真实隐藏对象；"
-                           "请内嵌完整对象或用 source_file 指向 design_out 内 JSON）")
-    if not isinstance(hidden, (Mapping, list)) or not hidden:
-        raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
-                           "hidden_inputs 必须是非空对象/列表")
-    return hidden
-
+    """解析设计产物隐藏输入（与 design_selfcheck 共用 delivery_format 同一实现）。"""
+    val, err = DF.resolve_hidden_inputs_reference(hidden, dout)
+    if err is not None:
+        raise ProductError(err["code"], err["detail"])
+    return val
 
 class LiveProductionService:
     def __init__(self, cfg: ProductConfig, *, contract: Mapping[str, Any],
@@ -924,6 +879,11 @@ class LiveProductionService:
         if not (dout / "verify.py").is_file():
             raise ProductError("DESIGN_MISSING_VERIFIER", "缺 verify.py")
         hidden = _resolve_design_hidden_inputs(dout, plan.get("hidden_inputs"))
+        herr = DF.validate_hidden_inputs(hidden)
+        if herr:
+            raise ProductError("DESIGN_HIDDEN_INPUTS_INVALID",
+                               "; ".join(DF.format_issue_line(x)
+                                         for x in herr[:4]))
         plan["hidden_inputs"] = hidden
         controls_p = dout / "controls" / "controls.json"
         if not controls_p.is_file():

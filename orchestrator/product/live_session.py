@@ -648,23 +648,45 @@ def _host_run_cases(hidden_doc: Mapping[str, Any]
     runs = runs if isinstance(runs, list) else []
     cases_map = hi.get("cases")
     if isinstance(cases_map, Mapping) and cases_map:
-        seen_ids = set()
-        for src in (hc_list, runs):
+        def _collect(src):
+            seen: set[str] = set()
+            metas: dict[str, dict[str, Any]] = {}
             for r in src:
-                if isinstance(r, Mapping) and r.get("case_id"):
-                    cid0 = str(r["case_id"])
-                    if cid0 in seen_ids:
-                        return None, "host_run_duplicate_case"
-                    seen_ids.add(cid0)
-                    if cid0 not in cases_map:
-                        return None, "host_run_hidden_state_missing"
+                if not isinstance(r, Mapping) or \
+                        not str(r.get("case_id") or "").strip():
+                    return None, None, "host_run_case_invalid"
+                cid0 = str(r["case_id"])
+                if cid0 in seen:
+                    return None, None, "host_run_duplicate_case"
+                seen.add(cid0)
+                if cid0 not in cases_map:
+                    return None, None, "host_run_hidden_state_missing"
+                metas[cid0] = dict(r)
+            return seen, metas, ""
+        seen_hc, meta_hc, err = _collect(hc_list)
+        if err:
+            return None, err
+        seen_runs, meta_runs, err = _collect(runs)
+        if err:
+            return None, err
+        # 跨表相同 case_id：元数据一致则合并去重；任一共享键不同即冲突拒绝
+        for cid in sorted(seen_hc & seen_runs):
+            a, b = meta_hc[cid], meta_runs[cid]
+            for k in sorted(set(a) & set(b)):
+                if k == "case_id":
+                    continue
+                if a[k] != b[k]:
+                    return None, "host_run_case_conflict"
         meta_by: dict[str, dict[str, Any]] = {}
-        for c in hc_list:
-            if isinstance(c, Mapping) and c.get("case_id"):
-                meta_by.setdefault(str(c["case_id"]), {}).update(dict(c))
-        for r in runs:
-            if isinstance(r, Mapping) and r.get("case_id"):
-                meta_by.setdefault(str(r["case_id"]), {}).update(dict(r))
+        for cid in seen_hc:
+            meta_by[cid] = dict(meta_hc[cid])
+        for cid in seen_runs:
+            if cid in meta_by:
+                for k, v in meta_runs[cid].items():
+                    if k not in meta_by[cid]:
+                        meta_by[cid][k] = v
+            else:
+                meta_by[cid] = dict(meta_runs[cid])
         order: list[str] = []
         for src in (runs, hc_list):
             for r in src:
