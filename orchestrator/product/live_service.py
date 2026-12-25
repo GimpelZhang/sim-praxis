@@ -101,7 +101,9 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 【证据枚举】若 public_contract 要求 KB/工具使用证据的 adopted_assets.gain_grade，必须写明允许枚举值：none|matched|adopted_not_reproduced|reproduced|measured（区分命中/采用/增益，禁止用未声明的自造等级）。
 【宿主留出运行协议】若验收要求宿主在 verify 前用隐藏初态执行求解方工具：hidden_inputs 须含 host_run_protocol（机器可读命令可放 command 字符串/argv 列表，或 steps 内一行 `run: ...`；占位符 `<workspace>`、`<hidden_state.json>`、`<hidden_case.case_id>` 等）、hidden_case（至少 case_id/run_dir_rel）与 hidden_initial_state.state（隐藏初态 JSON 对象）；宿主在隔离容器以 /workspace 可写副本执行命令（隐藏初态只读挂载于 /host_run/hidden_state.json），待 host_run_protocol.expected_hidden_run_dir_rel 生成后再只读运行 verify.py。expected_hidden_run_dir_rel 同样支持上述 `<...>` 占位符（宿主等值替换；未解析占位符/绝对路径/越界即拒，缺省回退 hidden_case.run_dir_rel）。多隐藏留出用例：hidden_initial_state 可给 `cases: {case_id: 状态对象}`，host_run_protocol 给 `runs: [{case_id, run_dir_rel, state_file_rel?}]`（或 hidden_cases 列表）；命令与 expected_hidden_run_dir_rel 使用 `<hidden_case.case_id>` 等占位符，宿主逐例把对应状态只读挂载 `/host_run/hidden_state.json`、逐例替换并执行命令、逐例校验输出目录（未解析/越界/已存在/缺失/rc≠0 即拒绝）并逐例留证后再只读运行 verify.py。
 """ + render_design_contract_text() + """
-verify.py 每条 check 必须带 `category`（format|observation|target），format 类还须带 `field`（公开定义或 extra_fields 中的字段路径）；读未声明字段按 format 报该字段。宿主会按格式定义+extra_fields+episode_plan 生成结构合法占位工作区送 verify.py 做冻结前接口检查。宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），验收器应读取它而不是重算宿主分母/角色。
+verify.py 每条 check 必须带 `category`（format|observation|target），format 类还须带 `field`（公开定义或 extra_fields 中的字段路径）；读未声明字段按 format 报该字段。宿主会按格式定义+extra_fields+episode_plan 生成结构合法占位工作区送 verify.py 做冻结前接口检查。
+接口样例说明：宿主生成的接口样例工作区只含基础格式表（result_summary/records）、episode_plan 与 episodes.measurements[] 的 extra_fields，不包含 solver_outputs、runs、自定义 sim_meta 等文件；verify.py 在该样例上不得崩溃/抛异常。缺自定义交付物可按 observation/target 报失败，或在已声明 extra_fields/solver_outputs 字段上报 format（宿主在接口样例上记入 expected_missing_custom_outputs，不作为冻结失败）；未声明字段、缺 category、基础格式字段/已有 measurement 字段 format 错仍判设计接口失败。
+宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），验收器应读取它而不是重算宿主分母/角色。
 【KB 资产摘要】/work/input/KB_SUMMARY.json 为经 KB 授权路径检索得到的公开/已签收资产摘要（清单与元数据，不含其它任务工作区/结果）；如与目标相关可纳入方案设计。
 【用户原话与 Gate1 约束】见 /work/input/USER_GOAL.md 与 /work/input/GATE1_CONTRACT.md。
 """
@@ -1008,21 +1010,43 @@ class LiveProductionService:
             ok = ok and (accepted is False)
         sample_root = frozen / "host_interface_sample"
         DH.build_interface_sample(sample_root, plan["public_contract"])
-        rep_s = run_verifier_container(
-            verifier_dir=vdir, workspace_dir=sample_root, hidden_inputs=None,
-            image=str(self.contract.get("environment", {}).get(
-                "image", DEFAULT_IMAGE)),
-            platform_profile=self._platform_profile_path(),
-            run_host_protocol=False)
+        try:
+            rep_s = run_verifier_container(
+                verifier_dir=vdir, workspace_dir=sample_root,
+                hidden_inputs=None,
+                image=str(self.contract.get("environment", {}).get(
+                    "image", DEFAULT_IMAGE)),
+                platform_profile=self._platform_profile_path(),
+                run_host_protocol=False)
+        except Exception as exc:  # noqa: BLE001 —— 接口样例上 verify 崩溃按接口失败
+            rep_s = {"accepted": False, "checks": [],
+                     "verifier_error": f"{type(exc).__name__}: {exc}"}
         checks_s = list(rep_s.get("checks") or [])
         cls_s = DH.classify_verifier_checks(checks_s, plan["public_contract"])
+        must_ok = DH.sample_format_must_ok_fields(plan["public_contract"])
         iface_issues = [x for x in cls_s if x.get("class") == "instrument"]
-        iface_issues += [{"class": "format", "check_id": c.get("id"),
-                          "field": c.get("field")} for c in checks_s
-                         if isinstance(c, Mapping) and
-                         c.get("category") == "format" and not c.get("ok")]
+        expected_missing: list[dict[str, Any]] = []
+        for cls_item in cls_s:
+            if cls_item.get("class") != "format" or cls_item.get("ok"):
+                continue
+            field = str(cls_item.get("field") or "")
+            if field in must_ok:
+                iface_issues.append({
+                    "class": "format", "check_id": cls_item.get("check_id"),
+                    "field": field})
+            else:
+                # 已声明但样例不会生成的自定义交付物字段（如 sim_meta.* /
+                # solver_outputs 字段）：透明记 expected_missing，不判冻结失败。
+                expected_missing.append({
+                    "check_id": cls_item.get("check_id"), "field": field})
         iface_ok = rep_s.get("verifier_error") is None and not iface_issues
         ok = ok and iface_ok
+        interface_check = {
+            "passed": iface_ok,
+            "issues": iface_issues[:5],
+            "verifier_error": rep_s.get("verifier_error"),
+            "expected_missing_custom_outputs": expected_missing,
+        }
         freeze = {
             "schema": "simpraxis.product.l3_freeze.v1",
             "task_id": tid, "frozen_utc": now_iso(),
@@ -1033,12 +1057,13 @@ class LiveProductionService:
                 "criteria": plan.get("criteria")})),
             "design_summary": str(plan.get("summary", "")),
             "controls": results, "host_negative_controls": extras,
-            "interface_check": {"passed": iface_ok,
-                                "issues": iface_issues[:5]},
+            "interface_check": interface_check,
+            "expected_missing_custom_outputs": expected_missing,
             "controls_passed": bool(ok)}
         sha = _sha_text(_canon(freeze))
         freeze["freeze_digest"] = sha
         _write_json(frozen / "freeze.json", freeze)
+        _write_json(frozen / "interface_check.json", interface_check)
         return freeze
 
     # -- KB retrieval / staging ---------------------------------------------

@@ -736,3 +736,184 @@ def test_c_gate1_stale_card_digest_reconcile_and_same_digest_resume(
     dec = get_decision(store, tid2)
     assert dec and dec["decision"] == "approve" and dec["bound_digest"] == d2
     assert len([c for c in gw.cards if c["message_id"] == card2["message_id"]]) == 1
+
+
+# ---------------------- 接口样例判据：expected_missing_custom_outputs ----------------------
+def _iface_dout(base: Path, extra_fields: list[dict]):
+    dout = base / "design_out"
+    for name in ("controls/positive", "controls/fake_success",
+                 "controls/boundary_error"):
+        (dout / name).mkdir(parents=True, exist_ok=True)
+    (dout / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    plan_obj = {
+        "schema": "simpraxis.product.l3_acceptance_design.v1",
+        "task_id": "pt-c2-interface", "summary": "s",
+        "public_contract": {
+            "requirements": ["r"],
+            "solver_outputs": {"cli": {"entry_rel": "tool/run.py"}},
+            "episode_plan": PLAN,
+            "extra_fields": extra_fields,
+        },
+        "criteria": [{"id": "c1", "requirement": "r", "observable": "o",
+                      "unit": "u", "source": "user_requirement",
+                      "boundary": "b", "method": "m"}],
+        "hidden_inputs": {"hidden_initial_state": {"state": {"x": 1}}},
+        "verifier_entry": "verify.py",
+        "controls_manifest": "controls/controls.json",
+    }
+    (dout / "acceptance_design.json").write_text(
+        json.dumps(plan_obj), encoding="utf-8")
+    (dout / "controls" / "controls.json").write_text(json.dumps([
+        {"kind": "positive", "workspace": "controls/positive",
+         "expected_accepted": True},
+        {"kind": "fake_success", "workspace": "controls/fake_success",
+         "expected_accepted": False},
+        {"kind": "boundary_error", "workspace": "controls/boundary_error",
+         "expected_accepted": False}]), encoding="utf-8")
+    return dout
+
+
+def _iface_verifier(sample_checks, *, verifier_error=None, raise_exc=None):
+    def verify(**kw):
+        name = Path(kw["workspace_dir"]).name
+        if name == "host_interface_sample":
+            if raise_exc is not None:
+                raise raise_exc
+            rep = {"accepted": False, "verdict": "fail", "rc": 0,
+                   "checks": list(sample_checks)}
+            if verifier_error is not None:
+                rep["verifier_error"] = verifier_error
+            return rep
+        ok = name == "positive"
+        return {"accepted": ok, "verdict": "success" if ok else "fail",
+                "checks": [], "rc": 0}
+    return verify
+
+
+IFACE_EXTRA = [
+    {"path": "sim_meta.case_id", "type": "string", "unit": None,
+     "required": True, "example": "public"},
+    {"path": "sim_meta.world_rel", "type": "string", "unit": None,
+     "required": True, "example": "world.sdf"},
+    {"path": "episodes.measurements[].torque", "type": "number",
+     "unit": "N*m", "required": True, "example": 0.1},
+]
+
+
+def test_interface_sample_expected_missing_custom_outputs_not_freeze_failure(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid = _new_task(store, cfg, "接口样例 custom 字段")
+    svc = _service(cfg)
+    dout = _iface_dout(tmp_path, IFACE_EXTRA)
+    plan, _ = svc._design_schema_checks(tid, dout)
+    # 字段分类：基础/measurement 必须 ok；非 measurement extra_fields 允许 expected_missing
+    must = DH.sample_format_must_ok_fields(plan["public_contract"])
+    assert "result_summary.answer" in must
+    assert "episodes.measurements[].distance_m" in must
+    assert "episodes.measurements[].torque" in must
+    assert "sim_meta.case_id" not in must
+    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
+        {"id": "F_sim", "ok": False, "category": "format",
+         "field": "sim_meta.case_id", "public_message": "custom output missing"},
+        {"id": "F_world", "ok": False, "category": "format",
+         "field": "sim_meta.world_rel", "public_message": "missing"},
+        {"id": "O_custom", "ok": False, "category": "observation",
+         "field": "sim_meta.case_id", "public_message": "obs missing"},
+    ]))
+    fr = svc._freeze_design(tid, {}, dout, plan)
+    assert fr["controls_passed"] is True, fr["interface_check"]
+    ic = fr["interface_check"]
+    assert ic["passed"] is True and ic["issues"] == []
+    exp = ic["expected_missing_custom_outputs"]
+    assert {e["check_id"] for e in exp} == {"F_sim", "F_world"}
+    assert all(set(e) == {"check_id", "field"} for e in exp)
+    assert fr["expected_missing_custom_outputs"] == exp
+    # 进 freeze 与独立 interface_check 证据文件
+    fz = json.loads((store.task_path(tid, "state", "l3_frozen/freeze.json")
+                     .read_text(encoding="utf-8")))
+    assert fz["expected_missing_custom_outputs"] == exp
+    assert fz["interface_check"]["expected_missing_custom_outputs"] == exp
+    icf = json.loads((store.task_path(tid, "state",
+                                      "l3_frozen/interface_check.json")
+                      .read_text(encoding="utf-8")))
+    assert icf["passed"] is True and icf["expected_missing_custom_outputs"] == exp
+
+
+@pytest.mark.parametrize("bad_checks,reason", [
+    ([{"id": "F_base", "ok": False, "category": "format",
+       "field": "result_summary.answer"}], "basic_format"),
+    ([{"id": "F_meas", "ok": False, "category": "format",
+       "field": "episodes.measurements[].torque"}], "measurement_extra"),
+    ([{"id": "F_undeclared", "ok": False, "category": "format",
+       "field": "result_summary.undeclared_field"}], "undeclared"),
+    ([{"id": "F_no_cat", "ok": False, "field": "sim_meta.case_id"}], "no_cat"),
+    ([{"id": "F_no_field", "ok": False, "category": "format"}], "no_field"),
+])
+def test_interface_sample_rejects_invalid_checks(tmp_path, monkeypatch,
+                                                 bad_checks, reason):
+    cfg = _cfg(tmp_path / reason)
+    store = TaskStore(cfg.root)
+    tid = _new_task(store, cfg, "接口样例负控 " + reason)
+    svc = _service(cfg)
+    dout = _iface_dout(tmp_path / reason, IFACE_EXTRA)
+    plan, _ = svc._design_schema_checks(tid, dout)
+    monkeypatch.setattr(LS, "run_verifier_container",
+                        _iface_verifier(bad_checks))
+    fr = svc._freeze_design(tid, {}, dout, plan)
+    assert fr["controls_passed"] is False, (reason, fr["interface_check"])
+    assert fr["interface_check"]["passed"] is False
+    assert fr["interface_check"]["issues"]
+
+
+@pytest.mark.parametrize("mode", ["verifier_error", "crash"])
+def test_interface_sample_rejects_verifier_error_or_crash(tmp_path,
+                                                          monkeypatch, mode):
+    cfg = _cfg(tmp_path / mode)
+    store = TaskStore(cfg.root)
+    tid = _new_task(store, cfg, "接口样例崩溃 " + mode)
+    svc = _service(cfg)
+    dout = _iface_dout(tmp_path / mode, IFACE_EXTRA)
+    plan, _ = svc._design_schema_checks(tid, dout)
+    if mode == "verifier_error":
+        fn = _iface_verifier([], verifier_error="verifier_output_invalid_json")
+    else:
+        fn = _iface_verifier([], raise_exc=RuntimeError("verify crashed"))
+    monkeypatch.setattr(LS, "run_verifier_container", fn)
+    fr = svc._freeze_design(tid, {}, dout, plan)
+    assert fr["controls_passed"] is False
+    assert fr["interface_check"]["passed"] is False
+    assert fr["interface_check"]["verifier_error"]
+
+
+def test_interface_sample_observation_target_fail_still_passes(tmp_path,
+                                                               monkeypatch):
+    cfg = _cfg(tmp_path / "obs")
+    store = TaskStore(cfg.root)
+    tid = _new_task(store, cfg, "接口样例 observation/target")
+    svc = _service(cfg)
+    dout = _iface_dout(tmp_path / "obs", IFACE_EXTRA)
+    plan, _ = svc._design_schema_checks(tid, dout)
+    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
+        {"id": "O_missing", "ok": False, "category": "observation",
+         "field": "sim_meta.case_id", "public_message": "missing custom"},
+        {"id": "T_missing", "ok": False, "category": "target",
+         "public_message": "target unmet on sample"},
+    ]))
+    fr = svc._freeze_design(tid, {}, dout, plan)
+    assert fr["controls_passed"] is True
+    assert fr["interface_check"]["passed"] is True
+    assert fr["interface_check"]["issues"] == []
+    assert fr["interface_check"]["expected_missing_custom_outputs"] == []
+
+
+def test_design_prompt_interface_sample_contract_explained():
+    p = LS.DESIGN_PROMPT
+    for needle in (
+            "接口样例说明", "只含基础格式表", "episode_plan",
+            "episodes.measurements[]", "不包含 solver_outputs、runs、自定义 sim_meta",
+            "不得崩溃/抛异常", "observation/target",
+            "expected_missing_custom_outputs", "不作为冻结失败",
+            "未声明字段", "缺 category", "基础格式字段", "仍判设计接口失败"):
+        assert needle in p, needle

@@ -195,6 +195,30 @@ def allowed_verifier_fields(public_contract=None):
     return base
 
 
+def sample_format_must_ok_fields(public_contract=None):
+    """接口样例必须生成且 format 必须 ok 的字段集合。
+
+    基础格式字段（_BASE_FIELDS）+ episodes.measurements[] 的 extra_fields /
+    required_measurements（样例工作区实际生成）；其它已声明但样例不会生成的
+    solver_outputs / 非 measurement extra_fields（如 sim_meta.*）不在此列，
+    在接口样例上 format ok=false 记 expected_missing_custom_outputs，不作为冻结失败。
+    """
+    must = set(_BASE_FIELDS)
+    body = public_contract or {}
+    if isinstance(body.get("public_contract"), Mapping) and \
+            "episode_plan" not in body:
+        body = body["public_contract"]
+    for f in body.get("extra_fields") or []:
+        if isinstance(f, Mapping) and isinstance(f.get("path"), str) and \
+                f["path"].startswith("episodes.measurements[]."):
+            must.add(f["path"])
+    for req in (body.get("episode_plan") or {}).get(
+            "required_measurements") or []:
+        if isinstance(req, Mapping) and isinstance(req.get("name"), str):
+            must.add(f"episodes.measurements[].{req['name']}")
+    return must
+
+
 def classify_verifier_checks(checks, public_contract=None):
     """§3.2：缺分类/format 缺 field/未声明字段 → instrument，其余按 category。"""
     allowed = allowed_verifier_fields(public_contract)
