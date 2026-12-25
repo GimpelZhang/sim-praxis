@@ -826,3 +826,76 @@ def test_design_prompt_hidden_cases_runs_dedupe_rules():
             "host_run_duplicate_case", "host_run_case_conflict",
             "hidden_cases=[", "runs"):
         assert needle in p, needle
+
+
+def _pointer_case(tmp_path, label, hidden_file_obj, doc_override=None,
+                  *, write_file=True):
+    import subprocess
+    import sys
+    case = tmp_path / label
+    case.mkdir(parents=True)
+    dout = _design_dout(case)
+    doc = json.loads((dout / "acceptance_design.json").read_text(
+        encoding="utf-8"))
+    if doc_override is not None:
+        doc["hidden_inputs"] = doc_override
+    else:
+        doc["hidden_inputs"] = {"source_file": "hidden_inputs.json"}
+    (dout / "acceptance_design.json").write_text(
+        json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    if write_file and hidden_file_obj is not None:
+        (dout / "hidden_inputs.json").write_text(
+            json.dumps(hidden_file_obj, ensure_ascii=False), encoding="utf-8")
+    script = case / "design_selfcheck.py"
+    script.write_text(LS.design_contract_input_files()["design_selfcheck.py"],
+                      encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, "-I", str(script), "--design-selfcheck",
+         str(dout / "acceptance_design.json")],
+        capture_output=True, text=True, timeout=30)
+    return dout, r.returncode, r.stdout, r.stderr
+
+
+def test_selfcheck_resolves_source_file_pointer_like_host(tmp_path):
+    # 独立 hidden_inputs.json 合法 pt-bebf 一致形：自检通过 + 宿主通过
+    good = _hidden_pt_bebf()
+    dout, rc, out, err = _pointer_case(tmp_path, "valid", good)
+    assert rc == 0 and "DESIGN CONTRACT OK" in out, (rc, out, err)
+    plan, _ = LS.LiveProductionService._design_schema_checks(
+        None, "pt-contract-test", dout)
+    assert plan["hidden_inputs"] == good
+    # 独立文件内冲突/重复/坏占位符：自检 rc=1，与宿主同路径+消息
+    for label, kw in (("conflict", {"conflict": True}),
+                      ("dup", {"dup": True}),
+                      ("bad_ph", {"bad_placeholder": True})):
+        hidden = _hidden_pt_bebf(**kw)
+        dout, rc, out, err = _pointer_case(tmp_path, label, hidden)
+        assert rc == 1, (label, rc, out, err)
+        try:
+            LS.LiveProductionService._design_schema_checks(
+                None, "pt-contract-test", dout)
+        except ProductError as exc:
+            assert exc.code == "DESIGN_HIDDEN_INPUTS_INVALID"
+            for line in str(exc).split("; "):
+                assert line.split(": ", 1)[1] in out, (label, line, out)
+        else:
+            raise AssertionError("host should reject " + label)
+    # source_file 越界 / 缺文件：自检 rc=1 且同路径消息；宿主同样拒绝
+    for label, src, code, msg in (
+            ("traversal", "../secret.json", "DESIGN_HIDDEN_INPUTS_INVALID",
+             "hidden_inputs.source_file 非法：'../secret.json'"),
+            ("missing", "hidden_inputs.json", "DESIGN_HIDDEN_INPUTS_MISSING",
+             "hidden_inputs.source_file 缺失/非常规文件：'hidden_inputs.json'")):
+        dout, rc, out, err = _pointer_case(
+            tmp_path, label, None, {"source_file": src}, write_file=False)
+        assert rc == 1, (label, rc, out, err)
+        assert "[instrument] hidden_inputs.source_file: " + msg in out, (
+            label, out)
+        try:
+            LS.LiveProductionService._design_schema_checks(
+                None, "pt-contract-test", dout)
+        except ProductError as exc:
+            assert exc.code == code and msg in str(exc), (
+                label, exc.code, str(exc))
+        else:
+            raise AssertionError("host should reject " + label)

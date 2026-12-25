@@ -914,6 +914,72 @@ def _iter_placeholder_values(proto):
                         yield f"steps[{i}].{k}", v
 
 
+_HIDDEN_REF_REAL_KEYS = ("hidden_initial_state", "host_run_protocol",
+                         "hidden_checks", "hidden_case", "hidden_cases",
+                         "public_expectations")
+
+
+def resolve_hidden_inputs_reference(hidden, base_dir=None):
+    """解析 hidden_inputs（含 source_file 指针），与宿主同一规则。
+
+    返回 (resolved, error)；error={"code","detail","path"} 或 None。
+    """
+    def err(code, detail, path="hidden_inputs"):
+        return None, {"code": code, "detail": detail, "path": path}
+    if hidden is None or hidden == {} or hidden == []:
+        return err("DESIGN_HIDDEN_INPUTS_MISSING",
+                   "acceptance_design.hidden_inputs 缺失/为空")
+    if isinstance(hidden, Mapping) and "source_file" in hidden and \
+            not any(k in hidden for k in _HIDDEN_REF_REAL_KEYS):
+        src = hidden.get("source_file")
+        if not isinstance(src, str) or not src or src.startswith("/") or \
+                "\\" in src or any(p in ("", ".", "..")
+                                    for p in src.split("/")):
+            return err("DESIGN_HIDDEN_INPUTS_INVALID",
+                       f"hidden_inputs.source_file 非法：{src!r}",
+                       "hidden_inputs.source_file")
+        base = Path(base_dir) if base_dir is not None else Path(".")
+        dres = base.resolve()
+        raw_fp = dres / src
+        if raw_fp.is_symlink():
+            return err("DESIGN_HIDDEN_INPUTS_INVALID",
+                       f"hidden_inputs.source_file 非法（符号链接）：{src!r}",
+                       "hidden_inputs.source_file")
+        fp = raw_fp.resolve(strict=False)
+        try:
+            fp.relative_to(dres)
+        except ValueError:
+            return err("DESIGN_HIDDEN_INPUTS_INVALID",
+                       f"hidden_inputs.source_file 越界：{src!r}",
+                       "hidden_inputs.source_file")
+        if not fp.is_file():
+            return err("DESIGN_HIDDEN_INPUTS_MISSING",
+                       f"hidden_inputs.source_file 缺失/非常规文件：{src!r}",
+                       "hidden_inputs.source_file")
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return err("DESIGN_HIDDEN_INPUTS_INVALID",
+                       f"hidden_inputs.source_file JSON 不可解析：{exc}",
+                       "hidden_inputs.source_file")
+        if not isinstance(obj, (Mapping, list)) or not obj:
+            return err("DESIGN_HIDDEN_INPUTS_INVALID",
+                       "source_file 指向的隐藏输入非空对象/列表不成立",
+                       "hidden_inputs.source_file")
+        return obj, None
+    if isinstance(hidden, Mapping) and \
+            any(k in hidden for k in ("contains", "held_by_host",
+                                      "delivered_to_solver")) and \
+            not any(k in hidden for k in _HIDDEN_REF_REAL_KEYS):
+        return err("DESIGN_HIDDEN_INPUTS_INVALID",
+                   "hidden_inputs 仅含元数据 stub（缺真实隐藏对象；"
+                   "请内嵌完整对象或用 source_file 指向 design_out 内 JSON）")
+    if not isinstance(hidden, (Mapping, list)) or not hidden:
+        return err("DESIGN_HIDDEN_INPUTS_INVALID",
+                   "hidden_inputs 必须是非空对象/列表")
+    return hidden, None
+
+
 def validate_hidden_inputs(hidden, base="hidden_inputs"):
     """设计 hidden_inputs 结构与宿主 host_run 规则的一致校验（宿主/自检共用）。"""
     if not isinstance(hidden, Mapping):
@@ -1014,7 +1080,7 @@ def validate_hidden_inputs(hidden, base="hidden_inputs"):
     return issues
 
 
-def validate_design_document(doc):
+def validate_design_document(doc, base_dir=None):
     if not isinstance(doc, Mapping):
         return [_issue("instrument", "acceptance_design", "必须为 object")]
     issues = []
@@ -1026,7 +1092,12 @@ def validate_design_document(doc):
     if "hidden_inputs" not in doc or doc.get("hidden_inputs") in (None, {}, []):
         issues.append(_issue("instrument", "hidden_inputs", "缺少必需字段"))
     else:
-        issues.extend(validate_hidden_inputs(doc.get("hidden_inputs")))
+        resolved, herr = resolve_hidden_inputs_reference(
+            doc.get("hidden_inputs"), base_dir)
+        if herr is not None:
+            issues.append(_issue("instrument", herr["path"], herr["detail"]))
+        else:
+            issues.extend(validate_hidden_inputs(resolved))
     return issues
 
 
@@ -1136,7 +1207,7 @@ def _design_selfcheck_cli(path_str):
         print("DESIGN CONTRACT ERROR: " + format_issue_line(_issue(
             "instrument", "acceptance_design", f"非法 JSON: {exc}")))
         return 1
-    issues = validate_design_document(doc)
+    issues = validate_design_document(doc, base_dir=p.parent)
     warnings = []
     vp = p.parent / "verify.py"
     if vp.is_file():
