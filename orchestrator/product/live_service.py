@@ -101,6 +101,10 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 【证据枚举】若 public_contract 要求 KB/工具使用证据的 adopted_assets.gain_grade，必须写明允许枚举值：none|matched|adopted_not_reproduced|reproduced|measured（区分命中/采用/增益，禁止用未声明的自造等级）。
 【宿主留出运行协议】若验收要求宿主在 verify 前用隐藏初态执行求解方工具：hidden_inputs 须含 host_run_protocol（机器可读命令可放 command 字符串/argv 列表，或 steps 内一行 `run: ...`；占位符 `<workspace>`、`<hidden_state.json>`、`<hidden_case.case_id>` 等）、hidden_case（至少 case_id/run_dir_rel）与 hidden_initial_state.state（隐藏初态 JSON 对象）；宿主在隔离容器以 /workspace 可写副本执行命令（隐藏初态只读挂载于 /host_run/hidden_state.json），待 host_run_protocol.expected_hidden_run_dir_rel 生成后再只读运行 verify.py。expected_hidden_run_dir_rel 同样支持上述 `<...>` 占位符（宿主等值替换；未解析占位符/绝对路径/越界即拒，缺省回退 hidden_case.run_dir_rel）。多隐藏留出用例：hidden_initial_state 可给 `cases: {case_id: 状态对象}`，host_run_protocol 给 `runs: [{case_id, run_dir_rel, state_file_rel?}]`（或 hidden_cases 列表）；命令与 expected_hidden_run_dir_rel 使用 `<hidden_case.case_id>` 等占位符，宿主逐例把对应状态只读挂载 `/host_run/hidden_state.json`、逐例替换并执行命令、逐例校验输出目录（未解析/越界/已存在/缺失/rc≠0 即拒绝）并逐例留证后再只读运行 verify.py。
 """ + render_design_contract_text() + """
+【字段必填/null 精确规则】required 字段必须出现，非 nullable 的 required 字段不得为 null；optional 可省略（null 视为缺省，即使 nullable=false 也不报错）；显式 nullable 的 required 字段允许 null；显式 nullable 的 optional 字段允许 null。`extra_fields[].example` 必填且不可为 null（required=true, nullable=false），必须给非 null 示例值（不能写 `example: null`）。
+【设计契约机器可读 schema 与自检】`/work/input/DESIGN_CONTRACT_SCHEMA.json` 由宿主 canonical 字段表生成（递归 type/required/nullable/enum/fields/item），与宿主 validator 同源；`/work/input/design_selfcheck.py` 直接嵌入同一 validator 规则。结束会话前必须运行并让其通过：
+  `cd /work && python3 -I /work/input/design_selfcheck.py --design-selfcheck /work/design_out/acceptance_design.json > /work/design_out/design_selfcheck.txt`
+输出 `DESIGN CONTRACT OK` 即通过；若有问题会逐条输出 `[class] path: message` 并可据输出修正 `acceptance_design.json`。自检结果纳入 `design_out/design_selfcheck.txt`；宿主仍用同一权威 validator 复核，不得只信自检。
 verify.py 每条 check 必须带 `category`（format|observation|target），format 类还须带 `field`（公开定义或 extra_fields 中的字段路径）；读未声明字段按 format 报该字段。宿主会按格式定义+extra_fields+episode_plan 生成结构合法占位工作区送 verify.py 做冻结前接口检查。
 接口样例说明：宿主生成的接口样例工作区只含基础格式表（result_summary/records）、episode_plan 与 episodes.measurements[] 的 extra_fields，不包含 solver_outputs、runs、自定义 sim_meta 等文件；verify.py 在该样例上不得崩溃/抛异常。缺自定义交付物可按 observation/target 报失败，或在已声明 extra_fields 字段上报 format（自定义 solver_outputs 路径若要做 format 校验，必须同时在其 extra_fields 中声明，否则按未声明字段计 instrument 失败；宿主在接口样例上记入 expected_missing_custom_outputs，不作为冻结失败）；未声明字段、缺 category、基础格式字段/已有 measurement 字段 format 错仍判设计接口失败。
 宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），验收器应读取它而不是重算宿主分母/角色。
@@ -909,11 +913,7 @@ class LiveProductionService:
         if "episode_plan" not in body:
             raise ProductError("DESIGN_MISSING_EPISODE_PLAN",
                                "public_contract 缺 episode_plan")
-        derr = DF.validate_episode_plan_declaration(body.get("episode_plan"))
-        derr += DF.validate_extra_fields_declaration(body.get("extra_fields"))
-        if body.get("claim_baseline") is not None:
-            derr += DF.validate_claim_baseline_declaration(
-                body.get("claim_baseline"))
+        derr = DF.validate_design_public_contract(body)
         if derr:
             raise ProductError("DESIGN_CONTRACT_INVALID",
                                "; ".join(DF.format_issue_line(x)
@@ -1958,14 +1958,17 @@ class LiveProductionService:
                     "\n\n任务 ID：" + task_id +
                     "\n用户原话见 /work/input/USER_GOAL.md；约束见 "
                     "/work/input/GATE1_CONTRACT.md；KB 授权资产摘要见 "
-                    "/work/input/KB_SUMMARY.json。\n")
+                    "/work/input/KB_SUMMARY.json；契约 schema 与自检见 "
+                    "/work/input/DESIGN_CONTRACT_SCHEMA.json 与 "
+                    "/work/input/design_selfcheck.py。\n")
                 inputs = {
                     "USER_GOAL.md": str(task["statement"]),
                     "GATE1_CONTRACT.md":
                         self._render_gate1_contract(self.contract),
                     "KB_SUMMARY.json": json.dumps(
                         self._kb_summary_doc(kb, kb_staged),
-                        ensure_ascii=False, indent=2, sort_keys=True)}
+                        ensure_ascii=False, indent=2, sort_keys=True),
+                    **design_contract_input_files()}
                 sres = self._run_session(
                     task_id, st, phase="design", session_id=design_sid,
                     workspace=ws, prompt=prompt, input_files=inputs,
@@ -2811,6 +2814,16 @@ class LiveProductionService:
                 "inventory_after_consistent": True}
 
 RESULT_SCHEMA_TEXT = render_result_schema_text()
+
+
+def design_contract_input_files() -> dict[str, str]:
+    """设计会话只读输入：canonical 表生成的机器可读 schema + 同一 validator 自检脚本。"""
+    return {
+        "DESIGN_CONTRACT_SCHEMA.json": json.dumps(
+            DF.design_contract_schema(), ensure_ascii=False, indent=2,
+            sort_keys=True) + "\n",
+        "design_selfcheck.py": Path(DF.__file__).read_text(encoding="utf-8"),
+    }
 
 
 def _session_result_trusted(res: Any) -> bool:
