@@ -515,3 +515,183 @@ def test_design_prompt_nullable_rules_and_selfcheck_required():
             "宿主仍用同一权威 validator 复核",
             "不得只信自检"):
         assert needle in p, needle
+
+
+# ---------------------- canonical format field 单一来源与静态自检 ----------------------
+def _canonical_mapping():
+    return {
+        "records/episodes.jsonl.episode_id": "episodes.episode_id",
+        "records/episodes.jsonl.measurements.name": "episodes.measurements[].name",
+        "records/episodes.jsonl.media": "episodes.media",
+        "records/episodes.jsonl.rerun_of": "episodes.rerun_of",
+    }
+
+
+def test_allowed_format_base_fields_single_source_and_schema():
+    from orchestrator.product import delivery_host as DH
+    base = DF.allowed_format_base_fields()
+    assert base == DH._BASE_FIELDS
+    for p in _canonical_mapping().values():
+        assert p in base
+    assert "records/episodes.jsonl.episode_id" not in base
+    assert "records/episodes.jsonl" not in base
+    schema = DF.design_contract_schema()
+    assert schema["allowed_format_base_fields"] == sorted(base)
+    aff = schema["allowed_format_fields"]
+    assert aff["canonical_examples"] == _canonical_mapping()
+    assert "文件路径不接受" in aff["rule"]
+    assert "canonical" in aff["rule"]
+
+
+def test_design_prompt_format_field_canonical_mapping_and_path_rejection():
+    p = LS.DESIGN_PROMPT
+    for needle in (
+            "文件路径不接受", "allowed_format_base_fields",
+            "`records/episodes.jsonl.episode_id` → `episodes.episode_id`",
+            "`records/episodes.jsonl.measurements.name` → `episodes.measurements[].name`",
+            "`records/episodes.jsonl.media` → `episodes.media`",
+            "`records/episodes.jsonl.rerun_of` → `episodes.rerun_of`",
+            "AST 静态检查", "动态变量无法静态解析"):
+        assert needle in p, needle
+
+
+def _selfcheck_with_verify(tmp_path: Path, verify_src: str, label: str,
+                           doc: dict | None = None):
+    import subprocess
+    import sys
+    case = tmp_path / label
+    case.mkdir(parents=True, exist_ok=True)
+    base_root = case / "base"
+    base_root.mkdir(exist_ok=True)
+    dout = _design_dout(base_root)
+    if doc is not None:
+        (dout / "acceptance_design.json").write_text(
+            json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    (dout / "verify.py").write_text(verify_src, encoding="utf-8")
+    script = case / "design_selfcheck.py"
+    script.write_text(LS.design_contract_input_files()["design_selfcheck.py"],
+                      encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, "-I", str(script), "--design-selfcheck",
+         str(dout / "acceptance_design.json")],
+        capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stdout, r.stderr
+
+
+def _pt8e_verify_source(fields):
+    lines = [
+        "def validate_records(records):",
+        "    errs = {}",
+        "    def add(field, msg):",
+        "        errs.setdefault(field, []).append(msg)",
+    ]
+    for f in fields:
+        lines.append(f"    add({f!r}, 'bad')")
+    lines += [
+        "    return errs",
+        "def main():",
+        "    checks = []",
+        "    def add(cid, ok, msg, category='observation', field=None):",
+        "        checks.append({'category': category, 'field': field})",
+        "    add('f_kw', True, 'ok', 'format', field=%r)" % fields[1],
+        "    checks.append({'category': 'format', 'field': %r})" % fields[2],
+        "    return checks",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def test_selfcheck_static_rejects_pt8e_five_records_fields(tmp_path):
+    bad_fields = [
+        "records/episodes.jsonl",
+        "records/episodes.jsonl.episode_id",
+        "records/episodes.jsonl.measurements.name",
+        "records/episodes.jsonl.media",
+        "records/episodes.jsonl.rerun_of",
+    ]
+    rc, out, err = _selfcheck_with_verify(
+        tmp_path, _pt8e_verify_source(bad_fields), "bad_pt8e")
+    assert rc == 1, (rc, out, err)
+    for f in bad_fields:
+        assert f in out, (f, out)
+    assert "DESIGN CONTRACT ERROR" in out
+    assert "文件路径形式" in out or "文件路径" in out
+    # 改 canonical 路径后通过
+    good_fields = [
+        "episodes.episode_id",
+        "episodes.episode_id",
+        "episodes.measurements[].name",
+        "episodes.media",
+        "episodes.rerun_of",
+    ]
+    rc2, out2, err2 = _selfcheck_with_verify(
+        tmp_path, _pt8e_verify_source(good_fields), "good_pt8e")
+    assert rc2 == 0, (rc2, out2, err2)
+    assert "DESIGN CONTRACT OK" in out2
+    # 动态 field 变量 → 警告/要求显式字面量（不静默）
+    dyn_src = (
+        "def main():\n"
+        "    f = compute_field()\n"
+        "    return {'category': 'format', 'field': f}\n")
+    rc3, out3, err3 = _selfcheck_with_verify(tmp_path, dyn_src, "dyn")
+    assert rc3 == 0, (rc3, out3, err3)
+    assert "DESIGN CONTRACT WARNING" in out3
+    assert "动态 field" in out3 and "显式" in out3
+
+
+def test_selfcheck_and_host_classify_field_rules_do_not_drift(tmp_path):
+    from orchestrator.product import delivery_host as DH
+    body = {"public_contract": {
+        "episode_plan": {"no_episodes": False,
+                         "conditions": [{"key": {"k": "v"}, "n_main": 1}],
+                         "required_measurements": [{"name": "mass", "unit": "kg"}]},
+        "extra_fields": [{"path": "sim_meta.case_id", "type": "string",
+                          "unit": None, "required": True, "example": "c"}]}}
+    allowed = DF.allowed_verifier_fields(body)
+    assert allowed == DH.allowed_verifier_fields(body)
+    assert "episodes.measurements[].mass" in allowed
+    assert "sim_meta.case_id" in allowed
+    # 所有 allowed 字段被自检静态检查接受，且宿主 classify 判 format
+    src = "CHECKS = [\n" + "".join(
+        "  {'category': 'format', 'field': %r},\n" % f
+        for f in sorted(allowed)) + "]\n"
+    vp = tmp_path / "verify_allowed.py"
+    vp.write_text(src, encoding="utf-8")
+    sc = DF.static_check_verify_fields(vp, body)
+    assert sc["issues"] == [], sc["issues"][:5]
+    checks = [{"id": f"c{i}", "ok": True, "category": "format",
+               "field": f} for i, f in enumerate(sorted(allowed))]
+    cls = DH.classify_verifier_checks(checks, body)
+    assert all(x["class"] == "format" for x in cls), (
+        [x for x in cls if x["class"] != "format"][:5])
+    # 未声明/路径形式：宿主判 instrument，自检静态检查报 error
+    bad = [
+        {"id": "b_path", "ok": False, "category": "format",
+         "field": "records/episodes.jsonl.episode_id"},
+        {"id": "b_json", "ok": False, "category": "format",
+         "field": "result_summary.json"},
+        {"id": "b_undeclared", "ok": False, "category": "format",
+         "field": "episodes.nonexistent"},
+    ]
+    bad_cls = {x["check_id"]: x for x in DH.classify_verifier_checks(bad, body)}
+    for cid in ("b_path", "b_json", "b_undeclared"):
+        assert bad_cls[cid]["class"] == "instrument"
+        assert bad_cls[cid]["reason"] == "format_field_not_declared"
+    bad_src = "CHECKS = [\n" + "".join(
+        "  {'category': 'format', 'field': %r},\n" % c["field"] for c in bad
+    ) + "]\n"
+    vp2 = tmp_path / "verify_bad.py"
+    vp2.write_text(bad_src, encoding="utf-8")
+    sc2 = DF.static_check_verify_fields(vp2, body)
+    assert len(sc2["issues"]) >= 3
+    # 缺 field / 缺 category 由宿主 classify 拒绝（静态检查只读 field 字面量）
+    struct = DH.classify_verifier_checks([
+        {"id": "no_field", "ok": False, "category": "format"},
+        {"id": "no_cat", "ok": False},
+        {"id": "obs", "ok": False, "category": "observation"},
+    ], body)
+    by = {x["check_id"]: x for x in struct}
+    assert by["no_field"]["class"] == "instrument"
+    assert by["no_field"]["reason"] == "format_check_missing_field"
+    assert by["no_cat"]["class"] == "instrument"
+    assert by["no_cat"]["reason"] == "missing_or_invalid_category"
+    assert by["obs"]["class"] == "observation"
