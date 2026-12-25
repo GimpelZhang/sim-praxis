@@ -275,7 +275,14 @@ def _type_desc(spec):
         t += " of {" + ", ".join(
             f"{f['name']}: {_type_desc(f)}" for f in spec["item"]) + "}"
     elif isinstance(spec.get("item"), Mapping):
-        t += "[" + _type_desc(spec["item"]) + "]"
+        it = spec["item"]
+        inner = _type_desc(it)
+        t += "[" + (f"{it['name']}: {inner}" if it.get("name") else inner) + "]"
+    elif spec.get("fields"):
+        # 通用递归：任何 fields= 子字段表都必须展开（对象含嵌套对象/数组亦然），
+        # 避免 render 文本漏掉子字段名/枚举/可选标记导致设计产出被判非法。
+        t += " {" + ", ".join(
+            f"{f['name']}: {_type_desc(f)}" for f in spec["fields"]) + "}"
     elif spec.get("enum"):
         t += "(" + "|".join(spec["enum"]) + ")"
     if spec.get("scalar_map"):

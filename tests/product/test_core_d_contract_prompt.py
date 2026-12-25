@@ -122,3 +122,159 @@ def test_design_contract_rejects_wrong_key_type_and_non_enum_type(tmp_path):
         assert "conditions[0].key" in str(exc)
     else:
         raise AssertionError("错条件键必须被拒")
+
+
+# ---------------------- 通用递归渲染回归（嵌套 fields= / item 全覆盖） ----------------------
+from collections import abc as _abc
+
+_DESIGN_ROOT_TABLES = (
+    DF.EPISODE_PLAN_FIELDS, DF.EXTRA_FIELD_FIELDS, DF.BASELINE_FIELDS)
+_FORMAT_ROOT_TABLES = (
+    DF.EPISODE_FIELDS, DF.MEASUREMENT_FIELDS, DF.SUMMARY_FIELDS,
+    DF.MEDIA_ITEM_FIELDS, DF.CANDIDATE_FIELDS, DF.KB_USAGE_FIELDS,
+    DF.CLAIM_FIELDS, DF.COMPONENT_FIELDS, DF.COMPARISON_FIELDS,
+    DF.EPISODE_PLAN_FIELDS, DF.EXTRA_FIELD_FIELDS)
+
+
+def _walk_field_specs(fields):
+    """递归遍历所有 canonical 字段表（fields=、item list、item dict）。"""
+    for spec in fields:
+        yield spec
+        if isinstance(spec.get("fields"), list):
+            yield from _walk_field_specs(spec["fields"])
+        item = spec.get("item")
+        if isinstance(item, list):
+            yield from _walk_field_specs(item)
+        elif isinstance(item, _abc.Mapping):
+            yield from _walk_field_specs([item])
+
+
+def _assert_render_contains_schema(text, root_tables):
+    specs = []
+    for table in root_tables:
+        specs.extend(_walk_field_specs(table))
+    assert specs
+    for spec in specs:
+        desc = DF._type_desc(spec)
+        assert spec["name"] in text, ("缺字段名", spec["name"])
+        assert desc in text, ("缺类型描述", spec["name"], desc)
+        if spec.get("enum"):
+            for val in spec["enum"]:
+                assert val in text, ("缺枚举值", spec["name"], val)
+        if not spec["required"]:
+            assert "可选" in desc, ("缺可选标记", spec["name"])
+        # 递归结构：父描述必须带出子字段名/枚举/可选标记
+        children = []
+        if isinstance(spec.get("fields"), list):
+            children = list(spec["fields"])
+        elif isinstance(spec.get("item"), list):
+            children = list(spec["item"])
+        elif isinstance(spec.get("item"), _abc.Mapping):
+            children = [spec["item"]]
+        for ch in children:
+            assert ch["name"] in desc, (
+                "父描述漏子字段", spec["name"], ch["name"], desc)
+            for val in (ch.get("enum") or ()):
+                assert val in desc, (
+                    "父描述漏子枚举", spec["name"], ch["name"], val, desc)
+            if not ch["required"]:
+                assert "可选" in desc, (
+                    "父描述漏子可选", spec["name"], ch["name"], desc)
+
+
+def test_recursive_render_covers_all_nested_fields_for_design_and_format():
+    design_text = DF.render_design_contract_text()
+    _assert_render_contains_schema(design_text, _DESIGN_ROOT_TABLES)
+    assert "`comparison`: object {data: string(same|different|unknown), " \
+           "metric: string(same|different|unknown), " \
+           "budget: string(same|different|unknown)} 可选" in design_text
+    assert "`conditions`: array of {key: object [扁平标量对象], " \
+           "n_main: integer >= 1} 可选" in design_text
+    format_text = DF._format_tables_text()
+    _assert_render_contains_schema(format_text, _FORMAT_ROOT_TABLES)
+    assert "`claims`: array of {" in format_text
+    assert "comparison: object {data: string(same|different|unknown)" in format_text
+    # fields_text 也走同一递归（无特判）
+    fields_txt = DF._fields_text(DF.CLAIM_FIELDS)
+    assert "`comparison`: object {data: string(same|different|unknown)" in fields_txt
+    # 非 comparison 的合成嵌套 schema 也走同一递归（无特判）
+    synthetic = [DF._f("outer", "object", fields=[
+        DF._f("inner", "object", required=False, fields=[
+            DF._f("x", "string", enum=("a", "b"))]),
+        DF._f("arr", "array", item=[DF._f("k", "integer", min=1)]),
+    ])]
+    syn_txt = DF._fields_text(synthetic)
+    for needle in ("outer", "inner", "x", "string(a|b)", "可选",
+                   "arr", "k", "integer >= 1"):
+        assert needle in syn_txt, needle
+
+
+def _dout_with_baseline(root: Path, baseline: dict | None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    dout = _design_dout(root)
+    p = dout / "acceptance_design.json"
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    if baseline is None:
+        doc["public_contract"].pop("claim_baseline", None)
+    else:
+        doc["public_contract"]["claim_baseline"] = baseline
+    p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return dout
+
+
+def test_schema_constructed_claim_baseline_valid_and_invalid(tmp_path):
+    # 由 COMPARISON_FIELDS 枚举构造的合法 claim_baseline 通过宿主 schema 检查
+    valid_cmp = {
+        spec["name"]: spec["enum"][i % len(spec["enum"])]
+        for i, spec in enumerate(DF.COMPARISON_FIELDS)
+    }
+    assert set(valid_cmp) == {"data", "metric", "budget"}
+    valid = {"comparison": valid_cmp,
+             "components": [{"name": "pkg", "origin": "upstream"}]}
+    assert DF.validate_claim_baseline_declaration(valid) == []
+    dout = _dout_with_baseline(tmp_path / "valid", valid)
+    plan, meta = LS.LiveProductionService._design_schema_checks(
+        None, "pt-contract-test", dout)
+    assert plan["public_contract"]["claim_baseline"] == valid
+    assert len(meta["controls"]) == 3
+    # 缺少任一 required 子字段 → DESIGN_CONTRACT_INVALID 且报对应路径
+    for spec in DF.COMPARISON_FIELDS:
+        if not spec["required"]:
+            continue
+        bad_cmp = dict(valid_cmp)
+        bad_cmp.pop(spec["name"])
+        bad = {"comparison": bad_cmp}
+        issues = DF.validate_claim_baseline_declaration(bad)
+        assert any(x["path"] ==
+                   f"public_contract.claim_baseline.comparison.{spec['name']}" and
+                   "缺少必需字段" in x["message"] for x in issues), issues
+        dout_bad = _dout_with_baseline(
+            tmp_path / f"missing-{spec['name']}", bad)
+        try:
+            LS.LiveProductionService._design_schema_checks(
+                None, "pt-contract-test", dout_bad)
+        except ProductError as exc:
+            assert exc.code == "DESIGN_CONTRACT_INVALID"
+            assert f"comparison.{spec['name']}" in str(exc)
+        else:
+            raise AssertionError("缺子字段必须被拒")
+    # 错枚举 → 被拒（每个 comparison 枚举字段）
+    for spec in DF.COMPARISON_FIELDS:
+        bad_cmp = dict(valid_cmp)
+        bad_cmp[spec["name"]] = "not_in_enum"
+        bad = {"comparison": bad_cmp}
+        issues = DF.validate_claim_baseline_declaration(bad)
+        assert any(x["path"] ==
+                   f"public_contract.claim_baseline.comparison.{spec['name']}" and
+                   "枚举非法" in x["message"] for x in issues), issues
+        dout_bad = _dout_with_baseline(
+            tmp_path / f"enum-{spec['name']}", bad)
+        try:
+            LS.LiveProductionService._design_schema_checks(
+                None, "pt-contract-test", dout_bad)
+        except ProductError as exc:
+            assert exc.code == "DESIGN_CONTRACT_INVALID"
+            assert f"comparison.{spec['name']}" in str(exc)
+            assert "枚举非法" in str(exc)
+        else:
+            raise AssertionError("错枚举必须被拒")
