@@ -874,12 +874,160 @@ def validate_design_public_contract(body):
     return issues
 
 
+def _hidden_rel_path_ok(v):
+    if not isinstance(v, str) or not v.strip() or v.startswith("/") \
+            or "\\" in v:
+        return False
+    parts = v.split("/")
+    return all(p not in ("", ".", "..") for p in parts)
+
+
+def _hidden_placeholder_ok(tok):
+    k = str(tok).strip()
+    if k in ("workspace", "hidden_state.json", "hidden_state",
+             "hidden_case.json"):
+        return True
+    if k.startswith("hidden_case."):
+        return len(k) > len("hidden_case.")
+    if k.startswith("hidden_initial_state."):
+        return len(k) > len("hidden_initial_state.")
+    return False
+
+
+def _iter_placeholder_values(proto):
+    for key in ("command", "expected_hidden_run_dir_rel"):
+        v = proto.get(key)
+        if isinstance(v, str):
+            yield key, v
+        elif isinstance(v, list):
+            for i, x in enumerate(v):
+                if isinstance(x, str):
+                    yield f"{key}[{i}]", x
+    steps = proto.get("steps")
+    if isinstance(steps, list):
+        for i, x in enumerate(steps):
+            if isinstance(x, str):
+                yield f"steps[{i}]", x
+            elif isinstance(x, Mapping):
+                for k, v in x.items():
+                    if isinstance(v, str):
+                        yield f"steps[{i}].{k}", v
+
+
+def validate_hidden_inputs(hidden, base="hidden_inputs"):
+    """设计 hidden_inputs 结构与宿主 host_run 规则的一致校验（宿主/自检共用）。"""
+    if not isinstance(hidden, Mapping):
+        return []
+    issues = []
+    hi = hidden.get("hidden_initial_state")
+    if hi is not None and not isinstance(hi, Mapping):
+        issues.append(_issue("instrument", f"{base}.hidden_initial_state",
+                             "必须为 object"))
+        hi = None
+    proto = hidden.get("host_run_protocol")
+    if proto is not None and not isinstance(proto, Mapping):
+        issues.append(_issue("instrument", f"{base}.host_run_protocol",
+                             "必须为 object"))
+        proto = None
+    proto = proto or {}
+    hc_list = hidden.get("hidden_cases")
+    if hc_list is not None and not isinstance(hc_list, list):
+        issues.append(_issue("instrument", f"{base}.hidden_cases",
+                             "必须为 array"))
+        hc_list = []
+    hc_list = hc_list or []
+    runs = proto.get("runs")
+    if runs is not None and not isinstance(runs, list):
+        issues.append(_issue("instrument",
+                             f"{base}.host_run_protocol.runs",
+                             "必须为 array"))
+        runs = []
+    runs = runs or []
+    cases_map = hi.get("cases") if isinstance(hi, Mapping) else None
+    base_hc = hidden.get("hidden_case")
+    if isinstance(base_hc, Mapping):
+        for k in ("run_dir_rel", "state_file_rel"):
+            if k in base_hc and not _hidden_rel_path_ok(base_hc.get(k)):
+                issues.append(_issue(
+                    "instrument", f"{base}.hidden_case.{k}",
+                    f"须为相对路径基本规则（非空/非绝对/无 ..）：{base_hc.get(k)!r}"))
+    if isinstance(cases_map, Mapping) and cases_map:
+        metas = {}
+        for label, src in (("hidden_cases", hc_list),
+                           ("host_run_protocol.runs", runs)):
+            seen = set()
+            lmetas = {}
+            for i, entry in enumerate(src):
+                epath = f"{base}.{label}[{i}]"
+                if not isinstance(entry, Mapping):
+                    issues.append(_issue("instrument", epath,
+                                         "必须为 object"))
+                    continue
+                cid = entry.get("case_id")
+                if not isinstance(cid, str) or not cid.strip():
+                    issues.append(_issue("instrument", f"{epath}.case_id",
+                                         "缺少必需字段 case_id"))
+                    continue
+                if cid in seen:
+                    issues.append(_issue("instrument", epath,
+                                         f"同一列表内重复 case_id：{cid!r}"))
+                    continue
+                seen.add(cid)
+                if cid not in cases_map:
+                    issues.append(_issue(
+                        "instrument", epath,
+                        f"case_id {cid!r} 不在 hidden_initial_state.cases 中"))
+                for k in ("run_dir_rel", "state_file_rel"):
+                    if k in entry and not _hidden_rel_path_ok(entry.get(k)):
+                        issues.append(_issue(
+                            "instrument", f"{epath}.{k}",
+                            f"须为相对路径基本规则（非空/非绝对/无 ..）：{entry.get(k)!r}"))
+                lmetas[cid] = dict(entry)
+            metas[label] = lmetas
+        for cid in sorted(set(metas["hidden_cases"]) &
+                          set(metas["host_run_protocol.runs"])):
+            a = metas["hidden_cases"][cid]
+            b = metas["host_run_protocol.runs"][cid]
+            for k in sorted(set(a) & set(b)):
+                if k == "case_id":
+                    continue
+                if a[k] != b[k]:
+                    issues.append(_issue(
+                        "instrument",
+                        f"{base}.host_run_protocol.runs",
+                        f"跨表同一 case_id {cid!r} 元数据冲突：{k} "
+                        f"{a[k]!r} != {b[k]!r}"))
+                    break
+    if "expected_hidden_run_dir_rel" in proto:
+        v = proto.get("expected_hidden_run_dir_rel")
+        if not _hidden_rel_path_ok(v):
+            issues.append(_issue(
+                "instrument",
+                f"{base}.host_run_protocol.expected_hidden_run_dir_rel",
+                f"须为相对路径基本规则（非空/非绝对/无 ..）：{v!r}"))
+    for key, val in _iter_placeholder_values(proto):
+        for tok in re.findall(r"<([^<>]+)>", str(val)):
+            if not _hidden_placeholder_ok(tok):
+                issues.append(_issue(
+                    "instrument", f"{base}.host_run_protocol.{key}",
+                    f"未知或未解析占位符：<{tok}>"))
+    return issues
+
+
 def validate_design_document(doc):
     if not isinstance(doc, Mapping):
         return [_issue("instrument", "acceptance_design", "必须为 object")]
+    issues = []
     if "public_contract" not in doc:
-        return [_issue("instrument", "public_contract", "缺少必需字段")]
-    return validate_design_public_contract(doc.get("public_contract"))
+        issues.append(_issue("instrument", "public_contract", "缺少必需字段"))
+    else:
+        issues.extend(validate_design_public_contract(
+            doc.get("public_contract")))
+    if "hidden_inputs" not in doc or doc.get("hidden_inputs") in (None, {}, []):
+        issues.append(_issue("instrument", "hidden_inputs", "缺少必需字段"))
+    else:
+        issues.extend(validate_hidden_inputs(doc.get("hidden_inputs")))
+    return issues
 
 
 _FIELD_PATH_LIKE_RE = re.compile(r"\.jsonl?(?:\.|$)")
