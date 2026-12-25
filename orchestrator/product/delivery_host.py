@@ -149,50 +149,13 @@ def build_aggregate(workspace, *, task_id="", public_contract=None,
 
 from orchestrator.product.delivery_format import (
     CANDIDATE_FIELDS, CLAIM_FIELDS, EPISODE_FIELDS, KB_USAGE_FIELDS,
-    MEDIA_ITEM_FIELDS, SUMMARY_FIELDS)
+    MEDIA_ITEM_FIELDS, SUMMARY_FIELDS,
+    allowed_format_base_fields as _allowed_format_base_fields,
+    allowed_verifier_fields)
 
 
-def _field_paths(prefix, fields):
-    out = set()
-    for f in fields:
-        p = f"{prefix}.{f['name']}"
-        item = f.get("item")
-        if isinstance(item, list):
-            out |= _field_paths(p + "[]", item)
-        elif isinstance(item, Mapping):
-            out.add(p + "[]")
-        else:
-            out.add(p)
-        if f.get("fields"):
-            out |= _field_paths(p, f["fields"])
-    return out
-
-
-_BASE_FIELDS = (
-    _field_paths("episodes", EPISODE_FIELDS) |
-    _field_paths("result_summary", SUMMARY_FIELDS) |
-    _field_paths("result_summary.candidates[]", CANDIDATE_FIELDS) |
-    _field_paths("result_summary.kb_usage[]", KB_USAGE_FIELDS) |
-    _field_paths("result_summary.claims[]", CLAIM_FIELDS) |
-    {"aggregate.episode_plan_check", "aggregate.conditions",
-     "aggregate.denominators", "episode_plan.conditions",
-     "episode_plan.required_measurements"})
-
-
-def allowed_verifier_fields(public_contract=None):
-    base = set(_BASE_FIELDS)
-    body = public_contract or {}
-    if isinstance(body.get("public_contract"), Mapping) and \
-            "episode_plan" not in body:
-        body = body["public_contract"]
-    for f in body.get("extra_fields") or []:
-        if isinstance(f, Mapping) and isinstance(f.get("path"), str):
-            base.add(f["path"])
-    for req in (body.get("episode_plan") or {}).get(
-            "required_measurements") or []:
-        if isinstance(req, Mapping) and isinstance(req.get("name"), str):
-            base.add(f"episodes.measurements[].{req['name']}")
-    return base
+# 与 delivery_format.allowed_format_base_fields 同一来源（禁止手抄两份）
+_BASE_FIELDS = _allowed_format_base_fields()
 
 
 def sample_format_must_ok_fields(public_contract=None):

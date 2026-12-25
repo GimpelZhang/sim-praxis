@@ -7,6 +7,7 @@ delivery_host.py，不在复制件中。
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -155,6 +156,61 @@ BASELINE_FIELDS = [
 SELF_REPORTED_HOST_FIELDS = (
     "n_episodes_total", "denominators", "roles", "aggregate", "files",
     "media_bindings", "episodes_total")
+
+
+def _canonical_field_paths(prefix, fields):
+    """从 canonical 字段表递归生成 verifier format field 的合法基础路径集合。"""
+    out = set()
+    for f in fields:
+        p = f"{prefix}.{f['name']}"
+        item = f.get("item")
+        if isinstance(item, list):
+            out.add(p)
+            out |= _canonical_field_paths(p + "[]", item)
+        elif isinstance(item, Mapping):
+            # 标量数组：同时接受数组字段本身与元素级 [] 形式
+            out.add(p)
+            out.add(p + "[]")
+        else:
+            out.add(p)
+        if isinstance(f.get("fields"), list):
+            out |= _canonical_field_paths(p, f["fields"])
+    return out
+
+
+def allowed_format_base_fields():
+    """宿主与设计会话共享的唯一 allowed_format_base_fields 来源。"""
+    return (
+        _canonical_field_paths("episodes", EPISODE_FIELDS) |
+        _canonical_field_paths("result_summary", SUMMARY_FIELDS) |
+        _canonical_field_paths("result_summary.candidates[]",
+                               CANDIDATE_FIELDS) |
+        _canonical_field_paths("result_summary.kb_usage[]", KB_USAGE_FIELDS) |
+        _canonical_field_paths("result_summary.claims[]", CLAIM_FIELDS) |
+        {"aggregate.episode_plan_check", "aggregate.conditions",
+         "aggregate.denominators", "episode_plan.conditions",
+         "episode_plan.required_measurements"})
+
+
+def allowed_verifier_fields(public_contract=None):
+    """format field 允许集合：canonical 基础路径 + extra_fields + required_measurements。"""
+    base = set(allowed_format_base_fields())
+    body = public_contract or {}
+    if isinstance(body, Mapping) and \
+            isinstance(body.get("public_contract"), Mapping) and \
+            "episode_plan" not in body:
+        body = body["public_contract"]
+    if isinstance(body, Mapping):
+        for f in body.get("extra_fields") or []:
+            if isinstance(f, Mapping) and isinstance(f.get("path"), str):
+                base.add(f["path"])
+        plan = body.get("episode_plan") or {}
+        if isinstance(plan, Mapping):
+            for req in plan.get("required_measurements") or []:
+                if isinstance(req, Mapping) and \
+                        isinstance(req.get("name"), str):
+                    base.add(f"episodes.measurements[].{req['name']}")
+    return base
 
 
 def _finite(v) -> bool:
@@ -769,6 +825,24 @@ def design_contract_schema():
         "schema": DESIGN_CONTRACT_SCHEMA,
         "delivery_format_version": DELIVERY_FORMAT_VERSION,
         "public_contract": pub,
+        "allowed_format_base_fields": sorted(allowed_format_base_fields()),
+        "allowed_format_fields": {
+            "rule": (
+                "verify.py check.category=format 的 field 只能是 "
+                "allowed_format_base_fields 中的 canonical 路径、"
+                "public_contract.extra_fields[].path、或 "
+                "episodes.measurements[].<required_measurement.name>；"
+                "文件路径不接受（含 / 或 .jsonl/.json 路径形式一律判未声明）。"
+            ),
+            "canonical_examples": {
+                "records/episodes.jsonl.episode_id": "episodes.episode_id",
+                "records/episodes.jsonl.measurements.name":
+                    "episodes.measurements[].name",
+                "records/episodes.jsonl.media": "episodes.media",
+                "records/episodes.jsonl.rerun_of": "episodes.rerun_of",
+            },
+            "derived_from": "delivery_format canonical field tables",
+        },
         "required_public_contract_keys": ["episode_plan"],
         "nullable_rules": (
             "required 字段必须出现；required 且 nullable=false 不得为 null；"
@@ -808,6 +882,100 @@ def validate_design_document(doc):
     return validate_design_public_contract(doc.get("public_contract"))
 
 
+_FIELD_PATH_LIKE_RE = re.compile(r"\.jsonl?(?:\.|$)")
+
+
+def _field_is_path_like(field):
+    return "/" in field or "\\" in field or bool(
+        _FIELD_PATH_LIKE_RE.search(field))
+
+
+def static_check_verify_fields(verify_path, public_contract=None):
+    """对 verify.py 做 AST 静态检查：field 字面量须为 canonical 声明路径。
+
+    覆盖 dict `"field": "..."`、调用 kwarg `field=...`，以及本地/模块内定义的
+    带 `field` 形参函数的位置参数（如嵌套 add(field, msg)）。动态表达式只告警，
+    要求改显式 canonical 字符串字面量；宿主 classify 仍是权威判定。
+    """
+    issues, warnings, literals = [], [], []
+    allowed = allowed_verifier_fields(public_contract)
+    vp = Path(verify_path)
+    try:
+        tree = ast.parse(vp.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {"issues": [_issue(
+            "instrument", "verify.py",
+            f"无法静态解析：{type(exc).__name__}: {exc}")],
+            "warnings": [], "literals": [], "allowed_fields": sorted(allowed)}
+
+    def check_literal(field, line, context):
+        literals.append({"line": line, "field": field, "context": context})
+        if _field_is_path_like(field):
+            issues.append(_issue(
+                "instrument", f"verify.py:{line}",
+                f"format field 不得使用文件路径形式：{field!r}（{context}；"
+                "文件路径不接受，请用 allowed_format_base_fields 的 canonical 路径）"))
+        elif field not in allowed:
+            issues.append(_issue(
+                "instrument", f"verify.py:{line}",
+                f"未声明 format field：{field!r}（{context}；须为 "
+                "allowed_format_base_fields/extra_fields/required_measurements "
+                "的 canonical 路径）"))
+
+    def handle_value(node, line, context):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                check_literal(node.value, line, context)
+            elif node.value is None:
+                return
+            else:
+                warnings.append({
+                    "line": line, "context": context,
+                    "message": "field 字面量非字符串，无法静态校验"})
+        else:
+            warnings.append({
+                "line": line, "context": context,
+                "message": "动态 field 表达式无法静态解析；请使用显式 canonical 字符串字面量"})
+
+    def direct_funcs(body):
+        return {n.name: n for n in body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+    def visit(node, scope):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inner = dict(scope)
+            inner[node.name] = node
+            inner.update(direct_funcs(node.body))
+            for stmt in node.body:
+                visit(stmt, inner)
+            return
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "field":
+                    handle_value(kw.value, node.lineno, "kwarg field=")
+            if isinstance(node.func, ast.Name):
+                sig = scope.get(node.func.id)
+                if sig is not None:
+                    params = list(getattr(sig.args, "posonlyargs", [])) + \
+                        list(getattr(sig.args, "args", []))
+                    names = [a.arg for a in params]
+                    if "field" in names:
+                        idx = names.index("field")
+                        if idx < len(node.args):
+                            handle_value(node.args[idx], node.lineno,
+                                         f"{sig.name} positional field")
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and k.value == "field":
+                    handle_value(v, node.lineno, 'dict "field"')
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree, direct_funcs(tree.body))
+    return {"issues": issues, "warnings": warnings,
+            "literals": literals, "allowed_fields": sorted(allowed)}
+
+
 def _design_selfcheck_cli(path_str):
     p = Path(path_str)
     if not p.is_file():
@@ -821,6 +989,16 @@ def _design_selfcheck_cli(path_str):
             "instrument", "acceptance_design", f"非法 JSON: {exc}")))
         return 1
     issues = validate_design_document(doc)
+    warnings = []
+    vp = p.parent / "verify.py"
+    if vp.is_file():
+        body = doc.get("public_contract") if isinstance(doc, Mapping) else None
+        sc = static_check_verify_fields(vp, body)
+        issues.extend(sc["issues"])
+        warnings.extend(sc["warnings"])
+    for w in warnings:
+        print("DESIGN CONTRACT WARNING: verify.py:%s: %s（%s）" % (
+            w.get("line"), w.get("message"), w.get("context")))
     if issues:
         for x in issues:
             print("DESIGN CONTRACT ERROR: " + format_issue_line(x))
