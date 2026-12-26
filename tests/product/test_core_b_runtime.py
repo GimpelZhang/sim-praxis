@@ -43,7 +43,7 @@ def _mk_task(cfg: ProductConfig, *, statement: str, track: int = 1,
         statement=statement, track=track, question_no=1,
         toolchain=toolchain, title="合成标题", question_snapshot=None,
         budget=cfg.budget_dict,
-        environment={"mode": "production", "run_mode": "production"},
+        environment={"mode": "production", "run_mode": "production", "acceptance_clauses": ["验收条款一：可复算的事实可测", "验收条款二：真实证据非自报", "验收条款三：可独立复跑"]},
         external_contact_scope=list(external or []),
         media_scope=list(media or []))
     return store, task["task_id"]
@@ -73,8 +73,8 @@ def test_contract_form_fields_digest_and_gate1_binding(tmp_path, monkeypatch):
         r2["contract"])
     # checklist：用户原话逐字 + 固定通用条款；不按题目写专属判据
     assert c["checklist"][0] == task["statement"]
-    assert c["checklist"][1:] == [
-        *CF.TRACK_CLAUSES[1], CF.COMMON_CLAUSE]
+    assert c["checklist"][1:-1] == task["environment"]["acceptance_clauses"]
+    assert c["checklist"][-1] == CF.COMMON_CLAUSE
     # environment 来自 extra.platforms.<toolchain>，超时策略入契约
     env = c["environment"]
     assert env["image"] == "sim-praxis/sandbox:phase0"
@@ -85,6 +85,8 @@ def test_contract_form_fields_digest_and_gate1_binding(tmp_path, monkeypatch):
                                "signoff_timeout_s": 3600}
     assert env["platform_resolution"] == {
         "key": "mujoco", "source": "toolchain", "toolchain": "mujoco"}
+    assert env["acceptance_clauses"] == task["environment"][
+        "acceptance_clauses"]
     assert "contract_sha256" not in c and "contract_sha256" not in env
     # 外联/媒体取配置与工单；1.1 语义
     assert c["external_contact_scope"] == ["task-scope", "provider only"]

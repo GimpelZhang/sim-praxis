@@ -7,7 +7,6 @@ Approval）；卡片只含任务结果/候选，不含 /mnt 本地路径伪装�
 from __future__ import annotations
 
 import json
-import math
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -209,61 +208,8 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
             "受限/未知许可须用户逐次批准\n"
             f"- 授权包镜像源：{', '.join(penv.get('allowed_mirror_hosts') or [])}\n"
             f"{cleanup_lines}\n")
-    revision_of = str(task.get("revision_of") or "")
     retry_note = ""
     retry_budget_note = ""
-    if revision_of:
-        inh = inherited_usage if isinstance(inherited_usage, Mapping) \
-            else task.get("inherited_usage")
-        if not isinstance(inh, Mapping):
-            inh = {}
-        try:
-            su = int(inh.get("sessions", 0) or 0)
-            au = float(inh.get("active_seconds", 0) or 0)
-            ru = int(inh.get("repairs", 0) or 0)
-        except (TypeError, ValueError):
-            su, au, ru = 0, 0.0, 0
-        ms = int(budget.get("max_sessions", cfg.max_sessions))
-        ma = int(budget.get("max_active_seconds", cfg.max_active_seconds))
-        mr = int(budget.get("max_repair_rounds", cfg.max_repair_rounds))
-        au_ceil = int(math.ceil(au))
-        try:
-            rs = max(0, int(inh.get("conservative_reserved_sessions", 0) or 0))
-            ra = max(0, int(inh.get("conservative_reserved_seconds", 0) or 0))
-        except (TypeError, ValueError):
-            rs, ra = 0, 0
-        eff_run = max(0, ma - ra)
-        cons_s = su + rs
-        cons_a = au_ceil + ra
-        rem_s = max(0, ms - cons_s)
-        rem_a = max(0, ma - cons_a)
-        rem_r = max(0, mr - ru)
-        policy_txt = str(budget.get("retry_stop_policy") or "")
-        stop_line = (
-            f"- 停止条件：{policy_txt}；达到保守总帽/会话帽/修复帽任一即停\n"
-            if policy_txt else "")
-
-        def _n(x: Any) -> str:
-            f = float(x)
-            return str(int(f)) if f.is_integer() else str(x)
-
-        retry_note = (
-            f"**关联重试**：revision_of=``{revision_of}``；本单为新 linked attempt，"
-            "**不覆盖原结果**（原结果与旧批准仅作审计源，不适用于本单）。\n\n")
-        retry_budget_note = (
-            f"**预算对账（重试累计）**：\n"
-            f"- 保守总帽：{ma}s 活动时间 / {ms} 会话 / {mr} 修复轮 / 磁盘增量 "
-            f"{budget.get('max_disk_delta_bytes', cfg.max_disk_delta_bytes)} B / "
-            f"最低空闲 {budget.get('min_free_bytes', cfg.min_free_bytes)} B\n"
-            f"- 有效运行帽：{eff_run}s（= 保守总帽 {ma}s − 争议 reserve {ra}s）\n"
-            f"- 账本继承（权威 append-only 账本，源 ``{revision_of}``）："
-            f"{_n(au_ceil)}s / {su} 会话 / {ru} 修复\n"
-            f"- 争议 reserve（保守不可回退）：{ra}s / {rs} 会话\n"
-            f"- 保守已耗：{cons_a}s / {cons_s} 会话 / {ru} 修复\n"
-            f"- 剩余：{rem_a}s / {rem_s} 会话 / {rem_r} 修复\n"
-            f"- 会话：总帽 {ms}，已耗 {cons_s}，余 {rem_s}；"
-            f"修复：总帽 {mr}，已耗 {ru}，余 {rem_r}\n"
-            + stop_line + "\n")
     md = (
         f"**用户原话**：{task['statement']}\n\n"
         f"**任务号**：`{task['task_id']}`　**轨道**：track_{task.get('track')}\n\n" +

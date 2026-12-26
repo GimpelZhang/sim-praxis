@@ -86,10 +86,10 @@ def test_b_cli_submit_idempotent_and_mode_separation(tmp_path, capsys):
     cfgp.write_text(json.dumps(cfg.to_dict(), ensure_ascii=False),
                     encoding="utf-8")
     goal = "使用纸浅，帮我做一个 mujoco 的稳定输出验证"
-    assert cli_main(["--config", str(cfgp), "run", goal]) == 0
+    assert cli_main(["--config", str(cfgp), "run", goal, "--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]) == 0
     o1 = json.loads(capsys.readouterr().out)
     assert o1["status"] == "accepted" and o1["run_mode"] == "production"
-    assert cli_main(["--config", str(cfgp), "run", goal]) == 0
+    assert cli_main(["--config", str(cfgp), "run", goal, "--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]) == 0
     o2 = json.loads(capsys.readouterr().out)
     assert o2["task_id"] == o1["task_id"] and o2["created"] is False
     # 未启用执行：worker-prod 只读检查，不改变任务状态

@@ -66,7 +66,10 @@ def _task(cfg, *, toolchain="mujoco"):
             "statement": "用 mujoco 验证准备",
             "track": 1, "question_no": 1, "toolchain": toolchain,
             "budget": cfg.budget_dict,
-            "environment": {"mode": "production", "run_mode": "production"}}
+            "environment": {"mode": "production", "run_mode": "production",
+                "acceptance_clauses": ["验收条款一：可复算的事实可测",
+                                       "验收条款二：真实证据非自报",
+                                       "验收条款三：可独立复跑"]}}
 
 
 def test_a1_image_reuse_no_download_and_digest_mismatch_blocks(tmp_path):
@@ -1503,7 +1506,10 @@ def test_literal_d_root_envelope_binds_owned_roots_and_audit_log():
     task = {"task_id": "pt-dryrun000001", "version": 1,
             "statement": "干跑 Gazebo", "track": 1, "question_no": 3,
             "toolchain": "Gazebo", "budget": cfg.budget_dict,
-            "environment": {"mode": "production"}}
+            "environment": {"mode": "production",
+                "acceptance_clauses": ["验收条款一：可复算的事实可测",
+                                       "验收条款二：真实证据非自报",
+                                       "验收条款三：可独立复跑"]}}
     res = CF.build_contract(task, cfg)
     assert res["status"] == "ok", res
     penv = res["contract"]["environment"]["provisioning_envelope"]

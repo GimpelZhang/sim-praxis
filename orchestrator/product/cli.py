@@ -37,13 +37,23 @@ def _store(cfg: ProductConfig) -> TaskStore:
     return TaskStore(cfg.root)
 
 
-def cmd_run(cfg: ProductConfig, text: str) -> int:
+def cmd_run(cfg: ProductConfig, text: str, clauses: "list[str] | None" = None
+            ) -> int:
     mode = normalize_run_mode(cfg.run_mode)
     decision = parse_request(text, cfg)
     if decision.status == "needs_clarification":
         _print({"status": "needs_clarification",
                 "run_mode": mode,
                 "clarifications": decision.clarifications})
+        return 0
+    raw_cl = list(clauses or [])
+    cl = [str(x).strip() for x in raw_cl
+          if isinstance(x, str) and str(x).strip()]
+    if not (3 <= len(cl) <= 6) or len(cl) != len(raw_cl):
+        _print({"status": "needs_clarification", "run_mode": mode,
+                "clarifications": [
+                    "请在交办时确认 3–6 条验收条款（怎样算做成/怎样不算），"
+                    "经 --clause 逐条传入；条款缺失不得回退通用套话自动接单"]})
         return 0
     claim_root_mode(cfg.root, mode)
     store = _store(cfg)
@@ -57,7 +67,8 @@ def cmd_run(cfg: ProductConfig, text: str) -> int:
         question_snapshot=decision.question_snapshot,
         budget=cfg.budget_dict,
         environment={"mode": mode, "run_mode": mode,
-                     "containers": 1 if mode == "production" else 0},
+                     "containers": 1 if mode == "production" else 0,
+                     "acceptance_clauses": cl},
         external_contact_scope=list(cfg.external_contact_scope),
         media_scope=[])
     _print({
@@ -77,6 +88,7 @@ def cmd_run(cfg: ProductConfig, text: str) -> int:
             "expected_external_contact": task["external_contact_scope"],
             "results_recipient": cfg.human_approver_id,
             "media_scope": task["media_scope"],
+            "acceptance_clauses": cl,
         },
     })
     return 0
@@ -89,6 +101,8 @@ def main(argv: "list[str] | None" = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", aliases=["submit"])
     r.add_argument("text")
+    r.add_argument("--clause", action="append", default=[],
+                   help="用户当场确认/修改的人话验收条款（3–6 条，可重复）")
     for name in ("confirm", "status", "resume"):
         sp = sub.add_parser(name)
         sp.add_argument("task_id")
@@ -118,7 +132,7 @@ def main(argv: "list[str] | None" = None) -> int:
     try:
         cfg = ProductConfig.from_file(ns.config)
         if ns.cmd in ("run", "submit"):
-            return cmd_run(cfg, ns.text)
+            return cmd_run(cfg, ns.text, ns.clause)
         if ns.cmd == "confirm":
             store = _store(cfg)
             _print(store.confirm_task(ns.task_id))

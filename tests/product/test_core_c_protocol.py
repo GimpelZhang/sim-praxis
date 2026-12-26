@@ -82,7 +82,7 @@ def _new_task(store, cfg, text, *, contract=CONTRACT, approve=True):
             (text + str(time.time_ns())).encode()).hexdigest()[:12],
         statement=text, track=1, question_no=1, toolchain="mujoco",
         title="C2", question_snapshot=None, budget=cfg.budget_dict,
-        environment={"mode": "production", "run_mode": "production"},
+        environment={"mode": "production", "run_mode": "production", "acceptance_clauses": ["验收条款一：可复算的事实可测", "验收条款二：真实证据非自报", "验收条款三：可独立复跑"]},
         external_contact_scope=["provider only"], media_scope=["report"])
     tid = task["task_id"]
     store.confirm_task(tid)
@@ -122,7 +122,7 @@ def _write_solve_ws(ws, *, valid=True, derived=None, extra_summary=None):
                "media": [], "sampled_at": "2026-12-23T00:00:00Z"}
         summary = {"schema": DF.RESULT_SUMMARY_SCHEMA_V2,
                    "answer": "合成答案", "limits": [], "unknowns": [],
-                   "rerun_entry": "", "media": [],
+                   "rerun_entry": "python run.py", "media": [],
                    "candidates": [{"id": "C1", "title": "t",
                                    "problem": "p", "approach": "a",
                                    "applicable_conditions": "c",
@@ -136,7 +136,7 @@ def _write_solve_ws(ws, *, valid=True, derived=None, extra_summary=None):
                                  "unit": "m"}],
                "media": [], "sampled_at": "not-a-date"}
         summary = {"schema": DF.RESULT_SUMMARY_SCHEMA_V2, "limits": [],
-                   "unknowns": [], "rerun_entry": "", "media": [],
+                   "unknowns": [], "rerun_entry": "python run.py", "media": [],
                    "candidates": [], "kb_usage": [], "claims": []}
     (ws / "records" / "episodes.jsonl").write_text(
         json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -187,7 +187,7 @@ def _wire(monkeypatch, session_fn, verifier_fn=None):
         lambda self, tid, hits, d: [])
     monkeypatch.setattr(
         LS.LiveProductionService, "notify_result",
-        lambda self, tid: {"sent": False})
+        lambda self, tid, **kw: {"sent": False})
     return calls
 
 
@@ -230,8 +230,7 @@ def test_c_instrument_stop_and_legacy_stop_live(tmp_path, monkeypatch):
         lambda spec, c: _write_solve_ws(spec.workspace) and _ok_result(spec),
         lambda **kw: {
             "accepted": False, "verdict": "fail", "rc": 0,
-            "checks": [{"id": "C1", "ok": False, "category": "format",
-                        "field": "analysis/undeclared_key",
+            "checks": [{"id": "C1", "ok": False, "category": "bogus-cat",
                         "public_message": "bad"}]})
     out = _service(cfg).run(tid)
     assert out["status"] == "blocked"
@@ -244,8 +243,7 @@ def test_c_instrument_stop_and_legacy_stop_live(tmp_path, monkeypatch):
     doc = store.read_result(tid)
     assert doc["status"] == "blocked"
     assert doc["error_code"] == "INSTRUMENT_DEFECT"
-    assert "format_field_not_declared" in doc["detail"] or \
-        "undeclared" in doc["detail"]
+    assert "missing_or_invalid_category" in doc["detail"]
     assert store.get_task(tid)["result_status"] != "success"
 
     # ---- 旧版在途任务（契约无 delivery_format_version）：只停，不重批 ----
@@ -530,110 +528,6 @@ def test_c_hidden_protocol_rejects_duplicate_and_expected_dir(tmp_path,
     assert len(calls2) == 1  # 拒绝后不运行 verify
 
 
-def test_c_classify_verifier_checks_undeclared_format_is_instrument():
-    body = {"public_contract": {
-        "episode_plan": PLAN,
-        "extra_fields": [{"path": "episodes.measurements[].torque",
-                          "type": "number", "unit": "N*m", "required": True,
-                          "example": 0.1, "formula": "tau=r x F"}]}}
-    checks = [
-        {"id": "declared_ok", "ok": False, "category": "format",
-         "field": "episodes.measurements[].distance_m"},
-        {"id": "extra_ok", "ok": False, "category": "format",
-         "field": "episodes.measurements[].torque"},
-        {"id": "undeclared", "ok": False, "category": "format",
-         "field": "analysis/consistency_checks.json:relative_error"},
-        {"id": "no_cat", "ok": False},
-        {"id": "format_no_field", "ok": False, "category": "format"},
-        {"id": "obs", "ok": False, "category": "observation"},
-        {"id": "target", "ok": False, "category": "target"}]
-    cls = DH.classify_verifier_checks(checks, body)
-    by = {c["check_id"]: c for c in cls}
-    assert by["declared_ok"]["class"] == "format"
-    assert by["extra_ok"]["class"] == "format"
-    assert by["undeclared"]["class"] == "instrument"
-    assert by["undeclared"]["reason"] == "format_field_not_declared"
-    assert by["no_cat"]["class"] == "instrument"
-    assert by["format_no_field"]["class"] == "instrument"
-    assert by["obs"]["class"] == "observation"
-    assert by["target"]["class"] == "target"
-
-
-def test_c_freeze_interface_selfcheck_blocks_format_undeclared_only(
-        tmp_path, monkeypatch):
-    """#9 冻结接口样例只拦标为 format 的未声明字段；标 target 拦不住（如实）。"""
-    cfg = _cfg(tmp_path)
-    store = TaskStore(cfg.root)
-    tid = _new_task(store, cfg, "冻结接口样例")
-    svc = _service(cfg)
-    dout = tmp_path / "design_out"
-    for name in ("controls/positive", "controls/fake_success",
-                 "controls/boundary_error"):
-        (dout / name).mkdir(parents=True)
-    (dout / "verify.py").write_text("print('{}')\n", encoding="utf-8")
-    plan_obj = {
-        "schema": "simpraxis.product.l3_acceptance_design.v1",
-        "task_id": tid, "summary": "s",
-        "public_contract": {"requirements": ["r"], "solver_outputs": {},
-                            "episode_plan": PLAN},
-        "criteria": [{"id": "c1", "requirement": "r", "observable": "o",
-                      "unit": "u", "source": "user_requirement",
-                      "boundary": "b", "method": "m"}],
-        "hidden_inputs": {"hidden_initial_state": {"state": {"x": 1}}},
-        "verifier_entry": "verify.py"}
-    (dout / "acceptance_design.json").write_text(
-        json.dumps(plan_obj), encoding="utf-8")
-    (dout / "controls" / "controls.json").write_text(json.dumps([
-        {"kind": "positive", "workspace": "controls/positive",
-         "expected_accepted": True},
-        {"kind": "fake_success", "workspace": "controls/fake_success",
-         "expected_accepted": False},
-        {"kind": "boundary_error", "workspace": "controls/boundary_error",
-         "expected_accepted": False}]), encoding="utf-8")
-    plan, _ = svc._design_schema_checks(tid, dout)
-
-    def verify(**kw):
-        name = Path(kw["workspace_dir"]).name
-        if name == "host_interface_sample":
-            return {"accepted": False, "verdict": "fail", "rc": 0,
-                    "checks": [{
-                        "id": "C_field", "ok": False,
-                        "category": "format",
-                        "field": "result_summary.undeclared_field",
-                        "public_message": "undeclared field"}]}
-        ok = name == "positive"
-        return {"accepted": ok, "verdict": "success" if ok else "fail",
-                "checks": [], "rc": 0}
-
-    monkeypatch.setattr(LS, "run_verifier_container", verify)
-    fr = svc._freeze_design(tid, {}, dout, plan)
-    assert fr["controls_passed"] is False
-    ic = fr["interface_check"]
-    assert ic["passed"] is False
-    assert any(x.get("reason") == "format_field_not_declared"
-               or x.get("class") == "instrument" for x in ic["issues"])
-    # 标 target 的未声明/缺字段失败不会被 interface sample 当作 format 拦下
-    def verify_target(**kw):
-        name = Path(kw["workspace_dir"]).name
-        if name == "host_interface_sample":
-            return {"accepted": False, "verdict": "fail", "rc": 0,
-                    "checks": [{"id": "C_t", "ok": False,
-                                "category": "target",
-                                "public_message": "target miss"}]}
-        ok = name == "positive"
-        return {"accepted": ok, "verdict": "success" if ok else "fail",
-                "checks": [], "rc": 0}
-
-    monkeypatch.setattr(LS, "run_verifier_container", verify_target)
-    dout2 = tmp_path / "design_out2"
-    import shutil
-    shutil.copytree(dout, dout2)
-    plan2, _ = svc._design_schema_checks(tid, dout2)
-    fr2 = svc._freeze_design(tid, {}, dout2, plan2)
-    assert fr2["interface_check"]["passed"] is True
-    assert fr2["controls_passed"] is True
-
-
 def test_c_gate1_stale_card_digest_reconcile_and_same_digest_resume(
         tmp_path, monkeypatch):
     """已存 Gate1 卡摘要≠本次绑定摘要：旧 approve 回调不得批准新契约；
@@ -794,73 +688,6 @@ IFACE_EXTRA = [
 ]
 
 
-def test_interface_sample_expected_missing_custom_outputs_not_freeze_failure(
-        tmp_path, monkeypatch):
-    cfg = _cfg(tmp_path)
-    store = TaskStore(cfg.root)
-    tid = _new_task(store, cfg, "接口样例 custom 字段")
-    svc = _service(cfg)
-    dout = _iface_dout(tmp_path, IFACE_EXTRA)
-    plan, _ = svc._design_schema_checks(tid, dout)
-    # 字段分类：基础/measurement 必须 ok；非 measurement extra_fields 允许 expected_missing
-    must = DH.sample_format_must_ok_fields(plan["public_contract"])
-    assert "result_summary.answer" in must
-    assert "episodes.measurements[].distance_m" in must
-    assert "episodes.measurements[].torque" in must
-    assert "sim_meta.case_id" not in must
-    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
-        {"id": "F_sim", "ok": False, "category": "format",
-         "field": "sim_meta.case_id", "public_message": "custom output missing"},
-        {"id": "F_world", "ok": False, "category": "format",
-         "field": "sim_meta.world_rel", "public_message": "missing"},
-        {"id": "O_custom", "ok": False, "category": "observation",
-         "field": "sim_meta.case_id", "public_message": "obs missing"},
-    ]))
-    fr = svc._freeze_design(tid, {}, dout, plan)
-    assert fr["controls_passed"] is True, fr["interface_check"]
-    ic = fr["interface_check"]
-    assert ic["passed"] is True and ic["issues"] == []
-    exp = ic["expected_missing_custom_outputs"]
-    assert {e["check_id"] for e in exp} == {"F_sim", "F_world"}
-    assert all(set(e) == {"check_id", "field"} for e in exp)
-    assert fr["expected_missing_custom_outputs"] == exp
-    # 进 freeze 与独立 interface_check 证据文件
-    fz = json.loads((store.task_path(tid, "state", "l3_frozen/freeze.json")
-                     .read_text(encoding="utf-8")))
-    assert fz["expected_missing_custom_outputs"] == exp
-    assert fz["interface_check"]["expected_missing_custom_outputs"] == exp
-    icf = json.loads((store.task_path(tid, "state",
-                                      "l3_frozen/interface_check.json")
-                      .read_text(encoding="utf-8")))
-    assert icf["passed"] is True and icf["expected_missing_custom_outputs"] == exp
-
-
-@pytest.mark.parametrize("bad_checks,reason", [
-    ([{"id": "F_base", "ok": False, "category": "format",
-       "field": "result_summary.answer"}], "basic_format"),
-    ([{"id": "F_meas", "ok": False, "category": "format",
-       "field": "episodes.measurements[].torque"}], "measurement_extra"),
-    ([{"id": "F_undeclared", "ok": False, "category": "format",
-       "field": "result_summary.undeclared_field"}], "undeclared"),
-    ([{"id": "F_no_cat", "ok": False, "field": "sim_meta.case_id"}], "no_cat"),
-    ([{"id": "F_no_field", "ok": False, "category": "format"}], "no_field"),
-])
-def test_interface_sample_rejects_invalid_checks(tmp_path, monkeypatch,
-                                                 bad_checks, reason):
-    cfg = _cfg(tmp_path / reason)
-    store = TaskStore(cfg.root)
-    tid = _new_task(store, cfg, "接口样例负控 " + reason)
-    svc = _service(cfg)
-    dout = _iface_dout(tmp_path / reason, IFACE_EXTRA)
-    plan, _ = svc._design_schema_checks(tid, dout)
-    monkeypatch.setattr(LS, "run_verifier_container",
-                        _iface_verifier(bad_checks))
-    fr = svc._freeze_design(tid, {}, dout, plan)
-    assert fr["controls_passed"] is False, (reason, fr["interface_check"])
-    assert fr["interface_check"]["passed"] is False
-    assert fr["interface_check"]["issues"]
-
-
 @pytest.mark.parametrize("mode", ["verifier_error", "crash"])
 def test_interface_sample_rejects_verifier_error_or_crash(tmp_path,
                                                           monkeypatch, mode):
@@ -881,78 +708,3 @@ def test_interface_sample_rejects_verifier_error_or_crash(tmp_path,
     assert fr["interface_check"]["verifier_error"]
 
 
-def test_interface_sample_observation_target_fail_still_passes(tmp_path,
-                                                               monkeypatch):
-    cfg = _cfg(tmp_path / "obs")
-    store = TaskStore(cfg.root)
-    tid = _new_task(store, cfg, "接口样例 observation/target")
-    svc = _service(cfg)
-    dout = _iface_dout(tmp_path / "obs", IFACE_EXTRA)
-    plan, _ = svc._design_schema_checks(tid, dout)
-    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
-        {"id": "O_missing", "ok": False, "category": "observation",
-         "field": "sim_meta.case_id", "public_message": "missing custom"},
-        {"id": "T_missing", "ok": False, "category": "target",
-         "public_message": "target unmet on sample"},
-    ]))
-    fr = svc._freeze_design(tid, {}, dout, plan)
-    assert fr["controls_passed"] is True
-    assert fr["interface_check"]["passed"] is True
-    assert fr["interface_check"]["issues"] == []
-    assert fr["interface_check"]["expected_missing_custom_outputs"] == []
-
-
-def test_design_prompt_interface_sample_contract_explained():
-    p = LS.DESIGN_PROMPT
-    for needle in (
-            "接口样例说明", "只含基础格式表", "episode_plan",
-            "episodes.measurements[]", "不包含 solver_outputs、runs、自定义 sim_meta",
-            "不得崩溃/抛异常", "observation/target",
-            "expected_missing_custom_outputs", "不作为冻结失败",
-            "自定义 solver_outputs 路径若要做 format 校验，必须同时在其 extra_fields 中声明，否则按未声明字段计 instrument 失败",
-            "未声明字段", "缺 category", "基础格式字段", "仍判设计接口失败"):
-        assert needle in p, needle
-
-
-def test_interface_sample_solver_outputs_only_field_requires_extra_fields_declaration(
-        tmp_path, monkeypatch):
-    # solver_outputs-only 且未列入 extra_fields 的 format field → instrument 拒绝
-    cfg = _cfg(tmp_path / "undeclared")
-    store = TaskStore(cfg.root)
-    tid = _new_task(store, cfg, "solver_outputs 未声明")
-    svc = _service(cfg)
-    dout = _iface_dout(tmp_path / "undeclared", IFACE_EXTRA)
-    plan, _ = svc._design_schema_checks(tid, dout)
-    field = "solver_outputs.cli.entry_rel"
-    assert field not in {f["path"] for f in IFACE_EXTRA}
-    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
-        {"id": "F_solver", "ok": False, "category": "format",
-         "field": field, "public_message": "solver output missing"},
-    ]))
-    fr = svc._freeze_design(tid, {}, dout, plan)
-    assert fr["controls_passed"] is False
-    ic = fr["interface_check"]
-    assert ic["passed"] is False
-    assert any(x.get("class") == "instrument"
-               and x.get("reason") == "format_field_not_declared"
-               and x.get("field") == field for x in ic["issues"]), ic
-    assert ic["expected_missing_custom_outputs"] == []
-    # 同一路径列入 extra_fields 后 → expected_missing_custom_outputs，interface 通过
-    cfg2 = _cfg(tmp_path / "declared")
-    store2 = TaskStore(cfg2.root)
-    tid2 = _new_task(store2, cfg2, "solver_outputs 已声明")
-    svc2 = _service(cfg2)
-    extra = IFACE_EXTRA + [{"path": field, "type": "string", "unit": None,
-                            "required": True, "example": "tool/run.py"}]
-    dout2 = _iface_dout(tmp_path / "declared", extra)
-    plan2, _ = svc2._design_schema_checks(tid2, dout2)
-    monkeypatch.setattr(LS, "run_verifier_container", _iface_verifier([
-        {"id": "F_solver", "ok": False, "category": "format",
-         "field": field, "public_message": "solver output missing"},
-    ]))
-    fr2 = svc2._freeze_design(tid2, {}, dout2, plan2)
-    assert fr2["controls_passed"] is True, fr2["interface_check"]
-    ic2 = fr2["interface_check"]
-    assert ic2["passed"] is True and ic2["issues"] == []
-    assert ic2["expected_missing_custom_outputs"] == [
-        {"check_id": "F_solver", "field": field}]

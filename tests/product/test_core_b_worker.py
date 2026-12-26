@@ -112,7 +112,7 @@ def _raw_task(store: TaskStore, cfg: ProductConfig, text: str, *,
             (text + str(time.time_ns())).encode()).hexdigest()[:12],
         statement=text, track=track, question_no=1, toolchain=toolchain,
         title="合成", question_snapshot=None, budget=cfg.budget_dict,
-        environment={"mode": "production", "run_mode": "production"},
+        environment={"mode": "production", "run_mode": "production", "acceptance_clauses": ["验收条款一：可复算的事实可测", "验收条款二：真实证据非自报", "验收条款三：可独立复跑"]},
         external_contact_scope=["provider only"], media_scope=["report"])
     return task["task_id"]
 
@@ -227,7 +227,8 @@ def test_b_worker_prod_compat_gate_and_capability_guard(
     cfgp.write_text(json.dumps(cfg.to_dict(), ensure_ascii=False),
                     encoding="utf-8")
     assert cli_main(["--config", str(cfgp), "run",
-                     "使用纸浅，帮我做一个 mujoco 的稳定输出验证"]) == 0
+                     "使用纸浅，帮我做一个 mujoco 的稳定输出验证",
+                     "--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]) == 0
     first = json.loads(capsys.readouterr().out)
     tid = first["task_id"]
     assert cli_main(["--config", str(cfgp), "worker-prod", "--once"]) == 0
@@ -478,7 +479,7 @@ def _old_main_result_doc(tid, *, signoff_required=True, answer="旧答案"):
     return {"schema": "simpraxis.product.live_result.v1", "task_id": tid,
             "engine_version": "main-81db72c", "status": "accepted",
             "answer": answer, "headline": "旧结论", "key_values": {},
-            "checks": [], "limits": [], "unknowns": [], "rerun_entry": "",
+            "checks": [], "limits": [], "unknowns": [], "rerun_entry": "python run.py",
             "media": [], "candidates": [cand], "kb_usage": [],
             "signoff": {"required": bool(signoff_required),
                         "status": "pending"},
