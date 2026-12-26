@@ -274,10 +274,18 @@ def build_gate1_card(*, task: Mapping[str, Any], bound_digest: str,
         "（批准后由独立设计会话形成可执行验收方案并宿主正负控冻结；不看结果定线）\n\n"
         f"**环境/版本**：{json.dumps(env, ensure_ascii=False, sort_keys=True)}\n\n"
         f"**超时策略**：设计 {timeouts.get('design_timeout_s', 2400)}s / "
-        f"求解 {timeouts.get('solve_timeout_s', 2700)}s / "
+        f"求解 {timeouts.get('solve_timeout_s', 5400)}s / "
         f"Gate1 {timeouts.get('gate1_timeout_s', 3600)}s / "
         f"签收 {timeouts.get('signoff_timeout_s', 3600)}s"
         "（单会话实际超时=min(策略值, 剩余活动额度-60s)）\n\n" +
+        f"**单子上限（P3 语义）**：设计 {int(timeouts.get('design_timeout_s', 2400)) // 60} 分钟"
+        f" × 最多 3 次会话（1 次设计 + 原地修 2 次）；每次求解/修复 "
+        f"{int(timeouts.get('solve_timeout_s', 5400)) // 60} 分钟 × 最多 "
+        f"{1 + int(budget.get('max_repair_rounds', cfg.max_repair_rounds))} 次"
+        f"（1 次求解 + 修复 {int(budget.get('max_repair_rounds', cfg.max_repair_rounds))} 次）；"
+        f"合计最多 {3 + 1 + int(budget.get('max_repair_rounds', cfg.max_repair_rounds))} 次会话 / "
+        f"{3 * int(timeouts.get('design_timeout_s', 2400)) + (1 + int(budget.get('max_repair_rounds', cfg.max_repair_rounds))) * int(timeouts.get('solve_timeout_s', 5400))} 秒"
+        "（实际同时受下方预算硬帽约束）\n\n" +
         platform_note + platform_line + prov_note + retry_budget_note + goal_note +
         f"**预算硬帽**：{budget.get('max_sessions', cfg.max_sessions)} fresh 会话"
         f"（含 L3 设计会话）/ {budget.get('max_repair_rounds', cfg.max_repair_rounds)} 修复轮"

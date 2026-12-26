@@ -292,34 +292,6 @@ def test_untriggered_track1_toolchain_quote_parses_with_goal(tmp_path):
     assert d2.status == "needs_clarification"
 
 
-def test_open_revision_preserves_byte_identical_prior_result(tmp_path):
-    svc, cfg, store, task = _service(tmp_path)
-    tid = task["task_id"]
-    store.confirm_task(tid)
-    store.queue_task(tid)
-    leased = store.acquire_execution_slot(tid, "w", 60)
-    assert leased is not None
-    old_doc = {"schema": "x", "status": "resource_exhausted"}
-    store.fenced_publish(tid, "w", int(leased["lease_generation"]),
-                         old_doc, "resource_exhausted")
-    old_sha = __import__("hashlib").sha256(
-        (store.task_dir(tid) / "result" / "result.json").read_bytes()
-    ).hexdigest()
-    out = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
-                                reason="接线缺陷 revision-2")
-    assert out["prior_result_status"] == "resource_exhausted"
-    assert out["prior_result_sha256"] == old_sha
-    arch = store.task_dir(tid) / "result" / "revisions" / "r1_result.json"
-    assert arch.is_file()
-    assert __import__("hashlib").sha256(arch.read_bytes()).hexdigest() == old_sha
-    assert store.get_task(tid)["state"] == "queued"
-    st = json.loads(store.task_path(
-        tid, "evidence",
-        "revisions/revision-2_opened.json").read_text(encoding="utf-8"))
-    assert st["frozen_design_reused"] is False
-    assert st["budget_cumulative"]["sessions_used"] == 0
-
-
 def test_candidate_binary_files_are_evidence_refs_not_reject(tmp_path):
     svc, cfg, store, task = _service(tmp_path)
     ws = tmp_path / "ws_bin"
@@ -509,14 +481,6 @@ def test_budget_closeout_bypasses_expired_lease_and_is_recoverable(tmp_path):
     with pytest.raises(ProductError) as ei:
         svc._deterministic_closeout(tid, st, doc)
     assert ei.value.code == "ALREADY_BLOCKED"
-    # blocked 终态可经显式 revision 恢复（原 result 逐字节归档）
-    old_sha = __import__("hashlib").sha256(
-        (store.task_dir(tid) / "result" / "result.json").read_bytes()).hexdigest()
-    rev = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
-                                reason="test recovery")
-    assert rev["prior_result_status"] == "resource_exhausted"
-    assert rev["prior_result_sha256"] == old_sha
-    assert store.get_task(tid)["state"] == "queued"
 
 
 def test_session_timeout_single_margin_and_active_cap(tmp_path, monkeypatch):
@@ -609,34 +573,6 @@ def test_prompts_are_platform_neutral_and_injected_from_profile(tmp_path):
     svc2, _, _, _ = _service(tmp_path / "b2")
     txt = svc2._environment_facts_text()
     assert "MuJoCo" not in txt and "mujoco" not in txt
-
-
-def test_multiple_revisions_archive_without_overwrite(tmp_path):
-    svc, cfg, store, task = _service(tmp_path)
-    tid = task["task_id"]
-    store.confirm_task(tid)
-    store.queue_task(tid)
-    l1 = store.acquire_execution_slot(tid, "w", 60)
-    store.fenced_publish(tid, "w", int(l1["lease_generation"]),
-                         {"n": 1}, "resource_exhausted")
-    assert store.read_result(tid)["n"] == 1
-    r1 = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
-                               reason="rev-2")
-    a1 = store.task_dir(tid) / "result" / "revisions" / "r1_result.json"
-    assert a1.is_file() and json.loads(a1.read_text())["n"] == 1
-    assert r1["prior_result_sha256"] == __import__("hashlib").sha256(
-        a1.read_bytes()).hexdigest()
-    l2 = store.acquire_execution_slot(tid, "w", 60)
-    assert l2 is not None
-    store.fenced_publish(tid, "w", int(l2["lease_generation"]),
-                         {"n": 2}, "negative")
-    r2 = LS.open_task_revision(cfg, tid, evidence_root=tmp_path / "ev",
-                               reason="rev-3")
-    a2 = store.task_dir(tid) / "result" / "revisions" / "r2_result.json"
-    assert a2.is_file() and json.loads(a2.read_text())["n"] == 2
-    assert json.loads(a1.read_text())["n"] == 1  # 旧归档不覆盖
-    assert r2["prior_result_status"] == "negative"
-    assert store.get_task(tid)["state"] == "queued"
 
 
 def test_result_schema_text_v2_states_schema_id_and_path_bases():

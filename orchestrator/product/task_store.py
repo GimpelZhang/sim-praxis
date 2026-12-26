@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.product.errors import ProductError
-from orchestrator.product.no_start_proof import VerifiedNoStartProof
 
 STATES = ("awaiting_confirmation", "awaiting_authorization", "queued",
           "running", "verifying", "delivered", "cancelled", "blocked")
@@ -521,6 +520,11 @@ class TaskStore:
                                (task_id,)).fetchone()
         # 任务根（宿主创建；宿主保管 state/evidence/result/review）
         td = self.task_dir(task_id)
+        td.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(td, 0o700)
+        except OSError:
+            pass
         for area in _AREAS:
             d = td / area
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -907,81 +911,6 @@ class TaskStore:
         if not p.is_file():
             return None
         return json.loads(p.read_text(encoding="utf-8"))
-
-    # -- 修订重开（1.1 B：同一 task 下 revision-2，保留原结果字节） -----------
-    def open_revision(self, task_id: str, *, reason: str,
-                      on_open: "Callable[[dict[str, Any]], None] | None" = None,
-                      now_ms: int | None = None
-                      ) -> dict[str, Any]:
-        """将 delivered 任务重开为 queued（Gate1 绑定/版本不变）；原结果先逐字节归档。
-
-        ``on_open`` 在同一 DB 事务提交前调用（用于写入 live state / revision
-        sidecar，使 DB 可见 queued 时配套文件已就绪）；回调抛错则整体回滚并
-        清理本次新建归档，避免留下半状态。
-        """
-        self._require_task_id(task_id)
-        now = now_ms if now_ms is not None else _now_ms()
-        created_arch: "Path | None" = None
-        try:
-            with self._tx() as conn:
-                row = conn.execute("SELECT * FROM tasks WHERE task_id=?",
-                                   (task_id,)).fetchone()
-                if row is None:
-                    raise ProductError("TASK_NOT_FOUND", task_id)
-                if row["state"] not in ("delivered", "blocked"):
-                    raise ProductError(
-                        "BAD_STATE",
-                        f"仅 delivered/blocked 可重开修订，当前 {row['state']}")
-                rp = self.task_path(task_id, "result", "result.json")
-                if not rp.is_file():
-                    raise ProductError("RESULT_MISSING", task_id)
-                raw = rp.read_bytes()
-                sha = hashlib.sha256(raw).hexdigest()
-                arch_dir = self.task_path(task_id, "result", "revisions")
-                arch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                # 多轮修订：依次取首个未占用的 rN_result.json，不覆盖既有归档
-                n = 1
-                while (arch_dir / f"r{n}_result.json").exists():
-                    n += 1
-                arch = arch_dir / f"r{n}_result.json"
-                arch.write_bytes(raw)
-                created_arch = arch
-                try:
-                    arch.chmod(0o600)
-                except OSError:
-                    pass
-                if hashlib.sha256(arch.read_bytes()).hexdigest() != sha:
-                    raise ProductError("ARCHIVE_VERIFY_FAILED", task_id)
-                prior_status = row["result_status"]
-                prior_state = row["state"]
-                self.revoke_delivery_fence(task_id, conn=conn)
-                conn.execute(
-                    "UPDATE tasks SET state='queued', result_status=NULL,"
-                    " paused=0, lease_owner=NULL, lease_expires_ms=NULL,"
-                    " updated_at_ms=? WHERE task_id=?", (now, task_id))
-                self._event(conn, task_id, "task_revision_opened",
-                            {"from": prior_state, "to": "queued",
-                             "reason": str(reason),
-                             "prior_result_status": prior_status,
-                             "prior_result_sha256": sha,
-                             "archived_result": str(arch.relative_to(
-                                 self.task_dir(task_id)))}, now)
-                out = conn.execute("SELECT * FROM tasks WHERE task_id=?",
-                                   (task_id,)).fetchone()
-                result = {"task": self._row_to_dict(out),
-                          "prior_result_status": prior_status,
-                          "prior_result_sha256": sha,
-                          "archived_result": str(arch)}
-                if on_open is not None:
-                    on_open(result)
-            return result
-        except Exception:
-            if created_arch is not None:
-                try:
-                    created_arch.unlink()
-                except OSError:
-                    pass
-            raise
 
     # -- 全局单活动槽 / 代次 fencing / 三态副作用（1.1 A 批 T1） --------------
     def global_slot(self) -> "dict[str, Any] | None":
@@ -1707,112 +1636,3 @@ class TaskStore:
                 "EFFECT_TERMINAL",
                 f"副作用已是终态 {terminal_state}，拒绝 unknown")
         return {"state": "unknown"}
-
-    def _mark_effect_aborted_before_start(
-            self, proof: VerifiedNoStartProof, *,
-            now_ms: int | None = None) -> dict[str, Any]:
-        """低层/internal 结案：仅接受 collector 产出的 VerifiedNoStartProof。
-
-        不提供公开兼容别名；不接受 mapping/裸布尔/伪造 evidence。在 CAS 事务内
-        校验 task_id/effect_key/session_id/reserved_ms/revision 与 DB 行绑定。
-        """
-        if not isinstance(proof, VerifiedNoStartProof):
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                "低层结案仅接受 collector 产出的 VerifiedNoStartProof，"
-                "不接受 mapping/裸证据（伪造完整 evidence 一律拒绝）")
-        task_id = proof.task_id
-        effect_key = proof.effect_key
-        self._require_task_id(task_id)
-        now = now_ms if now_ms is not None else _now_ms()
-        bad_state: str | None = None
-        binding_mismatch: str | None = None
-        detail: dict[str, Any] = {}
-        evidence_doc = proof.evidence_doc()
-        with self._tx() as conn:
-            trow = conn.execute(
-                "SELECT version FROM tasks WHERE task_id=?",
-                (task_id,)).fetchone()
-            if trow is None:
-                raise ProductError("TASK_NOT_FOUND", task_id)
-            row = conn.execute(
-                "SELECT * FROM side_effects WHERE task_id=? AND effect_key=?",
-                (task_id, effect_key)).fetchone()
-            if row is None:
-                raise ProductError("EFFECT_NOT_FOUND", effect_key)
-            if row["kind"] != "session_budget":
-                raise ProductError(
-                    "EFFECT_KIND_INVALID",
-                    f"仅 session_budget 可结案，当前 {row['kind']}")
-            try:
-                detail = json.loads(row["detail_json"] or "{}")
-            except ValueError:
-                detail = {"raw_detail": row["detail_json"]}
-            if not isinstance(detail, dict):
-                detail = {"original_detail": detail}
-            if row["state"] != "reserved":
-                bad_state = str(row["state"])
-            else:
-                db_session = str(detail.get("session_id") or "")
-                if int(trow["version"]) != int(proof.revision):
-                    binding_mismatch = "revision"
-                elif not db_session or db_session != proof.session_id:
-                    binding_mismatch = "session_id"
-                elif "revision" in detail and \
-                        int(detail.get("revision") or 0) != int(proof.revision):
-                    binding_mismatch = "revision_detail"
-                elif int(row["updated_ms"]) != int(proof.reserved_ms):
-                    binding_mismatch = "reserved_ms"
-            if bad_state is not None:
-                self._event(conn, task_id, "effect_transition_rejected", {
-                    "effect_key": effect_key, "attempt": "abort",
-                    "from_state": bad_state,
-                    "to_state": "aborted_before_start",
-                    "reason": "EFFECT_STATE_INVALID"}, now)
-            elif binding_mismatch is not None:
-                self._event(conn, task_id, "effect_transition_rejected", {
-                    "effect_key": effect_key, "attempt": "abort",
-                    "from_state": "reserved",
-                    "to_state": "aborted_before_start",
-                    "reason": "PROOF_BINDING_MISMATCH",
-                    "mismatch": binding_mismatch}, now)
-            else:
-                detail["closure"] = {
-                    "state": "aborted_before_start",
-                    "from_state": "reserved",
-                    "reason": "no_session_started_evidence",
-                    "proof": proof.as_dict(),
-                    "evidence": evidence_doc,
-                    "closed_ms": now,
-                }
-                cur_upd = conn.execute(
-                    "UPDATE side_effects SET state='aborted_before_start',"
-                    " detail_json=?, updated_ms=? WHERE task_id=?"
-                    " AND effect_key=? AND state='reserved' AND updated_ms=?",
-                    (json.dumps(detail, ensure_ascii=False, sort_keys=True),
-                     now, task_id, effect_key, int(proof.reserved_ms)))
-                if cur_upd.rowcount != 1:
-                    bad_state = "changed"
-                    self._event(conn, task_id, "effect_transition_rejected", {
-                        "effect_key": effect_key, "attempt": "abort",
-                        "from_state": "reserved",
-                        "to_state": "aborted_before_start",
-                        "reason": "EFFECT_STATE_INVALID"}, now)
-                else:
-                    self._event(conn, task_id, "effect_aborted_before_start", {
-                        "effect_key": effect_key, "kind": row["kind"],
-                        "from_state": "reserved",
-                        "to_state": "aborted_before_start",
-                        "proof": proof.as_dict(),
-                        "evidence": evidence_doc}, now)
-        if bad_state is not None:
-            raise ProductError(
-                "EFFECT_STATE_INVALID",
-                "仅 reserved 可结案为 aborted_before_start，当前 "
-                f"{bad_state}")
-        if binding_mismatch is not None:
-            raise ProductError(
-                "PROOF_BINDING_MISMATCH",
-                f"VerifiedNoStartProof 与 DB 行绑定不符：{binding_mismatch}")
-        return {"state": "aborted_before_start", "effect_key": effect_key,
-                "detail": detail, "proof": proof.as_dict()}

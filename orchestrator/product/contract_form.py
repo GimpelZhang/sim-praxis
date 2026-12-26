@@ -24,7 +24,7 @@ TRACK_CLAUSES = {
 }
 DESIGN_CONSTRAINTS = ("仅依据用户原话与冻结验收清单设计；独立设计会话不看求解结果；隐藏输入仅宿主保管；"
                       "失败只给公开反馈；不得外联未授权范围。")
-TIMEOUT_DEFAULTS = {"design_timeout_s": 2400, "solve_timeout_s": 2700,
+TIMEOUT_DEFAULTS = {"design_timeout_s": 2400, "solve_timeout_s": 5400,
                     "gate1_timeout_s": 3600, "signoff_timeout_s": 3600}
 
 
