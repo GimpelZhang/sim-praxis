@@ -663,3 +663,40 @@ def test_non_proof_toolchain_no_verify_disclosure_and_report_note(tmp_path,
     assert seen_inputs and "verify.py" not in seen_inputs[0]
     doc = store.read_result(tid)
     assert "未做工具证明" in doc["evidence_scope"]["tool_proof_note"]
+
+
+def test_gazebo_witness_trace_beyond_observation_rejected(tmp_path):
+    rd = tmp_path / "run"
+    rd.mkdir()
+    # 轨迹 t=0..10（机器人前 5s 真跑，后 5s 自编继续延伸）
+    rows = [{"t_s": float(i), "pose": {"x_m": 1.0 + 0.1 * i, "y_m": 2.0}}
+            for i in range(11)]
+    (rd / "trace.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    poses = [{"t": float(i),
+              "models": {"robot": [1.0 + 0.1 * i, 2.0, 0.0],
+                         "wall": [0.0, 0.0, 0.0]}} for i in range(6)]
+    obs = {"process_seen": True, "clocks": [0.0, 5.0],
+           "sensor_traffic": True, "command_traffic": True,
+           "observer_errors": [], "poses": poses}
+    w = TW.evaluate_gazebo(obs, rd, {})
+    assert w["ok"] is False and w["trace_correlated"] is False
+    assert w["trace_check"]["error"] == "trace_end_exceeds_observation"
+    assert "超出外部观察范围" in w["reason"]
+    # 观察器中途故障造成的观察截断 → 仪器问题，而非判假方案
+    obs2 = json.loads(json.dumps(obs))
+    obs2["observer_errors"] = ["pose_observation_truncated（超时）"]
+    inst = TW.evaluate_gazebo(obs2, rd, {})
+    assert inst["instrument_error"] and not inst["ok"]
+    # 轨迹在外部观察范围内（t=0..5）则通过
+    rows5 = rows[:6]
+    (rd / "trace.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows5) + "\n", encoding="utf-8")
+    ok = TW.evaluate_gazebo(obs, rd, {})
+    assert ok["ok"] is True
+
+
+def test_design_prompt_requires_three_repeats_for_nondeterministic_sim():
+    p = LS.DESIGN_PROMPT
+    assert "重复列 3 次" in p and "全部达标才算通过" in p
+    assert "每次复跑耗时要计入宿主超时" in p

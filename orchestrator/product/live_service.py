@@ -250,7 +250,7 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 【验收条款映射】acceptance_design.json 必须含 `clause_map`: 列表，每项 `{"clause": "<GATE1_CONTRACT.md 中验收条款逐字原文>", "checks": ["<verify.py check id>", ...]}`；必须逐条原样覆盖 GATE1 的 3–6 条条款，不得改写、漏掉或增补。
 【verify.py 将公开给求解者】冻结后的 verify.py 会以只读输入 `/work/input/verify.py` 给求解者（隐藏输入仍只由宿主保管）：verify.py 不得内嵌隐藏 case_id 或隐藏初态值/对象（宿主冻结时检查，命中即退回修复），需要隐藏材料时只从 `--hidden` 文件读取；判据公开，只隐藏测试输入。复跑命令格式公开。
 【格式从简】只强制结果摘要（result_summary.json 的 answer 与 rerun_entry 非空）、原始记录（records/episodes.jsonl 可解析 object 行）与复跑入口（沿用 rerun_entry）。其余字段（claim_baseline、extra_fields、media、candidates、claims、kb_usage、run 目录/episode sha 绑定、replay_commands 等）缺失只记提示，不终止任务；verify.py 不得因这些可选/未公开字段缺失终止任务。
-【工具运行证明与轨迹声明】public_contract 增 `tool_evidence`：`{"trace_file":"<相对 run 目录的轨迹文件>","time_field":"<时间字段点路径>","position_fields":["<x 点路径>","<y 点路径>"]}`（如 `trace.jsonl`,`t_s`,`["pose.x_m","pose.y_m"]`）；宿主在外部观察指定工具运行（Gazebo: gz sim 进程、仿真时间推进、机器人位姿变化、传感器与指令话题流量；ManiSkill: 进程内启动器记录真实 env.step 步数与状态变化）并把外部位姿/状态序列与声明轨迹字段比对；只判是否真正使用工具与输出是否一致，元数据“gazebo”字样不采信。宿主复跑读数标“已核实”，求解方自己跑的公开场景标“求解方自测”。acceptance_design.json 须含 `tool_evidence` 或 public_contract.tool_evidence 已声明；Gazebo 须提供 host_run_protocol（command 或 `run:` 步；占位符 `<workspace>`/`<hidden_state.json>`/`<hidden_case.case_id>`；多例可用 hidden_initial_state.cases + host_run_protocol.runs 或 hidden_cases，跨表同 case_id 须元数据一致去重）。
+【工具运行证明与轨迹声明】public_contract 增 `tool_evidence`：`{"trace_file":"<相对 run 目录的轨迹文件>","time_field":"<时间字段点路径>","position_fields":["<x 点路径>","<y 点路径>"]}`（如 `trace.jsonl`,`t_s`,`["pose.x_m","pose.y_m"]`）；宿主在外部观察指定工具运行（Gazebo: gz sim 进程、仿真时间推进、机器人位姿变化、传感器与指令话题流量；ManiSkill: 进程内启动器记录真实 env.step 步数与状态变化）并把外部位姿/状态序列与声明轨迹字段比对；只判是否真正使用工具与输出是否一致，元数据“gazebo”字样不采信。宿主复跑读数标“已核实”，求解方自己跑的公开场景标“求解方自测”。acceptance_design.json 须含 `tool_evidence` 或 public_contract.tool_evidence 已声明；Gazebo 须提供 host_run_protocol（command 或 `run:` 步；占位符 `<workspace>`/`<hidden_state.json>`/`<hidden_case.case_id>`；多例可用 hidden_initial_state.cases + host_run_protocol.runs 或 hidden_cases，跨表同 case_id 须元数据一致去重）。实时或非确定性仿真：每个隐藏场景用不同 case_id 重复列 3 次，全部达标才算通过（沿用现有多用例能力）；每次复跑耗时要计入宿主超时。
 【反馈分级】verify.py 每条 check 带 `category`（format|observation|target）；format 错与 target 复算必须分开：单个字段类型/格式错误只报 format 失败，不得让实质指标 target 检查变成“无法复算”——target 检查须独立输出复算数值或明确 `unrecomputable_reason`；错误消息保留字段名与原因，不吐隐藏数值。
 【自检】结束前运行：`cd /work && python3 -I /work/input/design_selfcheck.py --design-selfcheck /work/design_out/acceptance_design.json > /work/design_out/design_selfcheck.txt`，输出 `DESIGN CONTRACT OK` 即通过；结果纳入 design_out/design_selfcheck.txt；宿主仍用同一权威 validator 复核。
 宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），验收器可读取它而不是重算宿主分母/角色。
@@ -2832,7 +2832,6 @@ class LiveProductionService:
         else:
             self.store.confirm_effect(tid, ekey, detail=confirm_detail)
         return out
-
     def notify_result(self, task_id: str, *,
                       fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立结果卡投递（失败只补通知，不重跑实验）。"""
@@ -2862,7 +2861,6 @@ class LiveProductionService:
         st["result_card_sent"] = card_res
         self._save_state(task_id, st, fence=fence)
         return card_res
-
     # -- real KB write -------------------------------------------------------
     def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],
                                 approved: list[dict[str, Any]],
@@ -2877,7 +2875,6 @@ class LiveProductionService:
         kind, owner, generation = self._fence_parts(fence)
         ev = self.store.task_path(tid, "evidence", "kb_write")
         ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-
         def _write_ev(rel: str, obj: Any) -> None:
             self.store.write_task_file_fenced(
                 tid, owner, generation, "evidence",
@@ -2933,22 +2930,18 @@ class LiveProductionService:
             self.data_product_root, private_kb_root=self.data_root,
             kb_source=self.kb_root,
             allow_live_private_root=allow_live)
-
         def _targets(it: Mapping[str, Any]) -> list[tuple[str, str]]:
             out = [(str(it.get("relpath", "")), str(it.get("sha256", "")))]
             if it.get("kind") == "solution_package":
                 out += [(str(f.get("relpath", "")), str(f.get("sha256", "")))
                         for f in it.get("files") or []]
             return out
-
         def _vbytes(vdir: Path) -> dict[str, str]:
             return {str(p.relative_to(vdir)): sha256_file(p)
                     for p in sorted(vdir.rglob("*")) if p.is_file()}
-
         vroot = prod_root / "versions"
         prior_vbytes = {vd.name: _vbytes(vd) for vd in sorted(
             p for p in vroot.iterdir() if p.is_dir())} if vroot.is_dir() else {}
-
         def _verify(updated: set[str]
                     ) -> tuple[dict[str, Any], dict[str, Any]]:
             inv_after = read_only_inventory(self.data_product_root,
@@ -2985,14 +2978,12 @@ class LiveProductionService:
                          (current_after.get("items") or [])}
             unaffected = {cid: it for cid, it in old_items.items()
                           if cid not in updated}
-
             def _same_bytes(it: Mapping[str, Any]) -> bool:
                 return all((old_dir / rel).is_file()
                            and (new_dir / rel).is_file()
                            and (old_dir / rel).read_bytes()
                            == (new_dir / rel).read_bytes()
                            for rel, _ in _targets(it))
-
             old_unchanged = all(
                 cid in new_by_id and new_by_id[cid] == it and _same_bytes(it)
                 for cid, it in unaffected.items())
@@ -3004,7 +2995,6 @@ class LiveProductionService:
                     f"写入后盘点/旧版核验失败 old_items={old_unchanged} "
                     f"old_versions={old_versions_unchanged} ids={ids_ok}")
             return inv_after, current_after
-
         receipts: list[Any] = []
         new_receipts: list[str] = []
         written: list[str] = []
@@ -3078,10 +3068,7 @@ class LiveProductionService:
                 "prior_items_count": len(current_before.get("items") or []),
                 "prior_versions_unchanged": True,
                 "inventory_after_consistent": True}
-
 RESULT_SCHEMA_TEXT = render_result_schema_text()
-
-
 def design_contract_input_files() -> dict[str, str]:
     """设计会话只读输入：canonical 表生成的机器可读 schema + 同一 validator 自检脚本。"""
     return {
@@ -3090,8 +3077,6 @@ def design_contract_input_files() -> dict[str, str]:
             sort_keys=True) + "\n",
         "design_selfcheck.py": Path(DF.__file__).read_text(encoding="utf-8"),
     }
-
-
 def _session_result_trusted(res: Any) -> bool:
     """W4：进程与清理状态均可信才允许把 session_budget 记为 confirmed。"""
     if bool(getattr(res, "timed_out", False)):
@@ -3107,8 +3092,6 @@ def _session_result_trusted(res: Any) -> bool:
     return (cleanup.get("container_down") is True
             and cleanup.get("proxy_stopped") is True
             and cleanup.get("container_absent_after") is True)
-
-
 def _workspace_manifest(root: Path) -> dict[str, Any]:
     """工作区未改动指纹（相对路径→sha256，排序稳定）。"""
     files: dict[str, str] = {}
@@ -3121,13 +3104,10 @@ def _workspace_manifest(root: Path) -> dict[str, Any]:
             files[rel] = sha256_file(p)
     return {"schema": "simpraxis.product.workspace_manifest.v1",
             "files": files}
-
-
 def rejudge_task(cfg: ProductConfig, task_id: str, *, reason: str,
                  attempt_no: int | None = None,
                  evidence_root: Path | None = None) -> dict[str, Any]:
     """仪器故障修复后对未改动产物正式重判一次；保留原判、单写 rejudge-1。
-
     不启动模型会话、不改写原 result/DB/卡片/KB；旧任务缺结束清单时不补造，
     以 LEGACY_NOT_RECORDED 如实记录。
     """

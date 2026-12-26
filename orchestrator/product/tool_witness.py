@@ -212,6 +212,9 @@ def observe_gazebo(name: str, *, case_id: str, evidence_dir: Path,
     while time.monotonic() < pose_loop_end and _container_running(name):
         rc, out, _ = _gz(name, part, ip, [
             "topic", "-e", "-t", pose_topic, "-n", "1", "--json-output"], 10)
+        if rc not in (0, 124) and _container_running(name):
+            obs["observer_errors"].append(
+                f"pose_capture_failed rc={rc}")
         if rc == 0 and out.strip():
             if not raw_first:
                 raw_first = out
@@ -249,6 +252,9 @@ def observe_gazebo(name: str, *, case_id: str, evidence_dir: Path,
             last_clock_t = time.monotonic()
             _capture_clock()
         time.sleep(0.9)
+    if time.monotonic() >= pose_loop_end and _container_running(name):
+        obs["observer_errors"].append(
+            "pose_observation_truncated（观察超时而容器仍在运行）")
     _save(ev / "pose_first.txt", raw_first)
     _save(ev / "pose_last.txt", raw_last)
     try:
@@ -460,8 +466,20 @@ def evaluate_gazebo(obs: Mapping[str, Any], run_dir: Path,
     w["pose_changed"] = bool(moved)
     w["moved_models"] = moved[:5]
     series, tinfo = load_trace(Path(run_dir), public_contract)
+    obs_end = None
+    if clocks:
+        obs_end = max(float(x) for x in clocks)
+    if poses:
+        pt_max = max(float(p.get("t", 0.0)) for p in poses
+                     if isinstance(p.get("t"), (int, float)))
+        obs_end = pt_max if obs_end is None else max(obs_end, pt_max)
     if series is None:
         corr = {"ok": False, "error": tinfo}
+    elif obs_end is not None and series[-1][0] > obs_end + 3.0:
+        corr = {"ok": False, "error": "trace_end_exceeds_observation",
+                "trace_end": series[-1][0], "observed_end": obs_end,
+                "gap_s": round(series[-1][0] - obs_end, 3),
+                "trace": tinfo}
     else:
         moved_names = {m["model"] for m in moved}
         best = {"matches": 0, "gold_matches": 0, "max_dist_m": None,
@@ -510,6 +528,10 @@ def evaluate_gazebo(obs: Mapping[str, Any], run_dir: Path,
         w["reason"] = "仿真世界内机器人位姿未发生变化"
     elif not w["sensor_traffic"] or not w["command_traffic"]:
         w["reason"] = "传感器或指令话题无实际流量"
+    elif (w.get("trace_check") or {}).get("error") == \
+            "trace_end_exceeds_observation":
+        w["reason"] = ("闭环输出超出外部观察范围（轨迹结束超过外部最后观察"
+                       "仿真时间 3 秒以上）")
     else:
         w["reason"] = "闭环输出与仿真世界外部观察位姿不一致"
     return w
