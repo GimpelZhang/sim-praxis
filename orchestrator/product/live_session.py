@@ -100,6 +100,14 @@ def _write_inputs(workspace: Path, input_files: Mapping[str, str]) -> None:
     workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(workspace, 0o700)
     inp = workspace / "input"
+    if inp.exists():
+        for p in sorted([inp, *inp.rglob("*")],
+                        key=lambda x: len(x.parts), reverse=True):
+            try:
+                p.chmod(0o700 if p.is_dir() else 0o600)
+            except OSError:
+                pass
+        shutil.rmtree(inp)
     inp.mkdir(parents=True, exist_ok=True, mode=0o700)
     for rel, text in input_files.items():
         if not rel or rel.startswith("/") or ".." in Path(rel).parts:
@@ -729,6 +737,54 @@ def _host_run_cases(hidden_doc: Mapping[str, Any]
               "meta": meta0, "ctx": ctx0}], "")
 
 
+HOST_RUN_LOG_ARCHIVE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _archive_host_run_logs(ws_copy: Path, expected_rel: str,
+                           host_run_evidence_dir: "str | Path | None",
+                           case_id: str, multi: bool, *,
+                           stdout: str = "", stderr: str = "",
+                           extra: Mapping[str, Any] | None = None
+                           ) -> list[dict[str, Any]]:
+    """宿主机复跑失败时归档运行目录 *.log + stdout/stderr（限量，不写死文件名）。"""
+    if host_run_evidence_dir is None:
+        return []
+    dest = Path(host_run_evidence_dir) / case_id if multi else \
+        Path(host_run_evidence_dir)
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    archived: list[dict[str, Any]] = []
+    remaining = HOST_RUN_LOG_ARCHIVE_MAX_BYTES
+
+    def _save(name: str, data: bytes) -> None:
+        nonlocal remaining
+        clipped = data[:max(0, remaining)]
+        remaining -= len(clipped)
+        p = dest / name
+        p.write_bytes(clipped)
+        p.chmod(0o600)
+        archived.append({
+            "name": name, "original_bytes": len(data),
+            "archived_bytes": len(clipped),
+            "sha256": hashlib.sha256(clipped).hexdigest(),
+            "truncated": len(clipped) < len(data)})
+
+    run_dir = ws_copy / expected_rel
+    if run_dir.is_dir():
+        for p in sorted(run_dir.glob("*.log")):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    _save(p.name, p.read_bytes())
+                except OSError:
+                    continue
+    _save("host_run.stdout.txt", (stdout or "").encode("utf-8", "replace"))
+    _save("host_run.stderr.txt", (stderr or "").encode("utf-8", "replace"))
+    if extra:
+        _save("host_run_failure.json", json.dumps(
+            dict(extra), ensure_ascii=False, sort_keys=True, default=str
+        ).encode("utf-8"))
+    return archived
+
+
 def run_verifier_container(*, verifier_dir: "str | Path",
                            workspace_dir: "str | Path",
                            hidden_inputs: Mapping[str, Any] | None = None,
@@ -883,6 +939,10 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                                           "graphics,utility,compute,display"]
                     h_env = {**platform.env,
                              "PYTHONDONTWRITEBYTECODE": "1"}
+                    # 默认给宿主复跑容器可写 HOME（Gazebo 等引擎需写日志/
+                    # 缓存）；平台清单显式设 HOME 时以清单为准。
+                    if not str(h_env.get("HOME") or "").strip():
+                        h_env["HOME"] = "/tmp"
                     for k, v in h_env.items():
                         h_argv += ["-e", f"{k}={v}"]
                     for vol in platform.volumes:
@@ -900,13 +960,26 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                         hproc = subprocess.run(h_argv, capture_output=True,
                                                text=True, timeout=timeout_s)
                     except subprocess.TimeoutExpired:
+                        logs = _archive_host_run_logs(
+                            ws_copy, expected_rel, host_run_evidence_dir,
+                            cid, multi, extra={"case_id": cid,
+                                               "command": sub,
+                                               "timeout_s": timeout_s,
+                                               "reason": "timeout"})
+                        hres = {"case_id": cid, "command": sub,
+                                "timeout_s": timeout_s,
+                                "elapsed_s": round(time.time() - ht0, 2),
+                                "expected_rel": expected_rel,
+                                "logs": logs}
+                        if logs:
+                            hres["evidence_dir"] = str(
+                                Path(host_run_evidence_dir) / cid
+                                if multi else Path(host_run_evidence_dir))
                         return {"accepted": False,
                                 "verifier_error": "host_run_timeout",
                                 "case_id": cid,
-                                "host_run": {"command": sub,
-                                             "case_id": cid,
-                                             "timeout_s": timeout_s,
-                                             "runs": run_records}}
+                                "host_run": ({**hres, "runs": run_records}
+                                             if multi else hres)}
                     hres = {"case_id": cid, "command": sub,
                             "rc": hproc.returncode,
                             "elapsed_s": round(time.time() - ht0, 2),
@@ -914,12 +987,34 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                             "stdout_tail": (hproc.stdout or "")[-2000:],
                             "stderr_tail": (hproc.stderr or "")[-2000:]}
                     if hproc.returncode != 0:
+                        hres["logs"] = _archive_host_run_logs(
+                            ws_copy, expected_rel, host_run_evidence_dir,
+                            cid, multi, stdout=hproc.stdout or "",
+                            stderr=hproc.stderr or "",
+                            extra={"case_id": cid, "command": sub,
+                                   "rc": hproc.returncode,
+                                   "reason": "nonzero_rc"})
+                        if hres["logs"]:
+                            hres["evidence_dir"] = str(
+                                Path(host_run_evidence_dir) / cid
+                                if multi else Path(host_run_evidence_dir))
                         return {"accepted": False,
                                 "verifier_error": "host_run_failed",
                                 "case_id": cid,
                                 "host_run": ({**hres, "runs": run_records}
                                              if multi else hres)}
                     if not exp_abs.is_dir():
+                        hres["logs"] = _archive_host_run_logs(
+                            ws_copy, expected_rel, host_run_evidence_dir,
+                            cid, multi, stdout=hproc.stdout or "",
+                            stderr=hproc.stderr or "",
+                            extra={"case_id": cid, "command": sub,
+                                   "rc": hproc.returncode,
+                                   "reason": "output_missing"})
+                        if hres["logs"]:
+                            hres["evidence_dir"] = str(
+                                Path(host_run_evidence_dir) / cid
+                                if multi else Path(host_run_evidence_dir))
                         return {"accepted": False,
                                 "verifier_error":
                                     "host_run_output_missing",

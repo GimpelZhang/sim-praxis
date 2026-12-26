@@ -37,7 +37,7 @@ class ProductConfig:
     track2_bank: "Path | None" = None
     max_sessions: int = 6
     max_repair_rounds: int = 2
-    max_active_seconds: int = 5400
+    max_active_seconds: int = 23400  # P3 单子上限：3×(设计40m+求解/修复90m)
     # D 重跑受控扩额：争议 reserved effect 的保守不可回退 reserve（只注入新建
     # linked retry 快照与预算，不改变旧任务/旧记录；默认 0）。
     conservative_reserved_sessions: int = 0
@@ -69,7 +69,7 @@ class ProductConfig:
                          if d.get("track2_bank") else None),
             max_sessions=int(d.get("max_sessions", 6)),
             max_repair_rounds=int(d.get("max_repair_rounds", 2)),
-            max_active_seconds=int(d.get("max_active_seconds", 5400)),
+            max_active_seconds=int(d.get("max_active_seconds", 23400)),
             conservative_reserved_sessions=int(d.get(
                 "conservative_reserved_sessions", 0)),
             conservative_reserved_seconds=int(d.get(

@@ -3,8 +3,8 @@
 命令：``run``（接单，立即返回任务号并显示理解的题面/轨道/验收目标/预算/
 外联/接收人）、``confirm``、``status``、``report``、``resume``、``cancel``、
 ``worker --once``（演示工作进程跑一件）、``worker-prod [--once]``（生产领取循环，
-仅 extra.execution_enabled=true 才执行）、``revision``（重开已交付任务）、
-``toy-e2e``（离线演示）。status/report/resume/cancel 共用同一任务号；不维护两套参数与状态。
+仅 extra.execution_enabled=true 才执行）、``rejudge``（仪器故障修复后对未改动产物
+重判一次）、``toy-e2e``（离线演示）。status/report/resume/cancel 共用同一任务号；不维护两套参数与状态。
 """
 from __future__ import annotations
 
@@ -103,15 +103,10 @@ def main(argv: "list[str] | None" = None) -> int:
     w.add_argument("--kb-root", default=None)
     wp = sub.add_parser("worker-prod")
     wp.add_argument("--once", action="store_true")
-    rv = sub.add_parser("revision")
-    rv.add_argument("task_id")
-    rv.add_argument("--reason", default="")
-    rv.add_argument("--evidence-root", default=None)
-    rt = sub.add_parser("retry")
-    rt.add_argument("task_id")
-    rt.add_argument("--reason", default="")
-    rt.add_argument("--request-id", "--retry-request-id",
-                    dest="request_id", default=None)
+    rj = sub.add_parser("rejudge")
+    rj.add_argument("task_id")
+    rj.add_argument("--reason", required=True)
+    rj.add_argument("--attempt", type=int, default=None)
     dp = sub.add_parser("deps")
     dp.add_argument("--layer", default=None)
     dp.add_argument("--platform", default=None)
@@ -213,22 +208,10 @@ def main(argv: "list[str] | None" = None) -> int:
             _print({"run_mode": mode, "demo_handler": "ToyHandler",
                     **worker.run_once()})
             return 0
-        if ns.cmd == "revision":
-            # P1：停用原地重开（revision）作为恢复路径，一律 fail-closed 拒绝；
-            # 只读校验任务存在，不触碰任务态/结果/副作用。替代路径 cli retry。
-            store = _store(cfg)
-            task = store.get_task(ns.task_id)
-            raise ProductError(
-                "REVISION_DISABLED_USE_RETRY",
-                f"原地重开（revision）已停用（task state={task.get('state')},"
-                f" result_status={task.get('result_status')}）；"
-                f"请使用 cli retry {ns.task_id} 创建显式关联的新任务")
-        if ns.cmd == "retry":
-            from orchestrator.product.live_service import open_linked_retry
-            out = open_linked_retry(
-                cfg, ns.task_id, request_id=ns.request_id,
-                reason=ns.reason or "linked-retry")
-            _print(out)
+        if ns.cmd == "rejudge":
+            from orchestrator.product.live_service import rejudge_task
+            _print(rejudge_task(cfg, ns.task_id, reason=ns.reason,
+                                attempt_no=ns.attempt))
             return 0
         if ns.cmd == "worker-prod":
             # 生产 worker：显式生产配置；无真实能力即阻塞，绝不回退 ToyHandler

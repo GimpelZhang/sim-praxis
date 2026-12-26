@@ -272,12 +272,6 @@ def test_c_instrument_stop_and_legacy_stop_live(tmp_path, monkeypatch):
     assert any(e["kind"] == "blocked_for_reapproval"
                for e in store2.events(tid2))
     assert calls2["sessions"] == []
-    # 旧格式任务不再走 cli revision 重批；无 result 的 blocked 任务不可重开
-    with pytest.raises(ProductError) as ei:
-        LS.open_task_revision(
-            cfg2, tid2, evidence_root=Path(cfg2.root) / "evidence",
-            reason="legacy-not-allowed")
-    assert ei.value.code in ("RESULT_MISSING", "BAD_STATE")
     assert store2.read_result(tid2) is None
     assert get_decision(store2, tid2) == old_decision
     assert store2.task_path(tid2, "state", "l3_frozen").is_dir()

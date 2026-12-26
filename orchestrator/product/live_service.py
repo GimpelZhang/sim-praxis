@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -28,8 +27,6 @@ from orchestrator.product import delivery_host as DH
 from orchestrator.product import report_render as RR
 from orchestrator.product.acceptance import TwoLookupPolicy
 from orchestrator.product.errors import ProductError
-from orchestrator.product.no_start_proof import (
-    VerifiedNoStartProof, _build_verified_no_start_proof)
 from orchestrator.product.config import ProductConfig
 from orchestrator.product.execution_health import (
     assess_takeover_decision, classify_health, health_from_watchdog)
@@ -60,6 +57,8 @@ from orchestrator.product.usage import UsageLedger
 DATA_ROOT = "/mnt/artifacts/embodied-kb/data"
 DATA_PRODUCT_ROOT = "/mnt/artifacts/embodied-kb/data/product"
 KB_ROOT = "/home/vipuser/embodied-ai-sim-knowledge-base"
+
+_MAX_DESIGN_REPAIRS = 2  # 设计错误原地修上限（计划 §6：1 次设计 + 2 次原地修）
 
 DESIGN_PROMPT = """你是独立验收方案设计会话（L3），任务：为下面这份【用户原始目标 +
 Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与隐藏输入规格。
@@ -903,6 +902,65 @@ class LiveProductionService:
                    and c.get("expected_accepted") is False for c in controls):
             raise ProductError("DESIGN_CONTROLS_INVALID", "缺 expected=false 负控")
         return plan, {"controls": controls}
+
+    def _archive_design_attempt(self, tid: str, attempt: int,
+                                dout: Path) -> "Path | None":
+        """归档上一轮 design_out 快照（原稿保留，不清理工作区）。"""
+        if not dout.is_dir():
+            return None
+        dest = self.store.task_path(
+            tid, "state",
+            f"design_attempts/attempt-{attempt}/design_out")
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            sanitize_copy_workspace(dout, dest)
+        except Exception:  # noqa: BLE001
+            return dest if dest.exists() else None
+        return dest
+
+    @staticmethod
+    def _design_failure_feedback(attempt: int, code: str, detail: str,
+                                 freeze: Mapping[str, Any] | None) -> str:
+        """把设计失败整理成可原地修复的错误清单（保留字段名与原文）。"""
+        lines = [
+            f"# 设计修复反馈（第 {attempt} 次提交未通过；上次 design_out 已保留）",
+            "",
+            "请在 /work/design_out 的现有原稿上修改，不要从零重写；"
+            "修复后可运行 /work/input/design_selfcheck.py 自检。",
+            "", f"- [{code}] {detail}"]
+        if isinstance(freeze, Mapping):
+            for c in freeze.get("controls") or []:
+                if not isinstance(c, Mapping) or c.get("passed"):
+                    continue
+                lines.append(
+                    f"- [control:{c.get('kind')}] workspace={c.get('workspace')} "
+                    f"expected_accepted={c.get('expected_accepted')} "
+                    f"accepted={c.get('accepted')} "
+                    f"verifier_error={c.get('verifier_error')}")
+                for ch in (c.get("checks") or [])[:20]:
+                    if isinstance(ch, Mapping) and not ch.get("ok"):
+                        lines.append(
+                            f"  - {ch.get('id')}: {ch.get('public_message')}")
+            for c in freeze.get("host_negative_controls") or []:
+                if isinstance(c, Mapping) and not c.get("passed"):
+                    lines.append(
+                        f"- [host_negative:{c.get('name')}] "
+                        f"accepted={c.get('accepted')} "
+                        f"verifier_error={c.get('verifier_error')}")
+            ic = freeze.get("interface_check") or {}
+            if isinstance(ic, Mapping) and not ic.get("passed"):
+                lines.append(
+                    "- [interface_check] verifier_error="
+                    f"{ic.get('verifier_error')} issues="
+                    + json.dumps(ic.get("issues"), ensure_ascii=False))
+                for it in (ic.get("issues") or [])[:10]:
+                    lines.append("  - " + json.dumps(it, ensure_ascii=False))
+        lines.append("")
+        lines.append("逐条修正后重新产出；若字段/接口与公开契约不符，"
+                     "请同步更新公开契约声明或 verify.py。")
+        return "\n".join(lines) + "\n"
 
     def _freeze_design(self, tid: str, st: dict[str, Any], dout: Path,
                        plan: dict[str, Any]) -> dict[str, Any]:
@@ -1907,61 +1965,82 @@ class LiveProductionService:
                 kb_staged = self._stage_kb_assets(task_id, kb["hits"],
                                                   kb_stage_dir)
                 ws = self.store.task_path(task_id, "work", "design")
-                design_revision = max(1, int(st.get("revision", 1) or 1))
-                design_attempt = int(st.get("design_attempts", 0) or 0) + 1
-                design_sid = (f"design-{design_attempt}"
-                              if design_revision <= 1 else
-                              f"design-r{design_revision}-{design_attempt}")
-                st["design_attempts"] = design_attempt
-                self._save_state(task_id, st)
-                prompt = DESIGN_PROMPT.replace(
-                    "{ENVIRONMENT_FACTS}", self._environment_facts_text()) + (
-                    "\n\n任务 ID：" + task_id +
-                    "\n用户原话见 /work/input/USER_GOAL.md；约束见 "
-                    "/work/input/GATE1_CONTRACT.md；KB 授权资产摘要见 "
-                    "/work/input/KB_SUMMARY.json；契约 schema 与自检见 "
-                    "/work/input/DESIGN_CONTRACT_SCHEMA.json 与 "
-                    "/work/input/design_selfcheck.py。\n")
-                inputs = {
-                    "USER_GOAL.md": str(task["statement"]),
-                    "GATE1_CONTRACT.md":
-                        self._render_gate1_contract(self.contract),
-                    "KB_SUMMARY.json": json.dumps(
-                        self._kb_summary_doc(kb, kb_staged),
-                        ensure_ascii=False, indent=2, sort_keys=True),
-                    **design_contract_input_files()}
-                sres = self._run_session(
-                    task_id, st, phase="design", session_id=design_sid,
-                    workspace=ws, prompt=prompt, input_files=inputs,
-                    timeout_s=design_timeout_s, task=task,
-                    owner=owner, generation=gen)
-                if not sres["ok"]:
-                    return self._publish_error(
-                        task_id, owner, gen, st, "DESIGN_SESSION_FAILED",
-                        sres.get("error", "") or f"rc={sres.get('rc')}")
                 dout = ws / "design_out"
-                try:
-                    plan, _meta = self._design_schema_checks(task_id, dout)
-                    self._validate_design_stack_selection(
-                        task_id, dout, st, owner, gen)
-                    freeze = self._freeze_design(task_id, st, dout, plan)
-                except ProductError as exc:
-                    st["design_failed"] = {"code": exc.code,
-                                           "detail": exc.detail}
+                design_feedback = ""
+                while True:
+                    design_attempt = int(st.get("design_attempts", 0) or 0) + 1
+                    design_sid = f"design-{design_attempt}"
+                    st["design_attempts"] = design_attempt
                     self._save_state(task_id, st)
-                    return self._publish_error(
-                        task_id, owner, gen, st,
-                        "DESIGN_INVALID", f"{exc.code}: {exc.detail}")
-                if not freeze.get("controls_passed"):
-                    st["design_failed"] = {"code": "L3_CONTROL_FAILED",
-                                           "freeze": freeze}
+                    prompt = DESIGN_PROMPT.replace(
+                        "{ENVIRONMENT_FACTS}", self._environment_facts_text()) + (
+                        "\n\n任务 ID：" + task_id +
+                        "\n用户原话见 /work/input/USER_GOAL.md；约束见 "
+                        "/work/input/GATE1_CONTRACT.md；KB 授权资产摘要见 "
+                        "/work/input/KB_SUMMARY.json；契约 schema 与自检见 "
+                        "/work/input/DESIGN_CONTRACT_SCHEMA.json 与 "
+                        "/work/input/design_selfcheck.py。\n")
+                    if design_feedback:
+                        prompt += (
+                            "\n【原地修复】上一轮 /work/design_out 已复制保留在"
+                            "工作区，请在原稿上修改，不要从零重写；宿主失败反馈"
+                            "见 /work/input/PREVIOUS_FEEDBACK.md，请逐条修正后再"
+                            "运行自检。\n")
+                    inputs = {
+                        "USER_GOAL.md": str(task["statement"]),
+                        "GATE1_CONTRACT.md":
+                            self._render_gate1_contract(self.contract),
+                        "KB_SUMMARY.json": json.dumps(
+                            self._kb_summary_doc(kb, kb_staged),
+                            ensure_ascii=False, indent=2, sort_keys=True),
+                        **design_contract_input_files()}
+                    if design_feedback:
+                        inputs["PREVIOUS_FEEDBACK.md"] = design_feedback
+                    sres = self._run_session(
+                        task_id, st, phase="design", session_id=design_sid,
+                        workspace=ws, prompt=prompt, input_files=inputs,
+                        timeout_s=design_timeout_s, task=task,
+                        owner=owner, generation=gen)
+                    if not sres["ok"]:
+                        return self._publish_error(
+                            task_id, owner, gen, st, "DESIGN_SESSION_FAILED",
+                            sres.get("error", "") or f"rc={sres.get('rc')}")
+                    design_err = None
+                    try:
+                        plan, _meta = self._design_schema_checks(task_id, dout)
+                        self._validate_design_stack_selection(
+                            task_id, dout, st, owner, gen)
+                        freeze = self._freeze_design(task_id, st, dout, plan)
+                        if not freeze.get("controls_passed"):
+                            design_err = (
+                                "L3_CONTROL_FAILED",
+                                "宿主正负控/接口检查未通过；不启动正式求解",
+                                freeze)
+                    except ProductError as exc:
+                        freeze = None
+                        design_err = ("DESIGN_INVALID",
+                                      f"{exc.code}: {exc.detail}", None)
+                    if design_err is None:
+                        break
+                    code, detail, freeze_bad = design_err
+                    st["design_failed"] = {
+                        "code": code, "detail": detail,
+                        "attempt": design_attempt,
+                        "freeze": freeze_bad}
                     self._save_state(task_id, st)
-                    return self._publish_error(
-                        task_id, owner, gen, st, "L3_CONTROL_FAILED",
-                        "宿主正负控/接口检查未通过；不启动正式求解")
+                    if design_attempt >= 1 + _MAX_DESIGN_REPAIRS:
+                        return self._publish_error(
+                            task_id, owner, gen, st, code, detail)
+                    design_feedback = self._design_failure_feedback(
+                        design_attempt, code, detail, freeze_bad)
+                    snap = self._archive_design_attempt(
+                        task_id, design_attempt, dout)
+                    if snap is not None:
+                        shutil.copytree(snap, dout, dirs_exist_ok=True)
                 self.store.fenced_write_checkpoint(
                     task_id, owner, gen, "l3_design_frozen", freeze)
                 st["design_frozen_digest"] = freeze["freeze_digest"]
+                st.pop("design_failed", None)
                 self._save_state(task_id, st)
             else:
                 st["design_frozen_digest"] = freeze["freeze_digest"]
@@ -2010,8 +2089,7 @@ class LiveProductionService:
                     raise ProductError("BUDGET_STOP", "SESSION_CAP")
                 ws = self.store.task_path(task_id, "work",
                                           f"solve-{attempt_no}")
-                fresh_revision = bool(st.get("revision_fresh_pending"))
-                if attempt_no > 1 and not fresh_revision:
+                if attempt_no > 1:
                     if self._effective_usage(st, task_id)[2] >= \
                             self.cfg.max_repair_rounds:
                         raise ProductError("BUDGET_STOP", "REPAIR_ROUND_CAP")
@@ -2019,11 +2097,6 @@ class LiveProductionService:
                                                 f"solve-{attempt_no - 1}")
                     self._copy_prev_workspace(prev, ws)
                     st["repairs_used"] = int(st.get("repairs_used", 0)) + 1
-                elif fresh_revision:
-                    # revision 首个求解轮：全新空工作区、全新会话，不复制 prior 轮
-                    ws.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    st["revision_fresh_pending"] = False
-                    st["revision_fresh_session"] = f"solve-{attempt_no}"
                 else:
                     ws.mkdir(parents=True, exist_ok=True, mode=0o700)
                 inputs: dict[str, str] = {
@@ -2065,16 +2138,14 @@ class LiveProductionService:
                     "\n\n任务 ID：" + task_id +
                     f"\n本轮为第 {attempt_no} 轮（公开契约见 /work/input/"
                     "PUBLIC_CONTRACT.json）。\n")
-                solve_revision = max(1, int(st.get("revision", 1) or 1))
-                solve_sid = (f"solve-{attempt_no}" if solve_revision <= 1 else
-                             f"solve-r{solve_revision}-{attempt_no}")
+                solve_sid = f"solve-{attempt_no}"
                 sres = self._run_session(
                     task_id, st, phase=f"solve-{attempt_no}",
                     session_id=solve_sid, workspace=ws,
                     prompt=prompt, input_files=inputs,
                     timeout_s=solve_timeout_s, task=task,
                     owner=owner, generation=gen,
-                    repair=bool(attempt_no > 1 and not fresh_revision))
+                    repair=attempt_no > 1)
                 st["solve_attempts"] = attempt_no
                 self._save_state(task_id, st)
                 if not sres["ok"]:
@@ -2113,6 +2184,13 @@ class LiveProductionService:
                                 "code": exc.code, "detail": exc.detail}
                             self._save_state(task_id, st)
                     continue
+                try:
+                    _write_json(self.store.task_path(
+                        task_id, "evidence",
+                        f"solve_{attempt_no}_workspace_manifest.json"),
+                        _workspace_manifest(ws))
+                except OSError:
+                    pass
                 # 宿主格式校验 + 派生汇总（发布前；格式不过不得 accepted）
                 agg = DH.build_aggregate(
                     ws, task_id=task_id, public_contract=public_contract,
@@ -2813,549 +2891,6 @@ def _utc_iso_to_ms(value: Any) -> int:
     return int(dt.astimezone(timezone.utc).timestamp() * 1000)
 
 
-def _default_task_container_probe(task_id: str) -> list[str]:
-    """默认容器探针：只返回与本任务相关的容器名（任务短号或挂载任务路径）。"""
-    tid = str(task_id)
-    short = tid.replace("pt-", "")[-8:]
-    try:
-        p = subprocess.run(
-            ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Mounts}}"],
-            capture_output=True, text=True, timeout=10)
-    except Exception as exc:  # noqa: BLE001
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            f"容器探针失败：{type(exc).__name__}: {exc}") from None
-    if p.returncode != 0:
-        raise ProductError("EVIDENCE_INSUFFICIENT",
-                           f"容器探针 rc={p.returncode}")
-    out: list[str] = []
-    for line in p.stdout.splitlines():
-        parts = line.split("\t", 1)
-        name = parts[0].strip() if parts else ""
-        mounts = parts[1] if len(parts) > 1 else ""
-        if not name:
-            continue
-        if (short and name.startswith(f"simpraxis-b-{short}-")) or \
-                (tid and tid in mounts) or (short and short in mounts):
-            out.append(name)
-    return sorted(set(out))
-
-
-def collect_unstarted_session_evidence(
-        store: TaskStore, task_id: str, effect: Mapping[str, Any], *,
-        now_ms: int | None = None) -> dict[str, Any]:
-    """只读收集“该 reserved session_budget 未启动会话”的证据（fail-closed）。
-
-    生产路径固定使用本模块默认 docker 探针（无调用方可注入 probe）；测试
-    依赖注入仅通过测试模块 monkeypatch ``_default_task_container_probe``。
-    仅在 verdict=no_session_started 时构造并附带 VerifiedNoStartProof。
-    """
-    now = now_ms if now_ms is not None else int(time.time() * 1000)
-    reserved_ms = int(effect.get("updated_ms") or 0)
-    if reserved_ms <= 0:
-        raise ProductError("EVIDENCE_INSUFFICIENT",
-                           "session_budget 副作用缺 updated_ms")
-    reserved_floor = reserved_ms - (reserved_ms % 1000)
-    payload = effect.get("detail")
-    if not isinstance(payload, Mapping):
-        payload = {}
-    reserved_sid = str(payload.get("session_id") or "")
-    if not reserved_sid:
-        raise ProductError("EVIDENCE_INSUFFICIENT",
-                           "session_budget 副作用缺 reserved session_id")
-    ledger_p = store.task_path(task_id, "state", "sessions.jsonl")
-    head_p = ledger_p.with_name(ledger_p.name + ".head.json")
-    if not ledger_p.is_file():
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            "缺会话账 state/sessions.jsonl（不得默认零）")
-    if not head_p.is_file():
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            "缺会话账链头 state/sessions.jsonl.head.json（基线不可信）")
-    try:
-        # W3：只读验链，不创建目录、不修补 head、不写锁/元数据。
-        ledger = SessionLedger(ledger_p, hard_cap_sessions=1_000_000,
-                               read_only=True)
-        rows = ledger.read()
-    except SessionLedgerError as exc:
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            f"会话账不可取证：{exc.code}: {exc.detail}") from None
-    state_p = store.task_path(task_id, "state", "live_service_state.json")
-    if not state_p.is_file():
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            "缺 live state（基线不可信，不得默认零会话）")
-    try:
-        st_doc = json.loads(state_p.read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            f"live state 不可读：{type(exc).__name__}") from None
-    if not isinstance(st_doc, Mapping) or \
-            not isinstance(st_doc.get("sessions"), list):
-        raise ProductError("EVIDENCE_INSUFFICIENT",
-                           "live state 缺 sessions 列表（基线不可信）")
-    state_sessions = len(st_doc["sessions"])
-    starts = [r for r in rows if r.get("kind") == "session_start"]
-    ends = [r for r in rows if r.get("kind") == "session_end"]
-    end_by = {str(r.get("session_id")): r for r in ends}
-    open_starts = [s for s in starts
-                   if str(s.get("session_id")) not in end_by]
-    compensated_starts = [
-        s for s in starts
-        if (end_by.get(str(s.get("session_id"))) or {}).get(
-            "state_uncommitted") is True]
-    compensated_n = len(compensated_starts)
-    matching_reserved = [s for s in starts
-                         if str(s.get("session_id")) == reserved_sid]
-    rows_after = 0
-    latest: tuple[int, str] | None = None
-    for r in rows:
-        try:
-            ms = _utc_iso_to_ms(r.get("ts_iso"))
-        except ValueError as exc:
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                f"会话账时间戳非法：{exc}") from None
-        if ms >= reserved_floor:
-            rows_after += 1
-        ts = str(r.get("ts_iso") or "")
-        if latest is None or ms > latest[0]:
-            latest = (ms, ts)
-    # 与 state 对账：state.sessions 覆盖未补偿 starts；失权/崩溃未写 state 的
-    # 会话在账本 end 行以 state_uncommitted=True 显式补偿，可恢复对账。
-    uncompensated_n = len(starts) - compensated_n
-    baseline_ok = uncompensated_n == state_sessions
-    if not baseline_ok:
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            f"基线不一致：ledger starts={len(starts)} compensated="
-            f"{compensated_n} state sessions={state_sessions}")
-    probe = _default_task_container_probe
-    try:
-        probe_res = probe(task_id)
-    except ProductError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            f"容器探针异常：{type(exc).__name__}: {exc}") from None
-    if isinstance(probe_res, Mapping):
-        if "matching" in probe_res:
-            raw_names = probe_res.get("matching")
-        elif "names" in probe_res:
-            raw_names = probe_res.get("names")
-        else:
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                "容器探针结构畸形：缺 matching/names，不得算 absent")
-        if not isinstance(raw_names, (list, tuple)):
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                "容器探针结构畸形：matching/names 不是列表")
-        c_names = list(raw_names)
-    elif isinstance(probe_res, (list, tuple)):
-        c_names = list(probe_res)
-    else:
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            f"容器探针返回结构非法：{type(probe_res).__name__}")
-    if any(not isinstance(x, str) for x in c_names):
-        raise ProductError("EVIDENCE_INSUFFICIENT",
-                           "容器探针结构畸形：matching/names 含非字符串")
-    c_names = sorted({x for x in c_names if x})
-    proxy_dir = store.task_path(
-        task_id, "evidence", "live_sessions/sessions/proxy_logs")
-    if not proxy_dir.is_dir():
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            "缺代理日志目录 evidence/live_sessions/sessions/proxy_logs"
-            "（不得当作零记录/absent）")
-    proxy_files = sorted(proxy_dir.glob("*.jsonl"))
-    if not proxy_files:
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            "代理日志目录无 *.jsonl（不得当作零记录/absent）")
-    proxy_total = 0
-    proxy_after = 0
-    proxy_latest: tuple[int, str] | None = None
-    pmeta: list[dict[str, Any]] = []
-    for f in proxy_files:
-        try:
-            fbytes = f.stat().st_size
-        except OSError as exc:
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                f"代理日志不可读：{f.name}: {exc}") from None
-        if fbytes == 0:
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                f"代理日志为零字节（不得算 absent）：{f.name}")
-        lines = 0
-        for line_no, raw in enumerate(
-                f.read_text(encoding="utf-8", errors="replace").splitlines(),
-                start=1):
-            if not raw.strip():
-                continue
-            lines += 1
-            try:
-                rec = json.loads(raw)
-                ms = _utc_iso_to_ms(rec.get("ts_utc"))
-            except (ValueError, TypeError, json.JSONDecodeError):
-                raise ProductError(
-                    "EVIDENCE_INSUFFICIENT",
-                    f"代理日志不可取证：{f.name}:{line_no}") from None
-            proxy_total += 1
-            if ms >= reserved_floor:
-                proxy_after += 1
-            ts = str(rec.get("ts_utc") or "")
-            if proxy_latest is None or ms > proxy_latest[0]:
-                proxy_latest = (ms, ts)
-        if lines == 0:
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                f"代理日志仅空白（不得当作零记录/absent）：{f.name}")
-        pmeta.append({
-            "file": str(f.relative_to(store.task_path(
-                task_id, "evidence", "live_sessions"))),
-            "records": lines, "bytes": fbytes})
-    ledger_ok = (len(matching_reserved) == 0 and rows_after == 0
-                 and len(open_starts) == 0 and baseline_ok)
-    container_ok = len(c_names) == 0
-    proxy_ok = proxy_after == 0
-    verdict = ("no_session_started"
-               if (ledger_ok and container_ok and proxy_ok)
-               else "start_evidence_present")
-    evidence: dict[str, Any] = {
-        "task_id": task_id,
-        "effect_key": effect.get("effect_key"),
-        "effect_kind": effect.get("kind"),
-        "reserved_ms": reserved_ms,
-        "reserved_session_id": reserved_sid,
-        "reserved_phase": str(payload.get("phase") or ""),
-        "checked_utc": now_iso(),
-        "verdict": verdict,
-        "session_start_absent": ledger_ok,
-        "container_absent": container_ok,
-        "proxy_absent": proxy_ok,
-        "details": {
-            "session_ledger": {
-                "path": "state/sessions.jsonl",
-                "read_only": True,
-                "rows": len(rows),
-                "session_start_count": len(starts),
-                "session_end_count": len(ends),
-                "open_session_start_count": len(open_starts),
-                "compensated_state_uncommitted_count": compensated_n,
-                "reserved_session_id": reserved_sid,
-                "reserved_session_id_matches": len(matching_reserved),
-                "rows_at_or_after_reserved": rows_after,
-                "state_sessions_count": state_sessions,
-                "baseline_ok": baseline_ok,
-                "latest_ts_utc": latest[1] if latest else None,
-                "latest_ts_ms": latest[0] if latest else None,
-            },
-            "containers": {
-                "probe": "docker_ps_a",
-                "matching": c_names,
-                "count": len(c_names),
-            },
-            "proxy_logs": {
-                "dir": "evidence/live_sessions/sessions/proxy_logs",
-                "files": pmeta,
-                "records_total": proxy_total,
-                "records_at_or_after_reserved": proxy_after,
-                "latest_ts_utc": proxy_latest[1] if proxy_latest else None,
-                "latest_ts_ms": proxy_latest[0] if proxy_latest else None,
-            },
-        },
-    }
-    if verdict == "no_session_started":
-        task_row = store.get_task(task_id)
-        try:
-            head_doc = json.loads(head_p.read_text(encoding="utf-8"))
-            head_count = int(head_doc.get("count"))
-            if isinstance(head_doc.get("count"), bool) or head_count < 0:
-                raise ValueError("head_count")
-            ledger_sha = hashlib.sha256(ledger_p.read_bytes()).hexdigest()
-            head_sha = hashlib.sha256(head_p.read_bytes()).hexdigest()
-            details_json = json.dumps(evidence["details"],
-                                      ensure_ascii=False, sort_keys=True)
-            proof = _build_verified_no_start_proof(
-                task_id=task_id,
-                effect_key=str(effect.get("effect_key") or ""),
-                session_id=reserved_sid, reserved_ms=int(reserved_ms),
-                revision=int(task_row["version"]),
-                ledger_sha256=ledger_sha, head_sha256=head_sha,
-                head_count=head_count, probe_source="docker_ps_a",
-                probe_trusted=True, verdict="no_session_started",
-                session_start_absent=True, container_absent=True,
-                proxy_absent=True, checked_utc=evidence["checked_utc"],
-                details_json=details_json)
-        except (ValueError, TypeError, KeyError, OSError) as exc:
-            raise ProductError(
-                "EVIDENCE_INSUFFICIENT",
-                f"VerifiedNoStartProof 构造失败：{exc}") from None
-        evidence["verified_proof"] = proof
-    return evidence
-
-
-def reconcile_unstarted_session_budget_effect(
-        store: TaskStore, task_id: str, effect_key: str, *,
-        now_ms: int | None = None) -> dict[str, Any]:
-    """仅在 collector 产出绑定证明时，把 reserved session_budget 结案。"""
-    eff = store.effect(task_id, effect_key)
-    if eff is None:
-        raise ProductError("EFFECT_NOT_FOUND", effect_key)
-    if eff.get("kind") != "session_budget":
-        raise ProductError("EFFECT_KIND_INVALID",
-                           f"仅 session_budget 可结案，当前 {eff.get('kind')}")
-    if eff.get("state") != "reserved":
-        raise ProductError("EFFECT_STATE_INVALID",
-                           f"仅 reserved 可结案，当前 {eff.get('state')}")
-    evidence = collect_unstarted_session_evidence(
-        store, task_id, eff, now_ms=now_ms)
-    if evidence["verdict"] != "no_session_started":
-        raise ProductError(
-            "EVIDENCE_START_PRESENT",
-            "存在启动证据或证据不足，不得结案为 aborted_before_start："
-            + json.dumps({
-                "session_start_absent": evidence["session_start_absent"],
-                "container_absent": evidence["container_absent"],
-                "proxy_absent": evidence["proxy_absent"],
-                "details": evidence["details"]}, ensure_ascii=False)[:1500])
-    proof = evidence.get("verified_proof")
-    if not isinstance(proof, VerifiedNoStartProof):
-        raise ProductError(
-            "EVIDENCE_INSUFFICIENT",
-            "collector 未产出 VerifiedNoStartProof，拒绝低层结案")
-    return store._mark_effect_aborted_before_start(proof, now_ms=now_ms)
-
-
-def _revision_execution_preflight(store: TaskStore, task_id: str, *,
-                                  now_ms: int | None = None) -> dict[str, Any]:
-    """W4/W6：活动 lease/slot 或 unknown/starting/非会话 reserved 均拒绝结算与重开。"""
-    holdings = store.execution_holdings(task_id, now_ms=now_ms)
-    if holdings["lease_active"] or holdings["slot_active"]:
-        raise ProductError(
-            "REVISION_SOURCE_ACTIVE",
-            "任务仍有活动 lease/slot（执行可能仍在进行），拒绝结算/重开")
-    unresolved = holdings["unresolved_effects"]
-    bad = [e for e in unresolved
-           if e.get("state") in ("unknown", "starting")
-           or (e.get("state") == "reserved"
-               and e.get("kind") != "session_budget")]
-    if bad:
-        raise ProductError(
-            "REVISION_EFFECTS_UNRECONCILED",
-            "存在未对账/启动中/非 session_budget 未决副作用："
-            + ", ".join(f"{e.get('kind')}:{e.get('state')}"
-                        for e in bad))
-    return holdings
-
-
-def reconcile_unstarted_session_budget_effects(
-        store: TaskStore, task_id: str, *,
-        now_ms: int | None = None) -> list[dict[str, Any]]:
-    _revision_execution_preflight(store, task_id, now_ms=now_ms)
-    closed: list[dict[str, Any]] = []
-    for eff in store.list_effects(task_id):
-        if eff.get("kind") == "session_budget" and \
-                eff.get("state") == "reserved":
-            closed.append(reconcile_unstarted_session_budget_effect(
-                store, task_id, str(eff["effect_key"]), now_ms=now_ms))
-    remaining = store.unresolved_effects(task_id)
-    if remaining:
-        raise ProductError(
-            "REVISION_EFFECTS_UNRECONCILED",
-            f"结案后仍有未决副作用 {len(remaining)} 项")
-    return closed
-
-
-def open_task_revision(cfg: ProductConfig, task_id: str, *,
-                       evidence_root: Path | None = None,
-                       reason: str) -> dict[str, Any]:
-    """在原 task_id 下重开 revision-2（与 linked retry 共用家族锁/互斥门）。"""
-    assert_production_config(cfg)
-    store = TaskStore(cfg.root)
-    with _RetryCreateLock(store):
-        return _open_task_revision_locked(
-            cfg, store, task_id, evidence_root=evidence_root, reason=reason)
-
-
-def _open_task_revision_locked(cfg: ProductConfig, store: TaskStore,
-                               task_id: str, *,
-                               evidence_root: Path | None,
-                               reason: str) -> dict[str, Any]:
-    task = store.get_task(task_id)
-    # P1：revision 与 linked retry 互斥（家族无 retry 子任务、源非 retry 成员）
-    if task.get("revision_of"):
-        raise ProductError(
-            "REVISION_FAMILY_HAS_RETRY",
-            "源任务本身是 linked retry 子任务，禁止原地 revision")
-    if any(t.get("revision_of") == task_id for t in store.list_tasks()):
-        raise ProductError(
-            "REVISION_FAMILY_HAS_RETRY",
-            "源任务已存在 linked retry 子任务，禁止原地 revision")
-    if task["state"] not in ("delivered", "blocked"):
-        raise ProductError(
-            "BAD_STATE",
-            f"仅 delivered/blocked 可重开修订，当前 {task['state']}")
-    if not store.task_path(task_id, "result", "result.json").is_file():
-        raise ProductError("RESULT_MISSING", task_id)
-    _revision_execution_preflight(store, task_id)
-    closed_effects = reconcile_unstarted_session_budget_effects(
-        store, task_id)
-    ev = store.task_path(task_id, "evidence")
-    ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-    sp = store.task_path(task_id, "state", "live_service_state.json")
-    orig_state: "bytes | None" = sp.read_bytes() if sp.is_file() else None
-    st_base: dict[str, Any] = {}
-    if sp.is_file():
-        try:
-            st_base = json.loads(sp.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            st_base = {}
-    st_base.pop("accepted_result", None)
-    st_base["revision"] = int(st_base.get("revision", 1) or 1) + 1
-    sidecar_p = ev / "revisions" / (
-        f"revision-{st_base['revision']}_opened.json")
-    orig_sidecar: "bytes | None" = (sidecar_p.read_bytes()
-                                    if sidecar_p.is_file() else None)
-    st_base["revision_fresh_pending"] = True
-    st_base["revision_reason"] = reason
-    st_base["revision_engine_version"] = _git_head(
-        Path(__file__).resolve().parents[2])
-    out_st: dict[str, Any] = {}
-    written_state: list[bytes | None] = [None]
-    written_sidecar: list[bytes | None] = [None]
-
-    def _on_open(res: Mapping[str, Any]) -> None:
-        st2 = dict(st_base)
-        st2["revision_prior_result_status"] = res["prior_result_status"]
-        st2["revision_prior_result_sha256"] = res["prior_result_sha256"]
-        sidecar_doc = {
-            "task_id": task_id, "revision": st2["revision"],
-            "reason": reason,
-            "prior_result_status": res["prior_result_status"],
-            "prior_result_sha256": res["prior_result_sha256"],
-            "archived_result": res["archived_result"],
-            "engine_version": st2["revision_engine_version"],
-            "budget_cumulative": {"sessions_used": len(st2.get(
-                "sessions", [])), "repairs_used": st2.get("repairs_used", 0),
-                "active_seconds": st2.get("active_seconds", 0)},
-            "frozen_design_reused": store.task_path(
-                task_id, "state", "l3_frozen/freeze.json").is_file(),
-            "closed_unstarted_effects": closed_effects,
-            "opened_utc": now_iso()}
-        state_text = json.dumps(st2, ensure_ascii=False, indent=2,
-                                sort_keys=True) + "\n"
-        sidecar_text = json.dumps(sidecar_doc, ensure_ascii=False, indent=2,
-                                  sort_keys=True) + "\n"
-        # 先写 state，再写 sidecar；DB commit 在回调返回后发生，保证 worker
-        # 第一次看到 queued 时 state/sidecar 均已就绪（§3.2 #1/#7）。
-        written_state[0] = state_text.encode("utf-8")
-        _write_json(sp, st2)
-        written_sidecar[0] = sidecar_text.encode("utf-8")
-        _write_json(ev / "revisions" / (
-            f"revision-{st2['revision']}_opened.json"), sidecar_doc)
-        out_st.update(st2)
-
-    def _restore_if_owned(target: Path, orig: "bytes | None",
-                          written: "bytes | None") -> None:
-        """字节 CAS 回滚：只在文件仍是本调用者写入内容时恢复，避免覆盖胜者。"""
-        if written is None or not target.is_file():
-            return
-        try:
-            current = target.read_bytes()
-        except OSError:
-            return
-        if current != written:
-            return
-        if orig is not None:
-            target.write_bytes(orig)
-        else:
-            try:
-                target.unlink()
-            except OSError:
-                pass
-
-    try:
-        res = store.open_revision(task_id, reason=reason, on_open=_on_open)
-    except Exception:
-        # 回调内崩溃：按字节 CAS 只恢复本调用者拥有的文件；若其他并发 revision
-        # 已写入胜者内容，保留胜者不动（DB 已回滚、归档已清理）。
-        _restore_if_owned(sp, orig_state, written_state[0])
-        _restore_if_owned(sidecar_p, orig_sidecar, written_sidecar[0])
-        raise
-    return {**res, "state_update": out_st,
-            "closed_unstarted_effects": closed_effects}
-
-
-# -- F-retry: linked retry child task ---------------------------------------
-def _retry_resolve_request_id(request_id: "str | None") -> str:
-    if request_id is None or str(request_id).strip() == "":
-        return uuid.uuid4().hex
-    rid = str(request_id).strip()
-    if len(rid) > 128 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", rid):
-        raise ProductError("RETRY_BAD_REQUEST_ID",
-                           "retry_request_id 须为 1..128 位安全字符")
-    return rid
-
-
-def _retry_find_token(store: TaskStore, request_id: str) -> "dict[str, Any] | None":
-    for t in store.list_tasks():
-        env = t.get("environment") or {}
-        if isinstance(env, str):
-            try:
-                env = json.loads(env)
-            except Exception:
-                env = {}
-        if isinstance(env, Mapping) and env.get("retry_request_id") == request_id:
-            return t
-        try:
-            rp = store.task_path(t["task_id"], "state", "retry_request.json")
-            if rp.is_file():
-                d = json.loads(rp.read_text(encoding="utf-8"))
-                if d.get("retry_request_id") == request_id:
-                    return t
-        except Exception:
-            continue
-    return None
-
-
-def _retry_source_digest(store: TaskStore, source_task_id: str,
-                         source_task: Mapping[str, Any]
-                         ) -> "tuple[str, dict[str, Any]]":
-    env = source_task.get("environment") or {}
-    if isinstance(env, str):
-        try:
-            env = json.loads(env)
-        except Exception:
-            env = {}
-    if not isinstance(env, Mapping):
-        env = {}
-    contract_sha = str(env.get("contract_sha256") or "")
-    cp = store.task_path(source_task_id, "state", "contract.json")
-    if not contract_sha and cp.is_file():
-        contract_sha = sha256_file(cp)
-    if not contract_sha:
-        raise ProductError("RETRY_SOURCE_CONTRACT_UNKNOWN",
-                           "源任务缺 contract_sha256/contract.json")
-    doc = {
-        "schema": "simpraxis.product.retry_source_digest.v1",
-        "source_task_id": source_task_id,
-        "source_contract_sha256": contract_sha,
-        "platform_resolution": env.get("platform_resolution"),
-        "image": env.get("image"),
-        "platform_profile": env.get("platform_profile"),
-        "timeouts": env.get("timeouts"),
-    }
-    return hashlib.sha256(_canon(doc).encode("utf-8")).hexdigest(), doc
-
-
 def _retry_ledger_usage(store: TaskStore, task_id: str, *,
                         label: str) -> dict[str, Any]:
     """W6：从权威 append-only 会话账（只读验链）计算 sessions/active/repairs。"""
@@ -3580,272 +3115,139 @@ def _parse_conservative_reserve(inh: Any, *, require: bool,
     return int(s), int(a)
 
 
-def _retry_family_reserve(store: TaskStore, family_ids: list[str]
-                          ) -> "tuple[int, int]":
-    """家族已有不可变 reserve 取最大值延续（不重复叠加、不可回退释放）。"""
-    rs, ra = 0, 0
-    for fid in family_ids:
-        rp = store.task_path(fid, "state", "retry_request.json")
-        if not rp.is_file():
-            continue
-        try:
-            req = json.loads(rp.read_text(encoding="utf-8"))
-        except Exception:
-            raise ProductError(
-                "RETRY_SOURCE_BUDGET_UNKNOWN",
-                f"家族任务 {fid} retry_request 快照损坏") from None
-        inh = req.get("inherited_usage")
-        try:
-            s, a = _parse_conservative_reserve(inh, require=False)
-        except ProductError as exc:
-            raise ProductError(
-                "RETRY_SOURCE_BUDGET_UNKNOWN",
-                f"家族任务 {fid} reserve 字段非法：{exc.detail}") from None
-        rs = max(rs, s)
-        ra = max(ra, a)
-    return rs, ra
+def _workspace_manifest(root: Path) -> dict[str, Any]:
+    """工作区未改动指纹（相对路径→sha256，排序稳定）。"""
+    files: dict[str, str] = {}
+    base = Path(root)
+    if base.is_dir():
+        for p in sorted(base.rglob("*")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = p.relative_to(base).as_posix()
+            files[rel] = sha256_file(p)
+    return {"schema": "simpraxis.product.workspace_manifest.v1",
+            "files": files}
 
 
-def _retry_snapshot_source_usage(store: TaskStore, source_task_id: str,
-                                 source_task: Mapping[str, Any]
-                                 ) -> dict[str, Any]:
-    """W6：递归聚合整个 retry 家族的 append-only 账本用量（含后代与 sibling）。"""
-    root_id, family_ids, by_id = _retry_family(store, source_task_id)
-    totals = {"sessions": 0, "active": 0.0, "repairs": 0,
-              "gateway_calls": 0, "provider_requests": 0}
-    for fid in family_ids:
-        t = by_id[fid]
-        if fid != source_task_id and t.get("state") not in (
-                "delivered", "blocked", "cancelled"):
-            raise ProductError(
-                "RETRY_ACTIVE_EXISTS",
-                f"retry 家族存在未终态任务 {fid} ({t.get('state')})")
-        _validate_retry_request_snapshot(store, fid)
-        own = _retry_ledger_usage(store, fid, label=f"家族任务 {fid}")
-        totals["sessions"] += own["sessions"]
-        totals["active"] += own["active_seconds"]
-        totals["repairs"] += own["repairs"]
-        totals["provider_requests"] += _retry_proxy_usage(
-            store, fid, label=f"家族任务 {fid}", sessions=own["sessions"])
-    active_ceil = int(math.ceil(float(totals["active"])))
-    return {
-        "schema": "simpraxis.product.inherited_usage.v1",
-        "source_task_id": source_task_id,
-        "family_root_task_id": root_id,
-        "family_task_ids": sorted(family_ids),
-        "sessions": int(totals["sessions"]),
-        "active_seconds": active_ceil,
-        "repairs": int(totals["repairs"]),
-        "raw_active_seconds": round(float(totals["active"]), 2),
-        "conservative_rounding": "ceil",
-        "gateway_calls": int(totals["gateway_calls"]),
-        "gateway_cost": "UNKNOWN",
-        "provider_http_requests": int(totals["provider_requests"]),
-        "usage_status": "UNKNOWN",
-        "source": "append_only_session_ledger",
-    }
+def rejudge_task(cfg: ProductConfig, task_id: str, *, reason: str,
+                 attempt_no: int | None = None,
+                 evidence_root: Path | None = None) -> dict[str, Any]:
+    """仪器故障修复后对未改动产物正式重判一次；保留原判、单写 rejudge-1。
 
-
-class _RetryCreateLock:
-    """W6：token 查找+创建串行化（进程内/跨进程），并发同 token 只建一个子任务。"""
-
-    def __init__(self, store: TaskStore):
-        self.lp = store.root / "state" / "retry_create.lock"
-        self.fd: "int | None" = None
-
-    def __enter__(self) -> "_RetryCreateLock":
-        self.lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.fd = os.open(self.lp, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        if self.fd is not None:
-            try:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
-            finally:
-                os.close(self.fd)
-                self.fd = None
-        return False
-
-
-def open_linked_retry(cfg: ProductConfig, source_task_id: str, *,
-                      request_id: "str | None" = None,
-                      reason: str = "linked-retry") -> dict[str, Any]:
-    """F-retry：显式 linked retry child task（幂等 token；不改源任务）。"""
-    assert_production_config(cfg)
+    不启动模型会话、不改写原 result/DB/卡片/KB；旧任务缺结束清单时不补造，
+    以 LEGACY_NOT_RECORDED 如实记录。
+    """
+    del evidence_root
     store = TaskStore(cfg.root)
-    rid = _retry_resolve_request_id(request_id)
-    with _RetryCreateLock(store):
-        return _open_linked_retry_locked(cfg, store, source_task_id, rid,
-                                         reason)
-
-
-def _open_linked_retry_locked(cfg: ProductConfig, store: TaskStore,
-                              source_task_id: str, rid: str,
-                              reason: str) -> dict[str, Any]:
-    existing = _retry_find_token(store, rid)
-    if existing is not None:
-        if existing.get("revision_of") != source_task_id:
-            raise ProductError("RETRY_TOKEN_CONFLICT",
-                               f"retry_request_id={rid!r} 已绑定其它源任务")
-        inh_existing = None
-        try:
-            rp0 = store.task_path(existing["task_id"], "state",
-                                  "retry_request.json")
-            if rp0.is_file():
-                inh_existing = json.loads(rp0.read_text(
-                    encoding="utf-8")).get("inherited_usage")
-        except Exception:
-            inh_existing = None
-        return {"status": "retry_existing", "created": False,
-                "task_id": existing["task_id"],
-                "revision_of": existing.get("revision_of"),
-                "retry_request_id": rid,
-                "state": existing["state"],
-                "submission_key": existing["submission_key"],
-                "inherited_usage": inh_existing,
-                "retry_request_path": str(store.task_path(
-                    existing["task_id"], "state", "retry_request.json"))}
-    src = store.get_task(source_task_id)
-    sstate = src.get("state")
-    srs = src.get("result_status")
-    if not (sstate == "blocked" or (sstate == "delivered" and srs == "external_blocked")):
-        raise ProductError("RETRY_SOURCE_NOT_TERMINAL",
-                           f"源任务须 blocked 或 delivered/external_blocked，当前 state={sstate} result_status={srs}")
-    rp = store.task_path(source_task_id, "result", "result.json")
-    if not rp.is_file():
-        raise ProductError("RETRY_SOURCE_RESULT_MISSING", "源任务缺 result.json")
-    try:
-        rdoc = store.read_result(source_task_id)
-        if not isinstance(rdoc, Mapping):
-            raise ValueError
-    except Exception:
-        raise ProductError("RETRY_SOURCE_RESULT_MISSING", "源结果不可读") from None
-    nowms = int(time.time() * 1000)
-    holdings = store.execution_holdings(source_task_id, now_ms=nowms)
-    if holdings["lease_active"] or holdings["slot_active"]:
-        raise ProductError("RETRY_SOURCE_PROCESS_ACTIVE",
-                           "源任务仍有活动 lease/slot，拒绝创建重试")
-    lease_owner = holdings.get("lease_owner")
-    if lease_owner:
-        alive = ProductionWorker._owner_process_alive(lease_owner)
-        if alive is not False:
-            raise ProductError(
-                "RETRY_SOURCE_PROCESS_ACTIVE",
-                f"源任务执行进程未确认已停（owner={lease_owner},"
-                f" alive={alive}），拒绝创建重试")
-    unresolved = holdings["unresolved_effects"]
-    if unresolved:
+    task = store.get_task(task_id)
+    tdir = store.task_dir(task_id)
+    rdir = tdir / "result" / "rejudge-1"
+    if rdir.exists():
+        raise ProductError("REJUDGE_LIMIT", "每任务仅允许重判一次")
+    orig_p = tdir / "result" / "result.json"
+    if not orig_p.is_file():
+        raise ProductError("RESULT_MISSING", task_id)
+    orig = json.loads(orig_p.read_text(encoding="utf-8"))
+    orig_sha = sha256_file(orig_p)
+    if orig.get("error_code") != "INSTRUMENT_DEFECT" and \
+            task.get("result_status") != "external_blocked":
         raise ProductError(
-            "RETRY_SOURCE_EFFECTS_UNRECONCILED",
-            f"源任务存在未决副作用 {len(unresolved)} 项（含 "
-            + ",".join(str(e.get("state")) for e in unresolved) + "）")
-    source_digest, source_doc = _retry_source_digest(store, source_task_id, src)
-    inherited = _retry_snapshot_source_usage(store, source_task_id, src)
-    # 保守 reserve：配置新值 + 家族既有值取最大（不可回退释放、不重复叠加），
-    # 只注入新 linked retry 的不可变快照与 Gate1 绑定 budget；旧任务/旧记录不动。
-    fam_rs, fam_ra = _retry_family_reserve(
-        store, list(inherited.get("family_task_ids") or []))
-    rs = max(int(cfg.conservative_reserved_sessions), fam_rs)
-    ra = max(int(cfg.conservative_reserved_seconds), fam_ra)
-    inherited[_RESERVE_SESSIONS_KEY] = rs
-    inherited[_RESERVE_SECONDS_KEY] = ra
-    # 显式新配置入口：配置了保守 reserve 时，新 linked retry 使用当前
-    # cfg.budget_dict（含扩额后的帽），不再沿用源任务旧 budget；未配置 reserve
-    # 的普通重试仍保持原有继承语义。新帽须经新 Gate1 批准。
-    budget = dict(cfg.budget_dict if (rs or ra) else
-                  (src.get("budget") or cfg.budget_dict))
-    budget[_RESERVE_SESSIONS_KEY] = rs
-    budget[_RESERVE_SECONDS_KEY] = ra
-    budget[_LEDGER_INHERITED_SESSIONS_KEY] = int(inherited["sessions"])
-    budget[_LEDGER_INHERITED_ACTIVE_KEY] = int(inherited["active_seconds"])
-    if rs or ra:
-        budget["retry_stop_policy"] = _RETRY_STOP_POLICY
-    max_s = int(budget.get("max_sessions", cfg.max_sessions))
-    max_a = int(budget.get("max_active_seconds", cfg.max_active_seconds))
-    max_r = int(budget.get("max_repair_rounds", cfg.max_repair_rounds))
-    cons_s = int(inherited["sessions"]) + rs
-    cons_a = int(inherited["active_seconds"]) + ra
-    if cons_s >= max_s or cons_a >= max_a or inherited["repairs"] >= max_r:
-        raise ProductError("RETRY_BUDGET_EXHAUSTED",
-                           f"保守累计已耗超出总帽：sessions={cons_s}/{max_s} "
-                           f"active={cons_a}/{max_a} repairs={inherited['repairs']}/{max_r}")
-    submission_key = (
-        f"retry:{source_task_id}:revision_of={source_task_id}:"
-        f"src={source_digest}:request={rid}")
-    new_env = {
-        "mode": "production", "run_mode": "production", "containers": 1,
-        "revision_of": source_task_id,
-        "retry_request_id": rid,
-        "resolved_source_digest": source_digest,
-    }
-    task, created = store.create_task(
-        submission_key=submission_key,
-        statement=str(src.get("statement") or ""),
-        track=src.get("track"), question_no=src.get("question_no"),
-        toolchain=src.get("toolchain"), title=str(src.get("title") or ""),
-        bank_path=str(src.get("bank_path") or ""),
-        bank_sha256=str(src.get("bank_sha256") or ""),
-        bank_version=str(src.get("bank_version") or ""),
-        question_snapshot=src.get("question_snapshot"),
-        budget=budget, environment=new_env,
-        external_contact_scope=list(src.get("external_contact_scope") or []),
-        media_scope=list(src.get("media_scope") or []),
-        revision_of=source_task_id)
-    ntid = task["task_id"]
-    state_p = store.task_path(ntid, "state", "live_service_state.json")
-    if not state_p.is_file():
-        _write_json(state_p, {
-            "schema": "simpraxis.product.live_service_state.v1",
-            "task_id": ntid,
-            "engine_version": _git_head(Path(__file__).resolve().parents[2]),
-            "sessions": [], "solve_attempts": 0, "repairs_used": 0,
-            "active_seconds": 0.0, "start_task_bytes": 0,
-            "created_utc": now_iso(),
-            "revision_of": source_task_id,
-            "retry_request_id": rid,
-            "inherited_usage": inherited,
-        })
-    # W6：为新建 retry 子任务建立可信空会话账 genesis（无会话，可被家族
-    # 实时预算与只读验链读取；后续会话由 SessionMeter 追加）。
-    ledger_p = store.task_path(ntid, "state", "sessions.jsonl")
-    if not ledger_p.is_file():
-        ledger_p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        ledger_p.write_text("", encoding="utf-8")
+            "REJUDGE_NOT_INSTRUMENT",
+            f"仅仪器缺陷/外部阻塞任务可重判（result_status="
+            f"{task.get('result_status')}, error_code={orig.get('error_code')}）")
+    frozen = tdir / "state" / "l3_frozen"
+    vdir = frozen / "verifier"
+    if not (vdir / "verify.py").is_file() or \
+            not (vdir / "hidden_inputs.json").is_file():
+        raise ProductError("REJUDGE_FROZEN_MISSING", "缺冻结验收器/隐藏输入")
+    public_contract = json.loads(
+        (frozen / "public_contract.json").read_text(encoding="utf-8"))
+    contract_p = tdir / "state" / "contract.json"
+    contract = json.loads(contract_p.read_text(encoding="utf-8")) \
+        if contract_p.is_file() else {}
+    env = contract.get("environment") if isinstance(
+        contract.get("environment"), Mapping) else {}
+    image = str(env.get("image") or DEFAULT_IMAGE)
+    pp = env.get("platform_profile") or None
+    st_p = tdir / "state" / "live_service_state.json"
+    st_doc = json.loads(st_p.read_text(encoding="utf-8")) \
+        if st_p.is_file() else {}
+    n = int(attempt_no or st_doc.get("solve_attempts") or 0)
+    if n <= 0:
+        cand = [p for p in (tdir / "work").glob("solve-*")
+                if p.is_dir() and p.name.split("-")[-1].isdigit()] if \
+            (tdir / "work").is_dir() else []
+        n = max((int(p.name.split("-")[-1]) for p in cand), default=0)
+    ws = tdir / "work" / f"solve-{n}"
+    if n <= 0 or not ws.is_dir():
+        raise ProductError("REJUDGE_WORKSPACE_MISSING", f"solve 工作区缺失")
+    man_p = tdir / "evidence" / f"solve_{n}_workspace_manifest.json"
+    if man_p.is_file():
         try:
-            ledger_p.chmod(0o600)
-        except OSError:
-            pass
-        head_p = ledger_p.with_name(ledger_p.name + ".head.json")
-        if not head_p.is_file():
-            head_p.write_text(json.dumps({
-                "count": 0, "head_sha256": "0" * 64}, sort_keys=True) + "\n",
-                encoding="utf-8")
-            try:
-                head_p.chmod(0o600)
-            except OSError:
-                pass
-    req_p = store.task_path(ntid, "state", "retry_request.json")
-    if not req_p.is_file():
-        _write_json(req_p, {
-            "schema": "simpraxis.product.retry_request.v1",
-            "source_task_id": source_task_id,
-            "retry_request_id": rid,
-            "submission_key": submission_key,
-            "resolved_source_digest": source_digest,
-            "resolved_source": source_doc,
-            "inherited_usage_sha256": hashlib.sha256(
-                _canon(inherited).encode("utf-8")).hexdigest(),
-            "inherited_usage": inherited,
-            "reason": str(reason or ""),
-            "created_utc": now_iso(),
-        })
-    fresh = store.get_task(ntid)
-    return {"status": "retry_created" if created else "retry_existing",
-            "created": bool(created), "task_id": ntid,
-            "revision_of": source_task_id, "retry_request_id": rid,
-            "state": fresh["state"], "submission_key": submission_key,
-            "resolved_source_digest": source_digest,
-            "inherited_usage": inherited,
-            "retry_request_path": str(req_p)}
+            want = json.loads(man_p.read_text(encoding="utf-8"))
+            got = _workspace_manifest(ws)
+            if not isinstance(want, Mapping) or \
+                    want.get("files") != got.get("files"):
+                raise ProductError("REJUDGE_WORKSPACE_CHANGED",
+                                   "工作区产物与原始清单不一致，拒绝重判")
+        except ProductError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ProductError("REJUDGE_MANIFEST_INVALID",
+                               f"原清单不可读：{type(exc).__name__}") from None
+        manifest_status = "verified_unchanged"
+        manifest_rel: str | None = str(man_p.relative_to(tdir))
+    else:
+        manifest_status = "LEGACY_NOT_RECORDED"
+        manifest_rel = None
+    proof_goal_min = contract.get("proof_goal_min") or "functional"
+    agg = DH.build_aggregate(
+        ws, task_id=task_id, public_contract=public_contract,
+        proof_goal_min=proof_goal_min,
+        require_candidates=bool(contract.get("require_candidates", True)))
+    rep = run_verifier_container(
+        verifier_dir=vdir, workspace_dir=ws, hidden_inputs=None,
+        image=image, platform_profile=pp,
+        host_run_evidence_dir=tdir / "evidence" / "rejudge-1_host_runs",
+        aggregate_doc=agg, public_contract=public_contract,
+        task_id=task_id)
+    rep_p = tdir / "evidence" / "rejudge-1_verify.json"
+    _write_json(rep_p, rep)
+    accepted = bool(rep.get("accepted"))
+    out = {
+        "schema": "simpraxis.product.live_result.v1",
+        "task_id": task_id,
+        "engine_version": _git_head(Path(__file__).resolve().parents[2]),
+        "status": "rejudged_accepted" if accepted else "rejudged_not_accepted",
+        "answer": ("重判通过（原判保留；未自动发布/入库）" if accepted else
+                   "重判未通过（原判保留；如实负结果/未达）"),
+        "rejudge": True,
+        "rejudge_reason": str(reason),
+        "rejudge_of_result_sha256": orig_sha,
+        "original_result_status": task.get("result_status"),
+        "original_verdict_preserved": True,
+        "accepted": accepted,
+        "verdict": rep.get("verdict"),
+        "checks": rep.get("checks") or [],
+        "metrics": rep.get("metrics") or {},
+        "public_feedback": rep.get("public_feedback") or [],
+        "verify_report": str(rep_p.relative_to(tdir)),
+        "verify_report_sha256": sha256_file(rep_p),
+        "workspace": f"work/solve-{n}",
+        "workspace_manifest": {"path": manifest_rel,
+                               "status": manifest_status},
+        "sessions": orig.get("sessions") or [],
+        "active_seconds": orig.get("active_seconds"),
+        "repairs_used": orig.get("repairs_used"),
+        "solve_attempts": n,
+        "finalized_utc": now_iso(),
+        "limits": ["重判结果；不改写原判/原结果/DB；不发布不入库"],
+        "unknowns": []}
+    rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_json(rdir / "result.json", out)
+    return {"status": out["status"], "task_id": task_id,
+            "accepted": accepted, "verdict": out["verdict"],
+            "rejudge_result": str(rdir / "result.json"),
+            "rejudge_verify": str(rep_p),
+            "original_result_sha256": orig_sha,
+            "workspace_manifest_status": manifest_status}
