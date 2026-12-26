@@ -63,6 +63,8 @@ def _env() -> dict:
 
 
 def _cli(args: list[str], *, timeout: int = 120):
+    if "run" in args and "--clause" not in args:
+        args = args + ["--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]
     r = subprocess.run(
         [sys.executable, "-m", "orchestrator.product.cli", *args],
         cwd=str(REPO), env=_env(), capture_output=True, text=True,

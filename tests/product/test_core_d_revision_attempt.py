@@ -48,7 +48,7 @@ def _approved_task(store: TaskStore, cfg: ProductConfig, text: str):
             (text + str(time.time_ns())).encode()).hexdigest()[:12],
         statement=text, track=1, question_no=1, toolchain="mujoco",
         title="合成", question_snapshot=None, budget=cfg.budget_dict,
-        environment={"mode": "production", "run_mode": "production"},
+        environment={"mode": "production", "run_mode": "production", "acceptance_clauses": ["验收条款一：可复算的事实可测", "验收条款二：真实证据非自报", "验收条款三：可独立复跑"]},
         external_contact_scope=["provider only"], media_scope=["report"])
     tid = task["task_id"]
     store.confirm_task(tid)

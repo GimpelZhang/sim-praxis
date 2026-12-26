@@ -561,10 +561,6 @@ def build_private_manifest(*, product_root: "str | Path",
     return manifest
 
 
-def manifest_digest(manifest: Mapping[str, Any]) -> str:
-    return _sha_bytes(_canon(manifest).encode("utf-8"))
-
-
 def write_manifest_with_digest(manifest: Mapping[str, Any],
                                path: "str | Path") -> "tuple[Path, Path]":
     p = Path(path)
@@ -891,19 +887,3 @@ def restore_package(manifest_path: "str | Path", *,
     return receipt
 
 
-def copy_payload_tree(src_root: "str | Path", dst_root: "str | Path") -> int:
-    """离线演练辅助：复制公开 payload 目录（仅显式新目标根）。"""
-    src = Path(src_root)
-    dst = Path(dst_root)
-    dst.mkdir(parents=True, exist_ok=True, mode=0o700)
-    n = 0
-    for p in sorted(src.rglob("*")):
-        if p.is_symlink() or not p.is_file():
-            continue
-        rel = p.relative_to(src)
-        out = dst / rel
-        out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        shutil.copyfile(p, out)
-        os.chmod(out, 0o600)
-        n += 1
-    return n

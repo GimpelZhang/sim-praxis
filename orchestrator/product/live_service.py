@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.product import delivery_format as DF
+from orchestrator.product import tool_witness as TW
 from orchestrator.product import delivery_host as DH
 from orchestrator.product import report_render as RR
 from orchestrator.product.acceptance import TwoLookupPolicy
@@ -47,8 +48,6 @@ from orchestrator.product.modes import (
     read_root_mode, real_execution_capability)
 from orchestrator.product.session_meter import SessionMeter
 from orchestrator.product.task_store import TaskStore
-from orchestrator.rsi_bridge.session_ledger import (
-    SessionLedger, SessionLedgerError)
 from orchestrator.product.writer_core import (
     ProductionWriterAdapter, backup_before_first_write,
     candidate_summary_digest, read_only_inventory)
@@ -59,6 +58,153 @@ DATA_PRODUCT_ROOT = "/mnt/artifacts/embodied-kb/data/product"
 KB_ROOT = "/home/vipuser/embodied-ai-sim-knowledge-base"
 
 _MAX_DESIGN_REPAIRS = 2  # 设计错误原地修上限（计划 §6：1 次设计 + 2 次原地修）
+_TOKENISH_RE = re.compile(r"[0-9A-Za-z_.-]+")
+_FIXED_HOST_TOKENS = ("/host_run", "/verify/", "hidden_inputs.json")
+
+
+def _token_present(token: str, text: str) -> bool:
+    if not token or not text:
+        return False
+    if _TOKENISH_RE.fullmatch(token):
+        return bool(re.search(r"(?<![0-9A-Za-z_.-])" + re.escape(token) +
+                              r"(?![0-9A-Za-z_.-])", text))
+    return token in text
+
+
+def _explicit_429(res: Any) -> bool:
+    """只识别明确的供应商配额 429（代理状态 429 或显式 429+限额文本）。"""
+    ps = getattr(res, "proxy_stats", None)
+    if isinstance(ps, Mapping):
+        for st in (ps.get("statuses") or []):
+            if str(st).strip() == "429":
+                return True
+    text = str(getattr(res, "transcript", "") or "")[:20000]
+    return bool(re.search(
+        r"(?i)(status(?:_code)?\s*[:=]\s*429\b|\b429\b[^\n]{0,80}"
+        r"(usage limit|rate limit|too many requests)|"
+        r"(usage limit|rate limit|too many requests)[^\n]{0,80}\b429\b)",
+        text))
+
+
+def _hidden_private_tokens(hidden: Any, *, exempt_texts: "tuple[str, ...]" = ()
+                           ) -> set[str]:
+    """#5：只取隐藏输入里“公开契约/verify.py 都没有”的叶子值与隐藏 case_id。
+
+    不收集 dict key/字段名；数字与标识符按完整记号匹配，避免子串误伤。
+    """
+    vals: set[str] = set()
+    case_ids: set[str] = set()
+
+    def walk(x: Any) -> None:
+        if isinstance(x, Mapping):
+            for k, v in x.items():
+                sk = str(k)
+                if sk == "cases" and isinstance(v, Mapping):
+                    case_ids.update(str(c) for c in v)
+                if sk in ("case_id", "hidden_config_id") and \
+                        isinstance(v, str) and v.strip():
+                    case_ids.add(v.strip())
+                if sk == "runs" and isinstance(v, list):
+                    for r in v:
+                        if isinstance(r, Mapping) and r.get("case_id"):
+                            case_ids.add(str(r["case_id"]))
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+        elif isinstance(x, str):
+            if len(x) >= 5:
+                vals.add(x)
+        elif isinstance(x, (int, float)) and not isinstance(x, bool):
+            lit = json.dumps(x)
+            if len(lit) >= 2:
+                vals.add(lit)
+
+    walk(hidden)
+    cand = set(vals) | case_ids
+    out = set()
+    for t in cand:
+        if any(_token_present(t, ex) for ex in exempt_texts):
+            continue
+        out.add(t)
+    return out
+
+
+_GENERIC_CASE_IDS = {"hidden", "default", "case", "test", "sample",
+                     "hidden_case", "hiddencase"}
+
+
+def _hidden_case_ids(hidden: Any) -> set[str]:
+    ids: set[str] = set()
+
+    def walk(x: Any) -> None:
+        if isinstance(x, Mapping):
+            for k, v in x.items():
+                sk = str(k)
+                if sk == "cases" and isinstance(v, Mapping):
+                    ids.update(str(c) for c in v)
+                if sk == "case_id" and isinstance(v, str) and v.strip():
+                    ids.add(v.strip())
+                if sk == "runs" and isinstance(v, list):
+                    for r in v:
+                        if isinstance(r, Mapping) and r.get("case_id"):
+                            ids.add(str(r["case_id"]))
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(hidden)
+    return {c for c in ids if c and c.lower() not in _GENERIC_CASE_IDS
+            and not re.fullmatch(r"(?i)hidden[_-]?\d*", c)}
+
+
+def _hidden_state_objects(hidden: Any) -> list[Any]:
+    out: list[Any] = []
+    hi = hidden.get("hidden_initial_state") if isinstance(
+        hidden, Mapping) else None
+    if isinstance(hi, Mapping):
+        cases = hi.get("cases")
+        if isinstance(cases, Mapping):
+            out.extend(v for v in cases.values() if isinstance(v, Mapping))
+        st = hi.get("state")
+        if isinstance(st, Mapping):
+            out.append(st)
+    return out
+
+
+def _compact_json_orders(obj: Any) -> list[str]:
+    outs = []
+    try:
+        outs.append(json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":")))
+        outs.append(json.dumps(obj, ensure_ascii=False,
+                               separators=(",", ":")))
+    except Exception:  # noqa: BLE001
+        pass
+    return [x for x in outs if x]
+
+
+def _verify_py_hidden_leaks(vtext: str, hidden: Any,
+                            public_text: str = "") -> list[str]:
+    """#4 精确泄漏检查：只查隐藏场景编号与完整隐藏初态对象（不查单个数字/
+    普通字符串，通用编号如 hidden 不查）。"""
+    leaks: list[str] = []
+    for cid in sorted(_hidden_case_ids(hidden)):
+        if public_text and _token_present(cid, public_text):
+            continue
+        if _token_present(cid, vtext):
+            leaks.append("隐藏用例编号:" + cid)
+    flat_v = re.sub(r"\s+", "", vtext)
+    for i, obj in enumerate(_hidden_state_objects(hidden)):
+        for form in _compact_json_orders(obj):
+            if len(form) < 12:
+                continue
+            if form in flat_v:
+                leaks.append(f"完整隐藏初态对象#{i}")
+                break
+    return leaks
+
 
 DESIGN_PROMPT = """你是独立验收方案设计会话（L3），任务：为下面这份【用户原始目标 +
 Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与隐藏输入规格。
@@ -101,14 +247,13 @@ Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与�
 【宿主留出运行协议】若验收要求宿主在 verify 前用隐藏初态执行求解方工具：hidden_inputs 须含 host_run_protocol（机器可读命令可放 command 字符串/argv 列表，或 steps 内一行 `run: ...`；占位符 `<workspace>`、`<hidden_state.json>`、`<hidden_case.case_id>` 等）、hidden_case（至少 case_id/run_dir_rel）与 hidden_initial_state.state（隐藏初态 JSON 对象）；宿主在隔离容器以 /workspace 可写副本执行命令（隐藏初态只读挂载于 /host_run/hidden_state.json），待 host_run_protocol.expected_hidden_run_dir_rel 生成后再只读运行 verify.py。expected_hidden_run_dir_rel 同样支持上述 `<...>` 占位符（宿主等值替换；未解析占位符/绝对路径/越界即拒，缺省回退 hidden_case.run_dir_rel）。多隐藏留出用例：hidden_initial_state 可给 `cases: {case_id: 状态对象}`，host_run_protocol 给 `runs: [{case_id, run_dir_rel, state_file_rel?}]`（或 hidden_cases 列表）；命令与 expected_hidden_run_dir_rel 使用 `<hidden_case.case_id>` 等占位符，宿主逐例把对应状态只读挂载 `/host_run/hidden_state.json`、逐例替换并执行命令、逐例校验输出目录（未解析/越界/已存在/缺失/rc≠0 即拒绝）并逐例留证后再只读运行 verify.py。
 多例元数据合法组合与去重规则：`hidden_cases`（无 command 的用例元数据列表）与 `host_run_protocol.runs` 可二选一；两者同时提供时，相同 case_id 的条目必须元数据完全一致（run_dir_rel/state_file_rel 等共享键不得冲突），宿主会按 runs 顺序优先、hidden_cases 补足去重合并；同一列表内重复 case_id、跨表同一 case_id 元数据冲突、case_id 不在 `hidden_initial_state.cases`、条目缺必需 case_id、或相对路径/占位符非法均拒绝（错误码区分 `host_run_duplicate_case` 与 `host_run_case_conflict`）。示例（合法）：`hidden_cases=[{"case_id":"h_a","run_dir_rel":"runs/h_a"},{"case_id":"h_b","run_dir_rel":"runs/h_b"}]` 且 `runs` 给出完全相同两条可同时存在；`host_run_protocol.expected_hidden_run_dir_rel="runs/<hidden_case.case_id>"`。
 """ + render_design_contract_text() + """
-【字段必填/null 精确规则】required 字段必须出现，非 nullable 的 required 字段不得为 null；optional 可省略（null 视为缺省，即使 nullable=false 也不报错）；显式 nullable 的 required 字段允许 null；显式 nullable 的 optional 字段允许 null。`extra_fields[].example` 必填且不可为 null（required=true, nullable=false），必须给非 null 示例值（不能写 `example: null`）。
-【设计契约机器可读 schema 与自检】`/work/input/DESIGN_CONTRACT_SCHEMA.json` 由宿主 canonical 字段表生成（递归 type/required/nullable/enum/fields/item），与宿主 validator 同源；`/work/input/design_selfcheck.py` 直接嵌入同一 validator 规则。结束会话前必须运行并让其通过：
-  `cd /work && python3 -I /work/input/design_selfcheck.py --design-selfcheck /work/design_out/acceptance_design.json > /work/design_out/design_selfcheck.txt`
-输出 `DESIGN CONTRACT OK` 即通过；若有问题会逐条输出 `[class] path: message` 并可据输出修正 `acceptance_design.json`。自检结果纳入 `design_out/design_selfcheck.txt`；宿主仍用同一权威 validator 复核，不得只信自检。
-verify.py 每条 check 必须带 `category`（format|observation|target），format 类还须带 `field`。format field 的合法取值只有三类（canonical 路径唯一）：(1) `/work/input/DESIGN_CONTRACT_SCHEMA.json` 的 `allowed_format_base_fields` 列出的 canonical 路径；(2) `public_contract.extra_fields` 中声明的 path；(3) `episodes.measurements[].<required_measurements[].name>`。**文件路径不接受**：`records/episodes.jsonl`、`records/episodes.jsonl.*`、`result_summary.json` 等含 `/` 或 `.jsonl`/`.json` 路径形式一律判未声明字段（instrument 失败）；请改用 canonical 字段路径。映射样例：`records/episodes.jsonl` / `records/episodes.jsonl.episode_id` → `episodes.episode_id`（整段记录级问题可用 observation/target 或 canonical 字段）；`records/episodes.jsonl.measurements.name` → `episodes.measurements[].name`；`records/episodes.jsonl.media` → `episodes.media`；`records/episodes.jsonl.rerun_of` → `episodes.rerun_of`。读未声明字段按 canonical format field 报该字段。
-`design_selfcheck.py` 还会用 AST 静态检查 `verify.py` 中 dict `"field": "..."` 与调用 `field=...`/带 `field` 形参的 field 字面量：含路径形式或未声明 field 会报错；动态变量无法静态解析时会警告，必须改为显式 canonical 字符串字面量。宿主仍用 classify 权威判定，不放宽。宿主会按格式定义+extra_fields+episode_plan 生成结构合法占位工作区送 verify.py 做冻结前接口检查。
-接口样例说明：宿主生成的接口样例工作区只含基础格式表（result_summary/records）、episode_plan 与 episodes.measurements[] 的 extra_fields，不包含 solver_outputs、runs、自定义 sim_meta 等文件；verify.py 在该样例上不得崩溃/抛异常。缺自定义交付物可按 observation/target 报失败，或在已声明 extra_fields 字段上报 format（自定义 solver_outputs 路径若要做 format 校验，必须同时在其 extra_fields 中声明，否则按未声明字段计 instrument 失败；宿主在接口样例上记入 expected_missing_custom_outputs，不作为冻结失败）；未声明字段、缺 category、基础格式字段/已有 measurement 字段 format 错仍判设计接口失败。
-宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），验收器应读取它而不是重算宿主分母/角色。
+【验收条款映射】acceptance_design.json 必须含 `clause_map`: 列表，每项 `{"clause": "<GATE1_CONTRACT.md 中验收条款逐字原文>", "checks": ["<verify.py check id>", ...]}`；必须逐条原样覆盖 GATE1 的 3–6 条条款，不得改写、漏掉或增补。
+【verify.py 将公开给求解者】冻结后的 verify.py 会以只读输入 `/work/input/verify.py` 给求解者（隐藏输入仍只由宿主保管）：verify.py 不得内嵌隐藏 case_id 或隐藏初态值/对象（宿主冻结时检查，命中即退回修复），需要隐藏材料时只从 `--hidden` 文件读取；判据公开，只隐藏测试输入。复跑命令格式公开。
+【格式从简】只强制结果摘要（result_summary.json 的 answer 与 rerun_entry 非空）、原始记录（records/episodes.jsonl 可解析 object 行）与复跑入口（沿用 rerun_entry）。其余字段（claim_baseline、extra_fields、media、candidates、claims、kb_usage、run 目录/episode sha 绑定、replay_commands 等）缺失只记提示，不终止任务；verify.py 不得因这些可选/未公开字段缺失终止任务。
+【工具运行证明与轨迹声明】public_contract 增 `tool_evidence`：`{"trace_file":"<相对 run 目录的轨迹文件>","time_field":"<时间字段点路径>","position_fields":["<x 点路径>","<y 点路径>"]}`（如 `trace.jsonl`,`t_s`,`["pose.x_m","pose.y_m"]`）；宿主在外部观察指定工具运行（Gazebo: gz sim 进程、仿真时间推进、机器人位姿变化、传感器与指令话题流量；ManiSkill: 进程内启动器记录真实 env.step 步数与状态变化）并把外部位姿/状态序列与声明轨迹字段比对；只判是否真正使用工具与输出是否一致，元数据“gazebo”字样不采信。宿主复跑读数标“已核实”，求解方自己跑的公开场景标“求解方自测”。acceptance_design.json 须含 `tool_evidence` 或 public_contract.tool_evidence 已声明；Gazebo 须提供 host_run_protocol（command 或 `run:` 步；占位符 `<workspace>`/`<hidden_state.json>`/`<hidden_case.case_id>`；多例可用 hidden_initial_state.cases + host_run_protocol.runs 或 hidden_cases，跨表同 case_id 须元数据一致去重）。实时或非确定性仿真：每个隐藏场景用不同 case_id 重复列 3 次，全部达标才算通过（沿用现有多用例能力）；每次复跑耗时要计入宿主超时。
+【反馈分级】verify.py 每条 check 带 `category`（format|observation|target）；format 错与 target 复算必须分开：单个字段类型/格式错误只报 format 失败，不得让实质指标 target 检查变成“无法复算”——target 检查须独立输出复算数值或明确 `unrecomputable_reason`；错误消息保留字段名与原因，不吐隐藏数值。
+【自检】结束前运行：`cd /work && python3 -I /work/input/design_selfcheck.py --design-selfcheck /work/design_out/acceptance_design.json > /work/design_out/design_selfcheck.txt`，输出 `DESIGN CONTRACT OK` 即通过；结果纳入 design_out/design_selfcheck.txt；宿主仍用同一权威 validator 复核。
+宿主产出只读汇总 `/derived/aggregate.json`（只读挂载），验收器可读取它而不是重算宿主分母/角色。
 【KB 资产摘要】/work/input/KB_SUMMARY.json 为经 KB 授权路径检索得到的公开/已签收资产摘要（清单与元数据，不含其它任务工作区/结果）；如与目标相关可纳入方案设计。
 【用户原话与 Gate1 约束】见 /work/input/USER_GOAL.md 与 /work/input/GATE1_CONTRACT.md。
 """
@@ -120,9 +265,10 @@ SOLVE_PROMPT = """你是求解会话。请仅依据【用户原始目标 + Gate1
 【环境事实】{ENVIRONMENT_FACTS}
 
 【输入】/work/input/ 只读：USER_GOAL.md、GATE1_CONTRACT.md、PUBLIC_CONTRACT.json、
-RESULT_SCHEMA.md、selfcheck.py（交付格式自检，可用 `python -I input/selfcheck.py` 运行）、
+RESULT_SCHEMA.md、verify.py（公开验收判据，仅当宿主提供时；隐藏测试输入不在其中）、
+selfcheck.py（交付格式自检，可用 `python -I input/selfcheck.py` 运行）、
 可用 KB 摘要与已签收资产（如有，位于 input/kb_assets/，仅可用于本任务），
-如为修复轮另有 input/PREVIOUS_FEEDBACK.md（只含公开失败反馈）。
+如为修复轮另有 input/PREVIOUS_FEEDBACK.md（只含公开失败反馈；保留字段名与原因）。
 【必须产出】在 /work/ 按 PUBLIC_CONTRACT 与下列由统一格式定义生成的交付说明产出真实
 工件与复跑入口：
 """ + render_solve_format_text() + """
@@ -286,29 +432,54 @@ class LiveProductionService:
             self.store._event(conn, tid, kind, detail, None)  # noqa: SLF001
 
     @staticmethod
-    def _hidden_tokens(obj: Any, out: set[str] | None = None) -> set[str]:
-        out = out if out is not None else {"/host_run", "hidden_inputs.json",
-                                           "/verify/"}
-        stack = [obj]
-        while stack:
-            x = stack.pop()
-            if isinstance(x, Mapping):
-                for k, v in x.items():
-                    if isinstance(k, str) and len(k) >= 4:
-                        out.add(k)
-                    stack.append(v)
-            elif isinstance(x, list):
-                stack.extend(x)
-            elif isinstance(x, str) and len(x) >= 4:
-                out.add(x)
-        return out
-
-    @staticmethod
     def _redact(text: str, tokens: set[str]) -> str:
         for t in sorted(tokens, key=len, reverse=True):
-            if len(t) >= 4 and t in text:
+            if len(t) < 2:
+                continue
+            if _TOKENISH_RE.fullmatch(t):
+                text = re.sub(
+                    r"(?<![0-9A-Za-z_.-])" + re.escape(t) +
+                    r"(?![0-9A-Za-z_.-])", "[hidden]", text)
+            elif t in text:
                 text = text.replace(t, "[hidden]")
         return text
+
+    def _notify_paused(self, tid: str, text: str) -> dict[str, Any]:
+        """向用户可见通道发送“已暂停，等额度恢复”（失败不阻断暂停）。"""
+        try:
+            from orchestrator.product import live_cards as _LC
+            gw, _cs = _LC.open_card_channel(self.channel_dir)
+            mid = gw.send_text_owner(text)
+            return {"status": "sent", "message_id": str(mid)}
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "not_sent",
+                    "error": f"{type(exc).__name__}: {exc}"}
+
+    def _pause_for_quota(self, tid: str, st: dict[str, Any], owner: str,
+                         gen: int, sres: Mapping[str, Any]) -> dict[str, Any]:
+        """429 暂停：保留任务与阶段进度，释放槽，恢复后从原阶段继续。"""
+        msg = ("已暂停，等额度恢复（供应商 429；任务保留，恢复后从原阶段继续，"
+               "不计失败）")
+        self.store.pause_task(tid)
+        st["quota_pause_visible"] = {"message": msg, "paused_utc": now_iso(),
+                                     "phase": sres.get("phase")}
+        try:
+            self._save_state(tid, st, fence=("run", str(owner), int(gen)))
+        except ProductError:
+            pass
+        self._write_fence = None
+        self.store.release_execution(tid, owner, gen, requeue=True)
+        notice = self._notify_paused(tid, msg)
+        self._event(tid, "quota_429_paused", {
+            "phase": sres.get("phase"),
+            "session_id": sres.get("session_id"),
+            "resume_epoch": int(st.get("quota_resume_epoch", 0) or 0),
+            "message": msg, "notify": notice})
+        return {"status": "paused", "code": "PROVIDER_429",
+                "task_id": tid, "paused": True, "message": msg,
+                "notice": notice,
+                "resume_epoch": int(st.get("quota_resume_epoch", 0) or 0),
+                "phase": sres.get("phase")}
 
     def _instrument_stop(self, tid, owner, gen, st, detail, attempt):
         self._event(tid, "instrument_defect", {"attempt": attempt,
@@ -334,102 +505,15 @@ class LiveProductionService:
 
     def _effective_usage(self, st: Mapping[str, Any], tid: str | None = None
                          ) -> "tuple[int, float, int]":
-        """F-retry：自身计数 + immutable inherited_usage；普通任务无继承按 0。"""
+        """自身计数（旧 linked-retry 已退役；旧任务只读不再执行预算路径）。"""
+        del tid
         cur_sessions = len(st.get("sessions") or [])
         try:
             cur_active = float(st.get("active_seconds", 0) or 0)
             cur_repairs = int(st.get("repairs_used", 0) or 0)
         except (TypeError, ValueError):
             raise ProductError("BUDGET_STATE_INVALID", "状态预算字段非法") from None
-        is_retry = bool(st.get("revision_of") or st.get("retry_request_id"))
-        task_row = None
-        if tid:
-            try:
-                task_row = self.store.get_task(tid)
-                is_retry = is_retry or bool(task_row.get("revision_of"))
-            except ProductError:
-                pass
-        inh = st.get("inherited_usage")
-        if inh is None:
-            if is_retry:
-                raise ProductError("BUDGET_STATE_MISSING",
-                                   "linked retry 缺 inherited_usage（fail-closed）")
-            return cur_sessions, cur_active, cur_repairs
-        if not isinstance(inh, Mapping):
-            raise ProductError("BUDGET_STATE_INVALID", "inherited_usage 非对象")
-        try:
-            if any(isinstance(inh.get(k), bool) for k in
-                   ("sessions", "active_seconds", "repairs")):
-                raise ValueError("bool")
-            ih_s = int(inh["sessions"])
-            ih_a = float(inh["active_seconds"])
-            ih_r = int(inh["repairs"])
-            if ih_s < 0 or ih_a < 0 or ih_r < 0:
-                raise ValueError("negative")
-        except (KeyError, TypeError, ValueError):
-            raise ProductError("BUDGET_STATE_INVALID",
-                               "inherited_usage 必须含非负 sessions/active_seconds/repairs") from None
-        if is_retry and tid:
-            reqp = self.store.task_path(tid, "state", "retry_request.json")
-            if not reqp.is_file():
-                raise ProductError("BUDGET_STATE_MISSING",
-                                   "linked retry 缺 state/retry_request.json")
-            try:
-                req = json.loads(reqp.read_text(encoding="utf-8"))
-                want = str(req.get("inherited_usage_sha256") or "")
-                got = hashlib.sha256(
-                    _canon(dict(inh)).encode("utf-8")).hexdigest()
-                if not want or got != want:
-                    raise ProductError("BUDGET_STATE_TAMPERED",
-                                       "inherited_usage 与持久快照摘要不符")
-            except ProductError:
-                raise
-            except Exception:
-                raise ProductError("BUDGET_STATE_INVALID",
-                                   "retry_request.json 损坏") from None
-        elif is_retry and not tid:
-            raise ProductError("BUDGET_STATE_MISSING",
-                               "linked retry 预算核验缺 task_id")
-        if is_retry and tid:
-            # 保守 reserve（争议 reserved effect）：必须显式入不可变快照且与
-            # Gate1 绑定 budget 一致；缺失/篡改一律拒绝启动（fail-closed）。
-            rs, ra = _parse_conservative_reserve(
-                inh, require=True, missing_code="BUDGET_STATE_MISSING")
-            b = dict((task_row or {}).get("budget") or {})
-            for key, expect in (
-                    (_RESERVE_SESSIONS_KEY, rs),
-                    (_RESERVE_SECONDS_KEY, ra)):
-                got = b.get(key)
-                if isinstance(got, bool) or not isinstance(got, int) \
-                        or got != expect:
-                    raise ProductError(
-                        "BUDGET_STATE_TAMPERED",
-                        f"task budget 与 inherited_usage reserve 不一致：{key}")
-            for key, expect in (
-                    (_LEDGER_INHERITED_SESSIONS_KEY, ih_s),
-                    (_LEDGER_INHERITED_ACTIVE_KEY, int(math.ceil(ih_a)))):
-                if key in b and b.get(key) != expect:
-                    raise ProductError(
-                        "BUDGET_STATE_TAMPERED",
-                        f"task budget 与 inherited_usage 账本继承不一致：{key}")
-            # W6 实时家族预算：覆盖同源所有后代与 sibling；不从 state 快照
-            # 取数（快照仅校验不可变摘要），缺失/未结账即 fail-closed。
-            # 保守 reserve 不可释放/回退，直接计入有效用量（会话+时间双计）。
-            try:
-                _root, family_ids, _by_id = _retry_family(self.store, tid)
-                fam_s, fam_a, fam_r = 0, 0.0, 0
-                for fid in family_ids:
-                    own = _retry_ledger_usage(
-                        self.store, fid, label=f"家族任务 {fid}")
-                    fam_s += int(own["sessions"])
-                    fam_a += float(own["active_seconds"])
-                    fam_r += int(own["repairs"])
-            except ProductError as exc:
-                raise ProductError(
-                    "BUDGET_STATE_UNKNOWN",
-                    f"家族预算实时聚合失败：{exc.code}: {exc.detail}") from None
-            return (fam_s + rs, float(int(math.ceil(fam_a)) + ra), fam_r)
-        return cur_sessions + ih_s, cur_active + ih_a, cur_repairs + ih_r
+        return cur_sessions, cur_active, cur_repairs
 
     def _check_budget(self, tid: str, st: dict[str, Any],
                       *, extra_active_s: float = 0.0,
@@ -456,6 +540,14 @@ class LiveProductionService:
             return None
         p = env.get("platform_profile")
         return str(p) if p else None
+
+    def _toolchain(self) -> str:
+        env = self.contract.get("environment")
+        if isinstance(env, Mapping):
+            pr = env.get("platform_resolution")
+            if isinstance(pr, Mapping):
+                return str(pr.get("toolchain") or pr.get("key") or "")
+        return ""
 
     def _lease_ttl_s(self):
         """执行租约 TTL 由配置 extra.lease_ttl_s 给出（缺省 120s），不再超长兜底。"""
@@ -507,10 +599,13 @@ class LiveProductionService:
         eff_sessions, eff_active, _ = self._effective_usage(st, tid)
         timeout_s = self._session_timeout_s(eff_active, int(timeout_s))
         model = os.environ.get("ANTHROPIC_MODEL", "") or "UNKNOWN"
+        _resume_epoch = int(st.get("quota_resume_epoch", 0) or 0)
         session_digest = _sha_text(
             session_id + "\n" + prompt +
             json.dumps(dict(input_files), ensure_ascii=False,
-                       sort_keys=True))
+                       sort_keys=True) +
+            (f"\nquota_resume_epoch={_resume_epoch}"
+             if _resume_epoch else ""))
         eff_key = TaskStore.effect_key(
             tid, int(task.get("version", 1)), f"session-{phase}",
             session_digest)
@@ -591,6 +686,40 @@ class LiveProductionService:
                 meta={"state_uncommitted": True,
                       "compensation": "session_crashed_before_state_write"})
             raise crashed_exc
+        if not res.ok and _explicit_429(res):
+            # 供应商 429：不消耗会话/时间/尝试，暂停任务后续跑。
+            meter.finish_session(
+                session_id=session_id, usage=None, exit_status="ERROR",
+                elapsed_s=0.0,
+                meta={"quota_429": True, "raw_elapsed_s": res.elapsed_s})
+            self.store.mark_effect_unknown(
+                tid, eff_key, detail={"session_id": session_id,
+                                      "phase": phase, "reason": "provider_429",
+                                      "rc": res.rc,
+                                      "proxy_stats": dict(res.proxy_stats or {})})
+            pause = {"reason": "PROVIDER_429", "phase": phase,
+                     "session_id": session_id,
+                     "raw_elapsed_s": res.elapsed_s,
+                     "proxy_stats": dict(res.proxy_stats or {}),
+                     "paused_utc": now_iso()}
+            st.setdefault("quota_pauses", []).append(pause)
+            st["quota_resume_epoch"] = int(
+                st.get("quota_resume_epoch", 0) or 0) + 1
+            if phase == "design":
+                st["design_attempts"] = max(
+                    0, int(st.get("design_attempts", 0) or 0) - 1)
+            if repair:
+                st["repairs_used"] = max(
+                    0, int(st.get("repairs_used", 0) or 0) - 1)
+            if owner is not None and generation is not None:
+                self._save_state(tid, st, fence=("run", str(owner),
+                                                 int(generation)))
+            else:
+                self._save_state(tid, st)
+            out = res.to_dict()
+            out["quota_429"] = True
+            out["quota_pause"] = pause
+            return out
         # W4：仅进程与清理状态可信时才确认副作用；超时/异常/清理不可信保持 unknown。
         if _session_result_trusted(res):
             self.store.confirm_effect(
@@ -865,9 +994,6 @@ class LiveProductionService:
         if not isinstance(plan.get("public_contract"), Mapping):
             raise ProductError("DESIGN_SCHEMA", "public_contract 非对象")
         body = plan["public_contract"]
-        if "episode_plan" not in body:
-            raise ProductError("DESIGN_MISSING_EPISODE_PLAN",
-                               "public_contract 缺 episode_plan")
         derr = DF.validate_design_public_contract(body)
         if derr:
             raise ProductError("DESIGN_CONTRACT_INVALID",
@@ -901,6 +1027,61 @@ class LiveProductionService:
         if not any(c.get("kind") in ("fake_success", "boundary_error")
                    and c.get("expected_accepted") is False for c in controls):
             raise ProductError("DESIGN_CONTROLS_INVALID", "缺 expected=false 负控")
+        want_cl = None
+        if self is not None:
+            want_cl = self.contract.get("acceptance_clauses")
+        if isinstance(want_cl, list) and want_cl:
+            cm = plan.get("clause_map")
+            got_cl: set[str] = set()
+            if isinstance(cm, list):
+                for x in cm:
+                    if isinstance(x, Mapping) and isinstance(
+                            x.get("clause"), str) and x.get("clause").strip():
+                        if not isinstance(x.get("checks"), list) or not [
+                                c for c in x["checks"] if isinstance(c, str)
+                                and c.strip()]:
+                            raise ProductError(
+                                "DESIGN_CLAUSE_MAP_INVALID",
+                                "clause_map 每项须给非空 checks（verify.py check id）")
+                        got_cl.add(x["clause"])
+            if any(str(x) not in got_cl for x in want_cl):
+                raise ProductError(
+                    "DESIGN_CLAUSE_MAP_INVALID",
+                    "clause_map 须逐字覆盖每条 Gate1 验收条款，不得改写或漏掉")
+        _tc = self._toolchain() if self is not None else ""
+        if TW.profile_for(_tc):
+            _body = plan.get("public_contract")
+            _te = _body.get("tool_evidence") if isinstance(
+                _body, Mapping) else None
+            _pf = _te.get("position_fields") if isinstance(
+                _te, Mapping) else None
+            _te_ok = (isinstance(_te, Mapping) and
+                      isinstance(_te.get("trace_file"), str) and
+                      bool(_te.get("trace_file").strip()) and
+                      isinstance(_te.get("time_field"), str) and
+                      bool(_te.get("time_field").strip()) and
+                      ((isinstance(_pf, list) and len(_pf) >= 2 and
+                        all(isinstance(x, str) and x.strip() for x in _pf))
+                       or (isinstance(_pf, Mapping) and
+                           all(k in _pf for k in ("x", "y")))))
+            if not _te_ok:
+                raise ProductError(
+                    "DESIGN_TOOL_EVIDENCE_MISSING",
+                    "public_contract.tool_evidence 须声明 trace_file、time_field、"
+                    "position_fields（≥2 个时间/位置字段点路径）")
+            from orchestrator.product import live_session as _LS
+            if not isinstance(hidden, Mapping) or not isinstance(
+                    hidden.get("host_run_protocol"), Mapping) or \
+                    _LS._host_protocol_command(hidden) is None:
+                raise ProductError(
+                    "DESIGN_HOST_RUN_REQUIRED",
+                    "须提供可执行 host_run_protocol（隐藏复跑协议）")
+            _cases, _cerr = _LS._host_run_cases(hidden)
+            if _cases is None or len(_cases) < 1:
+                raise ProductError(
+                    "DESIGN_HOST_RUN_REQUIRED",
+                    f"须至少一个隐藏复跑用例（hidden_initial_state.cases/state）："
+                    f"{_cerr or '无可用用例'}")
         return plan, {"controls": controls}
 
     def _archive_design_attempt(self, tid: str, attempt: int,
@@ -975,6 +1156,16 @@ class LiveProductionService:
         (vdir / "verify.py").chmod(0o600)
         hidden = _resolve_design_hidden_inputs(dout, plan["hidden_inputs"])
         plan["hidden_inputs"] = hidden
+        _vtext = (vdir / "verify.py").read_text(encoding="utf-8",
+                                                errors="replace")
+        _ptext = _canon({"public_contract": plan["public_contract"],
+                         "criteria": plan.get("criteria") or []})
+        _leaks = _verify_py_hidden_leaks(_vtext, hidden, _ptext)
+        if _leaks:
+            raise ProductError(
+                "DESIGN_HIDDEN_LEAK",
+                "verify.py 内嵌隐藏用例编号/完整隐藏初态对象（不得公开，请改为"
+                "只读隐藏文件）：" + ", ".join(_leaks[:4]))
         _write_json(vdir / "hidden_inputs.json", hidden)
         _write_json(frozen / "public_contract.json", {
             "schema": "simpraxis.product.public_contract.v1",
@@ -1042,29 +1233,13 @@ class LiveProductionService:
                      "verifier_error": f"{type(exc).__name__}: {exc}"}
         checks_s = list(rep_s.get("checks") or [])
         cls_s = DH.classify_verifier_checks(checks_s, plan["public_contract"])
-        must_ok = DH.sample_format_must_ok_fields(plan["public_contract"])
         iface_issues = [x for x in cls_s if x.get("class") == "instrument"]
-        expected_missing: list[dict[str, Any]] = []
-        for cls_item in cls_s:
-            if cls_item.get("class") != "format" or cls_item.get("ok"):
-                continue
-            field = str(cls_item.get("field") or "")
-            if field in must_ok:
-                iface_issues.append({
-                    "class": "format", "check_id": cls_item.get("check_id"),
-                    "field": field})
-            else:
-                # 已声明但样例不会生成的自定义交付物字段（如 sim_meta.* /
-                # solver_outputs 字段）：透明记 expected_missing，不判冻结失败。
-                expected_missing.append({
-                    "check_id": cls_item.get("check_id"), "field": field})
         iface_ok = rep_s.get("verifier_error") is None and not iface_issues
         ok = ok and iface_ok
         interface_check = {
             "passed": iface_ok,
             "issues": iface_issues[:5],
             "verifier_error": rep_s.get("verifier_error"),
-            "expected_missing_custom_outputs": expected_missing,
         }
         freeze = {
             "schema": "simpraxis.product.l3_freeze.v1",
@@ -1077,7 +1252,6 @@ class LiveProductionService:
             "design_summary": str(plan.get("summary", "")),
             "controls": results, "host_negative_controls": extras,
             "interface_check": interface_check,
-            "expected_missing_custom_outputs": expected_missing,
             "controls_passed": bool(ok)}
         sha = _sha_text(_canon(freeze))
         freeze["freeze_digest"] = sha
@@ -1973,7 +2147,8 @@ class LiveProductionService:
                                                   kb_stage_dir)
                 ws = self.store.task_path(task_id, "work", "design")
                 dout = ws / "design_out"
-                design_feedback = ""
+                design_feedback = str(
+                    st.get("design_pending_feedback") or "")
                 while True:
                     if int(st.get("design_attempts", 0) or 0) >= \
                             1 + _MAX_DESIGN_REPAIRS:
@@ -1984,7 +2159,13 @@ class LiveProductionService:
                             str(last.get("detail") or
                                 "设计原地修已达上限（2 次）"))
                     design_attempt = int(st.get("design_attempts", 0) or 0) + 1
-                    design_sid = f"design-{design_attempt}"
+                    _ep = int(st.get("quota_resume_epoch", 0) or 0)
+                    _base_sid = f"design-{design_attempt}"
+                    _paused_ids = {str(x.get("session_id")) for x in
+                                   (st.get("quota_pauses") or [])
+                                   if isinstance(x, Mapping)}
+                    design_sid = _base_sid + (
+                        f"-r{_ep}" if _base_sid in _paused_ids else "")
                     st["design_attempts"] = design_attempt
                     self._save_state(task_id, st)
                     prompt = DESIGN_PROMPT.replace(
@@ -2016,6 +2197,9 @@ class LiveProductionService:
                         workspace=ws, prompt=prompt, input_files=inputs,
                         timeout_s=design_timeout_s, task=task,
                         owner=owner, generation=gen)
+                    if sres.get("quota_429"):
+                        return self._pause_for_quota(
+                            task_id, st, owner, gen, sres)
                     if not sres["ok"]:
                         return self._publish_error(
                             task_id, owner, gen, st, "DESIGN_SESSION_FAILED",
@@ -2048,6 +2232,8 @@ class LiveProductionService:
                             task_id, owner, gen, st, code, detail)
                     design_feedback = self._design_failure_feedback(
                         design_attempt, code, detail, freeze_bad)
+                    st["design_pending_feedback"] = design_feedback
+                    self._save_state(task_id, st)
                     snap = self._archive_design_attempt(
                         task_id, design_attempt, dout)
                     if snap is not None:
@@ -2056,6 +2242,7 @@ class LiveProductionService:
                     task_id, owner, gen, "l3_design_frozen", freeze)
                 st["design_frozen_digest"] = freeze["freeze_digest"]
                 st.pop("design_failed", None)
+                st.pop("design_pending_feedback", None)
                 self._save_state(task_id, st)
             else:
                 st["design_frozen_digest"] = freeze["freeze_digest"]
@@ -2075,14 +2262,20 @@ class LiveProductionService:
                                                   kb_stage_dir)
             assert kb_stage_dir is not None
             # ---- Solve/repair loop ----
-            hidden_tokens: set[str] = set()
+            hidden_tokens: set[str] = set(_FIXED_HOST_TOKENS)
             hidden_p = frozen_dir / "verifier" / "hidden_inputs.json"
+            _verify_p = frozen_dir / "verifier" / "verify.py"
+            _verify_txt = _verify_p.read_text(encoding="utf-8",
+                                               errors="replace") \
+                if _verify_p.is_file() else ""
+            _pub_txt = (_canon(public_contract) + "\n" + _verify_txt)
             if hidden_p.is_file():
                 try:
-                    hidden_tokens = self._hidden_tokens(json.loads(
-                        hidden_p.read_text(encoding="utf-8")))
+                    hidden_tokens |= _hidden_private_tokens(
+                        json.loads(hidden_p.read_text(encoding="utf-8")),
+                        exempt_texts=(_pub_txt,))
                 except Exception:  # noqa: BLE001
-                    hidden_tokens = set()
+                    pass
             proof_goal_min = self.contract.get("proof_goal_min") or \
                 DH.infer_proof_goal_min(str(task.get("statement", "")))[0]
             agg: dict[str, Any] = {}
@@ -2127,6 +2320,10 @@ class LiveProductionService:
                         ensure_ascii=False, indent=2, sort_keys=True),
                     "selfcheck.py": Path(DF.__file__).read_text(
                         encoding="utf-8")}
+                _vp = frozen_dir / "verifier" / "verify.py"
+                if _vp.is_file() and TW.profile_for(self._toolchain()):
+                    inputs["verify.py"] = _vp.read_text(encoding="utf-8",
+                                                        errors="replace")
                 inputs.update(self._stack_solve_inputs(st))
                 if public_feedback:
                     inputs["PREVIOUS_FEEDBACK.md"] = (
@@ -2153,7 +2350,13 @@ class LiveProductionService:
                     "\n\n任务 ID：" + task_id +
                     f"\n本轮为第 {attempt_no} 轮（公开契约见 /work/input/"
                     "PUBLIC_CONTRACT.json）。\n")
-                solve_sid = f"solve-{attempt_no}"
+                _sep = int(st.get("quota_resume_epoch", 0) or 0)
+                _base_s = f"solve-{attempt_no}"
+                _paused_s = {str(x.get("session_id")) for x in
+                             (st.get("quota_pauses") or [])
+                             if isinstance(x, Mapping)}
+                solve_sid = _base_s + (
+                    f"-r{_sep}" if _base_s in _paused_s else "")
                 sres = self._run_session(
                     task_id, st, phase=f"solve-{attempt_no}",
                     session_id=solve_sid, workspace=ws,
@@ -2161,6 +2364,9 @@ class LiveProductionService:
                     timeout_s=solve_timeout_s, task=task,
                     owner=owner, generation=gen,
                     repair=attempt_no > 1)
+                if sres.get("quota_429"):
+                    return self._pause_for_quota(
+                        task_id, st, owner, gen, sres)
                 st["solve_attempts"] = attempt_no
                 self._save_state(task_id, st)
                 if not sres["ok"]:
@@ -2256,7 +2462,8 @@ class LiveProductionService:
                         task_id, "evidence",
                         f"host_run_solve-{attempt_no}"),
                     aggregate_doc=agg, public_contract=public_contract,
-                    aggregate_rebuilt=derived_rebuilt, task_id=task_id)
+                    aggregate_rebuilt=derived_rebuilt, task_id=task_id,
+                    toolchain=self._toolchain())
                 if owner is not None and gen is not None:
                     if not self.store.renew_execution(
                             task_id, owner, gen, self._lease_ttl_s()):
@@ -2423,6 +2630,8 @@ class LiveProductionService:
                 "delivery_format_version": DF.DELIVERY_FORMAT_VERSION,
                 "claims": qres["claims"],
                 "stack_selection": st.get("stack_selection"),
+                "evidence_scope": vrep.get("evidence_scope"),
+                "host_tool_evidence": vrep.get("host_tool_evidence"),
                 "finalized_utc": now_iso()}
             signoff_required = bool(self.contract.get("signoff_required"))
             if not signoff_required:
@@ -2620,7 +2829,6 @@ class LiveProductionService:
         else:
             self.store.confirm_effect(tid, ekey, detail=confirm_detail)
         return out
-
     def notify_result(self, task_id: str, *,
                       fence: "tuple[str, int] | None" = None) -> dict[str, Any]:
         """发布后独立结果卡投递（失败只补通知，不重跑实验）。"""
@@ -2650,7 +2858,6 @@ class LiveProductionService:
         st["result_card_sent"] = card_res
         self._save_state(task_id, st, fence=fence)
         return card_res
-
     # -- real KB write -------------------------------------------------------
     def _write_candidates_to_kb(self, tid: str, task: Mapping[str, Any],
                                 approved: list[dict[str, Any]],
@@ -2665,7 +2872,6 @@ class LiveProductionService:
         kind, owner, generation = self._fence_parts(fence)
         ev = self.store.task_path(tid, "evidence", "kb_write")
         ev.mkdir(parents=True, exist_ok=True, mode=0o700)
-
         def _write_ev(rel: str, obj: Any) -> None:
             self.store.write_task_file_fenced(
                 tid, owner, generation, "evidence",
@@ -2721,22 +2927,18 @@ class LiveProductionService:
             self.data_product_root, private_kb_root=self.data_root,
             kb_source=self.kb_root,
             allow_live_private_root=allow_live)
-
         def _targets(it: Mapping[str, Any]) -> list[tuple[str, str]]:
             out = [(str(it.get("relpath", "")), str(it.get("sha256", "")))]
             if it.get("kind") == "solution_package":
                 out += [(str(f.get("relpath", "")), str(f.get("sha256", "")))
                         for f in it.get("files") or []]
             return out
-
         def _vbytes(vdir: Path) -> dict[str, str]:
             return {str(p.relative_to(vdir)): sha256_file(p)
                     for p in sorted(vdir.rglob("*")) if p.is_file()}
-
         vroot = prod_root / "versions"
         prior_vbytes = {vd.name: _vbytes(vd) for vd in sorted(
             p for p in vroot.iterdir() if p.is_dir())} if vroot.is_dir() else {}
-
         def _verify(updated: set[str]
                     ) -> tuple[dict[str, Any], dict[str, Any]]:
             inv_after = read_only_inventory(self.data_product_root,
@@ -2773,14 +2975,12 @@ class LiveProductionService:
                          (current_after.get("items") or [])}
             unaffected = {cid: it for cid, it in old_items.items()
                           if cid not in updated}
-
             def _same_bytes(it: Mapping[str, Any]) -> bool:
                 return all((old_dir / rel).is_file()
                            and (new_dir / rel).is_file()
                            and (old_dir / rel).read_bytes()
                            == (new_dir / rel).read_bytes()
                            for rel, _ in _targets(it))
-
             old_unchanged = all(
                 cid in new_by_id and new_by_id[cid] == it and _same_bytes(it)
                 for cid, it in unaffected.items())
@@ -2792,7 +2992,6 @@ class LiveProductionService:
                     f"写入后盘点/旧版核验失败 old_items={old_unchanged} "
                     f"old_versions={old_versions_unchanged} ids={ids_ok}")
             return inv_after, current_after
-
         receipts: list[Any] = []
         new_receipts: list[str] = []
         written: list[str] = []
@@ -2866,10 +3065,7 @@ class LiveProductionService:
                 "prior_items_count": len(current_before.get("items") or []),
                 "prior_versions_unchanged": True,
                 "inventory_after_consistent": True}
-
 RESULT_SCHEMA_TEXT = render_result_schema_text()
-
-
 def design_contract_input_files() -> dict[str, str]:
     """设计会话只读输入：canonical 表生成的机器可读 schema + 同一 validator 自检脚本。"""
     return {
@@ -2878,8 +3074,6 @@ def design_contract_input_files() -> dict[str, str]:
             sort_keys=True) + "\n",
         "design_selfcheck.py": Path(DF.__file__).read_text(encoding="utf-8"),
     }
-
-
 def _session_result_trusted(res: Any) -> bool:
     """W4：进程与清理状态均可信才允许把 session_budget 记为 confirmed。"""
     if bool(getattr(res, "timed_out", False)):
@@ -2895,241 +3089,6 @@ def _session_result_trusted(res: Any) -> bool:
     return (cleanup.get("container_down") is True
             and cleanup.get("proxy_stopped") is True
             and cleanup.get("container_absent_after") is True)
-
-
-def _utc_iso_to_ms(value: Any) -> int:
-    if not isinstance(value, str) or not value.strip().endswith("Z"):
-        raise ValueError("时间戳须为 ISO8601 UTC ...Z")
-    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        raise ValueError("时间戳缺时区")
-    return int(dt.astimezone(timezone.utc).timestamp() * 1000)
-
-
-def _retry_ledger_usage(store: TaskStore, task_id: str, *,
-                        label: str) -> dict[str, Any]:
-    """W6：从权威 append-only 会话账（只读验链）计算 sessions/active/repairs。"""
-    ledger_p = store.task_path(task_id, "state", "sessions.jsonl")
-    head_p = ledger_p.with_name(ledger_p.name + ".head.json")
-    if not ledger_p.is_file() or not head_p.is_file():
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                           f"{label} 缺 append-only 会话账或链头")
-    try:
-        led = SessionLedger(ledger_p, hard_cap_sessions=1_000_000,
-                            read_only=True)
-        rows = led.read()
-    except SessionLedgerError as exc:
-        raise ProductError(
-            "RETRY_SOURCE_BUDGET_UNKNOWN",
-            f"{label} 会话账不可取证：{exc.code}: {exc.detail}") from None
-    starts = [r for r in rows if r.get("kind") == "session_start"]
-    ends = [r for r in rows if r.get("kind") == "session_end"]
-    end_by: dict[str, Mapping[str, Any]] = {}
-    for e in ends:
-        sid = e.get("session_id")
-        if not isinstance(sid, str) or not sid or sid in end_by:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               f"{label} 会话账 end 行非法/重复")
-        end_by[sid] = e
-    start_ids: set[str] = set()
-    active = 0.0
-    repairs = 0
-    for st in starts:
-        sid = st.get("session_id")
-        if not isinstance(sid, str) or not sid or sid in start_ids:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               f"{label} 会话账 start 行非法/重复")
-        start_ids.add(sid)
-        en = end_by.get(sid)
-        if en is None:
-            raise ProductError(
-                "RETRY_SOURCE_BUDGET_UNKNOWN",
-                f"{label} 会话 {sid} 未结束，活动时间不确定，拒绝创建")
-        el = en.get("elapsed_s")
-        if el is not None:
-            if isinstance(el, bool) or not isinstance(el, (int, float)) or \
-                    not math.isfinite(float(el)) or float(el) < 0:
-                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                                   f"{label} 会话 {sid} elapsed_s 非法")
-            active += float(el)
-        else:
-            try:
-                sms = _utc_iso_to_ms(st.get("ts_iso"))
-                ems = _utc_iso_to_ms(en.get("ts_iso"))
-            except ValueError:
-                raise ProductError(
-                    "RETRY_SOURCE_BUDGET_UNKNOWN",
-                    f"{label} 会话 {sid} 时间戳不可取证") from None
-            if ems < sms:
-                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                                   f"{label} 会话 {sid} 时间倒流")
-            active += (ems - sms) / 1000.0
-        if "repair" in st:
-            if not isinstance(st.get("repair"), bool):
-                raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                                   f"{label} 会话 {sid} repair 标记非法")
-            if st["repair"]:
-                repairs += 1
-        else:
-            tp = str(st.get("touchpoint") or st.get("task") or "")
-            if tp.startswith("b:solve-"):
-                m = re.match(r"^b:solve-(\d+)$", tp)
-                if not m:
-                    raise ProductError(
-                        "RETRY_SOURCE_BUDGET_UNKNOWN",
-                        f"{label} 会话 {sid} touchpoint 不可判 repairs")
-                if int(m.group(1)) > 1:
-                    repairs += 1
-    extra_ends = set(end_by) - start_ids
-    if extra_ends:
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                           f"{label} 会话账存在无 start 的 end 行")
-    return {"sessions": len(starts),
-            "active_seconds": float(active),
-            "repairs": int(repairs)}
-
-
-def _retry_proxy_usage(store: TaskStore, task_id: str, *,
-                       label: str, sessions: int) -> int:
-    """W6：从 append-only 代理日志计数 provider 请求（费用/请求数不确定即拒绝）。"""
-    pdir = store.task_path(
-        task_id, "evidence", "live_sessions/sessions/proxy_logs")
-    files = sorted(pdir.glob("*.jsonl")) if pdir.is_dir() else []
-    if sessions > 0 and not files:
-        raise ProductError(
-            "RETRY_SOURCE_BUDGET_UNKNOWN",
-            f"{label} 有 {sessions} 个会话但缺代理日志，费用/请求数不确定")
-    allow = 0
-    total_records = 0
-    for f in files:
-        try:
-            if f.stat().st_size == 0:
-                raise ProductError(
-                    "RETRY_SOURCE_BUDGET_UNKNOWN",
-                    f"{label} 代理日志为零字节：{f.name}")
-            text = f.read_text(encoding="utf-8")
-        except ProductError:
-            raise
-        except OSError as exc:
-            raise ProductError(
-                "RETRY_SOURCE_BUDGET_UNKNOWN",
-                f"{label} 代理日志不可读：{type(exc).__name__}") from None
-        for line_no, raw in enumerate(text.splitlines(), start=1):
-            if not raw.strip():
-                continue
-            try:
-                rec = json.loads(raw)
-            except ValueError:
-                raise ProductError(
-                    "RETRY_SOURCE_BUDGET_UNKNOWN",
-                    f"{label} 代理日志损坏：{f.name}:{line_no}") from None
-            if not isinstance(rec, Mapping):
-                raise ProductError(
-                    "RETRY_SOURCE_BUDGET_UNKNOWN",
-                    f"{label} 代理日志结构非法：{f.name}:{line_no}")
-            total_records += 1
-            if rec.get("decision") == "allow":
-                allow += 1
-    if sessions > 0 and total_records == 0:
-        raise ProductError(
-            "RETRY_SOURCE_BUDGET_UNKNOWN",
-            f"{label} 代理日志仅空白/零记录，费用/请求数不确定")
-    return allow
-
-
-def _retry_family(store: TaskStore, source_task_id: str
-                  ) -> "tuple[str, list[str], dict[str, Mapping[str, Any]]]":
-    """W6：找到 revision_of 链的家族根并 BFS 收集全部后代（含同源 sibling）。"""
-    tasks = store.list_tasks()
-    by_id = {str(t["task_id"]): t for t in tasks}
-    if source_task_id not in by_id:
-        raise ProductError("TASK_NOT_FOUND", source_task_id)
-    seen: set[str] = set()
-    root = source_task_id
-    while True:
-        if root in seen:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               "revision_of 链成环")
-        seen.add(root)
-        t = by_id.get(root)
-        if t is None:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               f"revision_of 指向不存在的任务 {root}")
-        parent = t.get("revision_of")
-        if not parent:
-            break
-        if str(parent) not in by_id:
-            raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                               f"revision_of 指向不存在的任务 {parent}")
-        root = str(parent)
-    children: dict[str, list[str]] = {}
-    for tid, t in by_id.items():
-        parent = t.get("revision_of")
-        if parent:
-            children.setdefault(str(parent), []).append(tid)
-    family: list[str] = []
-    queue = [root]
-    visited: set[str] = set()
-    while queue:
-        cur = queue.pop(0)
-        if cur in visited:
-            continue
-        visited.add(cur)
-        family.append(cur)
-        queue.extend(sorted(children.get(cur, [])))
-    if source_task_id not in visited:
-        family.append(source_task_id)
-    return root, sorted(family), by_id
-
-
-def _validate_retry_request_snapshot(store: TaskStore, task_id: str) -> None:
-    rp = store.task_path(task_id, "state", "retry_request.json")
-    if not rp.is_file():
-        return
-    try:
-        req = json.loads(rp.read_text(encoding="utf-8"))
-        inh = req.get("inherited_usage")
-        want = str(req.get("inherited_usage_sha256") or "")
-        if not isinstance(inh, Mapping) or not want:
-            raise ValueError("missing")
-        got = hashlib.sha256(_canon(dict(inh)).encode("utf-8")).hexdigest()
-        if got != want:
-            raise ValueError("digest")
-    except Exception:
-        raise ProductError("RETRY_SOURCE_BUDGET_UNKNOWN",
-                           f"任务 {task_id} retry_request 快照非法/摘要不符") from None
-
-
-_RESERVE_SESSIONS_KEY = "conservative_reserved_sessions"
-_RESERVE_SECONDS_KEY = "conservative_reserved_seconds"
-_LEDGER_INHERITED_SESSIONS_KEY = "ledger_inherited_sessions"
-_LEDGER_INHERITED_ACTIVE_KEY = "ledger_inherited_active_seconds"
-_RETRY_STOP_POLICY = "最多设计+求解+一次修复，到帽即停，不再扩额"
-
-
-def _parse_conservative_reserve(inh: Any, *, require: bool,
-                                missing_code: str = "BUDGET_STATE_MISSING"
-                                ) -> "tuple[int, int]":
-    if not isinstance(inh, Mapping):
-        raise ProductError("BUDGET_STATE_INVALID",
-                           "inherited_usage 非对象")
-    if _RESERVE_SESSIONS_KEY not in inh or _RESERVE_SECONDS_KEY not in inh:
-        if require:
-            raise ProductError(
-                missing_code,
-                "inherited_usage 缺保守 reserve 字段（fail-closed）")
-        return 0, 0
-    s = inh.get(_RESERVE_SESSIONS_KEY)
-    a = inh.get(_RESERVE_SECONDS_KEY)
-    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0
-           for v in (s, a)):
-        raise ProductError(
-            "BUDGET_STATE_INVALID",
-            "inherited_usage conservative_reserved_sessions/seconds "
-            "必须为非负整数")
-    return int(s), int(a)
-
-
 def _workspace_manifest(root: Path) -> dict[str, Any]:
     """工作区未改动指纹（相对路径→sha256，排序稳定）。"""
     files: dict[str, str] = {}
@@ -3142,13 +3101,10 @@ def _workspace_manifest(root: Path) -> dict[str, Any]:
             files[rel] = sha256_file(p)
     return {"schema": "simpraxis.product.workspace_manifest.v1",
             "files": files}
-
-
 def rejudge_task(cfg: ProductConfig, task_id: str, *, reason: str,
                  attempt_no: int | None = None,
                  evidence_root: Path | None = None) -> dict[str, Any]:
     """仪器故障修复后对未改动产物正式重判一次；保留原判、单写 rejudge-1。
-
     不启动模型会话、不改写原 result/DB/卡片/KB；旧任务缺结束清单时不补造，
     以 LEGACY_NOT_RECORDED 如实记录。
     """
@@ -3220,12 +3176,15 @@ def rejudge_task(cfg: ProductConfig, task_id: str, *, reason: str,
         ws, task_id=task_id, public_contract=public_contract,
         proof_goal_min=proof_goal_min,
         require_candidates=bool(contract.get("require_candidates", True)))
+    pr = env.get("platform_resolution")
+    tc = str(pr.get("toolchain") or pr.get("key") or "") \
+        if isinstance(pr, Mapping) else ""
     rep = run_verifier_container(
         verifier_dir=vdir, workspace_dir=ws, hidden_inputs=None,
         image=image, platform_profile=pp,
         host_run_evidence_dir=tdir / "evidence" / "rejudge-1_host_runs",
         aggregate_doc=agg, public_contract=public_contract,
-        task_id=task_id)
+        task_id=task_id, toolchain=tc)
     verr = rep.get("verifier_error")
     if verr:
         fault_p = tdir / "evidence" / "rejudge-1_instrument_fault.json"
@@ -3265,6 +3224,8 @@ def rejudge_task(cfg: ProductConfig, task_id: str, *, reason: str,
         "workspace": f"work/solve-{n}",
         "workspace_manifest": {"path": manifest_rel,
                                "status": manifest_status},
+        "evidence_scope": rep.get("evidence_scope"),
+        "host_tool_evidence": rep.get("host_tool_evidence"),
         "sessions": orig.get("sessions") or [],
         "active_seconds": orig.get("active_seconds"),
         "repairs_used": orig.get("repairs_used"),

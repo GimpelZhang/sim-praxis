@@ -106,14 +106,16 @@ def test_c_reject_shortcut_evidence_and_claimed_metrics(tmp_path):
         json.dumps(rec) + "\n", encoding="utf-8")
     (ws2 / "result_summary.json").write_text(json.dumps({
         "schema": DF.RESULT_SUMMARY_SCHEMA_V2, "answer": "a",
-        "limits": [], "unknowns": [], "rerun_entry": "", "media": [],
+        "limits": [], "unknowns": [], "rerun_entry": "python run.py", "media": [],
         "candidates": [], "kb_usage": [], "claims": []}), encoding="utf-8")
     (ws2 / "media").mkdir()
     (ws2 / "media" / "x.png").write_bytes(b"PNG")
     agg2 = DH.build_aggregate(ws2, public_contract=body,
                               require_candidates=False)
+    # 简化格式：测量单位/媒体可不强制，不再因非必需字段终止；记录仍被读入复算
     obs = [x for x in agg2["issues"] if x["class"] == "observation"]
-    assert any("单位不符" in x["message"] for x in obs)
+    assert obs == []
+    assert agg2["n_episodes_total"] == 1
     # 3) 宿主重算分母/角色：求解者自报宿主字段被忽略并记提示；重复/错媒体拒绝
     bad_sum = json.loads((ws2 / "result_summary.json").read_text(
         encoding="utf-8"))
@@ -141,4 +143,4 @@ def test_c_reject_shortcut_evidence_and_claimed_metrics(tmp_path):
          {"id": "self_only", "ok": False, "category": "format",
           "field": "undeclared.field"}], {"public_contract": body})}
     assert cls["target_miss"] == "target"
-    assert cls["self_only"] == "instrument"
+    assert cls["self_only"] == "format"  # 简化格式：format 缺 field 不再按未声明字段判仪器

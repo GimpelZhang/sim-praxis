@@ -67,14 +67,17 @@ def _new_task(store: TaskStore, cfg: ProductConfig, text: str, *,
             (text + str(time.time_ns())).encode()).hexdigest()[:12],
         statement=text, track=track, question_no=1, toolchain=toolchain,
         title="合成", question_snapshot=None, budget=cfg.budget_dict,
-        environment={"mode": "production", "run_mode": "production"},
+        environment={"mode": "production", "run_mode": "production", "acceptance_clauses": ["验收条款一：可复算的事实可测", "验收条款二：真实证据非自报", "验收条款三：可独立复跑"]},
         external_contact_scope=["provider only"],
         media_scope=list(media or ["report"]))
     tid = task["task_id"]
     store.confirm_task(tid)
+    _genv = dict(CONTRACT["environment"])
+    _genv["acceptance_clauses"] = list(task["environment"].get(
+        "acceptance_clauses") or [])
     req = create_gate1_request(
         store, tid, checklist=list(CONTRACT["checklist"]),
-        environment=dict(CONTRACT["environment"]),
+        environment=_genv,
         external_contact_scope=["provider only"],
         media_scope=list(media or ["report"]))
     if approve:

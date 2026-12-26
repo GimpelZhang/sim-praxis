@@ -90,6 +90,22 @@ def render_report(doc: Mapping[str, Any], report: Any, *,
         f" / 缺证 {len(report.missing_ids)} / 摘要不符 "
         f"{len(report.mismatch_ids)}</p>",
         f"<p><b>结论</b>：{_esc(doc.get('answer', ''))}</p>",
+    ]
+    _scope = doc.get("evidence_scope") if isinstance(
+        doc.get("evidence_scope"), Mapping) else None
+    if _scope:
+        _v = ", ".join(str(x) for x in _scope.get(
+            "host_rerun_verified") or []) or "（无）"
+        parts.append(
+            "<div class=\"card\"><h2>证据范围</h2>"
+            f"<p>宿主复跑已核实（{_esc(_scope.get('host_rerun_label', '已核实'))}）："
+            f"{_esc(_v)}；求解方自跑公开场景（"
+            f"{_esc(_scope.get('solver_self_run_label', '求解方自测'))}）："
+            "未经宿主工具复跑核实"
+            + (f"；{_esc(_scope.get('tool_proof_note'))}"
+               if _scope.get("tool_proof_note") else "")
+            + "</p></div>")
+    parts += [
         "<div class=\"card\"><h2>残余限制</h2>" + _ul(doc.get("limits"))
         + "</div>",
         "<div class=\"card\"><h2>未知项</h2>" + _ul(doc.get("unknowns"))

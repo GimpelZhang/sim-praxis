@@ -16,12 +16,6 @@ from orchestrator.product.errors import ProductError
 
 CONTRACT_SCHEMA = "simpraxis.product.contract.v1"
 COMMON_CLAUSE = "隐藏材料与验收设备由宿主保管；不读取或注入人工提示文件；未获签收不公开或写入私有库。"
-TRACK_CLAUSES = {
-    1: ("按公开验收契约交付可运行工程与真实功能证据；自报、静态视频、占位或硬编码结果不算达标。",
-        "接受宿主独立验证与隐藏变体复跑，关键指标按公开定义从原始证据复算。"),
-    2: ("对题面每个子问逐项作答，给出可核验依据、适用边界与局限。",
-        "关键主张至少提供一项最小仿真实证；做不到的如实标注未证，不伪称。"),
-}
 DESIGN_CONSTRAINTS = ("仅依据用户原话与冻结验收清单设计；独立设计会话不看求解结果；隐藏输入仅宿主保管；"
                       "失败只给公开反馈；不得外联未授权范围。")
 TIMEOUT_DEFAULTS = {"design_timeout_s": 2400, "solve_timeout_s": 5400,
@@ -90,6 +84,19 @@ def build_contract(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
         clar.append(f"轨道非法或缺失：{track!r}（须 track_1 或 track_2）")
     if not statement.strip():
         clar.append("用户原话为空，无法形成契约清单")
+    _env_in = task.get("environment") if isinstance(
+        task.get("environment"), Mapping) else {}
+    _cl = _env_in.get("acceptance_clauses")
+    clauses: list[str] = []
+    if isinstance(_cl, list):
+        clauses = [str(x).strip() for x in _cl
+                   if isinstance(x, str) and x.strip()]
+    if not (3 <= len(clauses) <= 6) or \
+            (isinstance(_cl, list) and len(clauses) != len(_cl)):
+        clar.append(
+            "缺 3–6 条人话验收条款（怎样算做成/怎样不算）：由接单会话起草、"
+            "用户当场确认或修改后随 CLI --clause 传入；条款缺失不得回退通用套话"
+            "自动接单，请补充后再提交")
     if clar:
         return _needs(track, task.get("toolchain"), clar)
     plat = resolve_platform(task, cfg)
@@ -114,6 +121,7 @@ def build_contract(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
         "image": image, "timeouts": timeouts,
         "platform_resolution": {"key": plat["key"], "source": plat["source"],
                                 "toolchain": plat["toolchain"]},
+        "acceptance_clauses": list(clauses),
     }
     for key in ("platform_profile", "platform", "environment_description"):
         if entry.get(key) not in (None, ""):
@@ -137,7 +145,8 @@ def build_contract(task: Mapping[str, Any], cfg: Any) -> dict[str, Any]:
     contract: dict[str, Any] = {
         "schema": CONTRACT_SCHEMA, "task_id": str(task["task_id"]),
         "title": str(task.get("title") or "").strip() or "SimPraxis Gate1",
-        "checklist": [statement, *TRACK_CLAUSES[track], COMMON_CLAUSE],
+        "checklist": [statement, *clauses, COMMON_CLAUSE],
+        "acceptance_clauses": clauses,
         "design_constraints": str(defaults.get("design_constraints") or DESIGN_CONSTRAINTS),
         "environment": env, "external_contact_scope": scope, "media_scope": media,
         "signoff_required": track == 1, "require_candidates": track == 1,

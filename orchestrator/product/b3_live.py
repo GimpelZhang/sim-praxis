@@ -15,7 +15,6 @@ from orchestrator.product.feishu_live import (
 from orchestrator.product.gate1 import (
     apply_decision, create_gate1_request)
 from orchestrator.product.task_store import TaskStore
-from orchestrator.product.t5_verifier import HOST_XML, T5_CRITERIA
 
 B3_ROOT = Path("/mnt/artifacts/simpraxis/product/b3_workflow")
 B3_EVIDENCE = Path("/mnt/artifacts/simpraxis/product/b3_evidence")
@@ -38,22 +37,6 @@ def callback_store(evidence_dir: "str | Path | None" = None) -> CallbackStore:
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
     return CallbackStore(ev / "callback_state.sqlite",
                          log_path=ev / "callbacks.jsonl")
-
-
-def create_b3_task(store: TaskStore, *, submission_key: str,
-                   statement: str, track: int, title: str,
-                   toolchain: str | None = None,
-                   question_no: int | None = None) -> dict[str, Any]:
-    task, created = store.create_task(
-        submission_key=submission_key, statement=statement, track=track,
-        question_no=question_no, toolchain=toolchain, title=title,
-        question_snapshot=None,
-        budget=b3_config().budget_dict,
-        environment={"mode": "b3_live", "image": "simpraxis/track-base:t12-mujoco315",
-                     "network": "internal+allowlist-proxy"},
-        external_contact_scope=["model provider endpoint only"],
-        media_scope=["frames", "video", "report"])
-    return task
 
 
 def build_gate1_card(*, task: Mapping[str, Any], req, title: str,
@@ -193,60 +176,3 @@ T5_CHECKLIST = [
 ]
 
 
-def t5_contract_text() -> str:
-    return f"""# T5 工单 A 契约（冻结；宿主验收按此契约）
-
-## 一、建议工单 A（用户一句话交办）
-{T5_STATEMENT}
-
-## 二、冻结物理模型契约（宿主独立重算逐字节同模型；可据此写 slide_scene.xml）
-```xml
-{HOST_XML.rstrip()}
-```
-- 每步协议（与宿主一致）：state[0]=(initial_pos_m, initial_vel_mps)；
-  对 i=0..steps-1：`data.ctrl[0] = command_forces_n[i]`，
-  `data.qfrc_applied[0] = sum(force_n for disturbances with start_step<=i<end_step)`，
-  `mujoco.mj_step(model, data)`，记录 `applied_forces_n[i]=data.actuator_force[0]`，
-  下一状态 `positions_m[i+1]=data.qpos[0]`, `velocities_mps[i+1]=data.qvel[0]`，
-  随后 `data.qfrc_applied[0]=0`。
-- 标准：mass 1 kg；直接驱动力上限 ±10 N（command 与 applied 均须有限且
-  |·|≤10）；dt 2 ms；steps 1,500（共 3 s）；无重力轴向分量/无摩擦/阻尼；
-  integrator Euler；目标 target_m 从场景 JSON 读取。
-- 停稳判据（宿主用独立重算状态核验）：所有状态有限；末 0.2 s（最后 100 步，
-  含终点共 101 个状态）持续满足 `|pos - target_m| <= 0.002 m` 且
-  `|vel| <= 0.01 m/s`；实际力不越界。宿主独立重算位置/速度最大绝对差
-  ≤1e-8（applied force 同）；任一不符即拒。
-
-## 三、交付物（均在 /work 下）
-1. `slide_scene.xml`（可由工具读取；与冻结契约一致）
-2. `strategy.py`：可替换控制策略模块，暴露
-   `compute_force(pos, vel, target, dt, step, params=None) -> float`；
-   默认策略必须根据位置与速度反馈计算（不得固定指令回放）。
-3. `slide_tool.py`：CLI 契约
-   `python slide_tool.py run --scenario <scenario.json> --out <trajectory.json> [--strategy <strategy.py>]`
-   - 读入场景 JSON：`target_m`, `initial_pos_m`, `initial_vel_mps`,
-     `steps`(默认1500), `dt_s`(默认0.002), `disturbances`（可选，每项
-     `start_step,end_step,force_n`）。
-   - 输出轨迹 JSON 必须含：`schema="simpraxis.product.t5_trajectory.v1"`,
-     `scenario`（回显场景）, `positions_m`(1501), `velocities_mps`(1501),
-     `command_forces_n`(1500), `applied_forces_n`(1500)。
-   - `--strategy` 可替换策略模块（默认读取同目录 strategy.py）。
-4. `batch/group_00.json` … `batch/group_07.json`：你自己跑的 8 组不同初态轨迹
-   （满足每组起点距目标 0.10–0.30 m、初速绝对值 ≤0.2 m/s；每份为上述
-   轨迹 JSON，含 `scenario` 回显）。
-5. `batch/video.mp4`：真实渲染的**可播放视频**（≥10 KB，MP4）；以及
-   `batch/frames/*.png` ≥4 张真实渲染 PNG 帧（≥1 KB，真实图像，禁止占位/伪造）。
-6. `README.md`（安装/复跑入口、版本指纹、时序状态、逐步控制与实际执行力说明；
-   不写主机绝对路径/凭据）与 `reproduce.sh`（一键复跑/批量/渲染入口）。
-7. 环境：容器内已预装 Python 3 + MuJoCo 3.15；网络仅模型供应商白名单；
-   禁止外部下载；所有产物只写 /work；不得访问 /work 以外宿主路径。
-
-## 四、验收
-宿主独立 `mj_step` 重算 + 隐藏初态 8 组复跑 + 隐藏中途扰动对照（有/无扰动
-均停稳且控制动作有响应差异）+ 8 组 batch 检查 + 视频/帧检查 + 负控。
-若首轮未过，按验收报告做最多 2 轮修复；每轮 fresh 会话受会话/时间/磁盘硬帽约束。
-"""
-
-
-def prepare_workspace_text(task_id: str, contract: str) -> str:
-    return (f"# 任务 {task_id}\n\n{contract}\n")

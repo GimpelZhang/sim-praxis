@@ -20,7 +20,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import types
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +30,7 @@ from typing import Any, Mapping
 from urllib.parse import urlparse
 
 from orchestrator.product import session_launch as SL
+from orchestrator.product import tool_witness as TW
 from orchestrator.product.errors import ProductError
 from orchestrator.product.platform_profile import prepare_platform_runtime
 from orchestrator.product.watchdog_adapter import run_watched_command
@@ -796,7 +799,8 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                            aggregate_doc: Mapping[str, Any] | None = None,
                            public_contract: Mapping[str, Any] | None = None,
                            aggregate_rebuilt: bool = False,
-                           task_id: str = ""
+                           task_id: str = "",
+                           toolchain: str = ""
                            ) -> dict[str, Any]:
     """在一次性只读无网络容器中执行设计会话产出的 verifier。"""
     vd = Path(verifier_dir)
@@ -834,6 +838,8 @@ def run_verifier_container(*, verifier_dir: "str | Path",
             except Exception:
                 hidden_doc = None
         host_run_info: dict[str, Any] | None = None
+        host_tool_evidence: dict[str, Any] | None = None
+        tw_profile = TW.profile_for(toolchain) if run_host_protocol else ""
         if run_host_protocol and isinstance(hidden_doc, Mapping):
             proto = hidden_doc.get("host_run_protocol")
             raw_cmd = _host_protocol_command(hidden_doc)
@@ -847,6 +853,7 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                 run_records: list[dict[str, Any]] = []
                 seen_expected: set[str] = set()
                 multi = len(cases) > 1
+                tw_cases: list[dict[str, Any]] = []
                 for idx, case in enumerate(cases):
                     cid = str(case["case_id"])
                     ctx = case["ctx"]
@@ -927,7 +934,20 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                                    indent=2, sort_keys=True) + "\n",
                         encoding="utf-8")
                     (hs_dir / "hidden_case.json").chmod(0o600)
-                    h_argv = ["docker", "run", "--rm", "--network", "none",
+                    cname = TW.unique_container_name()
+                    ms_prep = None
+                    if tw_profile == "maniskill":
+                        ms_prep = TW.prepare_maniskill(sub, cleaned, cid)
+                        if ms_prep is None:
+                            return {
+                                "accepted": False,
+                                "verifier_error":
+                                    "host_tool_observer_instrument",
+                                "detail": "ManiSkill 宿主复跑命令无法被启动器"
+                                          "包住（未识别 python 入口；不静默放行）",
+                                "case_id": cid, "command": sub}
+                    h_argv = ["docker", "run", "--rm", "--name", cname,
+                              "--network", "none",
                               "--user", "1000:1000", "--cap-drop", "ALL",
                               "--security-opt", "no-new-privileges",
                               "--read-only",
@@ -943,49 +963,169 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                     # 缓存）；平台清单显式设 HOME 时以清单为准。
                     if not str(h_env.get("HOME") or "").strip():
                         h_env["HOME"] = "/tmp"
+                    if ms_prep is not None:
+                        h_env.update(ms_prep["env"])
                     for k, v in h_env.items():
                         h_argv += ["-e", f"{k}={v}"]
                     for vol in platform.volumes:
                         h_argv += ["--volume", vol]
+                    if ms_prep is not None:
+                        for vol in ms_prep["volumes"]:
+                            h_argv += ["--volume", vol]
                     h_argv += ["--volume",
                                f"{ws_copy.resolve()}:/workspace:rw",
                                "--volume",
                                f"{hs_dir.resolve()}:/host_run:ro",
                                "-w", "/workspace",
                                "--entrypoint", "/bin/sh", image, "-c",
-                               sub if isinstance(sub, str)
-                               else " ".join(sub)]
+                               ms_prep["command"] if ms_prep is not None
+                               else (sub if isinstance(sub, str)
+                                     else " ".join(sub))]
+
+                    def _rm_force() -> None:
+                        try:
+                            subprocess.run(
+                                ["docker", "rm", "-f", cname],
+                                capture_output=True, text=True, timeout=15)
+                        except Exception:  # noqa: BLE001
+                            pass
+
                     ht0 = time.time()
-                    try:
-                        hproc = subprocess.run(h_argv, capture_output=True,
-                                               text=True, timeout=timeout_s)
-                    except subprocess.TimeoutExpired:
-                        logs = _archive_host_run_logs(
-                            ws_copy, expected_rel, host_run_evidence_dir,
-                            cid, multi, extra={"case_id": cid,
-                                               "command": sub,
-                                               "timeout_s": timeout_s,
-                                               "reason": "timeout"})
-                        hres = {"case_id": cid, "command": sub,
-                                "timeout_s": timeout_s,
-                                "elapsed_s": round(time.time() - ht0, 2),
-                                "expected_rel": expected_rel,
-                                "logs": logs}
-                        if logs:
-                            hres["evidence_dir"] = str(
-                                Path(host_run_evidence_dir) / cid
-                                if multi else Path(host_run_evidence_dir))
-                        return {"accepted": False,
-                                "verifier_error": "host_run_timeout",
-                                "case_id": cid,
-                                "host_run": ({**hres, "runs": run_records}
-                                             if multi else hres)}
+                    timed_out = False
+                    witness = None
+                    if tw_profile in ("gazebo", "maniskill"):
+                        w_ev = TW.make_evidence_dir(
+                            host_run_evidence_dir, cleaned, cid, multi, idx)
+                        obs_box: dict[str, Any] = {}
+                        obs_thread = None
+                        if tw_profile == "gazebo":
+                            def _obs() -> None:
+                                try:
+                                    obs_box["obs"] = TW.observe_gazebo(
+                                        cname, case_id=cid,
+                                        evidence_dir=w_ev,
+                                        timeout_s=timeout_s)
+                                except Exception as exc:  # noqa: BLE001
+                                    obs_box["obs"] = {
+                                        "observer_errors": [
+                                            f"{type(exc).__name__}: {exc}"],
+                                        "evidence_dir": str(w_ev)}
+                            obs_thread = threading.Thread(
+                                target=_obs, daemon=True)
+                        proc = None
+                        out_s = err_s = ""
+                        try:
+                            proc = subprocess.Popen(
+                                h_argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+                            if obs_thread is not None:
+                                obs_thread.start()
+                            try:
+                                out_s, err_s = proc.communicate(
+                                    timeout=timeout_s)
+                            except subprocess.TimeoutExpired:
+                                timed_out = True
+                                _rm_force()
+                                try:
+                                    proc.kill()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                try:
+                                    out_s, err_s = proc.communicate(
+                                        timeout=10)
+                                except Exception:  # noqa: BLE001
+                                    out_s, err_s = "", ""
+                        finally:
+                            _rm_force()
+                            if obs_thread is not None:
+                                obs_thread.join(timeout=15)
+                        if timed_out:
+                            logs = _archive_host_run_logs(
+                                ws_copy, expected_rel, host_run_evidence_dir,
+                                cid, multi, stdout=out_s, stderr=err_s,
+                                extra={"case_id": cid, "command": sub,
+                                       "timeout_s": timeout_s,
+                                       "reason": "timeout"})
+                            hres = {"case_id": cid, "command": sub,
+                                    "timeout_s": timeout_s,
+                                    "elapsed_s": round(time.time() - ht0, 2),
+                                    "expected_rel": expected_rel,
+                                    "logs": logs}
+                            if logs:
+                                hres["evidence_dir"] = str(
+                                    Path(host_run_evidence_dir) / cid
+                                    if multi else Path(host_run_evidence_dir))
+                            return {"accepted": False,
+                                    "verifier_error": "host_run_timeout",
+                                    "case_id": cid,
+                                    "host_run": ({**hres,
+                                                  "runs": run_records}
+                                                 if multi else hres)}
+                        hproc = types.SimpleNamespace(
+                            returncode=int(proc.returncode if proc.returncode
+                                           is not None else 1),
+                            stdout=out_s or "", stderr=err_s or "")
+                    else:
+                        try:
+                            hproc = subprocess.run(
+                                h_argv, capture_output=True, text=True,
+                                timeout=timeout_s)
+                        except subprocess.TimeoutExpired:
+                            _rm_force()
+                            logs = _archive_host_run_logs(
+                                ws_copy, expected_rel, host_run_evidence_dir,
+                                cid, multi, extra={"case_id": cid,
+                                                   "command": sub,
+                                                   "timeout_s": timeout_s,
+                                                   "reason": "timeout"})
+                            hres = {"case_id": cid, "command": sub,
+                                    "timeout_s": timeout_s,
+                                    "elapsed_s": round(time.time() - ht0, 2),
+                                    "expected_rel": expected_rel,
+                                    "logs": logs}
+                            if logs:
+                                hres["evidence_dir"] = str(
+                                    Path(host_run_evidence_dir) / cid
+                                    if multi else Path(host_run_evidence_dir))
+                            return {"accepted": False,
+                                    "verifier_error": "host_run_timeout",
+                                    "case_id": cid,
+                                    "host_run": ({**hres,
+                                                  "runs": run_records}
+                                                 if multi else hres)}
                     hres = {"case_id": cid, "command": sub,
                             "rc": hproc.returncode,
                             "elapsed_s": round(time.time() - ht0, 2),
                             "expected_rel": expected_rel,
                             "stdout_tail": (hproc.stdout or "")[-2000:],
                             "stderr_tail": (hproc.stderr or "")[-2000:]}
+                    if tw_profile in ("gazebo", "maniskill") and \
+                            hproc.returncode == 0 and exp_abs.is_dir():
+                        if tw_profile == "gazebo":
+                            obs = obs_box.get("obs") or {
+                                "observer_errors": ["observer no result"]}
+                            witness = TW.evaluate_gazebo(
+                                obs, exp_abs, public_contract)
+                        else:
+                            witness = TW.evaluate_maniskill(
+                                ms_prep["witness_path"], exp_abs,
+                                public_contract)
+                            try:
+                                wdir = w_ev / "tool_witness"
+                                wdir.mkdir(parents=True, exist_ok=True,
+                                          mode=0o700)
+                                shutil.copyfile(
+                                    ms_prep["witness_path"],
+                                    wdir / "engine_witness.jsonl")
+                                (wdir / "engine_witness.jsonl").chmod(0o600)
+                                witness["evidence_dir"] = str(wdir)
+                            except OSError:
+                                pass
+                        if witness.get("case_id") is None:
+                            witness["case_id"] = cid
+                        hres["tool_witness"] = witness
+                        tw_cases.append(witness)
+                        hres["tool_witness_dir"] = witness.get("evidence_dir")
                     if hproc.returncode != 0:
                         hres["logs"] = _archive_host_run_logs(
                             ws_copy, expected_rel, host_run_evidence_dir,
@@ -1021,6 +1161,46 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                                 "case_id": cid,
                                 "host_run": ({**hres, "runs": run_records}
                                              if multi else hres)}
+                    if witness is not None:
+                        if witness.get("instrument_error"):
+                            return {
+                                "accepted": False,
+                                "verifier_error":
+                                    "host_tool_observer_instrument",
+                                "detail": str(witness["instrument_error"]),
+                                "case_id": cid,
+                                "host_run": ({**hres, "runs": run_records}
+                                             if multi else hres),
+                                "tool_witness": witness}
+                        if not witness.get("ok"):
+                            reason = str(witness.get("reason") or
+                                         "工具证明未通过")
+                            if host_run_evidence_dir is not None:
+                                try:
+                                    hed = Path(host_run_evidence_dir)
+                                    hed.mkdir(parents=True, exist_ok=True,
+                                              mode=0o700)
+                                    dest = hed / cid if multi else hed
+                                    shutil.copytree(exp_abs, dest,
+                                                    dirs_exist_ok=True)
+                                    hres["evidence_dir"] = str(dest)
+                                except Exception as exc:  # noqa: BLE001
+                                    hres["evidence_copy_error"] = str(exc)
+                            return {
+                                "accepted": False, "verdict": "negative",
+                                "verifier_error": None,
+                                "checks": [{
+                                    "id": "HOST_TOOL.PROOF", "ok": False,
+                                    "category": "target",
+                                    "public_message": reason}],
+                                "public_feedback": [reason],
+                                "metrics": {"checks_total": 1,
+                                            "checks_failed": 1,
+                                            "host_tool_ok": False},
+                                "host_run": ({**hres, "runs": run_records}
+                                             if multi else hres),
+                                "host_tool_evidence": {
+                                    "ok": False, "cases": tw_cases}}
                     if host_run_evidence_dir is not None:
                         try:
                             hed = Path(host_run_evidence_dir)
@@ -1044,6 +1224,13 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                                                for r in run_records), 2)}
                 else:
                     host_run_info = run_records[0]
+                if tw_cases:
+                    host_tool_evidence = {
+                        "ok": all(bool(c.get("ok")) for c in tw_cases),
+                        "cases": tw_cases,
+                        "label": "已核实",
+                        "scope_labels": {"host_rerun": "已核实",
+                                         "solver_public": "求解方自测"}}
         agg_path = None
         agg_doc = dict(aggregate_doc) if isinstance(aggregate_doc, Mapping) \
             else None
@@ -1118,8 +1305,33 @@ def run_verifier_container(*, verifier_dir: "str | Path",
             parsed["aggregate_path"] = "/derived/aggregate.json"
             parsed["aggregate_sha256"] = sha256_bytes(
                 agg_path.read_bytes())
+        if tw_profile and not (
+                isinstance(host_tool_evidence, Mapping) and
+                host_tool_evidence.get("ok") is True):
+            return {"accepted": False,
+                    "verifier_error": "host_tool_evidence_missing",
+                    "detail": ("指定工具链必须有至少一个隐藏宿主复跑用例并通过"
+                               "宿主外部工具证明（host_tool_evidence.ok）"),
+                    "host_run": host_run_info}
         if host_run_info is not None:
             parsed["host_run"] = host_run_info
+        if host_tool_evidence is not None:
+            parsed["host_tool_evidence"] = host_tool_evidence
+            parsed["evidence_scope"] = {
+                "host_rerun_verified": [c.get("case_id") for c in
+                                        host_tool_evidence.get("cases") or []],
+                "host_rerun_label": "已核实",
+                "solver_self_run_label": "求解方自测",
+                "note": ("仅宿主复跑过的隐藏场景经工具运行证明核实；"
+                         "求解方自己跑的公开场景为求解方自测")}
+        elif not tw_profile:
+            parsed["tool_proof_note"] = "未做工具证明（当前工具链暂无宿主外部证明）"
+            parsed["evidence_scope"] = {
+                "host_rerun_verified": [],
+                "host_rerun_label": "已核实",
+                "solver_self_run_label": "求解方自测",
+                "tool_proof_note": "未做工具证明（当前工具链暂无宿主外部证明）",
+                "note": "当前工具链未做宿主外部工具证明"}
         return parsed
     finally:
         shutil.rmtree(cleaned, ignore_errors=True)

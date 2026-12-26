@@ -60,7 +60,7 @@ def test_ac22_new_track2_free_text_needs_no_new_ledger_function(
     # 一条不在题库里的 track_2 新题面：自由文本，不带题号、不带历史任务号
     text = ("请用纸浅回答 track_2：在真实地形上训练四足机器人步态时，"
             "如何判断策略已经学会地形适应而不是记住固定轨迹？")
-    assert cli_main(["--config", str(cfgp), "run", text]) == 0
+    assert cli_main(["--config", str(cfgp), "run", text,"--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "accepted"
     u = out["understood"]
@@ -68,7 +68,7 @@ def test_ac22_new_track2_free_text_needs_no_new_ledger_function(
     assert "四足机器人" in u["statement"]
     tid = out["task_id"]
     # 同一句重试返回同一任务号
-    assert cli_main(["--config", str(cfgp), "run", text]) == 0
+    assert cli_main(["--config", str(cfgp), "run", text,"--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["task_id"] == tid and out2["created"] is False
     # 与题库题走同一任务账本（无新账套函数/新目录）

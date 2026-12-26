@@ -147,44 +147,9 @@ def build_aggregate(workspace, *, task_id="", public_contract=None,
     }
 
 
-from orchestrator.product.delivery_format import (
-    CANDIDATE_FIELDS, CLAIM_FIELDS, EPISODE_FIELDS, KB_USAGE_FIELDS,
-    MEDIA_ITEM_FIELDS, SUMMARY_FIELDS,
-    allowed_format_base_fields as _allowed_format_base_fields,
-    allowed_verifier_fields)
-
-
-# 与 delivery_format.allowed_format_base_fields 同一来源（禁止手抄两份）
-_BASE_FIELDS = _allowed_format_base_fields()
-
-
-def sample_format_must_ok_fields(public_contract=None):
-    """接口样例必须生成且 format 必须 ok 的字段集合。
-
-    基础格式字段（_BASE_FIELDS）+ episodes.measurements[] 的 extra_fields /
-    required_measurements（样例工作区实际生成）；其它已声明但样例不会生成的
-    solver_outputs / 非 measurement extra_fields（如 sim_meta.*）不在此列，
-    在接口样例上 format ok=false 记 expected_missing_custom_outputs，不作为冻结失败。
-    """
-    must = set(_BASE_FIELDS)
-    body = public_contract or {}
-    if isinstance(body.get("public_contract"), Mapping) and \
-            "episode_plan" not in body:
-        body = body["public_contract"]
-    for f in body.get("extra_fields") or []:
-        if isinstance(f, Mapping) and isinstance(f.get("path"), str) and \
-                f["path"].startswith("episodes.measurements[]."):
-            must.add(f["path"])
-    for req in (body.get("episode_plan") or {}).get(
-            "required_measurements") or []:
-        if isinstance(req, Mapping) and isinstance(req.get("name"), str):
-            must.add(f"episodes.measurements[].{req['name']}")
-    return must
-
-
 def classify_verifier_checks(checks, public_contract=None):
-    """§3.2：缺分类/format 缺 field/未声明字段 → instrument，其余按 category。"""
-    allowed = allowed_verifier_fields(public_contract)
+    """按 category 分类（简化格式：不再做 canonical field 路径分类）。"""
+    del public_contract
     out = []
     for c in checks:
         if not isinstance(c, Mapping):
@@ -196,13 +161,6 @@ def classify_verifier_checks(checks, public_contract=None):
             out.append({"class": "instrument", "check_id": cid,
                         "reason": "missing_or_invalid_category",
                         "category": cat})
-        elif cat == "format" and not str(c.get("field") or "").strip():
-            out.append({"class": "instrument", "check_id": cid,
-                        "reason": "format_check_missing_field"})
-        elif cat == "format" and c.get("field") not in allowed:
-            out.append({"class": "instrument", "check_id": cid,
-                        "reason": "format_field_not_declared",
-                        "field": c.get("field")})
         else:
             out.append({"class": cat, "check_id": cid,
                         "ok": bool(c.get("ok")), "field": c.get("field")})
@@ -244,6 +202,10 @@ def build_interface_sample(workspace, public_contract=None):
                          "condition": cell["key"], "outcome": "unknown",
                          "measurements": meas, "media": [],
                          "sampled_at": "2026-01-01T00:00:00Z"})
+    if not recs and not plan.get("no_episodes"):
+        recs.append({"episode_id": "sample-c0-p0", "condition": "sample",
+                     "outcome": "unknown", "measurements": [], "media": [],
+                     "sampled_at": "2026-01-01T00:00:00Z"})
     (ws / "records" / "episodes.jsonl").write_text(
         "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) +
         ("\n" if recs else ""), encoding="utf-8")

@@ -1082,13 +1082,6 @@ class SnapshotCore:
         return info
 
 
-def canon_items_sha(manifest: Mapping[str, Any]) -> str:
-    return sha_text(json.dumps(
-        {"schema": SIGNED_MANIFEST_SCHEMA, "version": manifest.get("version"),
-         "items": manifest.get("items") or []},
-        ensure_ascii=False, sort_keys=True))
-
-
 class ProductionWriterAdapter:
     """生产授权适配器：在共用核心外另核私库根/签收回执/摘要/用途/可见范围/版本。"""
 

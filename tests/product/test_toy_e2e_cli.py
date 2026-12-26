@@ -71,7 +71,7 @@ def test_cli_run_status_report_resume_cancel_and_worker(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "needs_clarification"
     # 明确题号 → 接单并显示理解/预算/外联/接收人
-    assert cli_main(["--config", str(cfgp), "run", "请用纸浅回答 track_2 题号 24"]) == 0
+    assert cli_main(["--config", str(cfgp), "run", "请用纸浅回答 track_2 题号 24", "--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]) == 0
     out = json.loads(capsys.readouterr().out)
     tid = out["task_id"]
     assert out["state"] == "awaiting_confirmation"
@@ -81,7 +81,7 @@ def test_cli_run_status_report_resume_cancel_and_worker(tmp_path, capsys):
     assert u["results_recipient"] == "human:owner"
     assert "expected_external_contact" in u and "acceptance_target" in u
     # 同一提交重试 → 同一任务号
-    assert cli_main(["--config", str(cfgp), "run", "请用纸浅回答 track_2 题号 24"]) == 0
+    assert cli_main(["--config", str(cfgp), "run", "请用纸浅回答 track_2 题号 24", "--clause", "条款一：可测", "--clause", "条款二：真实证据", "--clause", "条款三：可复跑"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["task_id"] == tid and out2["created"] is False
     # status / report / cancel / resume 共用 task_id

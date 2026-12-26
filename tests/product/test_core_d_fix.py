@@ -26,7 +26,7 @@ def _task(store: TaskStore, cfg: ProductConfig, *, toolchain, track=1, track_num
         statement="合成平台测试", track=track, question_no=1,
         toolchain=toolchain, title="平台测试", question_snapshot=None,
         budget=cfg.budget_dict,
-        environment={"mode": "production", "run_mode": "production"},
+        environment={"mode": "production", "run_mode": "production", "acceptance_clauses": ["验收条款一：可复算的事实可测", "验收条款二：真实证据非自报", "验收条款三：可独立复跑"]},
         external_contact_scope=["provider only"], media_scope=["report"])
     return task["task_id"]
 
