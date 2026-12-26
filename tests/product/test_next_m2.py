@@ -700,3 +700,72 @@ def test_design_prompt_requires_three_repeats_for_nondeterministic_sim():
     p = LS.DESIGN_PROMPT
     assert "重复列 3 次" in p and "全部达标才算通过" in p
     assert "每次复跑耗时要计入宿主超时" in p
+
+
+def _clause_map_svc(tmp_path):
+    cfg = PC._cfg(tmp_path, max_repair_rounds=2, max_sessions=6)
+    store = TaskStore(cfg.root)
+    task, _ = store.create_task(
+        submission_key="clmap2", statement="条款映射", track=1,
+        question_no=1, toolchain="mujoco", title="t",
+        budget=cfg.budget_dict, question_snapshot=None,
+        environment={"mode": "production", "run_mode": "production",
+                     "acceptance_clauses": CLAUSES})
+    tid = task["task_id"]
+    store.confirm_task(tid)
+    contract = CF.build_contract(store.get_task(tid), cfg)["contract"]
+    return LS.LiveProductionService(cfg, contract=contract), tid
+
+
+def test_clause_map_extra_entries_ignored_and_missing_user_clause_rejected(
+        tmp_path):
+    svc, tid = _clause_map_svc(tmp_path)
+    M1._write_valid_design_out(tmp_path)
+    plan_p = tmp_path / "design_out" / "acceptance_design.json"
+    base = json.loads(plan_p.read_text(encoding="utf-8"))
+    extra = dict(base, clause_map=[
+        {"clause": "用户原话（非验收条款）", "checks": ["C0"]},
+        {"clause": CLAUSES[0], "checks": ["C1"]},
+        {"clause": CLAUSES[1], "checks": ["C2"]},
+        {"clause": CLAUSES[2], "checks": ["C3"]},
+        {"clause": "平台通用纪律条款", "checks": ["C4"]}])
+    plan_p.write_text(json.dumps(extra, ensure_ascii=False), encoding="utf-8")
+    plan, _ = svc._design_schema_checks(tid, tmp_path / "design_out")
+    assert plan["clause_map"] == extra["clause_map"]
+    missing = dict(base, clause_map=[
+        {"clause": CLAUSES[0], "checks": ["C1"]},
+        {"clause": CLAUSES[1], "checks": ["C2"]}])
+    plan_p.write_text(json.dumps(missing, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ProductError) as ei:
+        svc._design_schema_checks(tid, tmp_path / "design_out")
+    assert ei.value.code == "DESIGN_CLAUSE_MAP_INVALID"
+    empty = dict(base, clause_map=[
+        {"clause": CLAUSES[0], "checks": []},
+        {"clause": CLAUSES[1], "checks": ["C2"]},
+        {"clause": CLAUSES[2], "checks": ["C3"]}])
+    plan_p.write_text(json.dumps(empty, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ProductError):
+        svc._design_schema_checks(tid, tmp_path / "design_out")
+
+
+def test_design_without_episode_plan_passes_schema_checks(tmp_path):
+    svc, tid = _clause_map_svc(tmp_path)
+    M1._write_valid_design_out(tmp_path)
+    plan_p = tmp_path / "design_out" / "acceptance_design.json"
+    plan = json.loads(plan_p.read_text(encoding="utf-8"))
+    plan["public_contract"].pop("episode_plan")
+    plan["clause_map"] = [{"clause": c, "checks": [f"C{i}"]}
+                          for i, c in enumerate(CLAUSES)]
+    plan_p.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    got, _ = svc._design_schema_checks(tid, tmp_path / "design_out")
+    assert "episode_plan" not in got["public_contract"]
+
+
+def test_interface_sample_without_episode_plan_has_placeholder_record(tmp_path):
+    ws = tmp_path / "sample"
+    info = DH.build_interface_sample(ws, {"requirements": ["r1"]})
+    lines = [ln for ln in (ws / "records" / "episodes.jsonl").read_text(
+        encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1 and info["n_episodes"] == 1
+    rec = json.loads(lines[0])
+    assert rec["episode_id"] and rec["outcome"] == "unknown"

@@ -994,9 +994,6 @@ class LiveProductionService:
         if not isinstance(plan.get("public_contract"), Mapping):
             raise ProductError("DESIGN_SCHEMA", "public_contract 非对象")
         body = plan["public_contract"]
-        if "episode_plan" not in body:
-            raise ProductError("DESIGN_MISSING_EPISODE_PLAN",
-                               "public_contract 缺 episode_plan")
         derr = DF.validate_design_public_contract(body)
         if derr:
             raise ProductError("DESIGN_CONTRACT_INVALID",
@@ -1035,22 +1032,22 @@ class LiveProductionService:
             want_cl = self.contract.get("acceptance_clauses")
         if isinstance(want_cl, list) and want_cl:
             cm = plan.get("clause_map")
-            got_cl: list[str] = []
+            got_cl: set[str] = set()
             if isinstance(cm, list):
                 for x in cm:
                     if isinstance(x, Mapping) and isinstance(
                             x.get("clause"), str) and x.get("clause").strip():
-                        got_cl.append(x["clause"])
-                        if not isinstance(x.get("checks"), list) or not                                 [c for c in x["checks"] if isinstance(c, str)
-                                 and c.strip()]:
+                        if not isinstance(x.get("checks"), list) or not [
+                                c for c in x["checks"] if isinstance(c, str)
+                                and c.strip()]:
                             raise ProductError(
                                 "DESIGN_CLAUSE_MAP_INVALID",
                                 "clause_map 每项须给非空 checks（verify.py check id）")
-            if got_cl != [str(x) for x in want_cl]:
+                        got_cl.add(x["clause"])
+            if any(str(x) not in got_cl for x in want_cl):
                 raise ProductError(
                     "DESIGN_CLAUSE_MAP_INVALID",
-                    "clause_map 须逐字覆盖 Gate1 的 3–6 条验收条款，"
-                    "不得改写、漏掉或增补")
+                    "clause_map 须逐字覆盖每条 Gate1 验收条款，不得改写或漏掉")
         _tc = self._toolchain() if self is not None else ""
         if TW.profile_for(_tc):
             _body = plan.get("public_contract")

@@ -202,6 +202,10 @@ def build_interface_sample(workspace, public_contract=None):
                          "condition": cell["key"], "outcome": "unknown",
                          "measurements": meas, "media": [],
                          "sampled_at": "2026-01-01T00:00:00Z"})
+    if not recs and not plan.get("no_episodes"):
+        recs.append({"episode_id": "sample-c0-p0", "condition": "sample",
+                     "outcome": "unknown", "measurements": [], "media": [],
+                     "sampled_at": "2026-01-01T00:00:00Z"})
     (ws / "records" / "episodes.jsonl").write_text(
         "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) +
         ("\n" if recs else ""), encoding="utf-8")
