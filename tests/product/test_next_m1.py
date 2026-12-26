@@ -428,3 +428,93 @@ def test_cli_rejudge_wires_to_service(tmp_path, monkeypatch):
         "reason": kw.get("reason")})
     assert CLI.main(["--config", str(cfgp), "rejudge", "pt-x",
                      "--reason", "instrument fix"]) == 0
+
+
+def test_invalid_freeze_json_reenters_design_not_solve(tmp_path, monkeypatch):
+    """controls_passed!=true 的 freeze.json 不得当作已冻结直接求解。"""
+    _no_provisioning(monkeypatch)
+    cfg = PC._cfg(tmp_path, max_repair_rounds=2, max_sessions=6)
+    store = TaskStore(cfg.root)
+    tid = PC._new_task(store, cfg, "坏 freeze 重进设计")
+    fz = store.task_path(tid, "state", "l3_frozen/freeze.json")
+    fz.parent.mkdir(parents=True, exist_ok=True)
+    fz.write_text(json.dumps({
+        "schema": "simpraxis.product.l3_freeze.v1",
+        "task_id": tid, "controls_passed": False,
+        "freeze_digest": "b" * 64}), encoding="utf-8")
+    phases = []
+
+    def sess(spec, calls):
+        phases.append(spec.phase)
+        if spec.phase == "design":
+            _write_valid_design_out(Path(spec.workspace), marker="from-design")
+            return PC._ok_result(spec)
+        PC._write_solve_ws(Path(spec.workspace))
+        return PC._ok_result(spec)
+
+    def verifier(**kw):
+        if kw.get("run_host_protocol") is False:
+            return _verifier_controls_ok(**kw)
+        return {"accepted": True, "verdict": "success", "checks": []}
+
+    PC._wire(monkeypatch, sess, verifier)
+    out = PC._service(cfg).run(tid)
+    assert out["status"] == "accepted", out
+    assert phases[0] == "design" and "solve-1" in phases
+    assert phases.count("design") == 1
+
+    # 中断恢复时 design_attempts 已达上限：不得跑第 4 次设计
+    cfg2 = PC._cfg(tmp_path / "cap", max_repair_rounds=2, max_sessions=6)
+    store2 = TaskStore(cfg2.root)
+    tid2 = PC._new_task(store2, cfg2, "设计上限恢复")
+    fz2 = store2.task_path(tid2, "state", "l3_frozen/freeze.json")
+    fz2.parent.mkdir(parents=True, exist_ok=True)
+    fz2.write_text(json.dumps({"controls_passed": False}), encoding="utf-8")
+    st2 = {"schema": "simpraxis.product.live_service_state.v1",
+           "task_id": tid2, "engine_version": "test", "sessions": [],
+           "solve_attempts": 0, "repairs_used": 0, "active_seconds": 1.0,
+           "start_task_bytes": 0, "design_attempts": 3,
+           "design_failed": {"code": "DESIGN_INVALID",
+                             "detail": "third failed"}}
+    store2.task_path(tid2, "state", "live_service_state.json").write_text(
+        json.dumps(st2), encoding="utf-8")
+    seen2 = []
+    PC._wire(monkeypatch, lambda spec, c: (seen2.append(spec.phase),
+                                           PC._ok_result(spec))[1], None)
+    out2 = PC._service(cfg2).run(tid2)
+    assert out2["status"] == "blocked"
+    assert seen2 == []
+    assert store2.read_result(tid2)["error_code"] == "DESIGN_INVALID"
+
+
+def test_rejudge_instrument_fault_does_not_consume_retry(tmp_path, monkeypatch):
+    cfg, store, tid, ws = _rejudge_task_fixture(tmp_path)
+    orig_p = store.task_dir(tid) / "result" / "result.json"
+    orig_bytes = orig_p.read_bytes()
+    seq = [
+        {"accepted": False, "verifier_error": "host_run_failed",
+         "host_run": {"rc": 1, "logs": []}},
+        {"accepted": False, "verdict": "negative", "checks": [], "rc": 0},
+    ]
+
+    def fake_verify(**kw):
+        return seq.pop(0)
+
+    monkeypatch.setattr(LS, "run_verifier_container", fake_verify)
+    out1 = LS.rejudge_task(cfg, tid, reason="first instrument fault")
+    assert out1["status"] == "rejudge_instrument_fault"
+    assert out1["instrument_defect"] is True
+    assert out1["verifier_error"] == "host_run_failed"
+    assert Path(out1["fault_evidence"]).is_file()
+    assert not (store.task_dir(tid) / "result" / "rejudge-1").exists()
+    assert not store.task_path(
+        tid, "evidence", "rejudge-1_verify.json").exists()
+    assert orig_p.read_bytes() == orig_bytes
+    # 仪器故障不耗掉唯一一次重判：第二次得到判定
+    out2 = LS.rejudge_task(cfg, tid, reason="second verdict")
+    assert out2["status"] == "rejudged_not_accepted"
+    assert (store.task_dir(tid) / "result" / "rejudge-1" /
+            "result.json").is_file()
+    with pytest.raises(ProductError) as ei:
+        LS.rejudge_task(cfg, tid, reason="third")
+    assert ei.value.code == "REJUDGE_LIMIT"

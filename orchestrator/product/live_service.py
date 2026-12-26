@@ -1935,8 +1935,15 @@ class LiveProductionService:
             # ---- L3 design (independent, before any solve result) ----
             frozen = self.store.task_path(task_id, "state",
                                           "l3_frozen/freeze.json")
-            freeze = json.loads(frozen.read_text(encoding="utf-8")) \
-                if frozen.is_file() else None
+            freeze = None
+            if frozen.is_file():
+                try:
+                    _fz = json.loads(frozen.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    _fz = None
+                if isinstance(_fz, Mapping) and \
+                        _fz.get("controls_passed") is True:
+                    freeze = _fz
             kb: dict[str, Any] | None = None
             kb_stage_dir: Path | None = None
             kb_staged: list[dict[str, Any]] = []
@@ -1968,6 +1975,14 @@ class LiveProductionService:
                 dout = ws / "design_out"
                 design_feedback = ""
                 while True:
+                    if int(st.get("design_attempts", 0) or 0) >= \
+                            1 + _MAX_DESIGN_REPAIRS:
+                        last = st.get("design_failed") or {}
+                        return self._publish_error(
+                            task_id, owner, gen, st,
+                            str(last.get("code") or "DESIGN_INVALID"),
+                            str(last.get("detail") or
+                                "设计原地修已达上限（2 次）"))
                     design_attempt = int(st.get("design_attempts", 0) or 0) + 1
                     design_sid = f"design-{design_attempt}"
                     st["design_attempts"] = design_attempt
@@ -3211,6 +3226,20 @@ def rejudge_task(cfg: ProductConfig, task_id: str, *, reason: str,
         host_run_evidence_dir=tdir / "evidence" / "rejudge-1_host_runs",
         aggregate_doc=agg, public_contract=public_contract,
         task_id=task_id)
+    verr = rep.get("verifier_error")
+    if verr:
+        fault_p = tdir / "evidence" / "rejudge-1_instrument_fault.json"
+        _write_json(fault_p, {
+            "schema": "simpraxis.product.rejudge_fault.v1",
+            "task_id": task_id, "reason": str(reason),
+            "verifier_error": str(verr), "verifier_report": rep,
+            "recorded_utc": now_iso()})
+        return {"status": "rejudge_instrument_fault", "task_id": task_id,
+                "accepted": False, "verdict": None,
+                "instrument_defect": True,
+                "verifier_error": str(verr),
+                "fault_evidence": str(fault_p),
+                "workspace_manifest_status": manifest_status}
     rep_p = tdir / "evidence" / "rejudge-1_verify.json"
     _write_json(rep_p, rep)
     accepted = bool(rep.get("accepted"))
