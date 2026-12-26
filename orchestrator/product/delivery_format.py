@@ -9,28 +9,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import sys
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Mapping
 
 DELIVERY_FORMAT_VERSION = 2
 RESULT_SUMMARY_SCHEMA_V2 = "simpraxis.product.result_summary.v2"
 AGGREGATE_SCHEMA = "simpraxis.product.aggregate.v1"
-OUTCOMES = ("success", "failure", "unknown")
 PROOF_GOALS = ("functional", "research", "paper_claim")
-WORK_KINDS = ("adaptation", "research", "implementation")
 COMPONENT_ORIGINS = ("upstream", "modified", "independent", "substitute",
                      "missing")
 COMPARISON_VALUES = ("same", "different", "unknown")
-MEDIA_KINDS = ("image", "video")
-EXTRA_FIELD_TYPES = ("string", "number", "integer", "boolean", "array",
-                     "object")
 CANDIDATE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
-UTC_ISO_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 
 
 SELF_REPORTED_HOST_FIELDS = (

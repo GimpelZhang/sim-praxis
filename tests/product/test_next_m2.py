@@ -61,9 +61,21 @@ def test_provider_429_pauses_keeps_task_and_resumes_same_phase(tmp_path,
         return {"accepted": True, "verdict": "success", "checks": []}
 
     PC._wire(monkeypatch, sess, verifier)
+    sent_texts = []
+
+    class _GW:
+        def send_text_owner(self, text):
+            sent_texts.append(text)
+            return "msg-429"
+
+    monkeypatch.setattr(LC, "open_card_channel",
+                        lambda d: (_GW(), None))
     svc = PC._service(cfg)
     out = svc.run(tid)
     assert out["status"] == "paused" and out["code"] == "PROVIDER_429"
+    assert "已暂停，等额度恢复" in out["message"]
+    assert out["notice"]["status"] == "sent"
+    assert any("已暂停，等额度恢复" in x for x in sent_texts)
     t = store.get_task(tid)
     assert t["paused"] == 1 and t["state"] not in (
         "delivered", "blocked", "cancelled")
@@ -73,6 +85,7 @@ def test_provider_429_pauses_keeps_task_and_resumes_same_phase(tmp_path,
     assert st["sessions"] == [] and st["active_seconds"] == 0.0
     assert st["design_attempts"] == 0
     assert len(st["quota_pauses"]) == 1 and st["quota_resume_epoch"] == 1
+    assert "已暂停，等额度恢复" in st["quota_pause_visible"]["message"]
     # 恢复后从原阶段（design-1）继续，429 不耗会话/时间/尝试
     store.resume_task(tid)
     assert store.get_task(tid)["paused"] == 0
@@ -220,9 +233,16 @@ def test_freeze_rejects_verify_py_embedding_hidden_only_values(tmp_path,
     with pytest.raises(ProductError) as ei:
         svc._freeze_design(tid, {}, dout, parsed)
     assert ei.value.code == "DESIGN_HIDDEN_LEAK"
-    # 命中仅隐藏值 → DESIGN_HIDDEN_LEAK
+    # 单个隐藏值/数字/普通字符串不再误报泄漏
     (dout / "verify.py").write_text(
-        "print('{}')\n# ONLY_HIDDEN_VAL\n", encoding="utf-8")
+        "print('{}')\n# ONLY_HIDDEN_VAL 20.0 0.2 60 static_media\n",
+        encoding="utf-8")
+    svc._freeze_design(tid, {}, dout, parsed)
+    # 完整隐藏初态对象嵌入 → DESIGN_HIDDEN_LEAK
+    full = json.dumps(plan["hidden_inputs"]["hidden_initial_state"],
+                      ensure_ascii=False, sort_keys=True)
+    (dout / "verify.py").write_text(
+        "print('{}')\n# " + full + "\n", encoding="utf-8")
     with pytest.raises(ProductError) as ei2:
         svc._freeze_design(tid, {}, dout, parsed)
     assert ei2.value.code == "DESIGN_HIDDEN_LEAK"
@@ -386,3 +406,260 @@ def test_host_run_timeout_kills_named_container(tmp_path, monkeypatch):
     assert "--name" in run_argv
     cname = run_argv[run_argv.index("--name") + 1]
     assert ["docker", "rm", "-f", cname] in calls
+
+
+# ------------------- expert 复审 5 处修复的专项回归 -------------------
+def test_gazebo_witness_moved_model_only_and_all_samples(tmp_path):
+    rd = tmp_path / "run"
+    rd.mkdir()
+    # 假轨迹在原点附近；Gazebo 里 robot 在别处移动，ground_plane 静止在原点
+    (rd / "trace.jsonl").write_text("\n".join(json.dumps({
+        "t_s": float(i), "pose": {"x_m": 0.0 + i * 0.05, "y_m": 0.0}})
+        for i in range(3)) + "\n", encoding="utf-8")
+    obs = {"process_seen": True, "clocks": [0.0, 2.0],
+           "sensor_traffic": True, "command_traffic": True,
+           "observer_errors": [],
+           "poses": [
+               {"t": 0.0, "models": {"ground_plane": [0.0, 0.0, 0.0],
+                                     "robot": [10.0, 10.0, 0.0]}},
+               {"t": 1.0, "models": {"ground_plane": [0.0, 0.0, 0.0],
+                                     "robot": [10.5, 10.0, 0.0]}},
+               {"t": 2.0, "models": {"ground_plane": [0.0, 0.0, 0.0],
+                                     "robot": [11.0, 10.0, 0.0]}}]}
+    w = TW.evaluate_gazebo(obs, rd, {})
+    assert w["ok"] is False and w["trace_correlated"] is False
+    assert w["trace_check"]["moved_models"] == ["robot"]
+    # 轨迹时间范围内外部采样须全部吻合（前两点吻合第三点漂移 → 拒）
+    (rd / "trace.jsonl").write_text("\n".join(json.dumps({
+        "t_s": float(i), "pose": {"x_m": 10.0 + i * 0.5, "y_m": 10.0}})
+        for i in range(3)) + "\n", encoding="utf-8")
+    ok = TW.evaluate_gazebo(obs, rd, {})
+    assert ok["ok"] is True
+    obs2 = json.loads(json.dumps(obs))
+    obs2["poses"][2]["models"]["robot"] = [50.0, 50.0, 0.0]
+    bad = TW.evaluate_gazebo(obs2, rd, {})
+    assert bad["ok"] is False and bad["trace_correlated"] is False
+
+
+def test_gazebo_witness_late_start_real_robot_passes(tmp_path):
+    rd = tmp_path / "run"
+    rd.mkdir()
+    # 轨迹 t=0..20；机器人 t>=10 才开始动（起步晚 10 秒）
+    rows = []
+    for i in range(21):
+        x = 1.0 if i <= 10 else 1.0 + 0.2 * (i - 10)
+        rows.append({"t_s": float(i), "pose": {"x_m": x, "y_m": 2.0}})
+    (rd / "trace.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    poses = []
+    for i in range(0, 21):
+        x = 1.0 if i <= 10 else 1.0 + 0.2 * (i - 10)
+        poses.append({"t": float(i),
+                      "models": {"robot": [x, 2.0, 0.0],
+                                 "wall": [0.0, 0.0, 0.0]}})
+    obs = {"process_seen": True, "clocks": [0.0, 20.0],
+           "sensor_traffic": True, "command_traffic": True,
+           "observer_errors": [], "poses": poses}
+    w = TW.evaluate_gazebo(obs, rd, {})
+    assert w["ok"] is True and w["pose_changed"] is True
+    assert w["trace_check"]["best"]["model"] == "robot"
+    assert w["trace_check"]["best"]["gold_matches"] == 21
+
+
+def test_maniskill_witness_order_ratio_and_static_actor_rejected(tmp_path):
+    rd = tmp_path / "run"
+    rd.mkdir()
+    # 假轨迹 60 行全是静止 table 位置；见证里 table 不动、cube 在动
+    fake = [{"step": i, "t": i / 30.0, "object_pos_m": [0.3, 0.0, 0.02]}
+            for i in range(60)]
+    (rd / "trajectory.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in fake) + "\n", encoding="utf-8")
+    wit = [{"type": "launcher_start"},
+           {"type": "launcher_patched", "gym": True}]
+    for i in range(60):
+        wit.append({"type": "step", "n": i + 1, "actors": {
+            "table": [0.3, 0.0, 0.0],
+            "cube": [0.2 + i * 0.002, 0.0, 0.02]}})
+    wp = tmp_path / "w.jsonl"
+    wp.write_text("\n".join(json.dumps(x) for x in wit) + "\n",
+                  encoding="utf-8")
+    bad = TW.evaluate_maniskill(wp, rd, {})
+    assert bad["ok"] is False and bad["trace_correlated"] is False
+    assert bad["trace_check"]["moved_actors"] == ["cube"]
+    # 90% 顺序匹配 + 不假定行号等于步号：10 轨迹点，见证多 2 步前缀/缝
+    real = [{"step": i, "t": i / 30.0,
+             "object_pos_m": [1.0 + i * 0.1, 2.0, 0.02]} for i in range(10)]
+    (rd / "trajectory.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in real) + "\n", encoding="utf-8")
+    wit2 = [{"type": "launcher_start"},
+            {"type": "launcher_patched", "gym": True},
+            {"type": "step", "n": 1, "actors": {"cube": [9.0, 9.0, 0.0]}},
+            {"type": "step", "n": 2, "actors": {"cube": [9.0, 9.0, 0.0]}}]
+    for i in range(10):
+        wit2.append({"type": "step", "n": i + 3, "actors": {
+            "cube": [1.0 + i * 0.1, 2.0, 0.02]}})
+    wp2 = tmp_path / "w2.jsonl"
+    wp2.write_text("\n".join(json.dumps(x) for x in wit2) + "\n",
+                   encoding="utf-8")
+    ok = TW.evaluate_maniskill(wp2, rd, {})
+    assert ok["ok"] is True
+    assert ok["trace_check"]["best"]["actor"] == "cube"
+    assert ok["trace_check"]["best"]["matches"] == 10
+    # 只对上 8/10（80% < 90%）→ 拒
+    real8 = [dict(r, object_pos_m=[r["object_pos_m"][0], r["object_pos_m"][1],
+                                   0.02]) for r in real]
+    real8[2] = dict(real8[2], object_pos_m=[7.0, 7.0, 0.02])
+    real8[5] = dict(real8[5], object_pos_m=[7.0, 7.0, 0.02])
+    (rd / "trajectory.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in real8) + "\n", encoding="utf-8")
+    bad8 = TW.evaluate_maniskill(wp2, rd, {})
+    assert bad8["ok"] is False and bad8["trace_correlated"] is False
+
+
+def test_freeze_requires_host_run_and_tool_evidence_for_gazebo(tmp_path):
+    cfg = PC._cfg(tmp_path)
+    store = TaskStore(cfg.root)
+    tid = PC._new_task(store, cfg, "Gazebo 必须工具证明")
+    contract = {**PC.CONTRACT, "environment": {
+        **PC.CONTRACT["environment"],
+        "platform_resolution": {"key": "gazebo", "source": "toolchain",
+                                "toolchain": "Gazebo"}}}
+    svc = LS.LiveProductionService(cfg, contract=contract)
+    M1._write_valid_design_out(tmp_path)
+    dout = tmp_path / "design_out"
+    plan_p = dout / "acceptance_design.json"
+    base = json.loads(plan_p.read_text(encoding="utf-8"))
+    # 缺 host_run_protocol 与 tool_evidence → 拒
+    with pytest.raises(ProductError) as ei:
+        svc._design_schema_checks(tid, dout)
+    assert ei.value.code in ("DESIGN_TOOL_EVIDENCE_MISSING",
+                             "DESIGN_HOST_RUN_REQUIRED")
+    # 声明 tool_evidence 但缺隐藏复跑协议 → 拒
+    with_te = dict(base, public_contract=dict(
+        base["public_contract"], tool_evidence={
+            "trace_file": "trace.jsonl", "time_field": "t_s",
+            "position_fields": ["pose.x_m", "pose.y_m"]}))
+    plan_p.write_text(json.dumps(with_te, ensure_ascii=False),
+                      encoding="utf-8")
+    with pytest.raises(ProductError) as ei2:
+        svc._design_schema_checks(tid, dout)
+    assert ei2.value.code == "DESIGN_HOST_RUN_REQUIRED"
+    # 有协议+声明+隐藏用例 → 通过
+    full = dict(with_te, hidden_inputs={
+        "hidden_case": {"case_id": "h1", "run_dir_rel": "runs/h1"},
+        "hidden_initial_state": {"cases": {"h1": {"seed": 1}}},
+        "host_run_protocol": {
+            "command": "python3 tools/run.py --out /workspace/runs/h1",
+            "expected_hidden_run_dir_rel": "runs/h1"}})
+    plan_p.write_text(json.dumps(full, ensure_ascii=False),
+                      encoding="utf-8")
+    plan, _ = svc._design_schema_checks(tid, dout)
+    assert plan["public_contract"]["tool_evidence"]["trace_file"] == "trace.jsonl"
+
+
+def test_verify_requires_host_tool_evidence_ok(tmp_path, monkeypatch):
+    vd = tmp_path / "verifier"
+    vd.mkdir()
+    (vd / "verify.py").write_text("print('{}')\n", encoding="utf-8")
+    # 无 host_run_protocol：即使 verify 说 accepted，Gazebo 也不得通过
+    (vd / "hidden_inputs.json").write_text(json.dumps({
+        "hidden_initial_state": {"state": {"x": 1}}}), encoding="utf-8")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    class R:
+        returncode = 0
+        stdout = ('{"accepted": true, "verdict": "success", '
+                  '"checks": [], "metrics": {}}\n')
+        stderr = ""
+
+    monkeypatch.setattr(LX.subprocess, "run", lambda *a, **k: R())
+    rep = LX.run_verifier_container(
+        verifier_dir=vd, workspace_dir=ws, image="fixture/image:1",
+        run_host_protocol=True, toolchain="Gazebo")
+    assert rep["accepted"] is False
+    assert rep["verifier_error"] == "host_tool_evidence_missing"
+    # 其他工具链无证明：允许 verify 判定，但报告注明“未做工具证明”
+    rep2 = LX.run_verifier_container(
+        verifier_dir=vd, workspace_dir=ws, image="fixture/image:1",
+        run_host_protocol=True, toolchain="mujoco")
+    assert rep2["accepted"] is True
+    assert "未做工具证明" in rep2["tool_proof_note"]
+    assert "未做工具证明" in rep2["evidence_scope"]["tool_proof_note"]
+
+
+def test_observer_top_failure_is_instrument(tmp_path, monkeypatch):
+    def fake_running(name):
+        vals = fake_running.vals
+        return vals.pop(0) if vals else False
+
+    fake_running.vals = [True, False]
+    monkeypatch.setattr(TW, "_container_running", fake_running)
+
+    def fake_run(argv, timeout=10):
+        if argv[:2] == ["docker", "top"]:
+            return 1, "", "Error: docker top failed"
+        return 0, "", ""
+
+    monkeypatch.setattr(TW, "_run", fake_run)
+    obs = TW.observe_gazebo("spx-test", case_id="h1",
+                            evidence_dir=tmp_path, timeout_s=5)
+    assert any("docker_top_failed" in x for x in obs["observer_errors"])
+    w = TW.evaluate_gazebo(obs, tmp_path, {})
+    assert w["instrument_error"] and "docker_top_failed" in w["instrument_error"]
+    assert w["ok"] is False
+
+
+def test_leak_check_only_case_ids_and_full_state():
+    hidden = {
+        "hidden_case": {"case_id": "hidden"},
+        "hidden_cases": [{"case_id": "scene_42"}],
+        "hidden_initial_state": {"cases": {
+            "scene_42": {"seed": 42, "room": {"width": 3.0},
+                         "obstacles": [{"id": "cabinet", "x": 1.4}]}}}}
+    benign = ("x = 20.0; y = 0.2; n = 60; task pt-0123456789ab; "
+              "static_media; <hidden_case.case_id>; # hidden generic")
+    assert LS._verify_py_hidden_leaks(benign, hidden) == []
+    assert LS._verify_py_hidden_leaks("case = 'scene_42'", hidden)
+    full = json.dumps(hidden["hidden_initial_state"]["cases"]["scene_42"],
+                      ensure_ascii=False, sort_keys=True)
+    assert LS._verify_py_hidden_leaks("DATA = " + full, hidden)
+    # “hidden” 这类通用编号不查
+    assert LS._verify_py_hidden_leaks("hidden = True", hidden) == []
+
+
+def test_non_proof_toolchain_no_verify_disclosure_and_report_note(tmp_path,
+                                                                   monkeypatch):
+    cfg = PC._cfg(tmp_path, max_repair_rounds=2, max_sessions=6)
+    store = TaskStore(cfg.root)
+    tid = PC._new_task(store, cfg, "无证明工具链不公开 verify.py")
+    PC._prefreeze(store, tid)
+    contract = {**PC.CONTRACT, "environment": {
+        **PC.CONTRACT["environment"],
+        "platform_resolution": {"key": "mujoco", "source": "toolchain",
+                                "toolchain": "mujoco"}}}
+    seen_inputs = []
+
+    def sess(spec, calls):
+        if spec.phase.startswith("solve"):
+            seen_inputs.append(dict(spec.input_files))
+            PC._write_solve_ws(Path(spec.workspace))
+        return PC._ok_result(spec)
+
+    def verify(**kw):
+        return {"accepted": True, "verdict": "success", "checks": [],
+                "tool_proof_note": "未做工具证明（当前工具链暂无宿主外部证明）",
+                "evidence_scope": {
+                    "host_rerun_verified": [],
+                    "host_rerun_label": "已核实",
+                    "solver_self_run_label": "求解方自测",
+                    "tool_proof_note": "未做工具证明（当前工具链暂无宿主外部证明）"}}
+
+    PC._wire(monkeypatch, sess, verify)
+    svc = LS.LiveProductionService(cfg, contract=contract, owner="t",
+                                   evidence_root=tmp_path / "ev")
+    out = svc.run(tid)
+    assert out["status"] == "accepted", out
+    assert seen_inputs and "verify.py" not in seen_inputs[0]
+    doc = store.read_result(tid)
+    assert "未做工具证明" in doc["evidence_scope"]["tool_proof_note"]

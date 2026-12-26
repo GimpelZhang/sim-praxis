@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.product import delivery_format as DF
+from orchestrator.product import tool_witness as TW
 from orchestrator.product import delivery_host as DH
 from orchestrator.product import report_render as RR
 from orchestrator.product.acceptance import TwoLookupPolicy
@@ -128,6 +129,83 @@ def _hidden_private_tokens(hidden: Any, *, exempt_texts: "tuple[str, ...]" = ()
         out.add(t)
     return out
 
+
+_GENERIC_CASE_IDS = {"hidden", "default", "case", "test", "sample",
+                     "hidden_case", "hiddencase"}
+
+
+def _hidden_case_ids(hidden: Any) -> set[str]:
+    ids: set[str] = set()
+
+    def walk(x: Any) -> None:
+        if isinstance(x, Mapping):
+            for k, v in x.items():
+                sk = str(k)
+                if sk == "cases" and isinstance(v, Mapping):
+                    ids.update(str(c) for c in v)
+                if sk == "case_id" and isinstance(v, str) and v.strip():
+                    ids.add(v.strip())
+                if sk == "runs" and isinstance(v, list):
+                    for r in v:
+                        if isinstance(r, Mapping) and r.get("case_id"):
+                            ids.add(str(r["case_id"]))
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(hidden)
+    return {c for c in ids if c and c.lower() not in _GENERIC_CASE_IDS
+            and not re.fullmatch(r"(?i)hidden[_-]?\d*", c)}
+
+
+def _hidden_state_objects(hidden: Any) -> list[Any]:
+    out: list[Any] = []
+    hi = hidden.get("hidden_initial_state") if isinstance(
+        hidden, Mapping) else None
+    if isinstance(hi, Mapping):
+        cases = hi.get("cases")
+        if isinstance(cases, Mapping):
+            out.extend(v for v in cases.values() if isinstance(v, Mapping))
+        st = hi.get("state")
+        if isinstance(st, Mapping):
+            out.append(st)
+    return out
+
+
+def _compact_json_orders(obj: Any) -> list[str]:
+    outs = []
+    try:
+        outs.append(json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":")))
+        outs.append(json.dumps(obj, ensure_ascii=False,
+                               separators=(",", ":")))
+    except Exception:  # noqa: BLE001
+        pass
+    return [x for x in outs if x]
+
+
+def _verify_py_hidden_leaks(vtext: str, hidden: Any,
+                            public_text: str = "") -> list[str]:
+    """#4 精确泄漏检查：只查隐藏场景编号与完整隐藏初态对象（不查单个数字/
+    普通字符串，通用编号如 hidden 不查）。"""
+    leaks: list[str] = []
+    for cid in sorted(_hidden_case_ids(hidden)):
+        if public_text and _token_present(cid, public_text):
+            continue
+        if _token_present(cid, vtext):
+            leaks.append("隐藏用例编号:" + cid)
+    flat_v = re.sub(r"\s+", "", vtext)
+    for i, obj in enumerate(_hidden_state_objects(hidden)):
+        for form in _compact_json_orders(obj):
+            if len(form) < 12:
+                continue
+            if form in flat_v:
+                leaks.append(f"完整隐藏初态对象#{i}")
+                break
+    return leaks
+
+
 DESIGN_PROMPT = """你是独立验收方案设计会话（L3），任务：为下面这份【用户原始目标 +
 Gate1 绑定约束】设计可机器判定的验收方案、独立验证器与隐藏输入规格。
 你不得看到任何求解结果；不得读取 /work/input 之外的宿主路径；不得使用网络。
@@ -187,7 +265,7 @@ SOLVE_PROMPT = """你是求解会话。请仅依据【用户原始目标 + Gate1
 【环境事实】{ENVIRONMENT_FACTS}
 
 【输入】/work/input/ 只读：USER_GOAL.md、GATE1_CONTRACT.md、PUBLIC_CONTRACT.json、
-RESULT_SCHEMA.md、verify.py（公开验收判据；隐藏测试输入不在其中）、
+RESULT_SCHEMA.md、verify.py（公开验收判据，仅当宿主提供时；隐藏测试输入不在其中）、
 selfcheck.py（交付格式自检，可用 `python -I input/selfcheck.py` 运行）、
 可用 KB 摘要与已签收资产（如有，位于 input/kb_assets/，仅可用于本任务），
 如为修复轮另有 input/PREVIOUS_FEEDBACK.md（只含公开失败反馈；保留字段名与原因）。
@@ -366,22 +444,40 @@ class LiveProductionService:
                 text = text.replace(t, "[hidden]")
         return text
 
+    def _notify_paused(self, tid: str, text: str) -> dict[str, Any]:
+        """向用户可见通道发送“已暂停，等额度恢复”（失败不阻断暂停）。"""
+        try:
+            from orchestrator.product import live_cards as _LC
+            gw, _cs = _LC.open_card_channel(self.channel_dir)
+            mid = gw.send_text_owner(text)
+            return {"status": "sent", "message_id": str(mid)}
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "not_sent",
+                    "error": f"{type(exc).__name__}: {exc}"}
+
     def _pause_for_quota(self, tid: str, st: dict[str, Any], owner: str,
                          gen: int, sres: Mapping[str, Any]) -> dict[str, Any]:
         """429 暂停：保留任务与阶段进度，释放槽，恢复后从原阶段继续。"""
+        msg = ("已暂停，等额度恢复（供应商 429；任务保留，恢复后从原阶段继续，"
+               "不计失败）")
         self.store.pause_task(tid)
+        st["quota_pause_visible"] = {"message": msg, "paused_utc": now_iso(),
+                                     "phase": sres.get("phase")}
         try:
             self._save_state(tid, st, fence=("run", str(owner), int(gen)))
         except ProductError:
             pass
         self._write_fence = None
         self.store.release_execution(tid, owner, gen, requeue=True)
+        notice = self._notify_paused(tid, msg)
         self._event(tid, "quota_429_paused", {
             "phase": sres.get("phase"),
             "session_id": sres.get("session_id"),
-            "resume_epoch": int(st.get("quota_resume_epoch", 0) or 0)})
+            "resume_epoch": int(st.get("quota_resume_epoch", 0) or 0),
+            "message": msg, "notify": notice})
         return {"status": "paused", "code": "PROVIDER_429",
-                "task_id": tid, "paused": True,
+                "task_id": tid, "paused": True, "message": msg,
+                "notice": notice,
                 "resume_epoch": int(st.get("quota_resume_epoch", 0) or 0),
                 "phase": sres.get("phase")}
 
@@ -955,6 +1051,40 @@ class LiveProductionService:
                     "DESIGN_CLAUSE_MAP_INVALID",
                     "clause_map 须逐字覆盖 Gate1 的 3–6 条验收条款，"
                     "不得改写、漏掉或增补")
+        _tc = self._toolchain() if self is not None else ""
+        if TW.profile_for(_tc):
+            _body = plan.get("public_contract")
+            _te = _body.get("tool_evidence") if isinstance(
+                _body, Mapping) else None
+            _pf = _te.get("position_fields") if isinstance(
+                _te, Mapping) else None
+            _te_ok = (isinstance(_te, Mapping) and
+                      isinstance(_te.get("trace_file"), str) and
+                      bool(_te.get("trace_file").strip()) and
+                      isinstance(_te.get("time_field"), str) and
+                      bool(_te.get("time_field").strip()) and
+                      ((isinstance(_pf, list) and len(_pf) >= 2 and
+                        all(isinstance(x, str) and x.strip() for x in _pf))
+                       or (isinstance(_pf, Mapping) and
+                           all(k in _pf for k in ("x", "y")))))
+            if not _te_ok:
+                raise ProductError(
+                    "DESIGN_TOOL_EVIDENCE_MISSING",
+                    "public_contract.tool_evidence 须声明 trace_file、time_field、"
+                    "position_fields（≥2 个时间/位置字段点路径）")
+            from orchestrator.product import live_session as _LS
+            if not isinstance(hidden, Mapping) or not isinstance(
+                    hidden.get("host_run_protocol"), Mapping) or \
+                    _LS._host_protocol_command(hidden) is None:
+                raise ProductError(
+                    "DESIGN_HOST_RUN_REQUIRED",
+                    "须提供可执行 host_run_protocol（隐藏复跑协议）")
+            _cases, _cerr = _LS._host_run_cases(hidden)
+            if _cases is None or len(_cases) < 1:
+                raise ProductError(
+                    "DESIGN_HOST_RUN_REQUIRED",
+                    f"须至少一个隐藏复跑用例（hidden_initial_state.cases/state）："
+                    f"{_cerr or '无可用用例'}")
         return plan, {"controls": controls}
 
     def _archive_design_attempt(self, tid: str, attempt: int,
@@ -1033,15 +1163,12 @@ class LiveProductionService:
                                                 errors="replace")
         _ptext = _canon({"public_contract": plan["public_contract"],
                          "criteria": plan.get("criteria") or []})
-        _leaks = sorted(
-            t for t in _hidden_private_tokens(hidden,
-                                              exempt_texts=(_ptext,))
-            if _token_present(t, _vtext))
+        _leaks = _verify_py_hidden_leaks(_vtext, hidden, _ptext)
         if _leaks:
             raise ProductError(
                 "DESIGN_HIDDEN_LEAK",
-                "verify.py 内嵌隐藏用例编号/隐藏初态值（不得公开，请改为只读"
-                "隐藏文件）：" + ", ".join(_leaks[:6]))
+                "verify.py 内嵌隐藏用例编号/完整隐藏初态对象（不得公开，请改为"
+                "只读隐藏文件）：" + ", ".join(_leaks[:4]))
         _write_json(vdir / "hidden_inputs.json", hidden)
         _write_json(frozen / "public_contract.json", {
             "schema": "simpraxis.product.public_contract.v1",
@@ -2197,7 +2324,7 @@ class LiveProductionService:
                     "selfcheck.py": Path(DF.__file__).read_text(
                         encoding="utf-8")}
                 _vp = frozen_dir / "verifier" / "verify.py"
-                if _vp.is_file():
+                if _vp.is_file() and TW.profile_for(self._toolchain()):
                     inputs["verify.py"] = _vp.read_text(encoding="utf-8",
                                                         errors="replace")
                 inputs.update(self._stack_solve_inputs(st))

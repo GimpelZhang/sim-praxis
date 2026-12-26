@@ -839,6 +839,7 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                 hidden_doc = None
         host_run_info: dict[str, Any] | None = None
         host_tool_evidence: dict[str, Any] | None = None
+        tw_profile = TW.profile_for(toolchain) if run_host_protocol else ""
         if run_host_protocol and isinstance(hidden_doc, Mapping):
             proto = hidden_doc.get("host_run_protocol")
             raw_cmd = _host_protocol_command(hidden_doc)
@@ -852,7 +853,6 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                 run_records: list[dict[str, Any]] = []
                 seen_expected: set[str] = set()
                 multi = len(cases) > 1
-                tw_profile = TW.profile_for(toolchain)
                 tw_cases: list[dict[str, Any]] = []
                 for idx, case in enumerate(cases):
                     cid = str(case["case_id"])
@@ -1305,6 +1305,14 @@ def run_verifier_container(*, verifier_dir: "str | Path",
             parsed["aggregate_path"] = "/derived/aggregate.json"
             parsed["aggregate_sha256"] = sha256_bytes(
                 agg_path.read_bytes())
+        if tw_profile and not (
+                isinstance(host_tool_evidence, Mapping) and
+                host_tool_evidence.get("ok") is True):
+            return {"accepted": False,
+                    "verifier_error": "host_tool_evidence_missing",
+                    "detail": ("指定工具链必须有至少一个隐藏宿主复跑用例并通过"
+                               "宿主外部工具证明（host_tool_evidence.ok）"),
+                    "host_run": host_run_info}
         if host_run_info is not None:
             parsed["host_run"] = host_run_info
         if host_tool_evidence is not None:
@@ -1316,6 +1324,14 @@ def run_verifier_container(*, verifier_dir: "str | Path",
                 "solver_self_run_label": "求解方自测",
                 "note": ("仅宿主复跑过的隐藏场景经工具运行证明核实；"
                          "求解方自己跑的公开场景为求解方自测")}
+        elif not tw_profile:
+            parsed["tool_proof_note"] = "未做工具证明（当前工具链暂无宿主外部证明）"
+            parsed["evidence_scope"] = {
+                "host_rerun_verified": [],
+                "host_rerun_label": "已核实",
+                "solver_self_run_label": "求解方自测",
+                "tool_proof_note": "未做工具证明（当前工具链暂无宿主外部证明）",
+                "note": "当前工具链未做宿主外部工具证明"}
         return parsed
     finally:
         shutil.rmtree(cleaned, ignore_errors=True)

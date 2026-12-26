@@ -101,7 +101,10 @@ def render_report(doc: Mapping[str, Any], report: Any, *,
             f"<p>宿主复跑已核实（{_esc(_scope.get('host_rerun_label', '已核实'))}）："
             f"{_esc(_v)}；求解方自跑公开场景（"
             f"{_esc(_scope.get('solver_self_run_label', '求解方自测'))}）："
-            "未经宿主工具复跑核实</p></div>")
+            "未经宿主工具复跑核实"
+            + (f"；{_esc(_scope.get('tool_proof_note'))}"
+               if _scope.get("tool_proof_note") else "")
+            + "</p></div>")
     parts += [
         "<div class=\"card\"><h2>残余限制</h2>" + _ul(doc.get("limits"))
         + "</div>",

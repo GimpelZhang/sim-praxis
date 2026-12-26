@@ -76,14 +76,6 @@ def _is_credential_key(key: str) -> bool:
     return any(tok in up for tok in _CRED_SUBSTRINGS)
 
 
-def _contains_secret(obj: Any, secret: str) -> bool:
-    if not secret:
-        return False
-    text = json.dumps(obj, ensure_ascii=False, default=str) \
-        if not isinstance(obj, str) else obj
-    return secret in text
-
-
 def _parse_env_args(argv: "list[str]") -> dict[str, str]:
     """从 docker 参数中的 ``-e KEY=VALUE``/``--env`` 读取 env 映射。"""
     out: dict[str, str] = {}

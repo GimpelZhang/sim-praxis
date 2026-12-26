@@ -1,5 +1,4 @@
 """宿主外部工具证明（M2 #6）：只判“是否真的用了指定工具/输出是否与其一致”。
-
 通用观察（Gazebo）：仿真进程存在、仿真时间推进、机器人在仿真世界位姿变化、
 传感器与指令话题有真实流量；宿主再把公开契约声明的轨迹（或缺声明时通用的
 jsonl 轨迹发现）中的时间/位置字段与外部抓到的位姿序列比对。观察器自身故障
@@ -10,20 +9,15 @@ ManiSkill（进程内引擎）：宿主启动器包住求解脚本，注入 gymn
 蓄意伪造（边界已登记台账）。
 """
 from __future__ import annotations
-
 import json
 import math
 import os
 import re
-import shutil
 import subprocess
-import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Mapping
-
-
+from typing import Any, Mapping
 def profile_for(toolchain: str) -> str:
     t = str(toolchain or "").lower()
     if "gazebo" in t:
@@ -31,8 +25,6 @@ def profile_for(toolchain: str) -> str:
     if "maniskill" in t:
         return "maniskill"
     return ""
-
-
 def _run(argv: list[str], timeout: float = 10.0):
     try:
         p = subprocess.run(argv, capture_output=True, text=True,
@@ -48,8 +40,6 @@ def _run(argv: list[str], timeout: float = 10.0):
         return 124, out, err + "\n[timeout]"
     except Exception as exc:  # noqa: BLE001
         return 125, "", f"{type(exc).__name__}: {exc}"
-
-
 def _save(path: Path, text: str, cap: int = 262144) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -57,14 +47,10 @@ def _save(path: Path, text: str, cap: int = 262144) -> None:
         path.chmod(0o600)
     except OSError:
         pass
-
-
 def _container_running(name: str) -> bool:
     rc, out, _ = _run(["docker", "inspect", "-f", "{{.State.Running}}",
                        name], 5)
     return rc == 0 and out.strip() == "true"
-
-
 def _discover_partition(name: str):
     inner = ('for p in /proc/[0-9]*; do e=$(tr "\\0" "\\n" < $p/environ '
              '2>/dev/null | grep -E "^GZ_(PARTITION|IP)="); '
@@ -78,14 +64,10 @@ def _discover_partition(name: str):
         elif ln.startswith("GZ_IP="):
             ip = ln.split("=", 1)[1]
     return part, ip or "127.0.0.1"
-
-
 def _gz(name: str, part: str, ip: str, args: list[str], timeout: float = 10):
     return _run(["docker", "exec", "-e", f"GZ_PARTITION={part}",
                  "-e", f"GZ_IP={ip}", "-e", "HOME=/tmp", name, "gz"] + args,
                 timeout)
-
-
 def _pick(topics: list[str], prefer: list[str]) -> str | None:
     for pat in prefer:
         rx = re.compile(pat)
@@ -93,8 +75,6 @@ def _pick(topics: list[str], prefer: list[str]) -> str | None:
             if rx.search(t) and not t.endswith("/points"):
                 return t
     return None
-
-
 def _parse_json_lines(text: str) -> list[dict[str, Any]]:
     out = []
     for s in text.splitlines():
@@ -108,8 +88,6 @@ def _parse_json_lines(text: str) -> list[dict[str, Any]]:
         if isinstance(o, dict):
             out.append(o)
     return out
-
-
 def _clock_sim(msg: Mapping[str, Any]) -> float | None:
     sim = msg.get("sim") if isinstance(msg.get("sim"), Mapping) else None
     if sim is None:
@@ -118,11 +96,9 @@ def _clock_sim(msg: Mapping[str, Any]) -> float | None:
         return float(sim.get("sec", 0)) + float(sim.get("nsec", 0)) * 1e-9
     except (TypeError, ValueError):
         return None
-
-
 def observe_gazebo(name: str, *, case_id: str, evidence_dir: Path,
                    timeout_s: float = 60.0) -> dict[str, Any]:
-    """在宿主侧外部观察具名宿主复跑容器（不读 trace，不依赖任务字面量）。"""
+    """宿主侧持续外部观察具名复跑容器直至结束（不读 trace，不依赖任务字面量）。"""
     ev = Path(evidence_dir) / "tool_witness"
     ev.mkdir(parents=True, exist_ok=True, mode=0o700)
     obs: dict[str, Any] = {
@@ -132,9 +108,11 @@ def observe_gazebo(name: str, *, case_id: str, evidence_dir: Path,
         "sensor_topic": None, "command_topic": None,
         "sensor_traffic": False, "command_traffic": False,
         "observer_errors": [], "captures": [], "evidence_dir": str(ev)}
-    deadline = time.monotonic() + max(25.0, min(float(timeout_s), 90.0))
     start = time.monotonic()
+    deadline = start + max(25.0, float(timeout_s) + 10.0)
     seen_running = False
+    top_ok = False
+    top_errs: list[str] = []
     part = None
     ip = "127.0.0.1"
     topics: list[str] = []
@@ -145,34 +123,46 @@ def observe_gazebo(name: str, *, case_id: str, evidence_dir: Path,
             seen_running = True
         elif seen_running or time.monotonic() - start > 15.0:
             break
-        rc, out, err = _run(["docker", "top", name, "-eo", "pid,args"], 5)
-        if rc == 0:
-            lines = [x.strip() for x in out.splitlines()
-                     if ("gz sim" in x or "gz-sim" in x)]
-            if lines:
-                obs["process_seen"] = True
-                if lines[0] not in obs["process_samples"]:
-                    obs["process_samples"].append(lines[0])
-                if part is None:
-                    part, ip = _discover_partition(name)
+        if running:
+            rc, out, err = _run(["docker", "top", name, "-eo",
+                                 "pid,args"], 5)
+            if rc == 0:
+                top_ok = True
+                lines = [x.strip() for x in out.splitlines()
+                         if ("gz sim" in x or "gz-sim" in x) and
+                         "--versions" not in x and "--help" not in x]
+                if lines:
+                    obs["process_seen"] = True
+                    if lines[0] not in obs["process_samples"]:
+                        obs["process_samples"].append(lines[0])
+                    if part is None:
+                        part, ip = _discover_partition(name)
+                        if part:
+                            obs["partition_found"] = True
                     if part:
-                        obs["partition_found"] = True
-                if part:
-                    trc, tout, _ = _gz(name, part, ip, ["topic", "-l"], 8)
-                    if trc == 0:
-                        topics = [x.strip() for x in tout.splitlines()
-                                  if x.strip()]
-                        obs["topics"] = topics
-                        sensor = _pick(topics, [
-                            r"/lidar/scan$", r"/scan$", r"lidar", r"infrared",
-                            r"/imu", r"/odom", r"/contact", r"/image$"])
-                        cmd = _pick(topics, [
-                            r"(^|/)cmd_vel$", r"cmd_vel", r"/cmd", r"twist",
-                            r"/joint.*command", r"/command"])
-                        if sensor and cmd and any("/pose/info" in t
-                                                  for t in topics):
-                            break
+                        trc, tout, _ = _gz(name, part, ip,
+                                           ["topic", "-l"], 8)
+                        if trc == 0:
+                            topics = [x.strip() for x in tout.splitlines()
+                                      if x.strip()]
+                            obs["topics"] = topics
+                            sensor = _pick(topics, [
+                                r"/lidar/scan$", r"/scan$", r"lidar",
+                                r"infrared", r"/imu", r"/odom", r"/contact",
+                                r"/image$"])
+                            cmd = _pick(topics, [
+                                r"(^|/)cmd_vel$", r"cmd_vel", r"/cmd",
+                                r"twist", r"/joint.*command", r"/command"])
+                            if sensor and cmd and any(
+                                    "/pose/info" in t for t in topics):
+                                break
+            else:
+                top_errs.append(f"rc={rc}:{err[-80:]}")
         time.sleep(0.3)
+    if seen_running and not top_ok:
+        obs["observer_errors"].append(
+            "docker_top_failed（容器在运行但从未成功取得进程列表）: " +
+            "; ".join(top_errs[:2]))
     if not obs["process_seen"]:
         _save(ev / "observer.json", json.dumps(obs, ensure_ascii=False,
                                                indent=1))
@@ -182,58 +172,17 @@ def observe_gazebo(name: str, *, case_id: str, evidence_dir: Path,
         _save(ev / "observer.json", json.dumps(obs, ensure_ascii=False,
                                                indent=1))
         return obs
-    # clock（仿真时间推进）
-    for i in range(2):
+    def _capture_clock() -> None:
         rc, out, _ = _gz(name, part, ip, [
             "topic", "-e", "-t", "/clock", "-n", "1", "--json-output"], 8)
-        _save(ev / f"clock_{i}.txt", out)
         if rc == 0:
-            rows = _parse_json_lines(out)
-            vals = [v for v in (_clock_sim(r) for r in rows)
-                    if v is not None]
+            vals = [v for v in (_clock_sim(r) for r in
+                                _parse_json_lines(out)) if v is not None]
             if vals:
                 obs["clocks"].append(vals[-1])
-        if i == 0:
-            time.sleep(0.5)
-    # 外部位姿序列（每 1s 抓一条 pose/info；不假定机器人模型名）
-    pose_topic = _pick(topics, [r"/pose/info$", r"pose/info"]) or \
-        "/world/default/pose/info"
-    for i in range(3):
-        rc, out, _ = _gz(name, part, ip, [
-            "topic", "-e", "-t", pose_topic, "-n", "1", "--json-output"], 10)
-        _save(ev / f"pose_{i}.txt", out)
-        if rc == 0:
-            rows = _parse_json_lines(out)
-            if rows:
-                m = rows[-1]
-                hdr = m.get("header") if isinstance(m.get("header"),
-                                                    Mapping) else {}
-                st = hdr.get("stamp") if isinstance(hdr.get("stamp"),
-                                                    Mapping) else {}
-                try:
-                    t = float(st.get("sec", 0)) + \
-                        float(st.get("nsec", 0)) * 1e-9
-                except (TypeError, ValueError):
-                    t = None
-                models: dict[str, list[float]] = {}
-                for p in m.get("pose") or []:
-                    if not isinstance(p, Mapping):
-                        continue
-                    pos = p.get("position") if isinstance(p.get("position"),
-                                                          Mapping) else {}
-                    try:
-                        if "x" in pos or "y" in pos:
-                            models[str(p.get("name") or p.get("id"))] = [
-                                float(pos.get("x", 0.0)),
-                                float(pos.get("y", 0.0)),
-                                float(pos.get("z", 0.0))]
-                    except (TypeError, ValueError):
-                        continue
-                if t is not None and models:
-                    obs["poses"].append({"t": t, "models": models})
-        if i < 2:
-            time.sleep(1.0)
-    # 传感器/指令话题真实流量
+        return out if rc == 0 else ""
+    first_clock = _capture_clock()
+    _save(ev / "clock_first.txt", first_clock)
     if sensor:
         rc, out, err = _gz(name, part, ip, [
             "topic", "-e", "-t", sensor, "-n", "1", "--json-output"], 12)
@@ -254,12 +203,64 @@ def observe_gazebo(name: str, *, case_id: str, evidence_dir: Path,
         elif rc not in (0, 124) and _container_running(name):
             obs["observer_errors"].append(
                 f"command_capture_failed rc={rc}: {err[-120:]}")
+    pose_topic = _pick(topics, [r"/pose/info$", r"pose/info"]) or \
+        "/world/default/pose/info"
+    prev_t = -1.0
+    raw_first = raw_last = ""
+    pose_loop_end = start + max(20.0, float(timeout_s))
+    last_clock_t = time.monotonic()
+    while time.monotonic() < pose_loop_end and _container_running(name):
+        rc, out, _ = _gz(name, part, ip, [
+            "topic", "-e", "-t", pose_topic, "-n", "1", "--json-output"], 10)
+        if rc == 0 and out.strip():
+            if not raw_first:
+                raw_first = out
+            raw_last = out
+            rows = _parse_json_lines(out)
+            if rows:
+                m = rows[-1]
+                hdr = m.get("header") if isinstance(m.get("header"),
+                                                    Mapping) else {}
+                st = hdr.get("stamp") if isinstance(hdr.get("stamp"),
+                                                    Mapping) else {}
+                try:
+                    t = float(st.get("sec", 0)) + \
+                        float(st.get("nsec", 0)) * 1e-9
+                except (TypeError, ValueError):
+                    t = None
+                models: dict[str, list[float]] = {}
+                for pp in m.get("pose") or []:
+                    if not isinstance(pp, Mapping):
+                        continue
+                    pos = pp.get("position") if isinstance(
+                        pp.get("position"), Mapping) else {}
+                    try:
+                        if "x" in pos or "y" in pos:
+                            models[str(pp.get("name") or pp.get("id"))] = [
+                                float(pos.get("x", 0.0)),
+                                float(pos.get("y", 0.0)),
+                                float(pos.get("z", 0.0))]
+                    except (TypeError, ValueError):
+                        continue
+                if t is not None and models and t > prev_t + 1e-9:
+                    prev_t = t
+                    obs["poses"].append({"t": t, "models": models})
+        if time.monotonic() - last_clock_t >= 5.0:
+            last_clock_t = time.monotonic()
+            _capture_clock()
+        time.sleep(0.9)
+    _save(ev / "pose_first.txt", raw_first)
+    _save(ev / "pose_last.txt", raw_last)
+    try:
+        (ev / "pose_series.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in
+                      obs["poses"]) + ("\n" if obs["poses"] else ""),
+            encoding="utf-8")
+        (ev / "pose_series.jsonl").chmod(0o600)
+    except OSError:
+        pass
     _save(ev / "observer.json", json.dumps(obs, ensure_ascii=False, indent=1))
-    obs["evidence_dir"] = str(ev)
     return obs
-
-
-# --------------------------- 轨迹声明与通用发现 ---------------------------
 def _dot_get(obj: Any, path: str) -> Any:
     cur = obj
     for part in str(path).split("."):
@@ -267,16 +268,12 @@ def _dot_get(obj: Any, path: str) -> Any:
             return None
         cur = cur[part]
     return cur
-
-
 def _num_list(v: Any, min_len: int = 2) -> list[float] | None:
     if isinstance(v, (list, tuple)) and len(v) >= min_len and all(
             isinstance(x, (int, float)) and not isinstance(x, bool)
             for x in v):
         return [float(x) for x in v]
     return None
-
-
 def _auto_fields(rows: list[Mapping[str, Any]]):
     if not rows:
         return None, None
@@ -288,7 +285,6 @@ def _auto_fields(rows: list[Mapping[str, Any]]):
                         not isinstance(v, bool) for v in vals):
             time_field = k
             break
-    # 位置字段：优先列表字段（键名含 pos/pose/loc），其次 x/y 嵌套或顶层
     pos_paths: list[str] | None = None
     for k, v in r0.items():
         if _num_list(v) and any(w in str(k).lower()
@@ -297,14 +293,12 @@ def _auto_fields(rows: list[Mapping[str, Any]]):
             break
     if pos_paths is None:
         flat: dict[str, Any] = {}
-
         def walk(x: Any, pre: str) -> None:
             if isinstance(x, Mapping):
                 for k, v in x.items():
                     walk(v, f"{pre}.{k}" if pre else str(k))
             else:
                 flat[pre] = x
-
         walk(r0, "")
         for pre in ("pose", "position", "pos", "object", "p"):
             for xy in (("x_m", "y_m"), ("x", "y")):
@@ -324,8 +318,6 @@ def _auto_fields(rows: list[Mapping[str, Any]]):
                     pos_paths = list(xy)
                     break
     return time_field, pos_paths
-
-
 def load_trace(run_dir: Path, public_contract: Any):
     """返回 (series[(t, [pos...])], source dict) 或 (None, error)。"""
     body = public_contract or {}
@@ -409,8 +401,6 @@ def load_trace(run_dir: Path, public_contract: Any):
                     if str(trace_p).startswith(str(run_dir)) else str(trace_p),
                     "time_field": tf, "position_fields": pf,
                     "rows": len(rows), "samples": len(series)}
-
-
 def _interp(series, t: float) -> list[float] | None:
     if not series or t < series[0][0] - 1.5 or t > series[-1][0] + 1.5:
         return None
@@ -428,8 +418,6 @@ def _interp(series, t: float) -> list[float] | None:
             return [a[1][k] + (b[1][k] - a[1][k]) * w
                     for k in range(min(len(a[1]), len(b[1])))]
     return None
-
-
 def evaluate_gazebo(obs: Mapping[str, Any], run_dir: Path,
                     public_contract: Any) -> dict[str, Any]:
     w: dict[str, Any] = {"schema": "simpraxis.product.tool_witness.v1",
@@ -471,38 +459,41 @@ def evaluate_gazebo(obs: Mapping[str, Any], run_dir: Path,
                 moved.append({"model": nm, "displacement_m": round(dist, 3)})
     w["pose_changed"] = bool(moved)
     w["moved_models"] = moved[:5]
-    # 轨迹声明与外部抓到位姿序列比对
     series, tinfo = load_trace(Path(run_dir), public_contract)
     if series is None:
         corr = {"ok": False, "error": tinfo}
     else:
-        best = {"matches": 0, "max_dist_m": None, "model": None,
-                "samples": []}
-        if len(poses) >= 2:
-            names = set()
+        moved_names = {m["model"] for m in moved}
+        best = {"matches": 0, "gold_matches": 0, "max_dist_m": None,
+                "model": None, "dists": []}
+        t0, t1 = series[0][0], series[-1][0]
+        for nm in sorted(moved_names):
+            ds = []
             for p in poses:
-                names |= set((p.get("models") or {}).keys())
-            for nm in sorted(names):
-                ms = []
-                for p in poses:
-                    pos = (p.get("models") or {}).get(nm)
-                    if not pos:
-                        continue
-                    ref = _interp(series, float(p.get("t", 0.0)))
-                    if ref is None:
-                        continue
-                    d = math.dist(ref[:2], pos[:2])
-                    ms.append(round(d, 4))
-                good = [d for d in ms if d <= 0.12]
-                if len(good) > best["matches"] or (
-                        len(good) == best["matches"] and good and
-                        (best["max_dist_m"] is None or
-                         max(good) < best["max_dist_m"])):
-                    best = {"matches": len(good),
-                            "max_dist_m": max(good) if good else None,
-                            "model": nm, "dists": ms}
-        corr = {"ok": best["matches"] >= 2, "best": best,
-                "trace": tinfo}
+                pos = (p.get("models") or {}).get(nm)
+                if not pos:
+                    continue
+                t = float(p.get("t", 0.0))
+                if t < t0 - 0.5 or t > t1 + 0.5:
+                    continue
+                ref = _interp(series, t)
+                if ref is None:
+                    continue
+                ds.append(round(math.dist(ref[:2], pos[:2]), 4))
+            if len(ds) < 2:
+                continue
+            if all(d <= 0.12 for d in ds):
+                mx = max(ds)
+                if best["model"] is None or mx < (
+                        best["max_dist_m"] if best["max_dist_m"]
+                        is not None else 1e9):
+                    best = {"matches": len(ds), "gold_matches": len(ds),
+                            "in_range_samples": len(ds),
+                            "max_dist_m": mx, "model": nm,
+                            "dists": ds[:20]}
+        corr = {"ok": best["model"] is not None and best["matches"] >= 2,
+                "best": best, "trace": tinfo,
+                "moved_models": sorted(moved_names)}
     w["trace_correlated"] = bool(corr.get("ok"))
     w["trace_check"] = corr
     w["ok"] = bool(w["process_seen"] and w["sim_time_advanced"] and
@@ -522,9 +513,6 @@ def evaluate_gazebo(obs: Mapping[str, Any], run_dir: Path,
     else:
         w["reason"] = "闭环输出与仿真世界外部观察位姿不一致"
     return w
-
-
-# -------------------------- ManiSkill 进程内见证 --------------------------
 MANISKILL_LAUNCHER = r'''import json, os, runpy, sys, time, traceback
 W = os.environ.get("SIMPRAXIS_TOOL_WITNESS", "")
 def _w(obj):
@@ -612,8 +600,6 @@ finally:
     _w({"type": "launcher_end", "rc": rc, "steps": STEP["n"]})
 sys.exit(rc)
 '''
-
-
 def wrap_maniskill_command(command: Any) -> "str | None":
     cmd = command if isinstance(command, str) else " ".join(
         str(x) for x in (command or []))
@@ -622,8 +608,6 @@ def wrap_maniskill_command(command: Any) -> "str | None":
         return None
     return (cmd[:m.start()] + m.group(1) +
             "python3 /host_tools/tool_launcher.py " + cmd[m.end():])
-
-
 def prepare_maniskill(command: Any, cleaned: Path, cid: str):
     wrapped = wrap_maniskill_command(command)
     if wrapped is None:
@@ -642,8 +626,6 @@ def prepare_maniskill(command: Any, cleaned: Path, cid: str):
                     "/witness/engine_witness.jsonl"},
             "witness_path": wdir / "engine_witness.jsonl",
             "witness_dir": wdir}
-
-
 def evaluate_maniskill(witness_path: Path, run_dir: Path,
                        public_contract: Any) -> dict[str, Any]:
     w: dict[str, Any] = {"schema": "simpraxis.product.tool_witness.v1",
@@ -693,29 +675,42 @@ def evaluate_maniskill(witness_path: Path, run_dir: Path,
     if series is None:
         corr = {"ok": False, "error": tinfo}
     else:
-        best = {"matches": 0, "max_dist_m": None, "actor": None}
-        n = min(len(steps), len(series))
-        if n >= 2:
-            actors = set()
-            for s in steps:
-                actors |= set((s.get("actors") or {}).keys())
-            for nm in sorted(actors):
-                ds = []
-                for i in range(n):
-                    pos = (steps[i].get("actors") or {}).get(nm)
-                    ref = series[i][1]
+        moved_actors = {m["actor"] for m in moved}
+        total = len(series)
+        need = max(2, math.ceil(0.9 * total))
+        best = {"matches": 0, "total": total, "ratio": 0.0,
+                "max_dist_m": None, "actor": None,
+                "require_matches": need}
+        for nm in sorted(moved_actors):
+            j = 0
+            matched = 0
+            dists = []
+            for ref in series:
+                k = j
+                while k < len(steps):
+                    pos = (steps[k].get("actors") or {}).get(nm)
+                    k += 1
                     if not pos:
                         continue
-                    ds.append(round(math.dist(ref[:2], pos[:2]), 4))
-                good = [d for d in ds if d <= 0.05]
-                if len(good) > best["matches"] or (
-                        len(good) == best["matches"] and good and
-                        (best["max_dist_m"] is None or
-                         max(good) < best["max_dist_m"])):
-                    best = {"matches": len(good),
-                            "max_dist_m": max(good) if good else None,
-                            "actor": nm, "dists": ds[:20]}
-        corr = {"ok": best["matches"] >= 2, "best": best, "trace": tinfo}
+                    d = math.dist(ref[1][:2], pos[:2])
+                    if d <= 0.05:
+                        matched += 1
+                        dists.append(round(d, 4))
+                        j = k
+                        break
+            ratio = matched / float(max(1, total))
+            if matched > best["matches"] or (
+                    matched == best["matches"] and dists and
+                    (best["max_dist_m"] is None or
+                     max(dists) < best["max_dist_m"])):
+                best = {"matches": matched, "total": total,
+                        "ratio": round(ratio, 4),
+                        "max_dist_m": max(dists) if dists else None,
+                        "actor": nm, "dists": dists[:20],
+                        "require_matches": need}
+        corr = {"ok": total >= 2 and best["matches"] >= need,
+                "best": best, "trace": tinfo,
+                "moved_actors": sorted(moved_actors)}
     w["trace_correlated"] = bool(corr.get("ok"))
     w["trace_check"] = corr
     w["ok"] = bool(w["steps"] >= 2 and w["state_changed"] and
@@ -730,8 +725,6 @@ def evaluate_maniskill(witness_path: Path, run_dir: Path,
     else:
         w["reason"] = "闭环输出与引擎外部见证状态不一致"
     return w
-
-
 def make_evidence_dir(host_run_evidence_dir: "str | Path | None",
                       cleaned: Path, cid: str, multi: bool,
                       idx: int) -> Path:
@@ -742,7 +735,5 @@ def make_evidence_dir(host_run_evidence_dir: "str | Path | None",
     p = cleaned / f"tool_witness_{idx:02d}_{cid}"
     p.mkdir(parents=True, exist_ok=True, mode=0o700)
     return p
-
-
 def unique_container_name() -> str:
     return "spx-host-" + uuid.uuid4().hex[:12]

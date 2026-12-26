@@ -744,10 +744,6 @@ def _license_allowed(license_raw: Any,
     return lic, False
 
 
-def normalization_license(value: Any) -> str:
-    return _norm_license(value)
-
-
 def _default_image_inspect(name: str) -> "str | None":
     try:
         r = subprocess.run(
